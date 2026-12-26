@@ -4580,6 +4580,199 @@ class VfxWorkbenchManager:
                     return None
             return copy.deepcopy(p)
 
+    @staticmethod
+    def _default_timeline() -> Dict[str, Any]:
+        return {
+            "durationSec": 2.0,
+            "loop": True,
+            "fps": 30,
+            "phases": [
+                {"name": "anticipation", "startSec": 0.0, "endSec": 0.4},
+                {"name": "impact", "startSec": 0.4, "endSec": 1.1},
+                {"name": "afterglow", "startSec": 1.1, "endSec": 2.0},
+            ],
+            "cues": [],
+        }
+
+    @staticmethod
+    def _err_invalid(message: str, **extra: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"ok": False, "error": message, "code": "INVALID_ARGUMENT"}
+        out.update(extra)
+        return out
+
+    @classmethod
+    def _normalize_cue_item(cls, raw: Any, *, duration_sec: float, phases: List[Dict[str, Any]]) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        if not isinstance(raw, dict):
+            return None, cls._err_invalid("cue 必须是对象")
+        action_type = str(raw.get("actionType") or raw.get("action_type") or "").strip()
+        if action_type not in VALID_TIMELINE_CUE_TYPES:
+            return None, cls._err_invalid(
+                f"invalid cue action_type: {action_type}",
+                valid=sorted(VALID_TIMELINE_CUE_TYPES),
+            )
+        params = raw.get("params")
+        if params is not None and not isinstance(params, dict):
+            return None, cls._err_invalid("cue params must be an object")
+        if isinstance(params, dict):
+            p_err = _validate_finite_vfx_value(params, "cue.params")
+            if p_err:
+                return None, cls._err_invalid(p_err)
+        raw_t = raw.get("timeSec", raw.get("time_sec"))
+        if raw_t is None or isinstance(raw_t, bool):
+            return None, cls._err_invalid("invalid time_sec value")
+        try:
+            t_raw = float(raw_t)
+        except (TypeError, ValueError):
+            return None, cls._err_invalid("invalid time_sec value")
+        if not math.isfinite(t_raw):
+            return None, cls._err_invalid("non_finite_numeric_value:timeSec")
+        if t_raw < 0.0:
+            return None, cls._err_invalid("timeSec 必须 >= 0")
+        t = max(0.0, min(float(duration_sec), t_raw))
+        resolved_phase = str(raw.get("phase") or "").strip()
+        if not resolved_phase:
+            for ph in phases or []:
+                if float(ph.get("startSec", 0.0)) <= t <= float(ph.get("endSec", duration_sec)):
+                    resolved_phase = str(ph.get("name") or "")
+                    break
+        cue = {
+            "cueId": str(raw.get("cueId") or f"cue_{uuid.uuid4().hex[:6]}"),
+            "timeSec": round(t, 3),
+            "actionType": action_type,
+            "layerId": str(raw.get("layerId") or raw.get("layer_id") or ""),
+            "phase": resolved_phase or "impact",
+            "label": str(raw.get("label") or f"{action_type}@{t:.2f}s"),
+            "params": copy.deepcopy(params or {}),
+        }
+        return cue, None
+
+    @classmethod
+    def _normalize_event_binding_item(cls, raw: Any, *, vfx_id: str) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        if not isinstance(raw, dict):
+            return None, cls._err_invalid("eventBinding 必须是对象")
+        event_type = str(raw.get("eventType") or raw.get("event_type") or "").strip()
+        if event_type not in VALID_VFX_EVENT_TYPES:
+            return None, cls._err_invalid(
+                f"invalid event_type: {event_type}",
+                valid=sorted(VALID_VFX_EVENT_TYPES),
+            )
+        conditions = raw.get("conditions")
+        if conditions is not None and not isinstance(conditions, dict):
+            return None, cls._err_invalid("conditions must be an object")
+        if isinstance(conditions, dict):
+            c_err = _validate_finite_vfx_value(conditions, "eventBinding.conditions")
+            if c_err:
+                return None, cls._err_invalid(c_err)
+        raw_cd = raw.get("cooldownSec", raw.get("cooldown_sec", 0.0))
+        raw_pool = raw.get("poolSize", raw.get("pool_size", 8))
+        raw_clean = raw.get("autoCleanupSec", raw.get("auto_cleanup_sec", 3.0))
+        if isinstance(raw_cd, bool) or isinstance(raw_pool, bool) or isinstance(raw_clean, bool):
+            return None, cls._err_invalid("invalid numeric field in event binding")
+        try:
+            cd_raw = float(raw_cd)
+            clean_raw = float(raw_clean)
+            if not (math.isfinite(cd_raw) and math.isfinite(clean_raw)):
+                return None, cls._err_invalid("non_finite_numeric_value:eventBinding")
+            cd_val = max(0.0, cd_raw)
+            pool_val = max(1, int(raw_pool))
+            clean_val = max(0.2, clean_raw)
+        except (TypeError, ValueError):
+            return None, cls._err_invalid("invalid numeric field in event binding")
+        binding = {
+            "bindingId": str(raw.get("bindingId") or f"bind_{uuid.uuid4().hex[:6]}"),
+            "vfxId": vfx_id,
+            "eventType": event_type,
+            "sourceTag": str(raw.get("sourceTag") or raw.get("source_tag") or ""),
+            "socketName": str(raw.get("socketName") or raw.get("socket_name") or "Socket_VFX"),
+            "cooldownSec": cd_val,
+            "poolSize": pool_val,
+            "autoCleanupSec": clean_val,
+            "conditions": copy.deepcopy(conditions or {}),
+            "createdAt": str(raw.get("createdAt") or _now_iso()),
+        }
+        return binding, None
+
+    @classmethod
+    def _build_timeline_candidate(
+        cls,
+        base_tl: Dict[str, Any],
+        *,
+        duration_sec: Any = None,
+        loop: Any = None,
+        fps: Any = None,
+        phases: Optional[List[Dict[str, Any]]] = None,
+        cues: Optional[List[Dict[str, Any]]] = None,
+        replace_cues: Any = None,
+        strict_types: bool = False,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        if replace_cues is not None and not isinstance(replace_cues, bool):
+            return None, cls._err_invalid("replaceCues 必须为布尔值")
+        if loop is not None and not isinstance(loop, bool):
+            return None, cls._err_invalid("loop 必须为布尔值")
+        tl = copy.deepcopy(base_tl or cls._default_timeline())
+        if duration_sec is not None:
+            if isinstance(duration_sec, bool):
+                return None, cls._err_invalid("invalid numeric field in timeline config")
+            try:
+                dur_raw = float(duration_sec)
+            except (TypeError, ValueError):
+                return None, cls._err_invalid("invalid numeric field in timeline config")
+            if not math.isfinite(dur_raw):
+                return None, cls._err_invalid("non_finite_numeric_value:durationSec")
+            if strict_types and dur_raw <= 0.0:
+                return None, cls._err_invalid("durationSec 必须大于 0")
+            dur = max(0.1, dur_raw)
+        else:
+            dur = max(0.1, float(tl.get("durationSec", 2.0)))
+        if fps is not None:
+            if isinstance(fps, bool):
+                return None, cls._err_invalid("invalid numeric field in timeline config")
+            try:
+                fps_val = max(10, min(120, int(fps)))
+            except (TypeError, ValueError):
+                return None, cls._err_invalid("invalid numeric field in timeline config")
+        else:
+            fps_val = max(10, min(120, int(tl.get("fps", 30))))
+        if phases is not None:
+            if not isinstance(phases, list) or any(not isinstance(ph, dict) for ph in phases):
+                return None, cls._err_invalid("phases must be a list of objects")
+            for ph in phases:
+                p_err = _validate_finite_vfx_value(ph, "phases")
+                if p_err:
+                    return None, cls._err_invalid(p_err)
+            final_phases = copy.deepcopy(phases)
+        elif duration_sec is not None:
+            final_phases = [
+                {"name": "anticipation", "startSec": 0.0, "endSec": round(dur * 0.2, 3)},
+                {"name": "impact", "startSec": round(dur * 0.2, 3), "endSec": round(dur * 0.55, 3)},
+                {"name": "afterglow", "startSec": round(dur * 0.55, 3), "endSec": round(dur, 3)},
+            ]
+        else:
+            final_phases = copy.deepcopy(tl.get("phases") or cls._default_timeline()["phases"])
+        tl["durationSec"] = dur
+        tl["loop"] = bool(loop) if loop is not None else bool(tl.get("loop", True))
+        tl["fps"] = fps_val
+        tl["phases"] = final_phases
+
+        if cues is not None:
+            if not isinstance(cues, list):
+                return None, cls._err_invalid("cues 必须为列表")
+            norm_cues: List[Dict[str, Any]] = []
+            for raw_cue in cues:
+                c_obj, c_err = cls._normalize_cue_item(raw_cue, duration_sec=dur, phases=final_phases)
+                if c_err is not None or c_obj is None:
+                    return None, c_err
+                norm_cues.append(c_obj)
+            merged_cues = norm_cues if replace_cues is True else (list(tl.get("cues") or []) + norm_cues)
+            merged_cues.sort(key=lambda c: float(c.get("timeSec", 0.0)))
+            tl["cues"] = merged_cues
+        elif replace_cues is True:
+            tl["cues"] = []
+        else:
+            tl.setdefault("cues", [])
+        tl["updatedAt"] = _now_iso()
+        return tl, None
+
     def create_vfx_preset(
         self,
         *,
@@ -4588,39 +4781,104 @@ class VfxWorkbenchManager:
         description: str = "",
         vfx_id: Optional[str] = None,
         project_id: Optional[str] = None,
+        timeline: Optional[Dict[str, Any]] = None,
+        cues: Optional[List[Dict[str, Any]]] = None,
+        event_bindings: Optional[List[Dict[str, Any]]] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
+        """Validate the entire preset (layers, timeline, cues, bindings) in memory before a single locked save."""
         req_vid = str(vfx_id).strip() if vfx_id else ""
+        if not isinstance(layers, list):
+            raise ValueError("INVALID_ARGUMENT: layers must be a list")
         normalized: List[Dict[str, Any]] = []
-        for idx, raw in enumerate(layers or []):
+        for idx, raw in enumerate(layers):
+            if not isinstance(raw, dict):
+                raise ValueError(f"INVALID_ARGUMENT: layers[{idx}] must be an object")
             ltype = str(raw.get("type") or "particle")
             if ltype not in VALID_VFX_LAYER_TYPES:
                 raise ValueError(f"invalid vfx layer type: {ltype}")
-            delay_val = float(raw.get("delaySec", 0.0))
+            raw_delay = raw.get("delaySec", 0.0)
+            if isinstance(raw_delay, bool):
+                raise ValueError(f"INVALID_ARGUMENT: non_numeric_delaySec:{ltype}")
+            delay_val = float(raw_delay)
             if not math.isfinite(delay_val):
                 raise ValueError(f"non_finite_delaySec:{ltype}")
             params_copy = copy.deepcopy(raw.get("params") or {})
+            if not isinstance(params_copy, dict):
+                raise ValueError(f"INVALID_ARGUMENT: layers[{idx}].params must be an object")
             p_err = _validate_finite_vfx_value(params_copy, f"layers[{idx}].params")
             if p_err:
                 raise ValueError(p_err)
+            raw_enabled = raw.get("enabled", True)
+            raw_loop = raw.get("loop", True)
+            raw_wind = raw.get("windSensitive", False)
+            if not isinstance(raw_enabled, bool) or not isinstance(raw_loop, bool) or not isinstance(raw_wind, bool):
+                raise ValueError(f"INVALID_ARGUMENT: layers[{idx}] boolean flags must be bool")
             normalized.append({
                 "layerId": str(raw.get("layerId") or f"layer_{idx + 1}"),
                 "name": str(raw.get("name") or f"Layer {idx + 1}"),
                 "type": ltype,
-                "enabled": bool(raw.get("enabled", True)),
+                "enabled": raw_enabled,
                 "delaySec": delay_val,
-                "loop": bool(raw.get("loop", True)),
+                "loop": raw_loop,
                 "trigger": str(raw.get("trigger") or "always"),
-                "windSensitive": bool(raw.get("windSensitive", False)),
+                "windSensitive": raw_wind,
                 "params": params_copy,
                 "keyframes": copy.deepcopy(raw.get("keyframes") or []),
                 "revision": 1,
             })
+
+        # Validate timeline/cues/event_bindings BEFORE acquiring lock or touching _state.
+        if timeline is not None and not isinstance(timeline, dict):
+            raise ValueError("INVALID_ARGUMENT: timeline must be an object")
+        tl_src = timeline or {}
+        tl_cues_combined: Optional[List[Dict[str, Any]]] = None
+        if isinstance(tl_src.get("cues"), list) or cues is not None:
+            if tl_src.get("cues") is not None and not isinstance(tl_src.get("cues"), list):
+                raise ValueError("INVALID_ARGUMENT: timeline.cues must be a list")
+            if cues is not None and not isinstance(cues, list):
+                raise ValueError("INVALID_ARGUMENT: cues must be a list")
+            tl_cues_combined = list(tl_src.get("cues") or []) + list(cues or [])
+        tl_candidate, tl_err = self._build_timeline_candidate(
+            self._default_timeline(),
+            duration_sec=tl_src.get("durationSec") if "durationSec" in tl_src else None,
+            loop=tl_src.get("loop") if "loop" in tl_src else None,
+            fps=tl_src.get("fps") if "fps" in tl_src else None,
+            phases=tl_src.get("phases") if "phases" in tl_src else None,
+            cues=tl_cues_combined,
+            replace_cues=True if tl_cues_combined is not None else None,
+        )
+        if tl_err is not None or tl_candidate is None:
+            raise ValueError(f"INVALID_ARGUMENT: {(tl_err or {}).get('error') or 'invalid timeline'}")
+
+        provisional_vid = req_vid or f"vfx_{uuid.uuid4().hex[:8]}"
+        norm_bindings: List[Dict[str, Any]] = []
+        if event_bindings is not None:
+            if not isinstance(event_bindings, list):
+                raise ValueError("INVALID_ARGUMENT: eventBindings must be a list")
+            for raw_b in event_bindings:
+                b_obj, b_err = self._normalize_event_binding_item(raw_b, vfx_id=provisional_vid)
+                if b_err is not None or b_obj is None:
+                    raise ValueError(f"INVALID_ARGUMENT: {(b_err or {}).get('error') or 'invalid eventBinding'}")
+                norm_bindings.append(b_obj)
+
         with _cross_instance_lock(self.path):
             self.reload_state()
             if req_vid and req_vid in (self._state.get("presets") or {}):
                 raise ValueError(f"VFX_ID_CONFLICT: preset '{req_vid}' already exists")
-            vid = req_vid or f"vfx_{uuid.uuid4().hex[:8]}"
-            preset = {
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    code = str(boundary_res.get("code") or "SCOPE_CHANGED")
+                    msg = str(boundary_res.get("message") or boundary_res.get("error") or code)
+                    raise ValueError(f"{code}: {msg}")
+            vid = req_vid or provisional_vid
+            if not req_vid:
+                while vid in (self._state.get("presets") or {}):
+                    vid = f"vfx_{uuid.uuid4().hex[:8]}"
+                for b_obj in norm_bindings:
+                    b_obj["vfxId"] = vid
+            preset: Dict[str, Any] = {
                 "vfxId": vid,
                 "name": name,
                 "description": description,
@@ -4630,6 +4888,10 @@ class VfxWorkbenchManager:
                 "createdAt": _now_iso(),
                 **({"projectId": str(project_id).strip()} if project_id and str(project_id).strip() else {}),
             }
+            if timeline is not None or cues is not None:
+                preset["timeline"] = tl_candidate
+            if event_bindings is not None:
+                preset["eventBindings"] = norm_bindings
             self._state.setdefault("presets", {})[vid] = preset
             self._save()
             return copy.deepcopy(preset)
@@ -4699,6 +4961,7 @@ class VfxWorkbenchManager:
                 kf_err = _validate_finite_vfx_value(patch["keyframes"], "keyframes")
                 if kf_err:
                     return {"ok": False, "error": kf_err}
+            previous_preset = copy.deepcopy(preset)
             for key in ("enabled", "delaySec", "loop", "trigger", "windSensitive", "keyframes", "name"):
                 if key in patch:
                     target[key] = copy.deepcopy(patch[key])
@@ -4714,7 +4977,67 @@ class VfxWorkbenchManager:
                 "previousVersionId": prev_vid,
                 "revision": new_rev,
                 "updatedLayer": copy.deepcopy(target),
+                "previousPreset": previous_preset,
                 "preset": copy.deepcopy(preset),
+            }
+
+    def restore_preset_snapshot(
+        self,
+        vfx_id: str,
+        *,
+        snapshot: Dict[str, Any],
+        expected_current_version_id: str,
+        project_id: Optional[str] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically restore a preset snapshot inside the lock only when project and current version match."""
+        if not isinstance(snapshot, dict):
+            return self._err_invalid("snapshot 必须是对象")
+        exp_vid = str(expected_current_version_id or "").strip()
+        if not exp_vid:
+            return self._err_invalid("expected_current_version_id 不能为空")
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    rejected = copy.deepcopy(boundary_res)
+                    rejected["ok"] = False
+                    rejected.setdefault("vfxId", vfx_id)
+                    return rejected
+            ver_err = self._check_expected_version(preset, exp_vid)
+            if ver_err is not None:
+                return ver_err
+            previous_preset = copy.deepcopy(preset)
+            restored = copy.deepcopy(snapshot)
+            restored["vfxId"] = vfx_id
+            owner_pid = str(preset.get("projectId") or "").strip()
+            if owner_pid:
+                restored["projectId"] = owner_pid
+            restored.pop("shared", None)
+            restored.pop("isShared", None)
+            # Always advance revision/versionId monotonically so restored state never collides with stale refs.
+            prev_vid = str(preset.get("versionId") or "")
+            next_rev = max(1, int(preset.get("revision") or 1)) + 1
+            new_vid = f"vfx_rb{next_rev}_{uuid.uuid4().hex[:6]}"
+            restored["revision"] = next_rev
+            restored["versionId"] = new_vid
+            restored["previousVersionId"] = prev_vid
+            restored["restoredFromVersionId"] = str(snapshot.get("versionId") or "")
+            restored["updatedAt"] = _now_iso()
+            self._state.setdefault("presets", {})[vfx_id] = restored
+            self._save()
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "versionId": new_vid,
+                "previousVersionId": prev_vid,
+                "revision": next_rev,
+                "previousPreset": previous_preset,
+                "preset": copy.deepcopy(restored),
             }
 
     def delete_vfx_preset(
@@ -4723,22 +5046,31 @@ class VfxWorkbenchManager:
         *,
         project_id: Optional[str] = None,
         expected_version_id: Optional[str] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         with _cross_instance_lock(self.path):
             self.reload_state()
             preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
             if err is not None or preset is None:
                 return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    rejected = copy.deepcopy(boundary_res)
+                    rejected["ok"] = False
+                    rejected.setdefault("vfxId", vfx_id)
+                    return rejected
             ver_err = self._check_expected_version(preset, expected_version_id)
             if ver_err is not None:
                 return ver_err
-            self._state.get("presets", {}).pop(vfx_id, None)
+            deleted_preset = copy.deepcopy(self._state.get("presets", {}).pop(vfx_id))
             self._save()
             return {
                 "ok": True,
                 "vfxId": vfx_id,
                 "deleted": True,
-                "deletedVersionId": str(preset.get("versionId") or ""),
+                "deletedVersionId": str(deleted_preset.get("versionId") or ""),
+                "deletedPreset": deleted_preset,
             }
 
     async def attach_vfx_to_socket(
@@ -5146,45 +5478,65 @@ class VfxWorkbenchManager:
         self,
         vfx_id: str,
         *,
-        duration_sec: float = 2.0,
-        loop: bool = True,
-        fps: int = 30,
+        duration_sec: Any = None,
+        loop: Any = None,
+        fps: Any = None,
         phases: Optional[List[Dict[str, Any]]] = None,
+        cues: Optional[List[Dict[str, Any]]] = None,
+        replace_cues: Any = None,
+        event_bindings: Optional[List[Dict[str, Any]]] = None,
         project_id: Optional[str] = None,
         expected_version_id: Optional[str] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
+        """Atomically validate and commit timeline, cues, and event bindings inside a single locked write."""
+        if replace_cues is not None and not isinstance(replace_cues, bool):
+            return self._err_invalid("replaceCues 必须为布尔值")
+        if loop is not None and not isinstance(loop, bool):
+            return self._err_invalid("loop 必须为布尔值")
+        # Validate event bindings in memory before taking lock or mutating state.
+        candidate_bindings: Optional[List[Dict[str, Any]]] = None
+        if event_bindings is not None:
+            if not isinstance(event_bindings, list):
+                return self._err_invalid("eventBindings 必须为列表")
+            candidate_bindings = []
+            for raw_b in event_bindings:
+                b_obj, b_err = self._normalize_event_binding_item(raw_b, vfx_id=vfx_id)
+                if b_err is not None or b_obj is None:
+                    return b_err or self._err_invalid("invalid eventBinding")
+                candidate_bindings.append(b_obj)
+
         with _cross_instance_lock(self.path):
             self.reload_state()
             preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
             if err is not None or preset is None:
                 return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    rejected = copy.deepcopy(boundary_res)
+                    rejected["ok"] = False
+                    rejected.setdefault("vfxId", vfx_id)
+                    return rejected
             ver_err = self._check_expected_version(preset, expected_version_id)
             if ver_err is not None:
                 return ver_err
             self._ensure_preset_meta(preset)
-            try:
-                dur_raw = float(duration_sec)
-                if not math.isfinite(dur_raw):
-                    return {"ok": False, "error": "non_finite_numeric_value:durationSec"}
-                dur = max(0.1, dur_raw)
-                fps_val = max(10, min(120, int(fps)))
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "invalid numeric field in timeline config"}
-            if phases is not None and (not isinstance(phases, list) or any(not isinstance(ph, dict) for ph in phases)):
-                return {"ok": False, "error": "phases must be a list of objects"}
-            tl = preset["timeline"]
-            tl["durationSec"] = dur
-            tl["loop"] = bool(loop)
-            tl["fps"] = fps_val
-            if phases is not None:
-                tl["phases"] = copy.deepcopy(phases)
-            else:
-                tl["phases"] = [
-                    {"name": "anticipation", "startSec": 0.0, "endSec": round(dur * 0.2, 3)},
-                    {"name": "impact", "startSec": round(dur * 0.2, 3), "endSec": round(dur * 0.55, 3)},
-                    {"name": "afterglow", "startSec": round(dur * 0.55, 3), "endSec": round(dur, 3)},
-                ]
-            tl["updatedAt"] = _now_iso()
+            tl_candidate, tl_err = self._build_timeline_candidate(
+                preset["timeline"],
+                duration_sec=duration_sec,
+                loop=loop,
+                fps=fps,
+                phases=phases,
+                cues=cues,
+                replace_cues=replace_cues,
+            )
+            if tl_err is not None or tl_candidate is None:
+                return tl_err or self._err_invalid("invalid timeline")
+            previous_preset = copy.deepcopy(preset)
+            preset["timeline"] = tl_candidate
+            if candidate_bindings is not None:
+                preset["eventBindings"] = candidate_bindings
             prev_vid, new_vid, new_rev = self._bump_vfx_version(preset)
             self._save()
             return {
@@ -5193,7 +5545,10 @@ class VfxWorkbenchManager:
                 "versionId": new_vid,
                 "previousVersionId": prev_vid,
                 "revision": new_rev,
-                "timeline": copy.deepcopy(tl),
+                "timeline": copy.deepcopy(preset["timeline"]),
+                "eventBindings": copy.deepcopy(preset.get("eventBindings") or []),
+                "previousPreset": previous_preset,
+                "preset": copy.deepcopy(preset),
             }
 
     def add_timeline_cue(

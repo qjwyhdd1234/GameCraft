@@ -576,6 +576,138 @@ class TestU0U1WorkbenchAndEditors(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(col_child["meshSource"]["glbPath"], "assets/mesh_prop.glb")
             self.assertFalse(col_child["meshSource"].get("geometryStale", False))
 
+    def test_b75_vfx_atomic_create_timeline_cas_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            vmgr = VfxWorkbenchManager(data)
+            vmgr_http = VfxWorkbenchManager(data)
+
+            # P1-A: invalid cue / eventBinding on create leaves zero residue and keeps ID reusable.
+            with self.assertRaises(ValueError) as bad_create:
+                vmgr.create_vfx_preset(
+                    vfx_id="broken_fx",
+                    name="Broken",
+                    project_id="proj_a",
+                    layers=[{"layerId": "glow", "type": "particle", "params": {"rate": 10}}],
+                    cues=[{"actionType": "typo", "timeSec": 0.2}],
+                )
+            self.assertIn("INVALID_ARGUMENT", str(bad_create.exception))
+            self.assertIsNone(vmgr.get_preset("broken_fx", project_id="proj_a"))
+            with self.assertRaises(ValueError):
+                vmgr.create_vfx_preset(
+                    vfx_id="broken_fx",
+                    name="BrokenBind",
+                    project_id="proj_a",
+                    layers=[{"layerId": "glow", "type": "particle", "params": {"rate": 10}}],
+                    event_bindings=[{"eventType": "BadEvent"}],
+                )
+            self.assertIsNone(vmgr.get_preset("broken_fx", project_id="proj_a"))
+
+            # Reusing same vfxId immediately succeeds once payload is valid.
+            created = vmgr.create_vfx_preset(
+                vfx_id="broken_fx",
+                name="Fixed",
+                project_id="proj_a",
+                layers=[{"layerId": "glow", "type": "particle", "params": {"rate": 10}}],
+                timeline={"durationSec": 2.0, "loop": True, "fps": 30},
+                cues=[{"actionType": "sfx_cue", "timeSec": 0.25, "label": "original"}],
+            )
+            vid = created["vfxId"]
+            v1 = created["versionId"]
+            self.assertEqual([c["label"] for c in created["timeline"]["cues"]], ["original"])
+
+            # P0-B: invalid first cue, invalid last cue, valid cue + invalid binding, string "false" all preserve old cues & version.
+            for kwargs in (
+                {"cues": [{"actionType": "typo", "timeSec": 0.1}], "replace_cues": True},
+                {"cues": [{"actionType": "sfx_cue", "timeSec": 0.5, "label": "ok"}, {"actionType": "typo", "timeSec": 0.9}], "replace_cues": True},
+                {"cues": [{"actionType": "sfx_cue", "timeSec": 0.5, "label": "ok"}], "replace_cues": True, "event_bindings": [{"eventType": "BadEvent"}]},
+                {"cues": [{"actionType": "sfx_cue", "timeSec": 0.5, "label": "add"}], "replace_cues": "false"},
+                {"loop": "false"},
+            ):
+                res = vmgr.configure_timeline(vid, project_id="proj_a", expected_version_id=v1, **kwargs)
+                self.assertFalse(res["ok"], (kwargs, res))
+                self.assertEqual(res["code"], "INVALID_ARGUMENT", res)
+                cur = vmgr.get_preset(vid, project_id="proj_a")
+                self.assertEqual(cur["versionId"], v1)
+                self.assertEqual([c["label"] for c in cur["timeline"]["cues"]], ["original"])
+
+            # replace_cues=False appends; replace_cues=True replaces atomically.
+            appended = vmgr.configure_timeline(
+                vid,
+                project_id="proj_a",
+                expected_version_id=v1,
+                cues=[{"actionType": "sfx_cue", "timeSec": 0.5, "label": "keep"}],
+                replace_cues=False,
+            )
+            self.assertTrue(appended["ok"], appended)
+            v2 = appended["versionId"]
+            self.assertEqual([c["label"] for c in appended["timeline"]["cues"]], ["original", "keep"])
+            self.assertEqual([c["label"] for c in appended["previousPreset"]["timeline"]["cues"]], ["original"])
+
+            # P0-C: concurrent HTTP edit wins; stale Agent write rejected with VERSION_CONFLICT and preserves 7.5s.
+            human = vmgr_http.configure_timeline(vid, project_id="proj_a", duration_sec=7.5, expected_version_id=v2)
+            self.assertTrue(human["ok"])
+            v_human = human["versionId"]
+            stale = vmgr.configure_timeline(vid, project_id="proj_a", duration_sec=4.5, expected_version_id=v2)
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["code"], "VERSION_CONFLICT")
+            self.assertEqual(stale["currentVersionId"], v_human)
+            self.assertEqual(vmgr_http.get_preset(vid, project_id="proj_a")["timeline"]["durationSec"], 7.5)
+
+            # commit_boundary rejection leaves state untouched.
+            cb_fail = vmgr.configure_timeline(
+                vid,
+                project_id="proj_a",
+                duration_sec=9.0,
+                expected_version_id=v_human,
+                commit_boundary=lambda: {"ok": False, "code": "USER_STEER_PENDING"},
+            )
+            self.assertFalse(cb_fail["ok"])
+            self.assertEqual(cb_fail["code"], "USER_STEER_PENDING")
+            self.assertEqual(vmgr_http.get_preset(vid, project_id="proj_a")["timeline"]["durationSec"], 7.5)
+
+            # P1-B: restore_preset_snapshot & delete_vfx_preset enforce CAS and project isolation.
+            rb_stale = vmgr.restore_preset_snapshot(
+                vid,
+                snapshot=appended["previousPreset"],
+                expected_current_version_id=v2,
+                project_id="proj_a",
+            )
+            self.assertFalse(rb_stale["ok"])
+            self.assertEqual(rb_stale["code"], "VERSION_CONFLICT")
+            rb_wrong = vmgr.restore_preset_snapshot(
+                vid,
+                snapshot=appended["previousPreset"],
+                expected_current_version_id=v_human,
+                project_id="proj_b",
+            )
+            self.assertFalse(rb_wrong["ok"])
+            self.assertEqual(rb_wrong["code"], "WRONG_PROJECT")
+            rb_ok = vmgr.restore_preset_snapshot(
+                vid,
+                snapshot=appended["previousPreset"],
+                expected_current_version_id=v_human,
+                project_id="proj_a",
+            )
+            self.assertTrue(rb_ok["ok"], rb_ok)
+            self.assertEqual([c["label"] for c in rb_ok["preset"]["timeline"]["cues"]], ["original"])
+            self.assertNotEqual(rb_ok["versionId"], v_human)
+
+            del_cb = vmgr.delete_vfx_preset(
+                vid,
+                project_id="proj_a",
+                expected_version_id=rb_ok["versionId"],
+                commit_boundary=lambda: {"ok": False, "code": "SCOPE_CHANGED"},
+            )
+            self.assertFalse(del_cb["ok"])
+            self.assertEqual(del_cb["code"], "SCOPE_CHANGED")
+            del_stale = vmgr.delete_vfx_preset(vid, project_id="proj_a", expected_version_id=v_human)
+            self.assertFalse(del_stale["ok"])
+            self.assertEqual(del_stale["code"], "VERSION_CONFLICT")
+            del_ok = vmgr.delete_vfx_preset(vid, project_id="proj_a", expected_version_id=rb_ok["versionId"])
+            self.assertTrue(del_ok["ok"])
+            self.assertIsNone(vmgr_http.get_preset(vid, project_id="proj_a"))
+
 
 if __name__ == "__main__":
     unittest.main()
