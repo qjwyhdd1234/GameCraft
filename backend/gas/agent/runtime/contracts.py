@@ -46,6 +46,7 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
             "modelRootId",
             "editor",
             "objectId",
+            "vfxId",
         ):
             val = src.get(key)
             if isinstance(val, str) and val.strip():

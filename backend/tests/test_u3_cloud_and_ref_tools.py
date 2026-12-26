@@ -193,6 +193,48 @@ class TestAssetsCloudAndRefTools(unittest.TestCase):
                 self.assertFalse(res_bad["ok"], bad_sub)
                 self.assertEqual(res_bad["code"], "PATH_TRAVERSAL_DENIED", bad_sub)
 
+    def test_cloud_search_assets_disabled_when_allow_studio_false(self) -> None:
+        from gas.agent.runtime import authz, tools as rtools
+
+        self.assertEqual(rtools.READS, authz.READS)
+        bridge = _DummyBridge(results=[{"assetId": "1", "name": "Fence"}])
+        ctx = {
+            "projectId": "p1",
+            "engineKind": "roblox",
+            "mode": "agent",
+            "allowStudio": False,
+            "studioBridge": bridge,
+        }
+        cat = {e["name"]: e for e in rtools.catalog(ctx, include_unavailable=True)}
+        self.assertIn("cloud.search_assets", cat)
+        self.assertFalse(cat["cloud.search_assets"]["available"])
+        self.assertEqual(cat["cloud.search_assets"]["reason"], "studio_disabled")
+        self.assertTrue(cat["cloud.capabilities"]["available"])
+
+        reg = rtools.registry(ctx)
+        self.assertNotIn("cloud.search_assets", reg)
+        self.assertIn("cloud.capabilities", reg)
+
+        snap = rtools.runtime_capabilities_snapshot(ctx, include_unavailable=True)
+        self.assertFalse(snap["allowStudio"])
+        snap_tools = {t["name"]: t for t in snap["tools"]}
+        self.assertFalse(snap_tools["cloud.search_assets"]["available"])
+        self.assertEqual(snap_tools["cloud.search_assets"]["reason"], "studio_disabled")
+
+        verdict = authz.authorize_operation(ctx, "cloud.search_assets", {"query": "fence"})
+        self.assertFalse(verdict["allowed"])
+        self.assertEqual(verdict["code"], "studio_disabled")
+
+        res_search = asyncio.run(assets_cloud.invoke(None, "cloud.search_assets", {"query": "fence"}, ctx))
+        self.assertFalse(res_search["ok"])
+        self.assertEqual(res_search["code"], "STUDIO_DISABLED")
+        self.assertEqual(bridge.calls, [])
+
+        res_caps = asyncio.run(assets_cloud.invoke(None, "cloud.capabilities", {}, ctx))
+        self.assertTrue(res_caps["ok"])
+        self.assertEqual(res_caps["data"]["reasonCode"], "STUDIO_DISABLED")
+        self.assertFalse(res_caps["data"]["mcpSearchAvailable"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -371,6 +371,146 @@ class TestU0U1RuntimeGates(unittest.TestCase):
                 self.assertNotIn("cloud.search_assets", reg)
                 self.assertNotIn("map.inspect_region", reg)
 
+    def test_p1_03_effect_vfxid_target_evidence_and_negative_invariants(self) -> None:
+        from gas.agent.runtime import delivery, loop
+
+        # Server-returned vfxId takes precedence over request args.vfxId
+        op_tgt = contracts.infer_operation_target(
+            "effect.create",
+            {"vfxId": "requested_id"},
+            {"data": {"projectId": "proj_a", "vfxId": "server_fx_1"}},
+        )
+        self.assertEqual(op_tgt, "server_fx_1")
+        self.assertEqual(authz.operation_target("effect.preview", {"vfxId": "qa_frost"}), "qa_frost")
+        self.assertIn("qa_frost", loop._verified_write_targets("", {"vfxId": "qa_frost"}))
+
+        # Positive: matching vfxId, projectId, versionId, operation & verification types
+        goals = [
+            {"id": "g1", "target": "qa_frost", "effect": "create"},
+            {"id": "g2", "target": "qa_frost", "effect": "modify", "expectedVersion": "v2"},
+            {"id": "g3", "target": "qa_frost", "effect": "read"},
+        ]
+        ev_ok = [
+            {
+                "callId": "c1",
+                "goalId": "g1",
+                "projectId": "proj_a",
+                "tool": "effect.create",
+                "effect": "create",
+                "target": "qa_frost",
+                "targetAliases": ["qa_frost"],
+                "mutated": True,
+                "verified": True,
+                "versionId": "v1",
+                "stale": False,
+            },
+            {
+                "callId": "c2",
+                "goalId": "g2",
+                "projectId": "proj_a",
+                "tool": "effect.timeline",
+                "effect": "modify",
+                "target": "qa_frost",
+                "targetAliases": ["qa_frost"],
+                "mutated": True,
+                "verified": True,
+                "versionId": "v2",
+                "stale": False,
+            },
+            {
+                "callId": "c3",
+                "goalId": "g3",
+                "projectId": "proj_a",
+                "tool": "effect.preview",
+                "effect": "read",
+                "target": "qa_frost",
+                "targetAliases": ["qa_frost"],
+                "mutated": False,
+                "verified": True,
+                "previewFidelity": "approximate_preview",
+                "engineTriggered": False,
+                "stale": False,
+            },
+        ]
+        cov, unsat = delivery.evaluate_goals(goals, goal_evidence=ev_ok, project_id="proj_a")
+        self.assertEqual(cov, "satisfied")
+        self.assertEqual(unsat, [])
+
+        # Negative 1: wrong vfxId -> incomplete
+        wrong_cov, wrong_unsat = delivery.evaluate_goals(
+            [{"id": "g1", "target": "other_preset", "effect": "create"}],
+            goal_evidence=ev_ok,
+            project_id="proj_a",
+        )
+        self.assertEqual(wrong_cov, "incomplete")
+        self.assertEqual(len(wrong_unsat), 1)
+
+        # Negative 2: same vfxId in different project (or missing projectId) -> incomplete
+        cross_cov, _ = delivery.evaluate_goals(
+            [{"id": "g1", "target": "qa_frost", "effect": "create"}],
+            goal_evidence=[dict(ev_ok[0], projectId="proj_b")],
+            project_id="proj_a",
+        )
+        self.assertEqual(cross_cov, "incomplete")
+        missing_pid_cov, _ = delivery.evaluate_goals(
+            [{"id": "g1", "target": "qa_frost", "effect": "create"}],
+            goal_evidence=[dict(ev_ok[0], projectId="")],
+            project_id="proj_a",
+        )
+        self.assertEqual(missing_pid_cov, "incomplete")
+
+        # Negative 3: stale evidence, failed write, or wrong versionId -> incomplete
+        stale_cov, stale_unsat = delivery.evaluate_goals(
+            [{"id": "g1", "target": "qa_frost", "effect": "create"}],
+            goal_evidence=[dict(ev_ok[0], stale=True)],
+            project_id="proj_a",
+        )
+        self.assertEqual(stale_cov, "incomplete")
+        self.assertEqual(stale_unsat[0]["errorCode"], "STALE_EVIDENCE")
+        ver_cov, _ = delivery.evaluate_goals(
+            [{"id": "g2", "target": "qa_frost", "effect": "modify", "expectedVersion": "v3"}],
+            goal_evidence=[ev_ok[1]],
+            project_id="proj_a",
+        )
+        self.assertEqual(ver_cov, "incomplete")
+        unver_cov, _ = delivery.evaluate_goals(
+            [{"id": "g1", "target": "qa_frost", "effect": "create"}],
+            goal_evidence=[dict(ev_ok[0], verified=False)],
+            project_id="proj_a",
+        )
+        self.assertEqual(unver_cov, "incomplete")
+
+        # Negative 4: explicit engine playback goal cannot be satisfied by offline effect.preview
+        for eng_goal in (
+            {"id": "ge1", "target": "qa_frost", "effect": "play"},
+            {"id": "ge2", "target": "qa_frost", "effect": "read", "requiresEnginePlayback": True},
+            {"id": "ge3", "target": "engine:qa_frost", "effect": "read"},
+        ):
+            ecov, _ = delivery.evaluate_goals([eng_goal], goal_evidence=[ev_ok[2]], project_id="proj_a")
+            self.assertEqual(ecov, "incomplete", f"engine goal must reject offline preview: {eng_goal}")
+
+        # Negative 5: independent stage.read failure remains blocking in summarize_turn
+        summary = delivery.summarize_turn(
+            exit_kind="finish",
+            reply="done",
+            outcome="completed",
+            goals=goals,
+            goal_evidence=ev_ok,
+            verified_writes=[{"callId": "c1", "tool": "effect.create", "target": "qa_frost", "effect": "create"}],
+            unresolved_failures=[
+                {
+                    "tool": "stage.read",
+                    "target": "stage",
+                    "effect": "read",
+                    "errorCode": "STUDIO_DISCONNECTED",
+                    "summary": "Studio disconnected",
+                }
+            ],
+            project_id="proj_a",
+        )
+        self.assertEqual(summary["goalCoverage"], "satisfied")
+        self.assertEqual(summary["status"], "partial")
+
 
 if __name__ == "__main__":
     unittest.main()

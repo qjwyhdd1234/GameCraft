@@ -127,24 +127,48 @@ def evaluate_goals(
                 "mutated": bool(w.get("mutated", True)),
                 "verified": bool(w.get("verified", True)),
                 "sourceRevision": str(w.get("sourceRevision") or ""),
+                "versionId": str(w.get("versionId") or w.get("version") or ""),
                 "artifactId": str(w.get("artifactId") or ""),
                 "artifactDigest": str(w.get("artifactDigest") or ""),
                 "exportZipPath": str(w.get("exportZipPath") or ""),
                 "verifiedLevel": str(w.get("verifiedLevel") or ""),
+                "previewFidelity": str(w.get("previewFidelity") or ""),
+                "engineTriggered": w.get("engineTriggered"),
                 "stale": bool(w.get("stale", False)),
             }
         )
 
-    def _substantively_proves(g_id: str, g_target: str, g_effect: str, ev: dict) -> tuple[bool, str]:
+    def _substantively_proves(g_id: str, g_target: str, g_effect: str, ev: dict, goal_meta: dict | None = None) -> tuple[bool, str]:
+        g_meta = goal_meta if isinstance(goal_meta, dict) else {}
         if ev.get("verified") is not True:
             return False, "unverified"
+        ev_tool = str(ev.get("tool") or "").strip().lower()
         ev_pid = str(ev.get("projectId") or "").strip()
-        if exp_pid and ev_pid and ev_pid != exp_pid:
+        if exp_pid and ((ev_pid and ev_pid != exp_pid) or (ev_tool.startswith("effect.") and not ev_pid)):
             return False, "wrong_project"
+        exp_ver = str(g_meta.get("versionId") or g_meta.get("expectedVersion") or "").strip()
+        if exp_ver:
+            ev_ver = str(ev.get("versionId") or "").strip()
+            if not ev_ver or ev_ver != exp_ver:
+                return False, "version_mismatch"
+        requires_engine = bool(
+            g_meta.get("requiresEngine")
+            or g_meta.get("requiresEnginePlayback")
+            or g_meta.get("enginePlayback")
+            or str(g_meta.get("mode") or "").strip().lower() in ("engine", "live", "studio")
+            or g_effect in ("play", "trigger", "run")
+            or g_target.lower().startswith("engine:")
+            or "playtest" in g_target.lower()
+        )
+        if requires_engine and (
+            ev_tool == "effect.preview"
+            or str(ev.get("previewFidelity") or "").strip().lower() == "approximate_preview"
+            or ev.get("engineTriggered") is False
+        ):
+            return False, "offline_preview_only"
         if not effect_matches(g_effect, ev.get("effect", "")):
             return False, "effect_mismatch"
 
-        ev_tool = str(ev.get("tool") or "").strip().lower()
         ev_gid = str(ev.get("goalId") or "").strip()
         ev_targets = _ev_target_set(ev)
 
@@ -242,7 +266,7 @@ def evaluate_goals(
                 and idx in claimed_unbound_verify_indices
             ):
                 continue
-            ok_ev, reason = _substantively_proves(g_id, g_target, g_effect, ev)
+            ok_ev, reason = _substantively_proves(g_id, g_target, g_effect, ev, g)
             if ok_ev:
                 matched_fresh = True
                 if (

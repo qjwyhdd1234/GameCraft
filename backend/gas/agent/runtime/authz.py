@@ -208,6 +208,8 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("action") or "output").strip()
     if tool.startswith("vfx."):
         return str(args.get("targetObjectId") or args.get("socketName") or args.get("vfxId") or args.get("undoToken") or "").strip()
+    if tool.startswith("effect."):
+        return str(args.get("vfxId") or "").strip()
     if tool.startswith("entity."):
         return str(args.get("path") or args.get("id") or args.get("handle") or args.get("undoToken") or "").strip()
     if tool.startswith("web."):
@@ -364,6 +366,14 @@ def authorize_operation(
             False,
             reason=f"当前工程引擎（{engine_kind}）不受支持。",
             code="engine_mismatch",
+            target=target,
+            effect=effect,
+        )
+    if tool == "cloud.search_assets" and not ctx.get("allowStudio", True):
+        return _verdict(
+            False,
+            reason="当前上下文已禁用 Studio 访问，无法检索 Open Cloud 素材目录。",
+            code="studio_disabled",
             target=target,
             effect=effect,
         )

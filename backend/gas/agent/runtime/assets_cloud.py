@@ -260,6 +260,8 @@ def _probe_cloud_capabilities(agent: Any, ctx: dict[str, Any]) -> dict[str, Any]
 
     if engine_kind != "roblox":
         reason_code = "ENGINE_NOT_ROBLOX"
+    elif not allow_studio:
+        reason_code = "STUDIO_DISABLED"
     elif not has_bridge or not search_available:
         reason_code = "OPEN_CLOUD_UNCONFIGURED" if not (has_api_key_env or configured_flag) else "STUDIO_MCP_UNAVAILABLE"
     elif not studio_connected:

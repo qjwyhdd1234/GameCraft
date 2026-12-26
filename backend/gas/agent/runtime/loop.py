@@ -831,7 +831,7 @@ def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
             "model_transform",
             "model_transform_restore",
         )
-        scalar_keys = ["modelId", "targetId", "targetRef", "studioPath", "path"]
+        scalar_keys = ["modelId", "targetId", "targetRef", "studioPath", "path", "vfxId"]
         if is_model_transform:
             scalar_keys.extend(["modelRootId", "modelRootPath"])
         for key in scalar_keys:
@@ -1552,6 +1552,26 @@ async def run(agent, req):
                     if ge.get("tool") == "web.export" and ge.get("explicitArtifactRequested"):
                         continue
                     ge["stale"] = True
+        elif tname in ("effect.patch_layer", "effect.timeline") and res.get("ok") is True and res.get("mutated"):
+            if first_write_sec is None:
+                first_write_sec = now_rel
+            nt = normalize_target(target_path)
+            r_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            r_vid = normalize_target(r_data.get("vfxId") or "")
+            new_ver = str(r_data.get("versionId") or r_data.get("version") or res.get("versionId") or res.get("version") or "").strip()
+            affected = {x for x in (nt, r_vid) if x}
+            if affected:
+                for ge in goal_evidence:
+                    if str(ge.get("projectId") or "").strip() != pid:
+                        continue
+                    if str(ge.get("tool") or "") in ("effect.preview", "effect.inspect"):
+                        ge_targets = {normalize_target(ge.get("target") or "")} | {
+                            normalize_target(a) for a in (ge.get("targetAliases") or ()) if a
+                        }
+                        if affected & ge_targets:
+                            ge_ver = str(ge.get("versionId") or "").strip()
+                            if not new_ver or not ge_ver or ge_ver != new_ver:
+                                ge["stale"] = True
         elif tname == "web.build" and res.get("ok"):
             if first_build_sec is None:
                 first_build_sec = now_rel
@@ -2249,6 +2269,35 @@ async def run(agent, req):
                         b_matched_paths = {str(it.get("path") or "") for it in br["items"] if isinstance(it, dict) and it.get("ok") and it.get("path")}
                     b_qtext = str(b_args.get("query") or "").strip() if b_tool == "project.search" else ""
                     if br.get("ok") is True and br.get("verified") is True:
+                        b_data = br.get("data") if isinstance(br.get("data"), dict) else {}
+                        b_aliases = sorted(_verified_write_targets(b_target, b_data))
+                        b_pid = str(b_data.get("projectId") or br.get("projectId") or pid).strip()
+                        b_ver = str(
+                            b_data.get("versionId")
+                            or br.get("versionId")
+                            or b_data.get("version")
+                            or br.get("version")
+                            or ""
+                        ).strip()
+                        b_eng_trig = b_data.get("engineTriggered") if isinstance(b_data.get("engineTriggered"), bool) else br.get("engineTriggered")
+                        goal_evidence.append(
+                            {
+                                "callId": b_cid,
+                                "goalId": "",
+                                "projectId": b_pid,
+                                "tool": str(b_tool or ""),
+                                "effect": "read",
+                                "target": b_target,
+                                "targetAliases": b_aliases,
+                                "mutated": False,
+                                "verified": True,
+                                "sourceRevision": str(br.get("sourceRevision") or b_data.get("sourceRevision") or ""),
+                                "versionId": b_ver,
+                                "previewFidelity": str(b_data.get("previewFidelity") or br.get("previewFidelity") or ""),
+                                "engineTriggered": b_eng_trig if isinstance(b_eng_trig, bool) else None,
+                                "stale": False,
+                            }
+                        )
                         unresolved_failures = _clear_resolved_read_failures(
                             unresolved_failures,
                             b_tool,
@@ -2515,11 +2564,20 @@ async def run(agent, req):
                 if d.tool == "web.export" and export_zip and not export_stamp:
                     export_stamp = await asyncio.to_thread(_export_stamp, export_zip)
                 observed = r.get("observedTarget") or ev_data.get("observedTarget")
+                ev_pid = str(ev_data.get("projectId") or r.get("projectId") or pid).strip()
+                ev_ver = str(
+                    ev_data.get("versionId")
+                    or r.get("versionId")
+                    or ev_data.get("version")
+                    or r.get("version")
+                    or ""
+                ).strip()
+                ev_eng_trig = ev_data.get("engineTriggered") if isinstance(ev_data.get("engineTriggered"), bool) else r.get("engineTriggered")
                 goal_evidence.append(
                     {
                         "callId": str(ctx.get("callId") or ""),
                         "goalId": str(d.goalId or "").strip(),
-                        "projectId": pid,
+                        "projectId": ev_pid,
                         "tool": str(d.tool or ""),
                         "effect": op_effect,
                         "target": op_target,
@@ -2532,6 +2590,9 @@ async def run(agent, req):
                             or ev_data.get("sourceRevision")
                             or ""
                         ),
+                        "versionId": ev_ver,
+                        "previewFidelity": str(ev_data.get("previewFidelity") or r.get("previewFidelity") or ""),
+                        "engineTriggered": ev_eng_trig if isinstance(ev_eng_trig, bool) else None,
                         "artifactId": str(
                             r.get("artifactId")
                             or ev_receipt.get("artifactId")
@@ -2611,9 +2672,25 @@ async def run(agent, req):
                         for w in prior_verified
                         if str(w.get("callId") or w.get("id") or "") not in undone_ids
                     ]
+                    undone_effect_targets: set[tuple[str, str]] = set()
                     for ge in goal_evidence:
                         if str(ge.get("callId") or "") in undone_ids:
                             ge["stale"] = True
+                            if str(ge.get("tool") or "").startswith("effect."):
+                                ge_pid = str(ge.get("projectId") or "").strip()
+                                for t in (ge.get("target"), *(ge.get("targetAliases") or ())):
+                                    nt = normalize_target(t or "")
+                                    if nt:
+                                        undone_effect_targets.add((ge_pid, nt))
+                    if undone_effect_targets:
+                        for ge in goal_evidence:
+                            if str(ge.get("tool") or "") in ("effect.preview", "effect.inspect"):
+                                ge_pid = str(ge.get("projectId") or "").strip()
+                                ge_ts = {normalize_target(ge.get("target") or "")} | {
+                                    normalize_target(a) for a in (ge.get("targetAliases") or ()) if a
+                                }
+                                if any((ge_pid, t) in undone_effect_targets for t in ge_ts if t):
+                                    ge["stale"] = True
                     if task_id and hasattr(agent.journal, "get_task"):
                         refreshed_task = agent.journal.get_task(task_id, session=sid, project=pid)
                         if isinstance(refreshed_task, dict):
@@ -2639,6 +2716,7 @@ async def run(agent, req):
                 op_entry = dict(
                     id=ctx.get("callId"),
                     callId=ctx.get("callId"),
+                    projectId=str(data.get("projectId") or r.get("projectId") or pid).strip(),
                     tool=d.tool,
                     target=op_target,
                     targetAliases=target_aliases,
@@ -2646,6 +2724,7 @@ async def run(agent, req):
                     goalId=d.goalId or "",
                     undoToken=r.get("undoToken"),
                     version=r.get("version"),
+                    versionId=str(data.get("versionId") or r.get("versionId") or data.get("version") or r.get("version") or "").strip(),
                     writtenBytes=written_bytes_val,
                     runId=rid,
                 )

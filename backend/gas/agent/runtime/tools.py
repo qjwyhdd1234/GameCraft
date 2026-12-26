@@ -260,9 +260,9 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             if name in ("script.inspect", "script.sync", "script.undo"):
                 tool_enabled = has_studio_edit
                 tool_reason = edit_reason
-            elif name == "cloud.search_assets" and not is_roblox_engine:
+            elif name == "cloud.search_assets" and (not is_roblox_engine or not ctx.get("allowStudio")):
                 tool_enabled = False
-                tool_reason = "engine_mismatch"
+                tool_reason = "engine_mismatch" if not is_roblox_engine else "studio_disabled"
             elif name in ("map.inspect_region", "map.extract_to_workbench") and not has_studio_edit:
                 tool_enabled = False
                 tool_reason = edit_reason
