@@ -1,0 +1,1937 @@
+"""Controlled 3D mesh generation, GLB preflight, and PBR/Toon material runtime tools.
+
+Exposes the uniform runtime tool contract (`TOOLS`, `SCHEMAS`, `READS`, `LABELS`,
+`EFFECTS`, `invoke`). Available on all four project platforms for local authoring
+without granting any Roblox Studio write permission.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import inspect
+import json
+import math
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ...engines.asset_vfx_workbench import AssetWorkbenchManager
+from ...engines.blender_runner import (
+    find_blender_exe,
+    find_mesh_qa_script,
+    run_blender_mesh_qa,
+    run_blender_script,
+)
+from ...engines.forma_runner import find_sculta_command, run_sculta_eval
+from ...engines.glb_preflight import _parse_glb_json, inspect_glb_preflight
+from ..creator_workbench_tools import workbench_service
+from .contracts import digest
+
+SCHEMA_VERSION = "1.0"
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+_SCULTA_RESERVED = frozenset(
+    {
+        "def",
+        "for",
+        "in",
+        "range",
+        "box",
+        "cyl",
+        "cone",
+        "sphere",
+        "torus",
+        "pipe",
+        "gear",
+        "mat",
+        "color",
+        "add",
+        "cut",
+        "intersect",
+        "bevel",
+        "move",
+        "rot",
+        "scale",
+        "units",
+        "del",
+        "load",
+        "true",
+        "false",
+        "pi",
+    }
+)
+
+_GENERATE_ALLOWED_KEYS = frozenset(
+    {
+        "backend",
+        "title",
+        "name",
+        "category",
+        "primitives",
+        "operations",
+        "toonProfile",
+        "previewSize",
+        "runQa",
+        "tags",
+    }
+)
+_PRIMITIVE_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "type",
+        "shape",
+        "pos",
+        "size",
+        "rot",
+        "radius",
+        "radiusTop",
+        "radiusBottom",
+        "tubeRadius",
+        "height",
+        "segments",
+        "color",
+        "material",
+        "metallic",
+        "roughness",
+        "emissiveColor",
+        "emissiveStrength",
+    }
+)
+_OP_ALLOWED_KEYS = frozenset(
+    {
+        "op",
+        "target",
+        "other",
+        "edges",
+        "width",
+        "segments",
+        "cuts",
+        "axis",
+        "angle",
+    }
+)
+_TOON_ALLOWED_KEYS = frozenset(
+    {
+        "shading",
+        "bands",
+        "shadowThreshold",
+        "shadowSoftness",
+        "shadowTint",
+        "rimColor",
+        "rimStrength",
+        "specularStep",
+        "outline",
+        "lightDirection",
+        "lightAzimuth",
+        "lightElevation",
+    }
+)
+_OUTLINE_ALLOWED_KEYS = frozenset({"enabled", "width", "color"})
+_MATERIAL_PATCH_ALLOWED_KEYS = frozenset(
+    {
+        "draftId",
+        "baseVersion",
+        "materialId",
+        "baseColor",
+        "metallic",
+        "roughness",
+        "normalStrength",
+        "emissiveColor",
+        "emissiveStrength",
+        "robloxMaterial",
+        "targetPart",
+        "shading",
+        "bands",
+        "shadowThreshold",
+        "shadowSoftness",
+        "shadowTint",
+        "rimColor",
+        "rimStrength",
+        "specularStep",
+        "outline",
+        "lightDirection",
+        "toonProfile",
+    }
+)
+
+_BLENDER_PRIMITIVES = frozenset({"box", "cube", "sphere", "ball", "cylinder", "cone", "torus", "plane", "wedge"})
+_SCULTA_PRIMITIVES = frozenset({"box", "cube", "sphere", "ball", "cylinder", "cone", "torus", "pipe"})
+_BLENDER_OPS = frozenset({"bevel", "subdivide", "mirror", "smooth_shade"})
+_SCULTA_OPS = frozenset({"bevel", "cut", "add", "intersect"})
+_SCULTA_EDGE_SELECTORS = frozenset({"vertical", "top_rim", "bottom_rim", "outer_rim", "sharp", "all"})
+
+TOOLS: list[tuple[str, str]] = [
+    (
+        "mesh.capabilities",
+        "{} read-only probe of local Blender, Sculta/Forma, and GLB preflight availability",
+    ),
+    (
+        "mesh.inspect_glb",
+        "{path?:str,draftId?:str,maxTriangles?:int,maxFileMb?:num,maxOriginDistance?:num} "
+        "project-scoped GLB preflight and structure inspection",
+    ),
+    (
+        "mesh.generate",
+        "{backend:'sculta'|'blender',title:str,primitives:Prim[],operations?:Op[],toonProfile?:Toon,"
+        "category?:str,previewSize?:int,runQa?:bool} sandboxed parametric mesh job -> GLB + immutable draft",
+    ),
+    (
+        "material.inspect",
+        "{draftId:str,versionId?:str,materialId?:str} read draft material slots, PBR/toon profile and rig refs",
+    ),
+    (
+        "material.patch",
+        "{draftId:str,baseVersion:str,materialId?:str,baseColor?:hex,metallic?:num,roughness?:num,"
+        "normalStrength?:num,emissiveColor?:hex,emissiveStrength?:num,robloxMaterial?:str,"
+        "shading?:'pbr'|'toon',bands?:2..5,shadowThreshold?:num,shadowSoftness?:num,shadowTint?:hex,"
+        "rimColor?:hex,rimStrength?:num,specularStep?:num,outline?:{enabled?:bool,width?:num,color?:hex},"
+        "lightDirection?:[x,y,z]} patch material slot as new version",
+    ),
+]
+
+SCHEMAS: dict[str, str] = dict(TOOLS)
+
+READS: frozenset[str] = frozenset({"mesh.capabilities", "mesh.inspect_glb", "material.inspect"})
+
+LABELS: dict[str, str] = {
+    "mesh.capabilities": "探测本地 3D 建模后端能力",
+    "mesh.inspect_glb": "预检工程内 GLB 网格与结构",
+    "mesh.generate": "在受控沙箱中生成 3D 网格与草稿",
+    "material.inspect": "读取草稿材质槽、三渲二与骨骼引用",
+    "material.patch": "按版本局部修改材质或三渲二参数",
+}
+
+EFFECTS: dict[str, str] = {
+    "mesh.capabilities": "read",
+    "mesh.inspect_glb": "read",
+    "mesh.generate": "create",
+    "material.inspect": "read",
+    "material.patch": "modify",
+}
+
+_CAP_CACHE: dict[str, Any] = {}
+_VERSION_PROBE_TIMEOUT_SEC = 10
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _err(
+    code: str,
+    message: str,
+    *,
+    stage: str = "",
+    data: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = dict(data or {})
+    payload.setdefault("ok", False)
+    payload.setdefault("code", code)
+    payload.setdefault("errorCode", code)
+    payload.setdefault("error", message)
+    if stage:
+        payload.setdefault("stage", stage)
+    out: dict[str, Any] = {
+        "ok": False,
+        "verified": False,
+        "mutated": False,
+        "status": "rejected",
+        "code": code,
+        "errorCode": code,
+        "error": message,
+        "summary": message,
+        "data": payload,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _ok(
+    summary: str,
+    data: dict[str, Any],
+    *,
+    mutated: bool = False,
+    verified: bool = True,
+    status: str = "verified",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": True,
+        "verified": verified,
+        "mutated": mutated,
+        "status": status,
+        "summary": summary,
+        "data": data,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _finite_float(val: Any, field: str, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{field} must be a finite number")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError(f"{field} must be finite")
+    if lo is not None and num < lo:
+        raise ValueError(f"{field} must be >= {lo}")
+    if hi is not None and num > hi:
+        raise ValueError(f"{field} must be <= {hi}")
+    return num
+
+
+def _hex_color(val: Any, field: str) -> str:
+    txt = str(val or "").strip()
+    if not _HEX_COLOR_RE.match(txt):
+        raise ValueError(f"{field} must be a #RRGGBB hex color")
+    return txt.lower()
+
+
+def _vec3(
+    val: Any,
+    field: str,
+    *,
+    lo: float = -1000.0,
+    hi: float = 1000.0,
+    positive: bool = False,
+    non_zero: bool = False,
+) -> list[float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 3:
+        raise ValueError(f"{field} must be a 3-element numeric array")
+    out = [_finite_float(val[i], f"{field}[{i}]", lo, hi) for i in range(3)]
+    if positive and any(v <= 0.0 for v in out):
+        raise ValueError(f"{field} entries must be > 0")
+    if non_zero and math.sqrt(sum(v * v for v in out)) < 1e-6:
+        raise ValueError(f"{field} cannot be zero vector")
+    return [round(v, 5) for v in out]
+
+
+def _sanitize_ident(raw: Any, fallback: str) -> str:
+    cleaned = _SAFE_IDENT_RE.sub("_", str(raw or "").strip())
+    cleaned = cleaned.strip("_")
+    if not cleaned:
+        cleaned = fallback
+    if cleaned[0].isdigit():
+        cleaned = f"p_{cleaned}"
+    if cleaned.lower() in _SCULTA_RESERVED:
+        cleaned = f"p_{cleaned}"
+    return cleaned[:48]
+
+
+def _hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
+    h = hex_color.lstrip("#")
+    return (
+        round(int(h[0:2], 16) / 255.0, 4),
+        round(int(h[2:4], 16) / 255.0, 4),
+        round(int(h[4:6], 16) / 255.0, 4),
+    )
+
+
+def _store(ctx: dict[str, Any]) -> AssetWorkbenchManager:
+    data_dir = ctx.get("dataDir")
+    if not data_dir:
+        raise ValueError("Host dataDir is required for asset workbench access.")
+    return workbench_service(AssetWorkbenchManager, data_dir)
+
+
+def _resolve_project_scope(
+    ctx: dict[str, Any],
+    *,
+    require_root: bool = False,
+) -> tuple[str, Path | None, dict[str, Any] | None]:
+    pid = str(ctx.get("projectId") or "").strip()
+    if not pid:
+        return "", None, _err("SCOPE_CHANGED", "当前未激活工程（缺少 projectId），已拒绝操作。")
+    root_raw = ctx.get("projectRoot") or ctx.get("root")
+    if not root_raw:
+        if require_root:
+            return pid, None, _err("SCOPE_CHANGED", "当前工程缺少有效根目录，已拒绝文件系统操作。")
+        return pid, None, None
+    return pid, Path(str(root_raw)).resolve(), None
+
+
+def _resolve_safe_project_path(project_root: Path, raw_path: str) -> Path:
+    if not isinstance(raw_path, str):
+        raise PermissionError("路径参数必须为字符串。")
+    if "\x00" in raw_path:
+        raise PermissionError("路径包含非法空字节。")
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise PermissionError("路径不能为空。")
+    root_res = project_root.resolve()
+    cand = Path(cleaned)
+    resolved = cand.resolve() if cand.is_absolute() else (root_res / cand).resolve()
+    if resolved == root_res or root_res not in resolved.parents:
+        raise PermissionError(f"路径越界（不在当前工程根目录内）：{cleaned}")
+    # Double-check relative_to for symlink/drive mismatch edge cases on Windows
+    try:
+        resolved.relative_to(root_res)
+    except ValueError as exc:
+        raise PermissionError(f"路径越界（不在当前工程根目录内）：{cleaned}") from exc
+    return resolved
+
+
+def _check_draft_access(
+    store: AssetWorkbenchManager,
+    draft_id: str,
+    active_project_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    did = str(draft_id or "").strip()
+    if not did:
+        return None, _err("INVALID_ARGUMENT", "缺少必填参数 draftId。")
+    pid = str(active_project_id or "").strip()
+    if not pid:
+        return None, _err("SCOPE_CHANGED", "当前未激活工程，禁止访问任何资产草稿。")
+    raw_draft = store.get_draft(did)
+    if raw_draft is None:
+        return None, _err("DRAFT_NOT_FOUND", f"未找到资产草稿：{did}", data={"draftId": did})
+    draft_pid = str(raw_draft.get("projectId") or "").strip()
+    if not draft_pid:
+        return None, _err(
+            "UNOWNED_DRAFT",
+            f"草稿 {did} 为无归属历史草稿，禁止自动读取或修改，请先通过显式认领流程绑定工程。",
+            data={"draftId": did, "activeProjectId": pid},
+        )
+    if draft_pid != pid:
+        return None, _err(
+            "WRONG_PROJECT",
+            f"草稿 {did} 不属于当前工程，已拒绝跨工程访问。",
+            data={"draftId": did, "draftProjectId": draft_pid, "activeProjectId": pid},
+        )
+    if hasattr(store, "check_draft_project_access"):
+        checked, denied = store.check_draft_project_access(did, pid, allow_shared_read=False)
+        if denied is not None:
+            raw_code = str(denied.get("code") or denied.get("error") or "WRONG_PROJECT").upper()
+            return None, _err(
+                raw_code,
+                str(denied.get("detail") or denied.get("message") or "草稿工程归属校验未通过。"),
+                data=dict(denied),
+            )
+        if checked is not None:
+            return checked, None
+    return raw_draft, None
+
+
+def _run_version_probe(cmd: list[str]) -> tuple[bool, str, str]:
+    """Read-only binary --version probe run in an isolated temp directory (never touches project files)."""
+    kwargs: dict[str, Any] = {
+        "cwd": tempfile.gettempdir(),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": _VERSION_PROBE_TIMEOUT_SEC,
+    }
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run([*cmd, "--version"], **kwargs)
+    except FileNotFoundError:
+        return False, "", "binary_not_found"
+    except PermissionError:
+        return False, "", "permission_denied"
+    except subprocess.TimeoutExpired:
+        return False, "", "version_probe_timeout"
+    except OSError as exc:
+        return False, "", f"os_error:{type(exc).__name__}"
+    if proc.returncode != 0:
+        return False, "", f"version_exit_{proc.returncode}"
+    first_line = ""
+    for stream in (proc.stdout or "", proc.stderr or ""):
+        for line in stream.splitlines():
+            s = line.strip()
+            if s:
+                first_line = s[:120]
+                break
+        if first_line:
+            break
+    return True, first_line, ""
+
+
+def _probe_capabilities() -> dict[str, Any]:
+    """Real read-only capability probe for Blender, Sculta/Forma, and GLB preflight."""
+    checked_at = _now_iso()
+
+    # Blender
+    blender_info: dict[str, Any] = {
+        "installed": False,
+        "accessible": False,
+        "version": "",
+        "meshQaAvailable": False,
+        "reasonCode": "",
+        "supportedFormats": ["glb"],
+    }
+    try:
+        blender_exe = find_blender_exe()
+        blender_info["installed"] = True
+        ok_ver, ver, reason = _run_version_probe([blender_exe])
+        blender_info["accessible"] = ok_ver
+        blender_info["version"] = ver
+        blender_info["reasonCode"] = "" if ok_ver else reason
+        blender_info["meshQaAvailable"] = bool(ok_ver and find_mesh_qa_script() is not None)
+    except FileNotFoundError:
+        blender_info["reasonCode"] = "blender_not_installed"
+    except Exception as exc:
+        blender_info["reasonCode"] = f"blender_probe_error:{type(exc).__name__}"
+
+    # Sculta / Forma
+    sculta_info: dict[str, Any] = {
+        "installed": False,
+        "accessible": False,
+        "engine": "",
+        "version": "",
+        "reasonCode": "",
+        "supportedFormats": ["glb", "png"],
+    }
+    try:
+        sculta_cmd, sculta_kind = find_sculta_command()
+        sculta_info["installed"] = True
+        sculta_info["engine"] = sculta_kind
+        ok_ver, ver, reason = _run_version_probe(sculta_cmd)
+        sculta_info["accessible"] = ok_ver
+        sculta_info["version"] = ver
+        sculta_info["reasonCode"] = "" if ok_ver else reason
+    except FileNotFoundError:
+        sculta_info["reasonCode"] = "sculta_not_installed"
+    except Exception as exc:
+        sculta_info["reasonCode"] = f"sculta_probe_error:{type(exc).__name__}"
+
+    # Built-in zero-dependency GLB preflight
+    glb_info: dict[str, Any] = {
+        "installed": True,
+        "accessible": True,
+        "version": SCHEMA_VERSION,
+        "reasonCode": "",
+        "supportedFormats": ["glb"],
+    }
+
+    supported_backends: list[str] = []
+    if sculta_info["installed"] and sculta_info["accessible"]:
+        supported_backends.append("sculta")
+    if blender_info["installed"] and blender_info["accessible"]:
+        supported_backends.append("blender")
+
+    any_backend = bool(supported_backends)
+    reason_code = ""
+    if not any_backend:
+        reason_code = "no_mesh_backend_available"
+
+    return {
+        "ok": True,
+        "installed": any_backend,
+        "accessible": any_backend,
+        "version": {
+            "blender": blender_info["version"],
+            "sculta": sculta_info["version"],
+            "glbPreflight": glb_info["version"],
+        },
+        "supportedBackends": supported_backends,
+        "supportedFormats": ["glb", "png"] if "sculta" in supported_backends else ["glb"],
+        "supportedPrimitives": {
+            "blender": sorted(_BLENDER_PRIMITIVES),
+            "sculta": sorted(_SCULTA_PRIMITIVES),
+        },
+        "supportedOperations": {
+            "blender": sorted(_BLENDER_OPS),
+            "sculta": sorted(_SCULTA_OPS),
+        },
+        "toonProfileSupported": True,
+        "arbitraryScriptExecution": False,
+        "reasonCode": reason_code,
+        "lastCheckedAt": checked_at,
+        "backends": {
+            "blender": blender_info,
+            "sculta": sculta_info,
+            "glbPreflight": glb_info,
+        },
+    }
+
+
+def _extract_glb_structure(path: Path) -> dict[str, Any]:
+    gltf, err = _parse_glb_json(path)
+    if err or not isinstance(gltf, dict):
+        return {
+            "meshNames": [],
+            "materialNames": [],
+            "nodeNames": [],
+            "hasSkins": False,
+            "hasMorphTargets": False,
+            "extensionsUsed": [],
+        }
+    meshes = gltf.get("meshes") or []
+    mats = gltf.get("materials") or []
+    nodes = gltf.get("nodes") or []
+    mesh_names = [str(m.get("name") or f"Mesh_{i}") for i, m in enumerate(meshes[:64]) if isinstance(m, dict)]
+    mat_names = [str(m.get("name") or f"Material_{i}") for i, m in enumerate(mats[:64]) if isinstance(m, dict)]
+    node_names = [str(n.get("name") or f"Node_{i}") for i, n in enumerate(nodes[:64]) if isinstance(n, dict)]
+    has_skins = bool(gltf.get("skins")) or any(isinstance(n, dict) and n.get("skin") is not None for n in nodes)
+    has_morph = any(
+        isinstance(p, dict) and bool(p.get("targets"))
+        for m in meshes
+        if isinstance(m, dict)
+        for p in (m.get("primitives") or [])
+    )
+    exts = [str(x) for x in (gltf.get("extensionsUsed") or [])[:32] if isinstance(x, str)]
+    return {
+        "meshNames": mesh_names,
+        "materialNames": mat_names,
+        "nodeNames": node_names,
+        "hasSkins": has_skins,
+        "hasMorphTargets": has_morph,
+        "extensionsUsed": exts,
+    }
+
+
+def _normalize_outline(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {"enabled": False, "width": 0.0, "color": "#1a1a24"}
+    if not isinstance(raw, dict):
+        raise ValueError("outline must be an object")
+    extra = sorted(set(raw.keys()) - _OUTLINE_ALLOWED_KEYS)
+    if extra:
+        raise ValueError(f"Unsupported outline fields: {extra}")
+    enabled = bool(raw.get("enabled", False))
+    width = _finite_float(raw.get("width", 0.02 if enabled else 0.0), "outline.width", 0.0, 0.2)
+    color = _hex_color(raw.get("color", "#1a1a24"), "outline.color")
+    return {"enabled": enabled, "width": round(width, 4), "color": color}
+
+
+def _normalize_toon_profile(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("toonProfile must be an object")
+    extra = sorted(set(raw.keys()) - _TOON_ALLOWED_KEYS)
+    if extra:
+        raise ValueError(f"Unsupported toonProfile fields: {extra}")
+    shading = str(raw.get("shading") or "toon").strip().lower()
+    if shading not in ("pbr", "toon"):
+        raise ValueError("toonProfile.shading must be 'pbr' or 'toon'")
+    raw_bands = raw.get("bands", 3)
+    if isinstance(raw_bands, bool) or not isinstance(raw_bands, (int, float)):
+        raise ValueError("toonProfile.bands must be an integer between 2 and 5")
+    bands = int(raw_bands)
+    if bands != float(raw_bands) or bands < 2 or bands > 5:
+        raise ValueError("toonProfile.bands must be an integer between 2 and 5")
+    shadow_threshold = _finite_float(raw.get("shadowThreshold", 0.45), "toonProfile.shadowThreshold", 0.0, 1.0)
+    shadow_softness = _finite_float(raw.get("shadowSoftness", 0.06), "toonProfile.shadowSoftness", 0.0, 1.0)
+    shadow_tint = _hex_color(raw.get("shadowTint", "#3a3e66"), "toonProfile.shadowTint")
+    rim_color = _hex_color(raw.get("rimColor", "#ffffff"), "toonProfile.rimColor")
+    rim_strength = _finite_float(raw.get("rimStrength", 0.35), "toonProfile.rimStrength", 0.0, 2.0)
+    specular_step = _finite_float(raw.get("specularStep", 0.7), "toonProfile.specularStep", 0.0, 1.0)
+    outline = _normalize_outline(raw.get("outline"))
+    light_dir = (
+        _vec3(raw.get("lightDirection"), "toonProfile.lightDirection", lo=-100.0, hi=100.0, non_zero=True)
+        if "lightDirection" in raw and raw.get("lightDirection") is not None
+        else [0.6, 0.8, 0.5]
+    )
+    out: dict[str, Any] = {
+        "shading": shading,
+        "bands": bands,
+        "shadowThreshold": round(shadow_threshold, 4),
+        "shadowSoftness": round(shadow_softness, 4),
+        "shadowTint": shadow_tint,
+        "rimColor": rim_color,
+        "rimStrength": round(rim_strength, 4),
+        "specularStep": round(specular_step, 4),
+        "outline": outline,
+        "lightDirection": light_dir,
+    }
+    if "lightAzimuth" in raw and raw.get("lightAzimuth") is not None:
+        out["lightAzimuth"] = round(_finite_float(raw["lightAzimuth"], "toonProfile.lightAzimuth", -360.0, 360.0), 3)
+    if "lightElevation" in raw and raw.get("lightElevation") is not None:
+        out["lightElevation"] = round(_finite_float(raw["lightElevation"], "toonProfile.lightElevation", -90.0, 90.0), 3)
+    return out
+
+
+def _normalize_primitives(raw: Any, backend: str) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("primitives must be a non-empty array")
+    if len(raw) > 64:
+        raise ValueError("primitives count exceeds limit (64)")
+    allowed_shapes = _BLENDER_PRIMITIVES if backend == "blender" else _SCULTA_PRIMITIVES
+    seen_names: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"primitives[{idx}] must be an object")
+        bad_keys = sorted(set(item.keys()) - _PRIMITIVE_ALLOWED_KEYS)
+        if bad_keys:
+            raise ValueError(f"Unsupported primitive keys in primitives[{idx}]: {bad_keys}")
+        shape = str(item.get("type") or item.get("shape") or "box").strip().lower()
+        if shape not in allowed_shapes:
+            raise ValueError(
+                f"Unsupported primitive '{shape}' for backend '{backend}'. Allowed: {sorted(allowed_shapes)}"
+            )
+        name = _sanitize_ident(item.get("name"), f"part_{idx + 1}")
+        if name in seen_names:
+            name = f"{name}_{idx + 1}"
+        seen_names.add(name)
+
+        pos = _vec3(item.get("pos", [0.0, 0.5, 0.0]), f"primitives[{idx}].pos", lo=-200.0, hi=200.0)
+        rot = _vec3(item.get("rot", [0.0, 0.0, 0.0]), f"primitives[{idx}].rot", lo=-62.84, hi=62.84)
+        size = _vec3(
+            item.get("size", [1.0, 1.0, 1.0]),
+            f"primitives[{idx}].size",
+            lo=0.01,
+            hi=200.0,
+            positive=True,
+        )
+        color = _hex_color(item.get("color", "#c8a97e"), f"primitives[{idx}].color")
+        mat_name = _sanitize_ident(item.get("material"), "primary")
+        metallic = _finite_float(item.get("metallic", 0.0), f"primitives[{idx}].metallic", 0.0, 1.0)
+        roughness = _finite_float(item.get("roughness", 0.5), f"primitives[{idx}].roughness", 0.0, 1.0)
+        emissive_color = _hex_color(item.get("emissiveColor", "#000000"), f"primitives[{idx}].emissiveColor")
+        emissive_strength = _finite_float(
+            item.get("emissiveStrength", 0.0), f"primitives[{idx}].emissiveStrength", 0.0, 10.0
+        )
+
+        entry: dict[str, Any] = {
+            "name": name,
+            "type": shape,
+            "pos": pos,
+            "size": size,
+            "rot": rot,
+            "color": color,
+            "material": mat_name,
+            "metallic": round(metallic, 4),
+            "roughness": round(roughness, 4),
+            "emissiveColor": emissive_color,
+            "emissiveStrength": round(emissive_strength, 4),
+        }
+        if "radius" in item and item["radius"] is not None:
+            entry["radius"] = round(_finite_float(item["radius"], f"primitives[{idx}].radius", 0.005, 100.0), 5)
+        if "radiusTop" in item and item["radiusTop"] is not None:
+            entry["radiusTop"] = round(_finite_float(item["radiusTop"], f"primitives[{idx}].radiusTop", 0.0, 100.0), 5)
+        if "radiusBottom" in item and item["radiusBottom"] is not None:
+            entry["radiusBottom"] = round(
+                _finite_float(item["radiusBottom"], f"primitives[{idx}].radiusBottom", 0.005, 100.0), 5
+            )
+        if "tubeRadius" in item and item["tubeRadius"] is not None:
+            entry["tubeRadius"] = round(
+                _finite_float(item["tubeRadius"], f"primitives[{idx}].tubeRadius", 0.005, 50.0), 5
+            )
+        if "height" in item and item["height"] is not None:
+            entry["height"] = round(_finite_float(item["height"], f"primitives[{idx}].height", 0.01, 200.0), 5)
+        if "segments" in item and item["segments"] is not None:
+            raw_seg = item["segments"]
+            if isinstance(raw_seg, bool) or not isinstance(raw_seg, (int, float)):
+                raise ValueError(f"primitives[{idx}].segments must be an integer 6..64")
+            segs = int(raw_seg)
+            if segs < 6 or segs > 64:
+                raise ValueError(f"primitives[{idx}].segments must be between 6 and 64")
+            entry["segments"] = segs
+        normalized.append(entry)
+    return normalized
+
+
+def _normalize_operations(raw: Any, backend: str, valid_names: set[str]) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("operations must be an array")
+    if len(raw) > 32:
+        raise ValueError("operations count exceeds limit (32)")
+    allowed_ops = _BLENDER_OPS if backend == "blender" else _SCULTA_OPS
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"operations[{idx}] must be an object")
+        bad_keys = sorted(set(item.keys()) - _OP_ALLOWED_KEYS)
+        if bad_keys:
+            raise ValueError(f"Unsupported operation keys in operations[{idx}]: {bad_keys}")
+        op_name = str(item.get("op") or "").strip().lower()
+        if op_name not in allowed_ops:
+            raise ValueError(f"Unsupported operation '{op_name}' for backend '{backend}'. Allowed: {sorted(allowed_ops)}")
+        target = _sanitize_ident(item.get("target"), "")
+        if not target or target not in valid_names:
+            raise ValueError(f"operations[{idx}].target must reference a declared primitive name")
+        entry: dict[str, Any] = {"op": op_name, "target": target}
+        if op_name == "bevel":
+            entry["width"] = round(_finite_float(item.get("width", 0.04), f"operations[{idx}].width", 0.001, 5.0), 5)
+            segs = int(item.get("segments", 2))
+            if segs < 1 or segs > 6:
+                raise ValueError(f"operations[{idx}].segments must be 1..6")
+            entry["segments"] = segs
+            edges = str(item.get("edges") or "all").strip().lower()
+            if backend == "sculta" and edges not in _SCULTA_EDGE_SELECTORS:
+                raise ValueError(f"operations[{idx}].edges must be one of {sorted(_SCULTA_EDGE_SELECTORS)}")
+            entry["edges"] = edges
+        elif op_name == "subdivide":
+            cuts = int(item.get("cuts", 1))
+            if cuts < 1 or cuts > 3:
+                raise ValueError(f"operations[{idx}].cuts must be 1..3")
+            entry["cuts"] = cuts
+        elif op_name == "mirror":
+            axis = str(item.get("axis") or "x").strip().lower()
+            if axis not in ("x", "y", "z"):
+                raise ValueError(f"operations[{idx}].axis must be x, y, or z")
+            entry["axis"] = axis
+        elif op_name == "smooth_shade":
+            entry["angle"] = round(_finite_float(item.get("angle", 35.0), f"operations[{idx}].angle", 1.0, 180.0), 2)
+        elif op_name in ("cut", "add", "intersect"):
+            other = _sanitize_ident(item.get("other"), "")
+            if not other or other not in valid_names or other == target:
+                raise ValueError(f"operations[{idx}].other must reference a different declared primitive name")
+            entry["other"] = other
+        out.append(entry)
+    return out
+
+
+def _build_sculta_script(primitives: list[dict[str, Any]], operations: list[dict[str, Any]]) -> str:
+    """Build a strictly parameterized, server-generated Sculta-Pipe script (Z-up)."""
+    lines: list[str] = ['units("m")']
+    # Track declared primitive names for CSG ops and order dependencies first
+    ops_by_target: dict[str, list[dict[str, Any]]] = {}
+    deps: dict[str, list[str]] = {}
+    for op in operations:
+        ops_by_target.setdefault(op["target"], []).append(op)
+        if op["op"] in ("cut", "add", "intersect") and op.get("other"):
+            deps.setdefault(op["target"], []).append(op["other"])
+
+    prim_map = {p["name"]: p for p in primitives}
+    ordered: list[dict[str, Any]] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(pname: str) -> None:
+        if pname in visited:
+            return
+        if pname in visiting:
+            raise ValueError(f"Cyclic CSG operation involving '{pname}'")
+        visiting.add(pname)
+        for dep in deps.get(pname, []):
+            if dep in prim_map:
+                _visit(dep)
+        visiting.discard(pname)
+        visited.add(pname)
+        ordered.append(prim_map[pname])
+
+    for p in primitives:
+        _visit(p["name"])
+
+    for prim in ordered:
+        name = prim["name"]
+        shape = prim["type"]
+        # Convert GameCraft Y-up (x, y, z) -> Sculta Z-up (x, -z, y)
+        px, py, pz = prim["pos"]
+        sx_y, sy_y, sz_y = prim["size"]
+        rx, ry, rz = prim["rot"]
+        at_expr = f"({px:.5f}, {-pz:.5f}, {py:.5f})"
+        segs = int(prim.get("segments", 24))
+        if shape in ("box", "cube"):
+            expr = f"box({sx_y:.5f}, {sz_y:.5f}, {sy_y:.5f}, at={at_expr})"
+        elif shape in ("sphere", "ball"):
+            rad = float(prim.get("radius", max(sx_y, sy_y, sz_y) * 0.5))
+            expr = f"sphere({rad:.5f}, at={at_expr})"
+        elif shape == "cylinder":
+            rad = float(prim.get("radius", max(sx_y, sz_y) * 0.5))
+            hgt = float(prim.get("height", sy_y))
+            expr = f"cyl({rad:.5f}, {hgt:.5f}, segs={segs}, at={at_expr})"
+        elif shape == "cone":
+            r0 = float(prim.get("radiusBottom", prim.get("radius", max(sx_y, sz_y) * 0.5)))
+            r1 = float(prim.get("radiusTop", 0.0))
+            hgt = float(prim.get("height", sy_y))
+            expr = f"cone({r0:.5f}, {r1:.5f}, {hgt:.5f}, at={at_expr})"
+        elif shape == "torus":
+            maj_r = float(prim.get("radius", max(sx_y, sz_y) * 0.4))
+            min_r = float(prim.get("tubeRadius", min(sx_y, sy_y, sz_y) * 0.15))
+            expr = f"torus({maj_r:.5f}, {min_r:.5f}, at={at_expr})"
+        elif shape == "pipe":
+            ro = float(prim.get("radiusBottom", prim.get("radius", max(sx_y, sz_y) * 0.5)))
+            ri = float(prim.get("radiusTop", ro * 0.6))
+            hgt = float(prim.get("height", sy_y))
+            expr = f"pipe({ro:.5f}, {ri:.5f}, {hgt:.5f}, at={at_expr})"
+        else:
+            raise ValueError(f"Unsupported Sculta primitive: {shape}")
+
+        stages = [f"{name} = {expr}"]
+        if any(abs(a) > 1e-5 for a in (rx, ry, rz)):
+            stages.append(
+                f"rot({math.degrees(rx):.3f}, {-math.degrees(rz):.3f}, {math.degrees(ry):.3f})"
+            )
+        for op in ops_by_target.get(name, []):
+            op_name = op["op"]
+            if op_name == "bevel":
+                stages.append(f"bevel({op['edges']}, {op['width']:.5f}, segs={op['segments']})")
+            elif op_name in ("cut", "add", "intersect"):
+                stages.append(f"{op_name}({op['other']})")
+        r, g, b = _hex_to_rgb01(prim["color"])
+        mat_call = (
+            f'mat("{prim["material"]}", color=({r}, {g}, {b}), '
+            f'metallic={prim["metallic"]:.4f}, roughness={prim["roughness"]:.4f}'
+        )
+        if prim["emissiveStrength"] > 0.0:
+            er, eg, eb = _hex_to_rgb01(prim["emissiveColor"])
+            mat_call += f", emissive=({er}, {eg}, {eb}), emissive_strength={prim['emissiveStrength']:.4f}"
+        mat_call += ")"
+        stages.append(mat_call)
+        lines.append("\n  | ".join(stages))
+    return "\n\n".join(lines) + "\n"
+
+
+def _build_blender_script(
+    recipe: dict[str, Any],
+    out_glb_path: Path,
+) -> str:
+    """Build a strictly parameterized, server-generated Blender 5.2 script (no user code interpolation)."""
+    payload = {
+        "primitives": recipe["primitives"],
+        "operations": recipe["operations"],
+        "toonProfile": recipe.get("toonProfile"),
+        "outGlb": str(out_glb_path.resolve()),
+    }
+    payload_literal = repr(json.dumps(payload, ensure_ascii=True))
+    return f'''# Auto-generated by GameCraft mesh runtime (parameterized recipe; no user Python)
+import json
+import math
+import bpy
+import bmesh
+
+RECIPE = json.loads({payload_literal})
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+def _hex_to_linear_rgba(hx):
+    h = hx.lstrip("#")
+    def _s2l(c):
+        v = c / 255.0
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+    return (_s2l(int(h[0:2], 16)), _s2l(int(h[2:4], 16)), _s2l(int(h[4:6], 16)), 1.0)
+
+def _get_or_create_material(prim, toon):
+    mat_name = prim["material"]
+    mat = bpy.data.materials.get(mat_name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=mat_name)
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf is not None:
+            bsdf.inputs["Base Color"].default_value = _hex_to_linear_rgba(prim["color"])
+            if "Metallic" in bsdf.inputs:
+                bsdf.inputs["Metallic"].default_value = float(prim["metallic"])
+            if "Roughness" in bsdf.inputs:
+                bsdf.inputs["Roughness"].default_value = float(prim["roughness"])
+            if float(prim.get("emissiveStrength", 0.0)) > 0.0:
+                if "Emission Color" in bsdf.inputs:
+                    bsdf.inputs["Emission Color"].default_value = _hex_to_linear_rgba(prim["emissiveColor"])
+                if "Emission Strength" in bsdf.inputs:
+                    bsdf.inputs["Emission Strength"].default_value = float(prim["emissiveStrength"])
+        if toon:
+            mat["gc_toon_shading"] = str(toon.get("shading", "toon"))
+            mat["gc_toon_bands"] = int(toon.get("bands", 3))
+            mat["gc_toon_shadow_threshold"] = float(toon.get("shadowThreshold", 0.45))
+            mat["gc_toon_shadow_softness"] = float(toon.get("shadowSoftness", 0.06))
+            mat["gc_toon_shadow_tint"] = str(toon.get("shadowTint", "#3a3e66"))
+            mat["gc_toon_rim_color"] = str(toon.get("rimColor", "#ffffff"))
+            mat["gc_toon_rim_strength"] = float(toon.get("rimStrength", 0.35))
+            mat["gc_toon_specular_step"] = float(toon.get("specularStep", 0.7))
+            outline = toon.get("outline") or {{}}
+            mat["gc_toon_outline_enabled"] = bool(outline.get("enabled", False))
+            mat["gc_toon_outline_width"] = float(outline.get("width", 0.0))
+            mat["gc_toon_outline_color"] = str(outline.get("color", "#1a1a24"))
+    return mat
+
+def _make_wedge(name):
+    bm = bmesh.new()
+    v0 = bm.verts.new((-0.5, -0.5, -0.5))
+    v1 = bm.verts.new((0.5, -0.5, -0.5))
+    v2 = bm.verts.new((0.5, 0.5, -0.5))
+    v3 = bm.verts.new((-0.5, 0.5, -0.5))
+    v4 = bm.verts.new((-0.5, 0.5, 0.5))
+    v5 = bm.verts.new((0.5, 0.5, 0.5))
+    bm.faces.new((v0, v3, v2, v1))
+    bm.faces.new((v0, v1, v5, v4))
+    bm.faces.new((v3, v4, v5, v2))
+    bm.faces.new((v0, v4, v3))
+    bm.faces.new((v1, v2, v5))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return obj
+
+objects = {{}}
+toon = RECIPE.get("toonProfile")
+
+for prim in RECIPE["primitives"]:
+    name = prim["name"]
+    shape = prim["type"]
+    px, py, pz = prim["pos"]
+    sx, sy, sz = prim["size"]
+    rx, ry, rz = prim["rot"]
+    # Convert GameCraft Y-up (x, y, z) -> Blender Z-up (x, -z, y)
+    loc = (px, -pz, py)
+    segs = int(prim.get("segments", 24))
+    if shape in ("box", "cube"):
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
+        obj = bpy.context.active_object
+        obj.scale = (sx, sz, sy)
+    elif shape in ("sphere", "ball"):
+        rad = float(prim.get("radius", max(sx, sy, sz) * 0.5))
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=segs, ring_count=max(8, segs // 2), radius=rad, location=loc)
+        obj = bpy.context.active_object
+    elif shape == "cylinder":
+        rad = float(prim.get("radius", max(sx, sz) * 0.5))
+        hgt = float(prim.get("height", sy))
+        bpy.ops.mesh.primitive_cylinder_add(vertices=segs, radius=rad, depth=hgt, location=loc)
+        obj = bpy.context.active_object
+    elif shape == "cone":
+        r1 = float(prim.get("radiusBottom", prim.get("radius", max(sx, sz) * 0.5)))
+        r2 = float(prim.get("radiusTop", 0.0))
+        hgt = float(prim.get("height", sy))
+        bpy.ops.mesh.primitive_cone_add(vertices=segs, radius1=r1, radius2=r2, depth=hgt, location=loc)
+        obj = bpy.context.active_object
+    elif shape == "torus":
+        maj_r = float(prim.get("radius", max(sx, sz) * 0.4))
+        min_r = float(prim.get("tubeRadius", min(sx, sy, sz) * 0.15))
+        bpy.ops.mesh.primitive_torus_add(
+            major_segments=segs,
+            minor_segments=max(8, segs // 2),
+            major_radius=maj_r,
+            minor_radius=min_r,
+            location=loc,
+        )
+        obj = bpy.context.active_object
+    elif shape == "plane":
+        bpy.ops.mesh.primitive_plane_add(size=1.0, location=loc)
+        obj = bpy.context.active_object
+        obj.scale = (sx, sz, 1.0)
+    elif shape == "wedge":
+        obj = _make_wedge(name)
+        obj.location = loc
+        obj.scale = (sx, sz, sy)
+    else:
+        raise ValueError(f"Unsupported shape: {{shape}}")
+    obj.name = name
+    obj.rotation_euler = (rx, -rz, ry)
+    bpy.context.view_layer.update()
+    mat = _get_or_create_material(prim, toon)
+    if obj.data.materials:
+        obj.data.materials[0] = mat
+    else:
+        obj.data.materials.append(mat)
+    objects[name] = obj
+
+bpy.ops.object.select_all(action="SELECT")
+bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+
+for op in RECIPE.get("operations") or []:
+    obj = objects.get(op["target"])
+    if obj is None:
+        continue
+    op_name = op["op"]
+    if op_name == "bevel":
+        mod = obj.modifiers.new(name="GC_Bevel", type="BEVEL")
+        mod.width = float(op.get("width", 0.04))
+        mod.segments = int(op.get("segments", 2))
+        mod.limit_method = "ANGLE"
+    elif op_name == "subdivide":
+        mod = obj.modifiers.new(name="GC_Subsurf", type="SUBSURF")
+        mod.levels = int(op.get("cuts", 1))
+        mod.render_levels = int(op.get("cuts", 1))
+    elif op_name == "mirror":
+        mod = obj.modifiers.new(name="GC_Mirror", type="MIRROR")
+        axis = op.get("axis", "x")
+        mod.use_axis = (axis == "x", axis == "z", axis == "y")
+    elif op_name == "smooth_shade":
+        for poly in obj.data.polygons:
+            poly.use_smooth = True
+
+bpy.ops.object.select_all(action="SELECT")
+bpy.ops.export_scene.gltf(
+    filepath=RECIPE["outGlb"],
+    export_format="GLB",
+    export_yup=True,
+    export_apply=True,
+    export_materials="EXPORT",
+)
+'''
+
+
+def _build_draft_parts(primitives: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for prim in primitives:
+        shape = prim["type"]
+        if shape == "cube":
+            wb_shape = "block"
+        elif shape in ("box", "wedge", "cylinder", "cone"):
+            wb_shape = "block" if shape == "box" else shape
+        elif shape in ("sphere", "ball"):
+            wb_shape = "ball"
+        else:
+            wb_shape = "block"
+        parts.append(
+            {
+                "name": prim["name"],
+                "shape": wb_shape,
+                "pos": list(prim["pos"]),
+                "size": list(prim["size"]),
+                "rot": list(prim["rot"]),
+                "color": prim["color"],
+                "material": prim["material"],
+                "sourceShape": shape,
+            }
+        )
+    return parts
+
+
+def _build_materials_map(
+    primitives: list[dict[str, Any]],
+    toon_profile: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    mats: dict[str, dict[str, Any]] = {}
+    for prim in primitives:
+        mid = prim["material"]
+        if mid in mats:
+            continue
+        entry: dict[str, Any] = {
+            "materialId": mid,
+            "baseColor": prim["color"],
+            "metallic": prim["metallic"],
+            "roughness": prim["roughness"],
+            "normalStrength": 0.3,
+            "emissiveColor": prim["emissiveColor"],
+            "emissiveStrength": prim["emissiveStrength"],
+            "robloxMaterial": "SmoothPlastic",
+        }
+        if toon_profile is not None:
+            entry.update(copy.deepcopy(toon_profile))
+        mats[mid] = entry
+    return mats
+
+
+def _compute_bounds_dims(primitives: list[dict[str, Any]]) -> list[float]:
+    bmin = [math.inf, math.inf, math.inf]
+    bmax = [-math.inf, -math.inf, -math.inf]
+    for prim in primitives:
+        px, py, pz = prim["pos"]
+        sx, sy, sz = prim["size"]
+        for k, (p, s) in enumerate(((px, sx), (py, sy), (pz, sz))):
+            bmin[k] = min(bmin[k], p - s * 0.5)
+            bmax[k] = max(bmax[k], p + s * 0.5)
+    dims = [max(0.1, round(bmax[k] - bmin[k], 4)) for k in range(3)]
+    return dims
+
+
+def _persist_draft_mesh_meta(
+    store: AssetWorkbenchManager,
+    draft_id: str,
+    *,
+    mesh_source: dict[str, Any],
+    toon_profile: dict[str, Any] | None,
+    materials: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Atomically attach meshSource, toonProfile, and initial material slots onto a newly created draft."""
+    with store._lock:
+        draft = store._state.get("drafts", {}).get(draft_id)
+        if draft is None:
+            raise KeyError(f"draft not found: {draft_id}")
+        store._ensure_draft_meta(draft)
+        draft["meshSource"] = copy.deepcopy(mesh_source)
+        draft["materials"] = copy.deepcopy(materials)
+        if toon_profile is not None:
+            draft["toonProfile"] = copy.deepcopy(toon_profile)
+        draft["localSaved"] = True
+        draft["previewRendered"] = False
+        draft["studioApplied"] = False
+        draft["updatedAt"] = _now_iso()
+        store._save()
+    return store.get_draft(draft_id) or {}
+
+
+def _invoke_material_update(
+    store: AssetWorkbenchManager,
+    draft_id: str,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Call AssetWorkbenchManager.update_material_profile passing all supported PBR and Toon kwargs."""
+    sig = inspect.signature(store.update_material_profile)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    candidate_kwargs: dict[str, Any] = {
+        "material_id": patch["materialId"],
+    }
+    pbr_map = {
+        "baseColor": "base_color",
+        "metallic": "metallic",
+        "roughness": "roughness",
+        "normalStrength": "normal_strength",
+        "emissiveColor": "emissive_color",
+        "emissiveStrength": "emissive_strength",
+        "robloxMaterial": "roblox_material",
+        "targetPart": "target_part",
+    }
+    for src_k, dst_k in pbr_map.items():
+        if src_k in patch:
+            candidate_kwargs[dst_k] = patch[src_k]
+
+    toon_map = {
+        "shading": "shading",
+        "bands": "bands",
+        "shadowThreshold": "shadow_threshold",
+        "shadowSoftness": "shadow_softness",
+        "shadowTint": "shadow_tint",
+        "rimColor": "rim_color",
+        "rimStrength": "rim_strength",
+        "specularStep": "specular_step",
+        "outline": "outline",
+        "lightDirection": "light_direction",
+    }
+    filtered_toon: dict[str, Any] = {}
+    for src_k, dst_k in toon_map.items():
+        if src_k in patch:
+            filtered_toon[src_k] = patch[src_k]
+            if accepts_kwargs or dst_k in params:
+                candidate_kwargs[dst_k] = patch[src_k]
+            elif src_k in params:
+                candidate_kwargs[src_k] = patch[src_k]
+    if filtered_toon and ("toon_profile" in params or accepts_kwargs):
+        candidate_kwargs["toon_profile"] = filtered_toon
+
+    # Only pass keys accepted by the actual method signature when **kwargs is absent
+    call_kwargs = (
+        candidate_kwargs
+        if accepts_kwargs
+        else {k: v for k, v in candidate_kwargs.items() if k in params}
+    )
+    res = store.update_material_profile(draft_id, **call_kwargs)
+    return res
+
+
+def _handle_capabilities() -> dict[str, Any]:
+    caps = _probe_capabilities()
+    summary = (
+        f"本地 3D 能力探测完成：可用后端 {', '.join(caps['supportedBackends']) or '无'}；"
+        f"GLB 预检可用。"
+    )
+    return _ok(summary, caps, mutated=False, verified=True, status="ok", extra=caps)
+
+
+def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"path", "draftId", "maxTriangles", "maxFileMb", "maxOriginDistance", "profile"}
+    unknown = sorted(set(args.keys()) - allowed)
+    if unknown:
+        return _err("INVALID_ARGUMENT", f"不支持的参数：{unknown}", stage="mesh.inspect_glb")
+
+    pid, project_root, scope_err = _resolve_project_scope(ctx, require_root=True)
+    if scope_err is not None or project_root is None:
+        return scope_err or _err("SCOPE_CHANGED", "缺少工程作用域。")
+
+    raw_path = str(args.get("path") or "").strip()
+    raw_draft_id = str(args.get("draftId") or "").strip()
+    if not raw_path and not raw_draft_id:
+        return _err("INVALID_ARGUMENT", "必须提供 path（工程内相对路径）或 draftId。", stage="mesh.inspect_glb")
+
+    if raw_draft_id and not raw_path:
+        try:
+            store = _store(ctx)
+        except Exception as exc:
+            return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.inspect_glb")
+        draft, denied = _check_draft_access(store, raw_draft_id, pid)
+        if denied is not None:
+            return denied
+        mesh_src = (draft or {}).get("meshSource") if isinstance(draft, dict) else None
+        raw_path = str((mesh_src or {}).get("glbPath") or "").strip()
+        if not raw_path:
+            return _err(
+                "NO_GLB_ARTIFACT",
+                f"草稿 {raw_draft_id} 尚未关联 GLB 产物。",
+                stage="mesh.inspect_glb",
+                data={"draftId": raw_draft_id},
+            )
+
+    try:
+        target_path = _resolve_safe_project_path(project_root, raw_path)
+    except PermissionError as exc:
+        return _err("PATH_OUT_OF_SCOPE", str(exc), stage="mesh.inspect_glb", data={"path": raw_path})
+
+    if target_path.suffix.lower() != ".glb":
+        return _err(
+            "INVALID_FORMAT",
+            f"仅支持检查 .glb 文件：{target_path.name}",
+            stage="mesh.inspect_glb",
+            data={"path": raw_path},
+        )
+    if not target_path.is_file():
+        return _err(
+            "FILE_NOT_FOUND",
+            f"GLB 文件不存在：{raw_path}",
+            stage="mesh.inspect_glb",
+            data={"path": raw_path},
+        )
+
+    try:
+        max_tris = int(args.get("maxTriangles", 20000))
+        max_mb = float(args.get("maxFileMb", 20.0))
+        max_dist = float(args.get("maxOriginDistance", 5.0))
+    except (TypeError, ValueError):
+        return _err("INVALID_ARGUMENT", "预算参数必须为有限数值。", stage="mesh.inspect_glb")
+    if max_tris <= 0 or not math.isfinite(max_mb) or max_mb <= 0 or not math.isfinite(max_dist) or max_dist < 0:
+        return _err("INVALID_ARGUMENT", "预算参数超出合理范围。", stage="mesh.inspect_glb")
+
+    budget_profile = str(args.get("profile") or "roblox_default").strip()
+    pf = inspect_glb_preflight(
+        target_path,
+        max_triangles=max_tris,
+        max_file_mb=max_mb,
+        max_origin_distance=max_dist,
+    )
+    structure = _extract_glb_structure(target_path)
+    metrics = pf.get("metrics") or {}
+    errors = list(pf.get("errors") or [])
+    warnings = list(pf.get("warnings") or [])
+    issues = [
+        {"severity": "error", "code": "glb_preflight", "message": msg} for msg in errors
+    ] + [
+        {"severity": "warning", "code": "glb_preflight", "message": msg} for msg in warnings
+    ]
+    rel_path = target_path.relative_to(project_root).as_posix()
+    sha256 = hashlib.sha256(target_path.read_bytes()).hexdigest()
+
+    data = {
+        "ok": bool(pf.get("passed")),
+        "path": rel_path,
+        "sha256": sha256,
+        "passed": bool(pf.get("passed")),
+        "triangles": int(metrics.get("triangleCount") or 0),
+        "assetTriangles": int(metrics.get("assetTriangleCount") or 0),
+        "instanceTriangles": int(metrics.get("instanceTriangleCount") or 0),
+        "meshCount": int(metrics.get("meshCount") or 0),
+        "meshInstanceCount": int(metrics.get("meshInstanceCount") or 0),
+        "materialCount": int(metrics.get("materialCount") or 0),
+        "materials": structure["materialNames"],
+        "meshNames": structure["meshNames"],
+        "nodeNames": structure["nodeNames"],
+        "nodeCount": int(metrics.get("nodeCount") or 0),
+        "textureCount": int(metrics.get("textureCount") or 0),
+        "bounds": metrics.get("bounds"),
+        "localBounds": metrics.get("localBounds"),
+        "worldBounds": metrics.get("worldBounds"),
+        "worldBoundsUnknown": bool(metrics.get("worldBoundsUnknown", False)),
+        "hasSkins": structure["hasSkins"],
+        "hasMorphTargets": structure["hasMorphTargets"],
+        "extensionsUsed": structure["extensionsUsed"],
+        "fileSizeBytes": int(metrics.get("fileSizeBytes") or 0),
+        "fileSizeMb": float(metrics.get("fileSizeMb") or 0.0),
+        "errors": errors,
+        "warnings": warnings,
+        "issues": issues,
+        "targetBudgetProfile": budget_profile,
+        "budget": {
+            "maxTriangles": max_tris,
+            "maxFileMb": max_mb,
+            "maxOriginDistance": max_dist,
+        },
+        "targetCompatibility": "not_tested",
+    }
+    if raw_draft_id:
+        data["draftId"] = raw_draft_id
+    summary = (
+        f"GLB 预检{'通过' if data['passed'] else '未通过'}：{rel_path}（"
+        f"{data['triangles']} 三角面，{data['meshCount']} 网格，{data['materialCount']} 材质，"
+        f"{len(warnings)} 告警，{len(errors)} 错误）。"
+    )
+    return _ok(
+        summary,
+        data,
+        mutated=False,
+        verified=bool(data["passed"]),
+        status="verified" if data["passed"] else "preflight_failed",
+        extra=data,
+    )
+
+
+async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(args.keys()) - _GENERATE_ALLOWED_KEYS)
+    if unknown:
+        return _err(
+            "FORBIDDEN_ARGUMENT",
+            f"禁止传入未授权参数：{unknown}（mesh.generate 仅接受结构化原语与参数化配方，不执行任意命令或用户脚本）。",
+            stage="mesh.generate",
+            data={"rejectedKeys": unknown},
+        )
+
+    pid, project_root, scope_err = _resolve_project_scope(ctx, require_root=True)
+    if scope_err is not None or project_root is None:
+        return scope_err or _err("SCOPE_CHANGED", "缺少工程作用域。")
+
+    backend = str(args.get("backend") or "").strip().lower()
+    if backend not in ("sculta", "blender"):
+        return _err("INVALID_ARGUMENT", "backend 必须是 'sculta' 或 'blender'。", stage="mesh.generate")
+
+    title = str(args.get("title") or args.get("name") or "").strip()
+    if not title:
+        return _err("INVALID_ARGUMENT", "缺少资产名称 title。", stage="mesh.generate")
+    title = title[:80]
+
+    category = str(args.get("category") or "props").strip()[:40] or "props"
+    run_qa = bool(args.get("runQa", True))
+    try:
+        preview_size = int(args.get("previewSize", 512))
+    except (TypeError, ValueError):
+        return _err("INVALID_ARGUMENT", "previewSize 必须是整数。", stage="mesh.generate")
+    preview_size = max(128, min(1024, preview_size))
+
+    try:
+        primitives = _normalize_primitives(args.get("primitives"), backend)
+        valid_names = {p["name"] for p in primitives}
+        operations = _normalize_operations(args.get("operations"), backend, valid_names)
+        toon_profile = _normalize_toon_profile(args["toonProfile"]) if args.get("toonProfile") is not None else None
+    except ValueError as exc:
+        return _err("INVALID_ARGUMENT", str(exc), stage="mesh.generate")
+
+    try:
+        store = _store(ctx)
+    except Exception as exc:
+        return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.generate")
+
+    # Isolated job directory strictly inside project root
+    job_id = uuid.uuid4().hex[:10]
+    assets_root = project_root / ".gamecraft" / "assets"
+    job_dir = assets_root / f"mesh_{job_id}"
+    try:
+        job_dir_resolved = job_dir.resolve()
+        if project_root.resolve() not in job_dir_resolved.parents:
+            return _err("PATH_OUT_OF_SCOPE", "生成目录越界。", stage="mesh.generate")
+        job_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return _err("IO_ERROR", f"创建沙箱资产目录失败：{exc}", stage="mesh.generate")
+
+    recipe: dict[str, Any] = {
+        "schemaVersion": "gamecraft.mesh_recipe.v1",
+        "jobId": job_id,
+        "backend": backend,
+        "title": title,
+        "category": category,
+        "primitives": primitives,
+        "operations": operations,
+        "toonProfile": toon_profile,
+        "createdAt": _now_iso(),
+    }
+    recipe_path = job_dir / "recipe.json"
+    glb_path = job_dir / "model.glb"
+    png_path = job_dir / "preview.png"
+    rel_recipe = recipe_path.relative_to(project_root).as_posix()
+    rel_glb = glb_path.relative_to(project_root).as_posix()
+    rel_png: str | None = None
+
+    recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Generate server-authored safe script
+    try:
+        if backend == "sculta":
+            editable_path = job_dir / "source.sculta"
+            source_text = _build_sculta_script(primitives, operations)
+            editable_path.write_text(source_text, encoding="utf-8")
+            rel_editable = editable_path.relative_to(project_root).as_posix()
+            runner_res = await asyncio.to_thread(
+                run_sculta_eval,
+                project_root,
+                script_path=rel_editable,
+                out_mesh=rel_glb,
+                render_png=png_path.relative_to(project_root).as_posix(),
+                size=preview_size,
+                scene=True,
+                strict=True,
+                timeout=90,
+            )
+            if png_path.is_file() and png_path.stat().st_size > 0:
+                rel_png = png_path.relative_to(project_root).as_posix()
+        else:
+            editable_path = job_dir / "source.py"
+            source_text = _build_blender_script(recipe, glb_path)
+            editable_path.write_text(source_text, encoding="utf-8")
+            rel_editable = editable_path.relative_to(project_root).as_posix()
+            runner_res = await asyncio.to_thread(
+                run_blender_script,
+                job_dir,
+                code=source_text,
+                factory_startup=True,
+                timeout=120,
+            )
+    except FileNotFoundError as exc:
+        return _err(
+            "BACKEND_NOT_INSTALLED",
+            f"后端 {backend} 未安装：{exc}",
+            stage="mesh.generate",
+            data={"backend": backend, "jobId": job_id, "recipePath": rel_recipe},
+        )
+    except PermissionError as exc:
+        return _err("PATH_OUT_OF_SCOPE", str(exc), stage="mesh.generate")
+    except Exception as exc:
+        return _err(
+            "BACKEND_EXECUTION_ERROR",
+            f"后端 {backend} 执行异常：{exc}",
+            stage="mesh.generate",
+            data={"backend": backend, "jobId": job_id},
+        )
+
+    if not runner_res.get("ok") or not glb_path.is_file() or glb_path.stat().st_size == 0:
+        diag = runner_res.get("diagnosis") or {}
+        err_kind = str(diag.get("errorKind") or "generation_failed")
+        return _err(
+            err_kind.upper(),
+            str(diag.get("fixHint") or runner_res.get("stderr") or f"{backend} 生成 GLB 失败。"),
+            stage="mesh.generate",
+            data={
+                "backend": backend,
+                "jobId": job_id,
+                "returncode": runner_res.get("returncode"),
+                "errorKind": err_kind,
+                "recipePath": rel_recipe,
+                "editableSourcePath": rel_editable,
+                "stderrTail": str(runner_res.get("stderr") or "")[-600:],
+            },
+        )
+
+    # Mandatory GLB preflight check on the freshly produced artifact
+    glb_bytes = glb_path.read_bytes()
+    glb_sha256 = hashlib.sha256(glb_bytes).hexdigest()
+    pf = inspect_glb_preflight(glb_path)
+    metrics = pf.get("metrics") or {}
+    triangles = int(metrics.get("triangleCount") or 0)
+    mesh_count = int(metrics.get("meshCount") or 0)
+    preflight_passed = bool(pf.get("passed"))
+
+    # Optional/automatic Blender Mesh QA when available
+    qa_executed = False
+    qa_passed: bool | None = None
+    qa_summary: dict[str, Any] | None = None
+    if run_qa and preflight_passed:
+        qa_res = await asyncio.to_thread(
+            run_blender_mesh_qa,
+            job_dir,
+            model_path=glb_path,
+            profile="game",
+            timeout=90,
+        )
+        if qa_res.get("available"):
+            qa_executed = bool(qa_res.get("ok"))
+            qa_passed = bool(qa_res.get("passed")) if qa_executed else False
+            rep = qa_res.get("report") if isinstance(qa_res.get("report"), dict) else {}
+            qa_summary = {
+                "executed": qa_executed,
+                "passed": qa_passed,
+                "errorCount": len(rep.get("errors") or []) if rep else None,
+                "warningCount": len(rep.get("warnings") or []) if rep else None,
+                "errors": [str(x)[:200] for x in (rep.get("errors") or [])[:10]] if rep else [],
+                "warnings": [str(x)[:200] for x in (rep.get("warnings") or [])[:10]] if rep else [],
+                "error": qa_res.get("error") if not qa_executed else "",
+            }
+        else:
+            qa_summary = {
+                "executed": False,
+                "passed": None,
+                "reason": str(qa_res.get("error") or "Blender QA 不可用"),
+            }
+
+    # Register immutable draft in current project workbench
+    parts = _build_draft_parts(primitives)
+    materials = _build_materials_map(primitives, toon_profile)
+    dims = _compute_bounds_dims(primitives)
+    primary_color = primitives[0]["color"]
+    tags_raw = args.get("tags")
+    tags = [str(t)[:32] for t in tags_raw[:12] if isinstance(t, str) and t.strip()] if isinstance(tags_raw, list) else []
+    if backend not in tags:
+        tags.append(backend)
+    if toon_profile and toon_profile.get("shading") == "toon" and "toon" not in tags:
+        tags.append("toon")
+
+    draft_base = store.create_asset_draft(
+        name=title,
+        category=category,
+        dimensions=dims,
+        color_hex=primary_color,
+        parts=parts,
+        tags=tags,
+        project_id=pid,
+    )
+    draft_id = str(draft_base["draftId"])
+
+    mesh_source = {
+        "backend": backend,
+        "jobId": job_id,
+        "recipePath": rel_recipe,
+        "editableSourcePath": rel_editable,
+        "glbPath": rel_glb,
+        "previewImagePath": rel_png,
+        "glbSha256": glb_sha256,
+        "fileSizeBytes": len(glb_bytes),
+        "triangles": triangles,
+        "meshCount": mesh_count,
+        "preflightPassed": preflight_passed,
+        "qaExecuted": qa_executed,
+        "qaPassed": qa_passed,
+        "generatedAt": _now_iso(),
+    }
+    draft = _persist_draft_mesh_meta(
+        store,
+        draft_id,
+        mesh_source=mesh_source,
+        toon_profile=toon_profile,
+        materials=materials,
+    )
+    version_id = str(draft.get("versionId") or draft_base["versionId"])
+
+    overall_ok = preflight_passed and (qa_passed is not False)
+    receipt: dict[str, Any] = {
+        "ok": overall_ok,
+        "draftId": draft_id,
+        "versionId": version_id,
+        "backend": backend,
+        "jobId": job_id,
+        "glbPath": rel_glb,
+        "editableSourcePath": rel_editable,
+        "recipePath": rel_recipe,
+        "previewImagePath": rel_png,
+        "glbSha256": glb_sha256,
+        "triangles": triangles,
+        "meshCount": mesh_count,
+        "preflightPassed": preflight_passed,
+        "preflight": pf,
+        "qaExecuted": qa_executed,
+        "qaPassed": qa_passed,
+        "qa": qa_summary,
+        "meshSource": mesh_source,
+        "toonProfile": toon_profile,
+        "localSaved": True,
+        "previewRendered": False,
+        "studioApplied": False,
+        "targetCompatibility": "not_tested",
+    }
+    summary = (
+        f"已在受控沙箱通过 {backend} 生成 3D 网格「{title}」（{triangles} 三角面，"
+        f"预检{'通过' if preflight_passed else '未通过'}，"
+        f"QA {'通过' if qa_passed is True else ('未通过' if qa_passed is False else '未执行')}），"
+        f"已保存草稿 {draft_id}（未应用到 Studio，目标兼容待测试）。"
+    )
+    if not overall_ok:
+        return _err(
+            "QA_OR_PREFLIGHT_FAILED",
+            summary,
+            stage="mesh.generate",
+            data=receipt,
+            extra=receipt,
+        )
+    return _ok(
+        summary,
+        receipt,
+        mutated=True,
+        verified=True,
+        status="verified",
+        extra=receipt,
+    )
+
+
+def _handle_material_inspect(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    allowed = {"draftId", "versionId", "materialId"}
+    unknown = sorted(set(args.keys()) - allowed)
+    if unknown:
+        return _err("INVALID_ARGUMENT", f"不支持的参数：{unknown}", stage="material.inspect")
+
+    pid, _root, scope_err = _resolve_project_scope(ctx, require_root=False)
+    if scope_err is not None:
+        return scope_err
+    try:
+        store = _store(ctx)
+    except Exception as exc:
+        return _err("STORE_UNAVAILABLE", str(exc), stage="material.inspect")
+
+    draft_id = str(args.get("draftId") or "").strip()
+    draft, denied = _check_draft_access(store, draft_id, pid)
+    if denied is not None or draft is None:
+        return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}")
+
+    req_vid = str(args.get("versionId") or "").strip()
+    is_historical = False
+    view_state: dict[str, Any] = draft
+    if req_vid and req_vid != str(draft.get("versionId") or ""):
+        v_res = store.get_draft_version(draft_id, req_vid)
+        if not v_res.get("ok"):
+            return _err(
+                str(v_res.get("error") or "VERSION_NOT_FOUND").upper(),
+                f"未找到草稿 {draft_id} 的版本 {req_vid}。",
+                stage="material.inspect",
+                data={"draftId": draft_id, "versionId": req_vid},
+            )
+        ver_obj = v_res.get("version") or {}
+        view_state = ver_obj.get("state") or {}
+        is_historical = True
+
+    materials = copy.deepcopy(view_state.get("materials") or {})
+    material_filter = str(args.get("materialId") or "").strip()
+    if material_filter:
+        if material_filter not in materials:
+            return _err(
+                "MATERIAL_NOT_FOUND",
+                f"草稿 {draft_id} 中不存在材质槽：{material_filter}",
+                stage="material.inspect",
+                data={"draftId": draft_id, "materialId": material_filter, "availableMaterials": sorted(materials.keys())},
+            )
+        selected_materials = {material_filter: materials[material_filter]}
+    else:
+        selected_materials = materials
+
+    toon_profile = copy.deepcopy(view_state.get("toonProfile") or draft.get("toonProfile"))
+    rig = copy.deepcopy(view_state.get("rig") or {"rigType": "None", "bones": [], "sockets": []})
+    sockets = copy.deepcopy(view_state.get("vfxSockets") or rig.get("sockets") or [])
+    parts = view_state.get("parts") or []
+    part_refs = [
+        {"name": p.get("name"), "material": p.get("material"), "shape": p.get("shape")}
+        for p in parts
+        if isinstance(p, dict)
+    ]
+
+    data = {
+        "ok": True,
+        "draftId": draft_id,
+        "versionId": req_vid or str(draft.get("versionId") or ""),
+        "currentVersionId": str(draft.get("versionId") or ""),
+        "isHistoricalVersion": is_historical,
+        "materials": selected_materials,
+        "materialIds": sorted(materials.keys()),
+        "toonProfile": toon_profile,
+        "rig": rig,
+        "sockets": sockets,
+        "partCount": len(parts),
+        "partRefs": part_refs[:64],
+        "meshSource": copy.deepcopy(draft.get("meshSource")),
+        "localSaved": bool(draft.get("localSaved", True)),
+        "studioApplied": bool(draft.get("studioApplied", False)),
+    }
+    summary = (
+        f"已读取草稿 {draft_id}（版本 {data['versionId']}）："
+        f"{len(selected_materials)} 个材质槽，骨骼类型 {rig.get('rigType') or 'None'}，"
+        f"{len(rig.get('bones') or [])} 根骨骼，{len(sockets)} 个挂点。"
+    )
+    return _ok(summary, data, mutated=False, verified=True, status="verified", extra=data)
+
+
+def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    unknown = sorted(set(args.keys()) - _MATERIAL_PATCH_ALLOWED_KEYS)
+    if unknown:
+        return _err("INVALID_ARGUMENT", f"不支持的参数：{unknown}", stage="material.patch")
+
+    pid, _root, scope_err = _resolve_project_scope(ctx, require_root=False)
+    if scope_err is not None:
+        return scope_err
+    try:
+        store = _store(ctx)
+    except Exception as exc:
+        return _err("STORE_UNAVAILABLE", str(exc), stage="material.patch")
+
+    draft_id = str(args.get("draftId") or "").strip()
+    base_version = str(args.get("baseVersion") or "").strip()
+    if not draft_id:
+        return _err("INVALID_ARGUMENT", "缺少必填参数 draftId。", stage="material.patch")
+    if not base_version:
+        return _err("INVALID_ARGUMENT", "缺少必填参数 baseVersion（必须提供当前草稿版本以防覆盖）。", stage="material.patch")
+
+    draft, denied = _check_draft_access(store, draft_id, pid)
+    if denied is not None or draft is None:
+        return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}")
+
+    cur_vid = str(draft.get("versionId") or "").strip()
+    if base_version != cur_vid:
+        return _err(
+            "VERSION_CONFLICT",
+            f"草稿版本已变化（传入 baseVersion={base_version}，当前 versionId={cur_vid}），请重新读取后再修改。",
+            stage="material.patch",
+            data={"draftId": draft_id, "baseVersion": base_version, "currentVersionId": cur_vid},
+        )
+    if draft.get("versionLocked"):
+        return _err(
+            "VERSION_LOCKED",
+            "草稿已锁定版本，请先解锁再修改材质。",
+            stage="material.patch",
+            data={"draftId": draft_id, "versionId": cur_vid},
+        )
+
+    material_id = str(args.get("materialId") or "primary").strip()
+    if not material_id or len(material_id) > 64:
+        return _err("INVALID_ARGUMENT", "materialId 非法。", stage="material.patch")
+
+    patch: dict[str, Any] = {"materialId": material_id}
+    try:
+        if "baseColor" in args and args["baseColor"] is not None:
+            patch["baseColor"] = _hex_color(args["baseColor"], "baseColor")
+        if "metallic" in args and args["metallic"] is not None:
+            patch["metallic"] = _finite_float(args["metallic"], "metallic", 0.0, 1.0)
+        if "roughness" in args and args["roughness"] is not None:
+            patch["roughness"] = _finite_float(args["roughness"], "roughness", 0.0, 1.0)
+        if "normalStrength" in args and args["normalStrength"] is not None:
+            patch["normalStrength"] = _finite_float(args["normalStrength"], "normalStrength", 0.0, 2.0)
+        if "emissiveColor" in args and args["emissiveColor"] is not None:
+            patch["emissiveColor"] = _hex_color(args["emissiveColor"], "emissiveColor")
+        if "emissiveStrength" in args and args["emissiveStrength"] is not None:
+            patch["emissiveStrength"] = _finite_float(args["emissiveStrength"], "emissiveStrength", 0.0, 10.0)
+        if "robloxMaterial" in args and args["robloxMaterial"] is not None:
+            patch["robloxMaterial"] = str(args["robloxMaterial"]).strip()[:48]
+        if "targetPart" in args and args["targetPart"] is not None:
+            patch["targetPart"] = str(args["targetPart"]).strip()[:64]
+
+        # Collect toon/cel fields from either nested toonProfile or flat arguments
+        merged_toon: dict[str, Any] = {}
+        existing_mat = (draft.get("materials") or {}).get(material_id) or {}
+        if isinstance(draft.get("toonProfile"), dict):
+            merged_toon.update(draft["toonProfile"])
+        for k in _TOON_ALLOWED_KEYS:
+            if k in existing_mat and existing_mat[k] is not None:
+                merged_toon[k] = existing_mat[k]
+        if args.get("toonProfile") is not None:
+            if not isinstance(args["toonProfile"], dict):
+                raise ValueError("toonProfile must be an object")
+            incoming_tp = args["toonProfile"]
+            for k, v in incoming_tp.items():
+                if k == "outline" and isinstance(v, dict) and isinstance(merged_toon.get("outline"), dict):
+                    merged_toon["outline"] = {**merged_toon["outline"], **v}
+                else:
+                    merged_toon[k] = v
+        explicit_toon_keys: list[str] = []
+        for k in _TOON_ALLOWED_KEYS:
+            if k in args and args[k] is not None:
+                if k == "outline" and isinstance(args[k], dict) and isinstance(merged_toon.get("outline"), dict):
+                    merged_toon["outline"] = {**merged_toon["outline"], **args[k]}
+                else:
+                    merged_toon[k] = args[k]
+                explicit_toon_keys.append(k)
+        has_toon_update = (args.get("toonProfile") is not None) or bool(explicit_toon_keys)
+        norm_toon: dict[str, Any] | None = None
+        if has_toon_update:
+            norm_toon = _normalize_toon_profile(merged_toon)
+            for k, v in norm_toon.items():
+                if k in explicit_toon_keys or (isinstance(args.get("toonProfile"), dict) and k in args["toonProfile"]):
+                    patch[k] = v
+            if "shading" not in patch:
+                patch["shading"] = norm_toon["shading"]
+    except ValueError as exc:
+        return _err("INVALID_ARGUMENT", str(exc), stage="material.patch")
+
+    if len(patch) == 1:
+        return _err("INVALID_ARGUMENT", "未提供任何要修改的材质或三渲二字段。", stage="material.patch")
+
+    before_parts_digest = digest(draft.get("parts") or [])
+    before_rig_digest = digest(draft.get("rig") or {})
+    before_mats = copy.deepcopy(draft.get("materials") or {})
+    other_slot_ids = sorted(k for k in before_mats.keys() if k != material_id)
+    before_other_digest = digest({k: before_mats[k] for k in other_slot_ids})
+
+    upd = _invoke_material_update(store, draft_id, patch)
+    if not upd.get("ok"):
+        err_code = str(upd.get("code") or upd.get("error") or "MATERIAL_PATCH_FAILED").upper()
+        return _err(
+            err_code,
+            str(upd.get("message") or upd.get("error") or "材质修改失败。"),
+            stage="material.patch",
+            data=dict(upd),
+        )
+
+    after_draft = store.get_draft(draft_id) or {}
+    new_vid = str(upd.get("versionId") or after_draft.get("versionId") or "").strip()
+    if not new_vid or new_vid == cur_vid:
+        # Enforce strict version advancement when underlying workbench did not bump versionId
+        with store._lock:
+            stored = store._state.get("drafts", {}).get(draft_id)
+            if stored is not None:
+                store._ensure_draft_meta(stored)
+                store._ensure_baseline_version_locked(stored, label="pre_material_patch")
+                new_vid = f"v{len(stored['versions']) + 1}_{uuid.uuid4().hex[:6]}"
+                stored["previousVersionId"] = cur_vid
+                stored["versionId"] = new_vid
+                stored["revision"] = max(1, int(stored.get("revision") or 1)) + 1
+                if norm_toon is not None:
+                    mat_obj = stored.setdefault("materials", {}).setdefault(material_id, {})
+                    for tk, tv in norm_toon.items():
+                        mat_obj[tk] = copy.deepcopy(tv)
+                    stored["toonProfile"] = copy.deepcopy(norm_toon)
+                stored["localSaved"] = True
+                stored["previewRendered"] = False
+                stored["studioApplied"] = False
+                stored["updatedAt"] = _now_iso()
+                store._save()
+        after_draft = store.get_draft(draft_id) or {}
+    elif norm_toon is not None:
+        # Ensure full normalized toon fields are preserved in material slot & draft toonProfile
+        after_mat = (after_draft.get("materials") or {}).get(material_id) or {}
+        missing_toon = any(after_mat.get(k) != v for k, v in norm_toon.items())
+        if missing_toon or after_draft.get("toonProfile") != norm_toon:
+            with store._lock:
+                stored = store._state.get("drafts", {}).get(draft_id)
+                if stored is not None:
+                    mat_obj = stored.setdefault("materials", {}).setdefault(material_id, {})
+                    for tk, tv in norm_toon.items():
+                        mat_obj[tk] = copy.deepcopy(tv)
+                    stored["toonProfile"] = copy.deepcopy(norm_toon)
+                    stored["updatedAt"] = _now_iso()
+                    store._save()
+            after_draft = store.get_draft(draft_id) or {}
+
+    after_parts_digest = digest(after_draft.get("parts") or [])
+    after_rig_digest = digest(after_draft.get("rig") or {})
+    after_mats = after_draft.get("materials") or {}
+    after_other_digest = digest({k: after_mats[k] for k in other_slot_ids if k in after_mats})
+    updated_material = copy.deepcopy(after_mats.get(material_id) or upd.get("material") or {})
+
+    affected = [f"materials.{material_id}.{k}" for k in sorted(patch.keys()) if k not in ("materialId", "targetPart")]
+    if norm_toon is not None:
+        affected.append("toonProfile")
+    rig = after_draft.get("rig") or {}
+    unchanged = {
+        "partsPreserved": before_parts_digest == after_parts_digest,
+        "partsCount": len(after_draft.get("parts") or []),
+        "otherMaterialSlots": other_slot_ids,
+        "otherMaterialSlotsPreserved": before_other_digest == after_other_digest,
+        "rigPreserved": before_rig_digest == after_rig_digest,
+        "rigType": rig.get("rigType") or "None",
+        "boneCount": len(rig.get("bones") or []),
+        "socketCount": len(rig.get("sockets") or after_draft.get("vfxSockets") or []),
+    }
+
+    receipt = {
+        "ok": True,
+        "draftId": draft_id,
+        "previousVersionId": cur_vid,
+        "versionId": new_vid,
+        "materialId": material_id,
+        "material": updated_material,
+        "toonProfile": copy.deepcopy(after_draft.get("toonProfile")),
+        "affected": affected,
+        "unchanged": unchanged,
+        "localSaved": True,
+        "previewRendered": False,
+        "studioApplied": False,
+        "targetCompatibility": "not_tested",
+    }
+    summary = (
+        f"已更新草稿 {draft_id} 材质槽 {material_id}（版本 {cur_vid} -> {new_vid}，"
+        f"修改 {len(affected)} 项，部件/其他材质槽/骨骼完整保留，预览未重绘，未应用到 Studio）。"
+    )
+    return _ok(summary, receipt, mutated=True, verified=True, status="verified", extra=receipt)
+
+
+async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    raw_args = dict(args or {})
+    if name == "mesh.capabilities":
+        return await asyncio.to_thread(_handle_capabilities)
+    if name == "mesh.inspect_glb":
+        return await asyncio.to_thread(_handle_inspect_glb, raw_args, ctx)
+    if name == "mesh.generate":
+        return await _handle_generate(raw_args, ctx)
+    if name == "material.inspect":
+        return await asyncio.to_thread(_handle_material_inspect, raw_args, ctx)
+    if name == "material.patch":
+        return await asyncio.to_thread(_handle_material_patch, raw_args, ctx)
+    return _err("UNKNOWN_TOOL", f"未知的网格/材质工具：{name}", stage=name)

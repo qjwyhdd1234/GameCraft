@@ -1,0 +1,595 @@
+"""Phase 3 Track C1/C2 tests: controlled mesh generation, GLB preflight, and Toon/Cel material tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from gas.agent.creator_workbench_tools import workbench_service
+from gas.agent.runtime import mesh
+from gas.agent.runtime.tools import _balanced_arg_block_end
+from gas.engines.asset_vfx_workbench import AssetWorkbenchManager
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+class TestMeshRuntimeContract(unittest.TestCase):
+    def test_module_exports_and_balanced_schemas(self):
+        expected_names = [
+            "mesh.capabilities",
+            "mesh.inspect_glb",
+            "mesh.generate",
+            "material.inspect",
+            "material.patch",
+        ]
+        self.assertEqual([name for name, _desc in mesh.TOOLS], expected_names)
+        self.assertEqual(set(mesh.SCHEMAS.keys()), set(expected_names))
+        self.assertEqual(
+            mesh.READS,
+            frozenset({"mesh.capabilities", "mesh.inspect_glb", "material.inspect"}),
+        )
+        self.assertEqual(set(mesh.LABELS.keys()), set(expected_names))
+        self.assertEqual(
+            mesh.EFFECTS,
+            {
+                "mesh.capabilities": "read",
+                "mesh.inspect_glb": "read",
+                "mesh.generate": "create",
+                "material.inspect": "read",
+                "material.patch": "modify",
+            },
+        )
+        for name, desc in mesh.TOOLS:
+            end = _balanced_arg_block_end(desc)
+            self.assertGreater(end, 0, f"Unbalanced arg block in {name}: {desc}")
+            self.assertTrue(mesh.LABELS[name].strip())
+
+    def test_unknown_tool_rejected(self):
+        res = _run(mesh.invoke(None, "mesh.exec_python", {}, {}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "UNKNOWN_TOOL")
+
+
+class TestMeshCapabilitiesAndRealBackends(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="gc_u2_mesh_")
+        self.base = Path(self._tmp.name).resolve()
+        self.proj_a = self.base / "proj_a"
+        self.proj_b = self.base / "proj_b"
+        self.data_dir = self.base / "data"
+        self.proj_a.mkdir(parents=True)
+        self.proj_b.mkdir(parents=True)
+        self.data_dir.mkdir(parents=True)
+        self.ctx_a = {
+            "projectId": "proj_a",
+            "projectRoot": str(self.proj_a),
+            "dataDir": str(self.data_dir),
+        }
+        self.ctx_b = {
+            "projectId": "proj_b",
+            "projectRoot": str(self.proj_b),
+            "dataDir": str(self.data_dir),
+        }
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_capabilities_probe_is_readonly_and_accurate(self):
+        res = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["mutated"])
+        self.assertIn("installed", res)
+        self.assertIn("version", res)
+        self.assertIn("accessible", res)
+        self.assertIn("supportedBackends", res)
+        self.assertIn("supportedFormats", res)
+        self.assertIn("reasonCode", res)
+        self.assertFalse(res["arbitraryScriptExecution"])
+        self.assertTrue(res["backends"]["glbPreflight"]["accessible"])
+        self.assertIn("sculta", res["supportedBackends"])
+        self.assertIn("blender", res["supportedBackends"])
+
+    def test_sculta_generate_and_inspect_glb_roundtrip(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "sculta" not in caps["supportedBackends"]:
+            self.skipTest("Sculta CLI not installed")
+
+        gen = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "sculta",
+                    "title": "Sculta Stylized Pillar",
+                    "category": "architecture",
+                    "previewSize": 256,
+                    "primitives": [
+                        {
+                            "name": "body",
+                            "type": "box",
+                            "pos": [0, 1.0, 0],
+                            "size": [1.0, 2.0, 1.0],
+                            "color": "#7b8fa1",
+                            "material": "stone",
+                            "metallic": 0.05,
+                            "roughness": 0.8,
+                        },
+                        {
+                            "name": "cap",
+                            "type": "cylinder",
+                            "pos": [0, 2.15, 0],
+                            "radius": 0.80,
+                            "height": 0.30,
+                            "color": "#d4af37",
+                            "material": "trim",
+                            "metallic": 0.85,
+                            "roughness": 0.25,
+                        },
+                    ],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(gen["ok"], gen)
+        self.assertTrue(gen["preflightPassed"])
+        self.assertTrue(gen["qaExecuted"])
+        self.assertTrue(gen["qaPassed"], gen.get("qa"))
+        self.assertTrue(gen["localSaved"])
+        self.assertFalse(gen["studioApplied"])
+        self.assertFalse(gen["previewRendered"])
+        self.assertEqual(gen["targetCompatibility"], "not_tested")
+        self.assertTrue(gen["preflightPassed"])
+        self.assertGreater(gen["triangles"], 0)
+        self.assertEqual(gen["meshCount"], 2)
+        self.assertTrue(gen["glbPath"].startswith(".gamecraft/assets/mesh_"))
+        self.assertTrue(gen["editableSourcePath"].endswith("source.sculta"))
+        self.assertTrue(gen["recipePath"].endswith("recipe.json"))
+        self.assertIsNotNone(gen["previewImagePath"])
+        self.assertTrue((self.proj_a / gen["glbPath"]).is_file())
+        self.assertTrue((self.proj_a / gen["editableSourcePath"]).is_file())
+        self.assertTrue((self.proj_a / gen["recipePath"]).is_file())
+        self.assertTrue((self.proj_a / gen["previewImagePath"]).is_file())
+        self.assertTrue((self.proj_a / gen["previewImagePath"]).read_bytes().startswith(b"\x89PNG"))
+
+        # Verify mesh.inspect_glb by relative path
+        insp_path = _run(
+            mesh.invoke(
+                None,
+                "mesh.inspect_glb",
+                {"path": gen["glbPath"]},
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(insp_path["ok"], insp_path)
+        self.assertTrue(insp_path["passed"])
+        self.assertEqual(insp_path["triangles"], gen["triangles"])
+        self.assertEqual(insp_path["meshCount"], 2)
+        self.assertGreaterEqual(insp_path["materialCount"], 2)
+        self.assertIsNotNone(insp_path["bounds"])
+
+        # Verify mesh.inspect_glb by draftId
+        insp_draft = _run(
+            mesh.invoke(
+                None,
+                "mesh.inspect_glb",
+                {"draftId": gen["draftId"]},
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(insp_draft["ok"], insp_draft)
+        self.assertEqual(insp_draft["sha256"], insp_path["sha256"])
+
+        # Cross-project inspect by draftId must fail
+        cross_insp = _run(
+            mesh.invoke(
+                None,
+                "mesh.inspect_glb",
+                {"draftId": gen["draftId"]},
+                self.ctx_b,
+            )
+        )
+        self.assertFalse(cross_insp["ok"])
+        self.assertEqual(cross_insp["code"], "WRONG_PROJECT")
+
+    def test_sculta_csg_dependency_order(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "sculta" not in caps["supportedBackends"]:
+            self.skipTest("Sculta CLI not installed")
+
+        # Declare target before cutter to verify server topological ordering
+        gen = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "sculta",
+                    "title": "Slotted Block",
+                    "previewSize": 256,
+                    "runQa": False,
+                    "primitives": [
+                        {"name": "block_main", "type": "box", "pos": [0, 0.5, 0], "size": [1.0, 1.0, 1.0], "color": "#557799"},
+                        {"name": "hole_cut", "type": "cylinder", "pos": [0, 0.5, 0], "radius": 0.25, "height": 1.4, "color": "#222222"},
+                    ],
+                    "operations": [
+                        {"op": "cut", "target": "block_main", "other": "hole_cut"},
+                    ],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(gen["ok"], gen)
+        src = (self.proj_a / gen["editableSourcePath"]).read_text(encoding="utf-8")
+        self.assertLess(src.index("hole_cut ="), src.index("block_main ="))
+
+    def test_blender_generate_with_toon_profile_and_qa(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "blender" not in caps["supportedBackends"]:
+            self.skipTest("Blender executable not installed")
+
+        toon = {
+            "shading": "toon",
+            "bands": 3,
+            "shadowThreshold": 0.42,
+            "shadowSoftness": 0.05,
+            "shadowTint": "#2b3058",
+            "rimColor": "#8ad8ff",
+            "rimStrength": 0.65,
+            "specularStep": 0.78,
+            "outline": {"enabled": True, "width": 0.025, "color": "#14141f"},
+            "lightDirection": [0.5, 0.9, 0.4],
+        }
+        gen = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "blender",
+                    "title": "Cel Shaded Blade",
+                    "category": "weapon",
+                    "primitives": [
+                        {
+                            "name": "a_hilt",
+                            "type": "cylinder",
+                            "pos": [0, 0.30, 0],
+                            "radius": 0.045,
+                            "height": 0.60,
+                            "segments": 12,
+                            "color": "#4e342e",
+                            "material": "grip",
+                            "metallic": 0.0,
+                            "roughness": 0.85,
+                        },
+                        {
+                            "name": "b_blade",
+                            "type": "box",
+                            "pos": [0, 1.37, 0],
+                            "size": [0.16, 1.30, 0.05],
+                            "color": "#cfd8dc",
+                            "material": "primary",
+                            "metallic": 0.85,
+                            "roughness": 0.2,
+                        },
+                        {
+                            "name": "c_guard",
+                            "type": "box",
+                            "pos": [0, 0.66, 0],
+                            "size": [0.55, 0.12, 0.16],
+                            "color": "#d4af37",
+                            "material": "accent",
+                            "metallic": 0.9,
+                            "roughness": 0.25,
+                        },
+                    ],
+                    "operations": [
+                        {"op": "bevel", "target": "c_guard", "width": 0.015, "segments": 2},
+                    ],
+                    "toonProfile": toon,
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(gen["ok"], gen)
+        self.assertTrue(gen["preflightPassed"])
+        self.assertTrue(gen["qaExecuted"])
+        self.assertTrue(gen["qaPassed"], gen.get("qa"))
+        self.assertTrue(gen["localSaved"])
+        self.assertFalse(gen["studioApplied"])
+        self.assertEqual(gen["targetCompatibility"], "not_tested")
+        self.assertEqual(gen["toonProfile"]["shading"], "toon")
+        self.assertEqual(gen["toonProfile"]["bands"], 3)
+        self.assertTrue(gen["toonProfile"]["outline"]["enabled"])
+        self.assertAlmostEqual(gen["toonProfile"]["outline"]["width"], 0.025, places=4)
+        self.assertTrue(gen["editableSourcePath"].endswith("source.py"))
+        recipe = json.loads((self.proj_a / gen["recipePath"]).read_text(encoding="utf-8"))
+        self.assertEqual(recipe["toonProfile"]["shadowTint"], "#2b3058")
+
+        # Read back materials via material.inspect
+        mat_insp = _run(
+            mesh.invoke(None, "material.inspect", {"draftId": gen["draftId"]}, self.ctx_a)
+        )
+        self.assertTrue(mat_insp["ok"], mat_insp)
+        self.assertEqual(sorted(mat_insp["materialIds"]), ["accent", "grip", "primary"])
+        self.assertEqual(mat_insp["toonProfile"]["rimColor"], "#8ad8ff")
+        self.assertEqual(mat_insp["materials"]["primary"]["bands"], 3)
+
+    def test_blender_qa_catches_floating_part_honestly(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "blender" not in caps["supportedBackends"]:
+            self.skipTest("Blender executable not installed")
+
+        gen = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "blender",
+                    "title": "Disconnected Parts",
+                    "primitives": [
+                        {"name": "base", "type": "box", "pos": [0, 0.5, 0], "size": [1.0, 1.0, 1.0]},
+                        {"name": "floater", "type": "box", "pos": [0, 2.5, 0], "size": [0.4, 0.4, 0.4]},
+                    ],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(gen["ok"])
+        self.assertEqual(gen["code"], "QA_OR_PREFLIGHT_FAILED")
+        self.assertTrue(gen["preflightPassed"])
+        self.assertTrue(gen["qaExecuted"])
+        self.assertFalse(gen["qaPassed"])
+        self.assertTrue(any("floating" in e for e in gen["qa"]["errors"]))
+        self.assertTrue(gen["localSaved"])
+        self.assertFalse(gen["studioApplied"])
+        self.assertEqual(gen["targetCompatibility"], "not_tested")
+
+
+class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="gc_u2_mat_")
+        self.base = Path(self._tmp.name).resolve()
+        self.proj_a = self.base / "proj_a"
+        self.proj_b = self.base / "proj_b"
+        self.outside = self.base / "outside.glb"
+        self.data_dir = self.base / "data"
+        self.proj_a.mkdir(parents=True)
+        self.proj_b.mkdir(parents=True)
+        self.data_dir.mkdir(parents=True)
+        self.outside.write_bytes(b"glTF" + b"\x00" * 32)
+        self.ctx_a = {
+            "projectId": "proj_a",
+            "projectRoot": str(self.proj_a),
+            "dataDir": str(self.data_dir),
+        }
+        self.ctx_b = {
+            "projectId": "proj_b",
+            "projectRoot": str(self.proj_b),
+            "dataDir": str(self.data_dir),
+        }
+        self.store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_generate_rejects_arbitrary_code_and_commands(self):
+        for bad_key in ("code", "script", "python", "command", "shell", "exec", "eval"):
+            res = _run(
+                mesh.invoke(
+                    None,
+                    "mesh.generate",
+                    {
+                        "backend": "blender",
+                        "title": "Bad",
+                        "primitives": [{"name": "cube", "type": "box", "size": [1, 1, 1]}],
+                        bad_key: "import os; os.system('whoami')",
+                    },
+                    self.ctx_a,
+                )
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "FORBIDDEN_ARGUMENT")
+
+    def test_inspect_glb_rejects_out_of_scope_paths(self):
+        for bad_path in (str(self.outside), "../outside.glb", "..\\outside.glb", ""):
+            res = _run(
+                mesh.invoke(None, "mesh.inspect_glb", {"path": bad_path}, self.ctx_a)
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn(res["code"], ("PATH_OUT_OF_SCOPE", "INVALID_ARGUMENT"))
+
+    def test_material_inspect_and_patch_version_isolation_and_toon_fidelity(self):
+        # Create project A draft with 2 parts, 2 material slots, and a bone rig
+        draft_a = self.store.create_asset_draft(
+            name="Toon Shield",
+            category="weapon",
+            dimensions=[1.2, 1.5, 0.3],
+            color_hex="#8899aa",
+            parts=[
+                {"name": "Body", "shape": "block", "pos": [0, 0.75, 0], "size": [1.0, 1.4, 0.2], "color": "#8899aa", "material": "primary"},
+                {"name": "Emblem", "shape": "cylinder", "pos": [0, 0.75, 0.12], "size": [0.4, 0.08, 0.4], "color": "#d4af37", "material": "accent"},
+            ],
+            project_id="proj_a",
+        )
+        did = draft_a["draftId"]
+        self.store.update_material_profile(
+            did,
+            material_id="primary",
+            base_color="#8899aa",
+            metallic=0.3,
+            roughness=0.4,
+        )
+        self.store.update_material_profile(
+            did,
+            material_id="accent",
+            base_color="#d4af37",
+            metallic=0.95,
+            roughness=0.2,
+        )
+        self.store.configure_rig_and_sockets(
+            did,
+            rig_type="CustomSkinned",
+            bones=[{"name": "Root", "parent": ""}, {"name": "Strap", "parent": "Root"}],
+            sockets=[{"name": "Socket_Grip", "bone": "Root", "offset": [0, 0, -0.15]}],
+        )
+
+        # Create an unowned legacy draft
+        legacy = self.store.create_asset_draft(
+            name="LegacyUnowned",
+            dimensions=[1, 1, 1],
+            parts=[{"name": "Box", "shape": "block", "pos": [0, 0.5, 0], "size": [1, 1, 1], "color": "#cccccc"}],
+            project_id=None,
+        )
+        legacy_id = legacy["draftId"]
+
+        # Create project B draft
+        draft_b = self.store.create_asset_draft(
+            name="OtherProjectAsset",
+            dimensions=[1, 1, 1],
+            parts=[{"name": "Box", "shape": "block", "pos": [0, 0.5, 0], "size": [1, 1, 1], "color": "#224466"}],
+            project_id="proj_b",
+        )
+        bid = draft_b["draftId"]
+
+        # Cross-project & unowned drafts MUST be denied on inspect and patch
+        for bad_id, expected_code in ((bid, "WRONG_PROJECT"), (legacy_id, "UNOWNED_DRAFT")):
+            r_insp = _run(mesh.invoke(None, "material.inspect", {"draftId": bad_id}, self.ctx_a))
+            self.assertFalse(r_insp["ok"])
+            self.assertEqual(r_insp["code"], expected_code)
+            r_patch = _run(
+                mesh.invoke(
+                    None,
+                    "material.patch",
+                    {"draftId": bad_id, "baseVersion": "any", "baseColor": "#112233"},
+                    self.ctx_a,
+                )
+            )
+            self.assertFalse(r_patch["ok"])
+            self.assertEqual(r_patch["code"], expected_code)
+
+        # Inspect valid project A draft
+        insp0 = _run(mesh.invoke(None, "material.inspect", {"draftId": did}, self.ctx_a))
+        self.assertTrue(insp0["ok"], insp0)
+        v0 = insp0["versionId"]
+        self.assertEqual(sorted(insp0["materialIds"]), ["accent", "primary"])
+        self.assertEqual(insp0["rig"]["rigType"], "CustomSkinned")
+        self.assertEqual(len(insp0["rig"]["bones"]), 2)
+        self.assertEqual(len(insp0["sockets"]), 1)
+
+        # Patch primary slot with Toon/Cel + outline
+        patch1 = _run(
+            mesh.invoke(
+                None,
+                "material.patch",
+                {
+                    "draftId": did,
+                    "baseVersion": v0,
+                    "materialId": "primary",
+                    "baseColor": "#4a78b8",
+                    "shading": "toon",
+                    "bands": 4,
+                    "shadowThreshold": 0.48,
+                    "shadowSoftness": 0.04,
+                    "shadowTint": "#232a52",
+                    "rimColor": "#9ce0ff",
+                    "rimStrength": 0.75,
+                    "specularStep": 0.82,
+                    "outline": {"enabled": True, "width": 0.02, "color": "#11121a"},
+                    "lightDirection": [0.7, 0.6, 0.3],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(patch1["ok"], patch1)
+        v1 = patch1["versionId"]
+        self.assertNotEqual(v1, v0)
+        self.assertTrue(patch1["localSaved"])
+        self.assertFalse(patch1["previewRendered"])
+        self.assertFalse(patch1["studioApplied"])
+        self.assertEqual(patch1["targetCompatibility"], "not_tested")
+        self.assertTrue(patch1["unchanged"]["partsPreserved"])
+        self.assertTrue(patch1["unchanged"]["otherMaterialSlotsPreserved"])
+        self.assertTrue(patch1["unchanged"]["rigPreserved"])
+        self.assertEqual(patch1["unchanged"]["otherMaterialSlots"], ["accent"])
+        self.assertEqual(patch1["toonProfile"]["bands"], 4)
+        self.assertEqual(patch1["toonProfile"]["shadowTint"], "#232a52")
+        self.assertEqual(patch1["toonProfile"]["outline"], {"enabled": True, "width": 0.02, "color": "#11121a"})
+
+        # Old baseVersion MUST now conflict!
+        stale = _run(
+            mesh.invoke(
+                None,
+                "material.patch",
+                {
+                    "draftId": did,
+                    "baseVersion": v0,
+                    "materialId": "primary",
+                    "baseColor": "#ff0000",
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["code"], "VERSION_CONFLICT")
+
+        # Partial outline patch must preserve enabled=True and color="#11121a"
+        patch2 = _run(
+            mesh.invoke(
+                None,
+                "material.patch",
+                {
+                    "draftId": did,
+                    "baseVersion": v1,
+                    "materialId": "primary",
+                    "outline": {"width": 0.04},
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(patch2["ok"], patch2)
+        self.assertNotEqual(patch2["versionId"], v1)
+        self.assertEqual(
+            patch2["toonProfile"]["outline"],
+            {"enabled": True, "width": 0.04, "color": "#11121a"},
+        )
+
+        # Verify untouched accent slot, parts, and rig after readback
+        insp_final = _run(mesh.invoke(None, "material.inspect", {"draftId": did}, self.ctx_a))
+        self.assertTrue(insp_final["ok"])
+        self.assertEqual(insp_final["versionId"], patch2["versionId"])
+        self.assertEqual(insp_final["materials"]["accent"]["baseColor"], "#d4af37")
+        self.assertEqual(insp_final["materials"]["accent"]["metallic"], 0.95)
+        self.assertEqual(insp_final["materials"]["primary"]["baseColor"], "#4a78b8")
+        self.assertEqual(insp_final["materials"]["primary"]["bands"], 4)
+        self.assertEqual(insp_final["materials"]["primary"]["rimColor"], "#9ce0ff")
+        self.assertEqual(insp_final["partCount"], 2)
+        self.assertEqual(len(insp_final["rig"]["bones"]), 2)
+        self.assertEqual(len(insp_final["sockets"]), 1)
+
+        # Invalid toon bands must be rejected
+        bad_bands = _run(
+            mesh.invoke(
+                None,
+                "material.patch",
+                {
+                    "draftId": did,
+                    "baseVersion": patch2["versionId"],
+                    "bands": 9,
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(bad_bands["ok"])
+        self.assertEqual(bad_bands["code"], "INVALID_ARGUMENT")
+
+
+if __name__ == "__main__":
+    unittest.main()
