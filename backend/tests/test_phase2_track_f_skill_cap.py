@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+import tempfile
 import unittest
 
 from gas.agent.knowledge import (
@@ -16,9 +17,12 @@ from gas.agent.knowledge import (
 from gas.agent.runtime.capability_profile import (
     DIMENSIONS,
     OutcomeWindowLedger,
+    RuntimeCapabilityTracker,
     binding_bucket_key,
+    build_turn_capability_context,
     compact_advice_slot,
     profile_for,
+    record_turn_outcome,
     wilson_lower_bound,
 )
 
@@ -322,6 +326,119 @@ class TestTrackFCapabilityProfile(unittest.TestCase):
 
         ledger.reset(b1)
         self.assertEqual(ledger.profile_for(b1)["evidence"]["code"]["eligible"], 0)
+
+    def test_p1_04_persistent_tracker_multi_turn_closure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            ctx_a = {
+                "provider": "openai_compat",
+                "model": "fixture-alpha",
+                "engineKind": "web",
+                "protocol": "json_decision",
+                "contextWindow": 64000,
+                "maxOutputTokens": 4096,
+                "imageInput": "unknown",
+            }
+            ctx_b = dict(ctx_a, model="fixture-beta")
+            ctx_roblox = dict(ctx_a, engineKind="roblox")
+
+            # 1) Turn 1 zero-history: neutral, no actionable advice, no file created
+            t0 = build_turn_capability_context(ctx_a, data_dir=data_dir)
+            self.assertFalse(t0["hasActionableAdvice"])
+            self.assertIsNone(t0["capabilityAdvice"])
+            self.assertEqual(t0["capabilityProfile"]["permissionDelta"], [])
+            self.assertFalse((data_dir / "capability_stats.json").exists())
+
+            # 2) External & human faults MUST be excluded from model quality counts
+            excluded_cases = [
+                {"runId": "r1", "turnId": "ex1", "status": "cancelled"},
+                {"runId": "r1", "turnId": "ex2", "status": "error", "httpStatus": 429, "error": "rate limit"},
+                {"runId": "r1", "turnId": "ex3", "status": "error", "httpStatus": 401, "error": "invalid_api_key"},
+                {"runId": "r1", "turnId": "ex4", "status": "error", "error": "quota exceeded"},
+                {"runId": "r1", "turnId": "ex5", "status": "error", "httpStatus": 503, "error": "timeout"},
+                {"runId": "r1", "turnId": "ex6", "status": "error", "error": "connection_reset"},
+            ]
+            for ex in excluded_cases:
+                res = record_turn_outcome(ctx_a, ex, data_dir=data_dir)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["recorded"])
+                self.assertTrue(res["excluded"], ex)
+                self.assertEqual(res["sampleCount"], 0, ex)
+
+            # 3) Record 20 verified first-pass turns across >=3 fixtures (+ duplicate check)
+            first_rec = {
+                "runId": "r2",
+                "turnId": "t0",
+                "status": "completed",
+                "dimension": "code",
+                "fixtureId": "fx_0",
+                "readbackVerified": True,
+                "toolArgsValid": True,
+                "batchAttempted": True,
+                "batchSucceeded": True,
+                "reworkCount": 0,
+                "successfulPayloadBytes": 3072,
+            }
+            r_first = record_turn_outcome(ctx_a, first_rec, data_dir=data_dir)
+            self.assertTrue(r_first["recorded"])
+            self.assertFalse(r_first["deduplicated"])
+            self.assertEqual(r_first["sampleCount"], 1)
+
+            r_dup = record_turn_outcome(ctx_a, first_rec, data_dir=data_dir)
+            self.assertFalse(r_dup["recorded"])
+            self.assertTrue(r_dup["deduplicated"])
+            self.assertEqual(r_dup["sampleCount"], 1)
+
+            for i in range(1, 20):
+                res = record_turn_outcome(
+                    ctx_a,
+                    {
+                        "runId": "r2",
+                        "turnId": f"t{i}",
+                        "status": "completed",
+                        "dimension": "code",
+                        "fixtureId": f"fx_{i % 4}",
+                        "readbackVerified": True,
+                        "toolArgsValid": True,
+                        "reworkCount": 0,
+                        "successfulPayloadBytes": 3072,
+                    },
+                    data_dir=data_dir,
+                )
+                self.assertTrue(res["recorded"])
+
+            # 4) Qualified binding now emits read-only advice slot (permissionDelta=[])
+            t_qual = build_turn_capability_context(ctx_a, data_dir=data_dir)
+            self.assertTrue(t_qual["hasActionableAdvice"])
+            self.assertIsNotNone(t_qual["capabilityAdvice"])
+            self.assertEqual(t_qual["capabilityAdvice"]["advice"]["detail"], "concise")
+            self.assertEqual(t_qual["capabilityAdvice"]["permissionDelta"], [])
+            self.assertEqual(t_qual["capabilityProfile"]["evidence"]["code"]["eligible"], 20)
+            self.assertEqual(t_qual["capabilityProfile"]["productTotals"]["interrupted_user"], 1)
+            self.assertEqual(t_qual["capabilityProfile"]["productTotals"]["blocked_env"], 5)
+
+            # 5) Different model or engine stays strictly isolated & neutral
+            t_b = build_turn_capability_context(ctx_b, data_dir=data_dir)
+            t_rbx = build_turn_capability_context(ctx_roblox, data_dir=data_dir)
+            self.assertFalse(t_b["hasActionableAdvice"])
+            self.assertIsNone(t_b["capabilityAdvice"])
+            self.assertFalse(t_rbx["hasActionableAdvice"])
+            self.assertIsNone(t_rbx["capabilityAdvice"])
+
+            # 6) Persistence survives fresh tracker reload from disk
+            reloaded = RuntimeCapabilityTracker(data_dir / "capability_stats.json")
+            reloaded_prof = reloaded.profile_for(
+                {"provider": "openai_compat", "channelId": "openai_compat", "resolvedModel": "fixture-alpha", "engineKind": "web", "protocol": "json_decision"}
+            )
+            self.assertEqual(reloaded_prof["evidence"]["code"]["eligible"], 20)
+            self.assertEqual(reloaded_prof["advice"]["stage"], "eligible_soft_advice")
+
+            # 7) Reset restores neutral state cleanly
+            reloaded.reset(t_qual["bindingKey"])
+            t_after_reset = build_turn_capability_context(ctx_a, data_dir=data_dir)
+            self.assertFalse(t_after_reset["hasActionableAdvice"])
+            self.assertIsNone(t_after_reset["capabilityAdvice"])
+            self.assertEqual(t_after_reset["capabilityProfile"]["evidence"]["code"]["eligible"], 0)
 
 
 class TestTrackFKnowledgeAndRecall(unittest.TestCase):

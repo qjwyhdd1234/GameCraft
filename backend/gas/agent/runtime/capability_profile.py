@@ -18,6 +18,10 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import tempfile
+import threading
 from typing import Any, Mapping, Sequence
 
 PROFILE_VERSION = 1
@@ -704,3 +708,638 @@ class OutcomeWindowLedger:
             "buckets": {b: len(buf) for b, buf in self._buckets.items()},
             "longTermTotals": {b: dict(counts) for b, counts in self._long_term.items()},
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.1 (P1-04): Thread-safe persistent shadow tracker & turn hooks
+# ---------------------------------------------------------------------------
+
+STATS_FILENAME = "capability_stats.json"
+STATS_SCHEMA_VERSION = 1
+_MAX_SEEN_KEYS = 4000
+
+USER_CANCELLED_STATUSES: frozenset[str] = frozenset(
+    {
+        "cancelled",
+        "canceled",
+        "aborted",
+        "user_cancelled",
+        "user_canceled",
+        "interrupted",
+        "interrupted_user",
+        "stopped_by_user",
+    }
+)
+
+_AUTH_ERROR_MARKERS: tuple[str, ...] = (
+    "auth",
+    "unauthorized",
+    "forbidden",
+    "invalid_api_key",
+    "api_key",
+    "quota",
+    "insufficient_quota",
+    "billing",
+    "payment",
+    "account",
+    "permission_denied",
+    "credential",
+)
+
+_RATE_LIMIT_MARKERS: tuple[str, ...] = (
+    "rate_limit",
+    "ratelimit",
+    "too_many_requests",
+    "throttl",
+    "overloaded",
+    "resource_exhausted",
+)
+
+_NETWORK_ERROR_MARKERS: tuple[str, ...] = (
+    "network",
+    "timeout",
+    "timed_out",
+    "connection_reset",
+    "connection_error",
+    "connection_refused",
+    "connect_error",
+    "unreachable",
+    "dns",
+    "econnreset",
+    "econnrefused",
+    "ssl",
+    "socket",
+    "bad_gateway",
+    "service_unavailable",
+    "gateway_timeout",
+)
+
+
+def _resolve_stats_path(data_dir: Path | str | None) -> Path:
+    if data_dir is not None and str(data_dir).strip():
+        return Path(data_dir) / STATS_FILENAME
+    from ...config import APP_DATA_DIR
+
+    return Path(APP_DATA_DIR) / STATS_FILENAME
+
+
+def _extract_binding_from_ctx(ctx: Mapping[str, Any] | None) -> dict[str, Any]:
+    raw = ctx if isinstance(ctx, Mapping) else {}
+    binding_in = raw.get("binding") if isinstance(raw.get("binding"), Mapping) else {}
+    resolved = (
+        binding_in.get("resolvedModel")
+        or raw.get("resolvedModel")
+        or raw.get("model")
+        or binding_in.get("model")
+        or "unknown"
+    )
+    provider = (
+        binding_in.get("provider")
+        or raw.get("provider")
+        or raw.get("providerKind")
+        or "configured"
+    )
+    channel_id = (
+        binding_in.get("channelId")
+        or raw.get("channelId")
+        or provider
+        or "default"
+    )
+    return normalize_binding(
+        {
+            "provider": provider,
+            "channelId": channel_id,
+            "protocol": binding_in.get("protocol") or raw.get("protocol") or "json_decision",
+            "configuredModel": binding_in.get("configuredModel") or raw.get("configuredModel") or raw.get("model"),
+            "resolvedModel": resolved,
+            "reportedModel": binding_in.get("reportedModel") or raw.get("reportedModel"),
+            "effort": binding_in.get("effort") or raw.get("effort") or "user_selected",
+            "adapterRevision": binding_in.get("adapterRevision") or raw.get("adapterRevision") or "r1",
+            "toolContractVersion": binding_in.get("toolContractVersion") or raw.get("toolContractVersion") or "v1",
+            "engineKind": binding_in.get("engineKind") or raw.get("engineKind") or "generic",
+        }
+    )
+
+
+def _extract_facts_from_ctx(ctx: Mapping[str, Any] | None) -> dict[str, Any]:
+    raw = ctx if isinstance(ctx, Mapping) else {}
+    facts_in = raw.get("capabilityFacts") if isinstance(raw.get("capabilityFacts"), Mapping) else {}
+    if not facts_in and isinstance(raw.get("facts"), Mapping):
+        facts_in = raw["facts"]
+    return normalize_facts(
+        {
+            "protocol": facts_in.get("protocol") or raw.get("protocol"),
+            "imageInput": facts_in.get("imageInput") if "imageInput" in facts_in else raw.get("imageInput"),
+            "contextWindow": (
+                facts_in.get("contextWindow")
+                if "contextWindow" in facts_in
+                else (raw.get("contextWindow") or raw.get("maxContextTokens"))
+            ),
+            "maxOutputTokens": (
+                facts_in.get("maxOutputTokens")
+                if "maxOutputTokens" in facts_in
+                else raw.get("maxOutputTokens")
+            ),
+            "streaming": facts_in.get("streaming") if "streaming" in facts_in else raw.get("streaming"),
+            "structuredOutput": (
+                facts_in.get("structuredOutput")
+                if "structuredOutput" in facts_in
+                else raw.get("structuredOutput")
+            ),
+            "toolParams": facts_in.get("toolParams") or raw.get("toolParams"),
+            "nativeCalls": facts_in.get("nativeCalls") if "nativeCalls" in facts_in else raw.get("nativeCalls"),
+            "cliVersion": facts_in.get("cliVersion") or raw.get("cliVersion"),
+            "adapterRevision": facts_in.get("adapterRevision") or raw.get("adapterRevision"),
+        }
+    )
+
+
+def _classify_exclusion_reason(outcome: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Return (mapped_excluded_outcome_kind, reason) when external/human fault applies."""
+    explicit_outcome = str(outcome.get("outcome") or "").strip().lower()
+    if explicit_outcome in EXCLUDED_OUTCOMES:
+        return explicit_outcome, explicit_outcome
+
+    status = str(outcome.get("status") or "").strip().lower()
+    if status in USER_CANCELLED_STATUSES or outcome.get("cancelled") is True or outcome.get("userCancelled") is True:
+        return "interrupted_user", "user_cancelled"
+
+    http_code_raw = outcome.get("httpStatus")
+    if http_code_raw is None:
+        http_code_raw = outcome.get("statusCode")
+    http_code = _clean_opt_int(http_code_raw)
+    if http_code == 429:
+        return "blocked_env", "rate_limit"
+    if http_code in (401, 403):
+        return "blocked_env", "auth_or_quota"
+    if http_code in (502, 503, 504):
+        return "blocked_env", "network_or_upstream"
+
+    err_parts = [
+        str(outcome.get("errorCode") or ""),
+        str(outcome.get("errorKind") or ""),
+        str(outcome.get("failureKind") or ""),
+        str(outcome.get("error") or ""),
+        str(outcome.get("reason") or ""),
+        status,
+    ]
+    blob = " ".join(p.strip().lower() for p in err_parts if p and p.strip())
+    if "429" in blob or any(m in blob for m in _RATE_LIMIT_MARKERS):
+        return "blocked_env", "rate_limit"
+    if "401" in blob or "403" in blob or any(m in blob for m in _AUTH_ERROR_MARKERS):
+        return "blocked_env", "auth_or_quota"
+    if "502" in blob or "503" in blob or "504" in blob or any(m in blob for m in _NETWORK_ERROR_MARKERS):
+        return "blocked_env", "network_or_upstream"
+
+    return None, None
+
+
+def _normalize_turn_outcome_entry(
+    outcome: Mapping[str, Any],
+    *,
+    bucket_key: str,
+    binding: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool, str | None]:
+    """Normalize a raw structured turn outcome into a ledger entry."""
+    excluded_kind, exclusion_reason = _classify_exclusion_reason(outcome)
+    run_id = str(outcome.get("runId") or "").strip()
+    turn_id = str(outcome.get("turnId") or "").strip()
+    goal_id = str(outcome.get("goalId") or turn_id or "turn").strip()
+    dim = str(outcome.get("dimension") or "code").strip().lower()
+    if dim not in DIMENSIONS:
+        dim = "code"
+
+    rework_count = _clean_opt_int(outcome.get("reworkCount"))
+    if rework_count is None:
+        rework_count = 0
+
+    if excluded_kind is not None:
+        resolved_outcome = excluded_kind
+        is_excluded = True
+    else:
+        raw_out = str(outcome.get("outcome") or "").strip().lower()
+        if raw_out in MODEL_ELIGIBLE_OUTCOMES:
+            resolved_outcome = raw_out
+        else:
+            status = str(outcome.get("status") or "").strip().lower()
+            readback_ok = outcome.get("readbackVerified")
+            args_ok = outcome.get("toolArgsValid")
+            batch_ok = outcome.get("batchSucceeded")
+            if status in ("ok", "completed", "verified", "success", "done"):
+                if readback_ok is False or args_ok is False or batch_ok is False:
+                    resolved_outcome = "unresolved_model"
+                elif rework_count > 0 or outcome.get("recovered") is True:
+                    resolved_outcome = "verified_recovered"
+                else:
+                    resolved_outcome = "verified_first"
+            else:
+                resolved_outcome = "unresolved_model"
+        is_excluded = False
+
+    diag_raw = outcome.get("diagnostics") if isinstance(outcome.get("diagnostics"), Mapping) else {}
+    diagnostics: dict[str, bool] = {}
+    for dk in DIAGNOSTIC_KEYS:
+        if dk in diag_raw and isinstance(diag_raw[dk], bool):
+            diagnostics[dk] = diag_raw[dk]
+    if "decisionValidity" not in diagnostics and isinstance(outcome.get("toolArgsValid"), bool):
+        diagnostics["decisionValidity"] = bool(outcome["toolArgsValid"])
+    if "independentBatchUse" not in diagnostics and isinstance(outcome.get("batchSucceeded"), bool):
+        diagnostics["independentBatchUse"] = bool(outcome["batchSucceeded"])
+    if "recovery" not in diagnostics and rework_count > 0 and not is_excluded:
+        diagnostics["recovery"] = resolved_outcome == "verified_recovered"
+
+    payload_bytes = _clean_opt_int(outcome.get("successfulPayloadBytes"))
+    if payload_bytes is None:
+        payload_bytes = _clean_opt_int(outcome.get("changeBytes"))
+
+    failure_kind = _clean_opt_str(outcome.get("failureKind"))
+    if failure_kind is None and outcome.get("toolArgsValid") is False:
+        failure_kind = "tool_args_invalid"
+
+    structural_failure = bool(outcome.get("structuralFailure") is True)
+    if not structural_failure and failure_kind and failure_kind.lower() in STRUCTURAL_FAILURE_KINDS:
+        structural_failure = True
+
+    entry: dict[str, Any] = {
+        "bucketKey": bucket_key,
+        "runId": run_id,
+        "turnId": turn_id,
+        "goalId": goal_id,
+        "bindingRev": str(outcome.get("bindingRev") or binding.get("adapterRevision") or "r1").strip(),
+        "targetVersion": str(outcome.get("targetVersion") or turn_id or "v1").strip(),
+        "evaluatorVersion": str(outcome.get("evaluatorVersion") or "e1").strip(),
+        "dimension": dim,
+        "outcome": resolved_outcome,
+        "fixtureId": _clean_opt_str(outcome.get("fixtureId")) or _clean_opt_str(outcome.get("taskKind")) or "turn",
+        "reworkCount": rework_count,
+        "structuralFailure": structural_failure,
+        "hardSafetyFailure": bool(outcome.get("hardSafetyFailure") is True),
+        "failureKind": failure_kind,
+        "hasReadback": outcome.get("hasReadback") if isinstance(outcome.get("hasReadback"), bool) else outcome.get("readbackVerified"),
+        "legacyUnverified": bool(outcome.get("legacyUnverified") is True),
+        "exclusionReason": exclusion_reason,
+    }
+    if payload_bytes is not None and payload_bytes > 0 and resolved_outcome in ("verified_first", "verified_recovered"):
+        entry["successfulPayloadBytes"] = payload_bytes
+    if isinstance(outcome.get("toolArgsValid"), bool):
+        entry["toolArgsValid"] = outcome["toolArgsValid"]
+    if isinstance(outcome.get("batchAttempted"), bool):
+        entry["batchAttempted"] = outcome["batchAttempted"]
+    if isinstance(outcome.get("batchSucceeded"), bool):
+        entry["batchSucceeded"] = outcome["batchSucceeded"]
+    if diagnostics:
+        entry["diagnostics"] = diagnostics
+    return entry, is_excluded, exclusion_reason
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=".capstats_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class RuntimeCapabilityTracker:
+    """Thread-safe persistent shadow tracker partitioned by binding bucket key.
+
+    Persists only structured counters and outcome metadata to
+    `<dataDir>/capability_stats.json` (never stores raw user text or secrets).
+    """
+
+    def __init__(
+        self,
+        stats_path: Path | str,
+        *,
+        max_window: int = DEFAULT_MAX_WINDOW,
+    ) -> None:
+        self.stats_path = Path(stats_path)
+        self.max_window = max(1, min(200, int(max_window or DEFAULT_MAX_WINDOW)))
+        self._lock = threading.RLock()
+        self._buckets: dict[str, list[dict[str, Any]]] = {}
+        self._seen_keys: list[str] = []
+        self._seen_set: set[str] = set()
+        self._long_term: dict[str, dict[str, int]] = {}
+        self._excluded_totals: dict[str, dict[str, int]] = {}
+        self._last_stat: tuple[int, int] | None = None
+        self._load_locked()
+
+    def _current_stat(self) -> tuple[int, int] | None:
+        try:
+            st = self.stats_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _reload_if_changed_locked(self) -> None:
+        cur = self._current_stat()
+        if cur != self._last_stat:
+            self._buckets.clear()
+            self._seen_keys.clear()
+            self._seen_set.clear()
+            self._long_term.clear()
+            self._excluded_totals.clear()
+            self._load_locked()
+
+    def _load_locked(self) -> None:
+        if not self.stats_path.is_file():
+            self._last_stat = None
+            return
+        try:
+            data = json.loads(self.stats_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            self._last_stat = self._current_stat()
+            return
+        self._last_stat = self._current_stat()
+        if not isinstance(data, Mapping):
+            return
+        raw_buckets = data.get("buckets")
+        if isinstance(raw_buckets, Mapping):
+            for bkey, items in raw_buckets.items():
+                if isinstance(bkey, str) and isinstance(items, list):
+                    self._buckets[bkey] = [dict(x) for x in items if isinstance(x, Mapping)][-self.max_window :]
+        raw_seen = data.get("seenKeys")
+        if isinstance(raw_seen, list):
+            trimmed = [str(s) for s in raw_seen if isinstance(s, str)][-_MAX_SEEN_KEYS:]
+            self._seen_keys = trimmed
+            self._seen_set = set(trimmed)
+        raw_lt = data.get("longTermTotals")
+        if isinstance(raw_lt, Mapping):
+            for bkey, counts in raw_lt.items():
+                if isinstance(bkey, str) and isinstance(counts, Mapping):
+                    self._long_term[bkey] = {
+                        str(k): int(v) for k, v in counts.items() if isinstance(v, (int, float))
+                    }
+        raw_ex = data.get("excludedTotals")
+        if isinstance(raw_ex, Mapping):
+            for bkey, counts in raw_ex.items():
+                if isinstance(bkey, str) and isinstance(counts, Mapping):
+                    self._excluded_totals[bkey] = {
+                        str(k): int(v) for k, v in counts.items() if isinstance(v, (int, float))
+                    }
+
+    def _save_locked(self) -> None:
+        payload = {
+            "schemaVersion": STATS_SCHEMA_VERSION,
+            "maxWindow": self.max_window,
+            "buckets": self._buckets,
+            "seenKeys": self._seen_keys[-_MAX_SEEN_KEYS:],
+            "longTermTotals": self._long_term,
+            "excludedTotals": self._excluded_totals,
+        }
+        _atomic_write_json(self.stats_path, payload)
+        self._last_stat = self._current_stat()
+
+    def _dedup_token(
+        self,
+        bucket: str,
+        entry: Mapping[str, Any],
+    ) -> str:
+        run_id = str(entry.get("runId") or "").strip()
+        turn_id = str(entry.get("turnId") or "").strip()
+        dim = str(entry.get("dimension") or "").strip().lower()
+        if run_id and turn_id:
+            return f"{bucket}|turn|{run_id}|{turn_id}|{dim}"
+        dkey = outcome_dedup_key(entry)
+        if dkey:
+            return f"{bucket}|goal|{dkey}|{dim}"
+        return ""
+
+    def record(
+        self,
+        binding_ref: Mapping[str, Any],
+        outcome: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        binding = normalize_binding(binding_ref)
+        bucket = binding_bucket_key(binding)
+        if not isinstance(outcome, Mapping):
+            return {
+                "ok": False,
+                "recorded": False,
+                "deduplicated": False,
+                "excluded": False,
+                "exclusionReason": "invalid_outcome",
+                "sampleCount": 0,
+                "totalObserved": 0,
+                "bucketKey": bucket,
+                "bindingKey": bucket,
+                "stage": "zero_history",
+                "hasActionableAdvice": False,
+                "statsPath": str(self.stats_path),
+            }
+
+        entry, is_excluded, exclusion_reason = _normalize_turn_outcome_entry(
+            outcome,
+            bucket_key=bucket,
+            binding=binding,
+        )
+        token = self._dedup_token(bucket, entry)
+
+        with self._lock:
+            self._reload_if_changed_locked()
+            if token and token in self._seen_set:
+                existing = self._buckets.get(bucket, [])
+                prof = profile_for(binding, None, existing, max_window=self.max_window)
+                eligible_n = sum(ev["eligible"] for ev in prof["evidence"].values())
+                return {
+                    "ok": True,
+                    "recorded": False,
+                    "deduplicated": True,
+                    "excluded": False,
+                    "exclusionReason": None,
+                    "sampleCount": eligible_n,
+                    "totalObserved": len(existing),
+                    "bucketKey": bucket,
+                    "bindingKey": bucket,
+                    "stage": prof["advice"]["stage"],
+                    "hasActionableAdvice": prof["advice"]["stage"] == "eligible_soft_advice",
+                    "statsPath": str(self.stats_path),
+                }
+
+            if token:
+                self._seen_keys.append(token)
+                self._seen_set.add(token)
+                if len(self._seen_keys) > _MAX_SEEN_KEYS:
+                    overflow = self._seen_keys[:-_MAX_SEEN_KEYS]
+                    self._seen_keys = self._seen_keys[-_MAX_SEEN_KEYS:]
+                    for old_k in overflow:
+                        self._seen_set.discard(old_k)
+
+            buf = self._buckets.setdefault(bucket, [])
+            buf.append(entry)
+            if len(buf) > self.max_window * 2:
+                self._buckets[bucket] = buf[-(self.max_window * 2) :]
+                buf = self._buckets[bucket]
+
+            kind = str(entry["outcome"])
+            lt = self._long_term.setdefault(bucket, {})
+            lt[kind] = lt.get(kind, 0) + 1
+            if is_excluded and exclusion_reason:
+                ex = self._excluded_totals.setdefault(bucket, {})
+                ex[exclusion_reason] = ex.get(exclusion_reason, 0) + 1
+
+            self._save_locked()
+            prof = profile_for(binding, None, buf, max_window=self.max_window)
+            eligible_n = sum(ev["eligible"] for ev in prof["evidence"].values())
+            return {
+                "ok": True,
+                "recorded": True,
+                "deduplicated": False,
+                "excluded": is_excluded,
+                "exclusionReason": exclusion_reason,
+                "sampleCount": eligible_n,
+                "totalObserved": len(buf),
+                "bucketKey": bucket,
+                "bindingKey": bucket,
+                "stage": prof["advice"]["stage"],
+                "hasActionableAdvice": prof["advice"]["stage"] == "eligible_soft_advice",
+                "statsPath": str(self.stats_path),
+            }
+
+    def window_for(self, binding_ref: Mapping[str, Any]) -> list[dict[str, Any]]:
+        bucket = binding_bucket_key(binding_ref)
+        with self._lock:
+            self._reload_if_changed_locked()
+            buf = self._buckets.get(bucket)
+            return [dict(item) for item in buf] if buf else []
+
+    def profile_for(
+        self,
+        binding_ref: Mapping[str, Any],
+        facts: Mapping[str, Any] | None = None,
+        *,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        return profile_for(
+            binding_ref,
+            facts,
+            self.window_for(binding_ref),
+            enabled=enabled,
+            max_window=self.max_window,
+        )
+
+    def reset(self, binding_key: str | Mapping[str, Any] | None = None) -> None:
+        with self._lock:
+            if binding_key is None:
+                self._buckets.clear()
+                self._seen_keys.clear()
+                self._seen_set.clear()
+                self._long_term.clear()
+                self._excluded_totals.clear()
+            else:
+                bucket = (
+                    binding_bucket_key(binding_key)
+                    if isinstance(binding_key, Mapping)
+                    else str(binding_key).strip()
+                )
+                self._buckets.pop(bucket, None)
+                self._long_term.pop(bucket, None)
+                self._excluded_totals.pop(bucket, None)
+                prefix = f"{bucket}|"
+                self._seen_keys = [k for k in self._seen_keys if not k.startswith(prefix)]
+                self._seen_set = set(self._seen_keys)
+            self._save_locked()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "schemaVersion": STATS_SCHEMA_VERSION,
+                "statsPath": str(self.stats_path),
+                "maxWindow": self.max_window,
+                "buckets": {b: len(buf) for b, buf in self._buckets.items()},
+                "longTermTotals": {b: dict(c) for b, c in self._long_term.items()},
+                "excludedTotals": {b: dict(c) for b, c in self._excluded_totals.items()},
+            }
+
+
+_TRACKER_CACHE_LOCK = threading.RLock()
+_TRACKER_CACHE: dict[str, RuntimeCapabilityTracker] = {}
+
+
+def get_runtime_capability_tracker(
+    data_dir: Path | str | None = None,
+    *,
+    max_window: int = DEFAULT_MAX_WINDOW,
+) -> RuntimeCapabilityTracker:
+    """Return a cached thread-safe tracker bound to `<dataDir>/capability_stats.json`."""
+    path = _resolve_stats_path(data_dir)
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _TRACKER_CACHE_LOCK:
+        existing = _TRACKER_CACHE.get(key)
+        if existing is not None:
+            return existing
+        tracker = RuntimeCapabilityTracker(path, max_window=max_window)
+        _TRACKER_CACHE[key] = tracker
+        return tracker
+
+
+def build_turn_capability_context(
+    ctx: Mapping[str, Any] | None,
+    *,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Compute read-only turn capability profile and optional actionable advice slot.
+
+    Reads ONLY binding metadata and declared/measured hard facts from `ctx`.
+    Never alters tool visibility, authorization, model selection, or workflow.
+    When samples/confidence are insufficient, `capabilityAdvice` is `None`.
+    """
+    raw = ctx if isinstance(ctx, Mapping) else {}
+    binding = _extract_binding_from_ctx(raw)
+    facts = _extract_facts_from_ctx(raw)
+    enabled = raw.get("capabilityAdaptiveEnabled", True) is not False
+    bucket = binding_bucket_key(binding)
+
+    if not enabled:
+        prof = profile_for(binding, facts, [], enabled=False)
+        return {
+            "capabilityProfile": prof,
+            "capabilityAdvice": None,
+            "hasActionableAdvice": False,
+            "bindingKey": bucket,
+        }
+
+    # Avoid creating files on read: only read persisted stats if the file exists.
+    stats_path = _resolve_stats_path(data_dir)
+    if stats_path.is_file():
+        tracker = get_runtime_capability_tracker(stats_path.parent)
+        window = tracker.window_for(binding)
+    else:
+        window = []
+
+    prof = profile_for(binding, facts, window, enabled=True)
+    actionable = prof["advice"]["stage"] == "eligible_soft_advice"
+    advice_slot = compact_advice_slot(prof) if actionable else None
+    return {
+        "capabilityProfile": prof,
+        "capabilityAdvice": advice_slot,
+        "hasActionableAdvice": actionable,
+        "bindingKey": bucket,
+    }
+
+
+def record_turn_outcome(
+    ctx: Mapping[str, Any] | None,
+    outcome: Mapping[str, Any],
+    *,
+    data_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist a structured terminal turn outcome into the shadow capability ledger.
+
+    Deduplicates strictly by `(runId, turnId)` and excludes user cancellation,
+    auth/quota errors, rate limits (429), and network/upstream failures from
+    the model quality denominator and numerator.
+    """
+    binding = _extract_binding_from_ctx(ctx)
+    tracker = get_runtime_capability_tracker(data_dir)
+    return tracker.record(binding, outcome)
