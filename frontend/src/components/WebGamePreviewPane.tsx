@@ -101,7 +101,13 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   const running = Boolean(webState?.running && webState?.url);
   const inputOwner = (webState?.inputOwner || "none") as "user" | "ai" | "none" | string;
   const inputEpoch = Number(webState?.inputEpoch || 0);
-  const stale = Boolean(webState?.stale);
+  const revisionMismatch = Boolean(
+    running &&
+      webState?.currentSourceRevision &&
+      webState?.sourceRevision &&
+      webState.currentSourceRevision !== webState.sourceRevision
+  );
+  const stale = Boolean(webState?.stale || revisionMismatch);
   const isUserControl = inputOwner === "user";
   const iframeToken = `${projectId}_${webState?.lifecycleGen || 0}_${reloadNonce}`;
 
@@ -526,22 +532,30 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
           )}
           <span
             className="web-meta-chip"
+            data-testid="web-instance-kind"
+            title="当前为用户交互预览实例，与独立验证实例隔离"
+          >
+            user_preview · gen {webState?.lifecycleGen || 0}
+          </span>
+          <span
+            className="web-meta-chip"
             title={`运行修订: ${webState?.sourceRevision || "无"} / 当前源码: ${webState?.currentSourceRevision || "无"}`}
           >
             rev {shortRev(running ? webState?.sourceRevision : webState?.currentSourceRevision)}
           </span>
-          <span className={`web-owner-chip owner-${inputOwner}`}>
+          <span className={`web-owner-chip owner-${inputOwner}`} data-testid="web-focus-owner">
             <Hand size={11} /> {ownerLabel}
           </span>
           {stale && (
             <button
               type="button"
               className="web-stale-badge"
+              data-testid="web-stale-badge"
               onClick={handleReload}
               disabled={Boolean(busyAction)}
-              title="源码已更新，点击重新构建并刷新到最新快照"
+              title="本地修订与当前预览不一致，点击重新构建并刷新到最新快照"
             >
-              <AlertTriangle size={12} /> 有新改动 · 点击刷新
+              <AlertTriangle size={12} /> 当前预览落后一次修改（有新改动 · 点击刷新）
             </button>
           )}
         </div>
@@ -581,11 +595,12 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
           <button
             type="button"
             className={`btn sm ${isUserControl ? "btn-primary" : "btn-ghost"}`}
+            data-testid="web-takeover-btn"
             onClick={handleToggleTakeover}
             disabled={Boolean(busyAction) || !running}
             title="接管游戏键鼠操作；按 Esc 或切回对话自动释放"
           >
-            <Gamepad2 size={12} /> {isUserControl ? "退出接管" : "接管操作"}
+            <Gamepad2 size={12} /> {isUserControl ? "退出接管 / 释放控制" : "接管操作"}
           </button>
 
           <button
@@ -673,11 +688,11 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
 
       {/* Non-destructive Build Error Banner */}
       {webState?.lastBuildError && (
-        <div className="web-error-banner" role="alert">
+        <div className="web-error-banner" role="alert" data-testid="web-build-error-banner">
           <AlertTriangle size={14} />
           <div className="web-error-text">
             <strong>最近构建失败</strong>
-            {running ? "（已保留上一版可运行预览）" : ""}：{webState.lastBuildError}
+            {running ? "（当前仍显示旧画面，已保留上一版可运行预览）" : ""}：{webState.lastBuildError}
           </div>
         </div>
       )}

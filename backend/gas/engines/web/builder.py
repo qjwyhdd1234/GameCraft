@@ -60,6 +60,268 @@ _JS_IMPORT_RE = re.compile(
 )
 _NEW_URL_RE = re.compile(r"""new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)""")
 _EXTERNAL_URL_RE = re.compile(r"^(?:https?:|data:|blob:|mailto:|javascript:|//|#)", re.IGNORECASE)
+_SCRIPT_TAG_RE = re.compile(r"""<script\b([^>]*)>""", re.IGNORECASE)
+_BARE_IMPORT_RE = re.compile(
+    r"""(?:^|\n)\s*(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?["']([^."'/][^"']*)["']"""
+    r"""|(?:^|\n)\s*import\(\s*["']([^."'/][^"']*)["']\s*\)"""
+)
+_IMPORTMAP_RE = re.compile(r"""<script\b[^>]*type\s*=\s*["']importmap["'][^>]*>(.*?)</script>""", re.IGNORECASE | re.DOTALL)
+_BUNDLER_CONFIG_NAMES = {
+    "vite.config.js",
+    "vite.config.ts",
+    "vite.config.mjs",
+    "webpack.config.js",
+    "webpack.config.cjs",
+    "rollup.config.js",
+    "rollup.config.mjs",
+    "esbuild.config.js",
+    "esbuild.config.mjs",
+    "parcel.config.json",
+    ".parcelrc",
+}
+_BUILD_SCRIPT_KEYS = ("build", "compile", "bundle", "dev", "start", "preview", "prepare", "prebuild", "postbuild")
+_LIFECYCLE_SCRIPT_KEYS = ("preinstall", "install", "postinstall", "prepublish", "preprepare")
+_PHASER_MARKER_RE = re.compile(r"""(?:["']phaser(?:\/[^"']*)?["']|\bPhaser\.Game\b)""", re.IGNORECASE)
+_THREE_MARKER_RE = re.compile(r"""(?:["']three(?:\/[^"']*)?["']|\bTHREE\.(?:Scene|WebGLRenderer)\b)""", re.IGNORECASE)
+_CJS_MARKER_RE = re.compile(r"""(?:\brequire\s*\(|\bmodule\.exports\b|\bexports\.\w+\s*=)""")
+_ESM_MARKER_RE = re.compile(r"""(?:^|\n)\s*(?:import\s+(?:[\w*{]|\s)|export\s+(?:default|const|let|var|function|class|\{))""")
+
+
+def _strip_js_comments(code: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", code, flags=re.DOTALL)
+    code = re.sub(r"(^|[^\:])//[^\n]*", r"\1", code)
+    return code
+
+
+def _read_importmap_keys(html_text: str) -> set[str]:
+    keys: set[str] = set()
+    for body in _IMPORTMAP_RE.findall(html_text):
+        try:
+            obj = json.loads(body)
+            imports = obj.get("imports") if isinstance(obj, dict) else None
+            if isinstance(imports, dict):
+                for k in imports.keys():
+                    if isinstance(k, str) and k.strip():
+                        keys.add(k.strip())
+        except Exception:
+            continue
+    return keys
+
+
+def _is_bare_spec_mapped(spec: str, importmap_keys: set[str]) -> bool:
+    if spec in importmap_keys:
+        return True
+    for key in importmap_keys:
+        if key.endswith("/") and spec.startswith(key):
+            return True
+    return False
+
+
+def _detect_web_profile(
+    root: Path,
+    files: list[str],
+    collected: dict[str, Any],
+    *,
+    entry_html: str,
+    has_portable_port: bool,
+) -> dict[str, Any]:
+    """Read-only project profiling (D-01 / T32 / T33 / T34 / T38). Never executes scripts or installs deps."""
+    unsupported: list[str] = []
+    scripts_detected: list[str] = []
+    custom_scripts: list[str] = []
+    lifecycle_scripts: list[str] = []
+    deps: set[str] = set()
+    pkg_type = ""
+    pkg_obj: dict[str, Any] | None = None
+
+    if "package.json" in files:
+        pkg_path = root / "package.json"
+        try:
+            if pkg_path.stat().st_size <= 256 * 1024:
+                parsed = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    pkg_obj = parsed
+        except Exception:
+            unsupported.append("invalid_package_json")
+
+    if pkg_obj is not None:
+        raw_type = pkg_obj.get("type")
+        if isinstance(raw_type, str):
+            pkg_type = raw_type.strip().lower()
+        for sec in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+            sec_obj = pkg_obj.get(sec)
+            if isinstance(sec_obj, dict):
+                deps.update(str(k).strip().lower() for k in sec_obj.keys())
+        scripts_obj = pkg_obj.get("scripts")
+        if isinstance(scripts_obj, dict):
+            scripts_detected = sorted(str(k).strip() for k in scripts_obj.keys() if str(k).strip())
+            for sk in scripts_detected:
+                sk_low = sk.lower()
+                if sk_low in _LIFECYCLE_SCRIPT_KEYS:
+                    lifecycle_scripts.append(sk)
+                if sk_low in _BUILD_SCRIPT_KEYS or sk_low in _LIFECYCLE_SCRIPT_KEYS or sk_low not in ("test",):
+                    custom_scripts.append(sk)
+            if custom_scripts:
+                unsupported.append(f"custom_scripts_not_executed: {', '.join(custom_scripts)}")
+
+    uncompiled_files = sorted(
+        f for f in files if f.lower().endswith((".ts", ".tsx")) and not f.lower().endswith(".d.ts")
+    )
+    bundler_configs = sorted(f for f in files if Path(f).name.lower() in _BUNDLER_CONFIG_NAMES)
+    if bundler_configs:
+        unsupported.append(f"bundler_config_requires_build: {', '.join(bundler_configs)}")
+
+    html_text = ""
+    has_module_script = False
+    has_classic_script = False
+    external_scripts: list[str] = []
+    importmap_keys: set[str] = set()
+    if entry_html:
+        try:
+            html_text = (root / entry_html).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            html_text = ""
+        importmap_keys = _read_importmap_keys(html_text)
+        for attrs in _SCRIPT_TAG_RE.findall(html_text):
+            if re.search(r"""type\s*=\s*["']module["']""", attrs, re.IGNORECASE):
+                has_module_script = True
+            elif not re.search(r"""type\s*=\s*["']importmap["']""", attrs, re.IGNORECASE):
+                has_classic_script = True
+        for ref in _LOCAL_REF_RE.findall(html_text):
+            if _EXTERNAL_URL_RE.match(ref.strip()) and ref.strip().lower().startswith(("http://", "https://", "//")):
+                external_scripts.append(ref.strip())
+
+    has_esm_code = has_module_script
+    has_cjs_code = False
+    bare_imports: list[str] = []
+    phaser_detected = any(d == "phaser" or d.startswith("phaser/") for d in deps) or any(
+        "phaser" in Path(f).name.lower() and f.lower().endswith((".js", ".mjs")) for f in files
+    )
+    three_dep = any(d == "three" or d.startswith("three/") for d in deps)
+    three_detected = three_dep or any(
+        "three" in Path(f).name.lower() and f.lower().endswith((".js", ".mjs")) for f in files
+    )
+    if _PHASER_MARKER_RE.search(html_text):
+        phaser_detected = True
+    if _THREE_MARKER_RE.search(html_text):
+        three_detected = True
+
+    runtime_paths: list[Path] = list(collected.get("files") or [])
+    for p in runtime_paths:
+        if p.suffix.lower() not in (".js", ".mjs", ".cjs"):
+            continue
+        try:
+            raw = p.read_bytes()[:128 * 1024].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        code = _strip_js_comments(raw)
+        if _PHASER_MARKER_RE.search(code):
+            phaser_detected = True
+        if _THREE_MARKER_RE.search(code):
+            three_detected = True
+        if _ESM_MARKER_RE.search(code):
+            has_esm_code = True
+        if _CJS_MARKER_RE.search(code):
+            has_cjs_code = True
+        for m in _BARE_IMPORT_RE.finditer(code):
+            spec = (m.group(1) or m.group(2) or "").strip()
+            if not spec or _EXTERNAL_URL_RE.match(spec):
+                continue
+            if not _is_bare_spec_mapped(spec, importmap_keys) and spec not in bare_imports:
+                bare_imports.append(spec)
+
+    # Also check .ts/.tsx files for engine markers (without running them!)
+    for rel_ts in uncompiled_files[:40]:
+        try:
+            ts_raw = (root / rel_ts).read_bytes()[:64 * 1024].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if _PHASER_MARKER_RE.search(ts_raw):
+            phaser_detected = True
+        if _THREE_MARKER_RE.search(ts_raw):
+            three_detected = True
+
+    uncompiled_refs = list(collected.get("uncompiledTs") or [])
+    missing_refs = list(collected.get("missingRefs") or [])
+    if uncompiled_refs:
+        unsupported.append(f"uncompiled_typescript_cannot_run_directly: {', '.join(uncompiled_refs)}")
+    elif uncompiled_files and not entry_html:
+        unsupported.append(f"uncompiled_typescript_requires_build: {', '.join(uncompiled_files[:10])}")
+    if bare_imports:
+        unsupported.append(f"bare_module_import_requires_bundle: {', '.join(sorted(bare_imports)[:10])}")
+    if missing_refs:
+        unsupported.append(f"missing_local_ref: {', '.join(missing_refs[:10])}")
+    if external_scripts:
+        unsupported.append(f"external_url_ref: {', '.join(external_scripts[:5])}")
+
+    # Determine moduleFormat
+    if has_esm_code and has_cjs_code:
+        module_format = "mixed"
+    elif has_esm_code or pkg_type == "module":
+        module_format = "esm"
+    elif has_cjs_code or pkg_type == "commonjs":
+        module_format = "cjs"
+    elif has_classic_script:
+        module_format = "classic"
+    else:
+        module_format = "unknown"
+
+    # Determine profile
+    has_build_script = any(s.lower() in _BUILD_SCRIPT_KEYS for s in scripts_detected)
+    needs_build_to_run = bool(uncompiled_refs or bare_imports or (not entry_html and (has_build_script or bundler_configs or uncompiled_files)))
+    if phaser_detected:
+        profile = "phaser"
+    elif three_detected:
+        profile = "three"
+    elif has_portable_port:
+        profile = "portable2d"
+    elif needs_build_to_run or (custom_scripts and not entry_html):
+        profile = "custom_build"
+    elif entry_html:
+        profile = "static_html"
+    else:
+        profile = "unknown"
+
+    # Determine expectedBuildStep
+    if uncompiled_refs:
+        expected_build_step = "compile_typescript"
+    elif bare_imports:
+        expected_build_step = "bundle_bare_modules"
+    elif has_build_script and not entry_html:
+        build_cmd = next((s for s in scripts_detected if s.lower() == "build"), scripts_detected[0])
+        expected_build_step = f"npm run {build_cmd} (requires user approval)"
+    elif bundler_configs and not entry_html:
+        expected_build_step = "run_bundler (requires user approval)"
+    elif not entry_html:
+        expected_build_step = "create_index_html" if profile != "unknown" else "unknown_entry"
+    else:
+        expected_build_step = "none"
+
+    requires_user_approval = bool(custom_scripts or lifecycle_scripts or (bare_imports and pkg_obj is not None))
+    runtime_available = bool(
+        entry_html
+        and not uncompiled_refs
+        and not missing_refs
+        and not bare_imports
+    )
+    runtime_assets = [p.relative_to(root).as_posix() for p in runtime_paths]
+
+    return {
+        "profile": profile,
+        "moduleFormat": module_format,
+        "runtimeAssets": runtime_assets[:200],
+        "runtimeAssetCount": len(runtime_assets),
+        "unsupported": unsupported,
+        "expectedBuildStep": expected_build_step,
+        "requiresUserApproval": requires_user_approval,
+        "runtimeAvailable": runtime_available,
+        "uncompiledFiles": uncompiled_files[:40],
+        "scriptsDetected": scripts_detected,
+        "customScriptsDetected": custom_scripts,
+        "bareImports": sorted(bare_imports),
+        "bundlerConfigs": bundler_configs,
+        "missingRefs": missing_refs,
+    }
 
 
 def _is_runtime_asset(rel_path: Path, *, explicit_refs: set[str] | None = None) -> bool:
@@ -174,8 +436,7 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _compute_source_revision(root: Path) -> str:
-    manifest = collect_web_runtime_assets(root)
+def _compute_source_revision_from_collected(root: Path, manifest: dict[str, Any]) -> str:
     h = hashlib.sha256()
     for p in manifest["files"]:
         rel_path = p.relative_to(root.resolve())
@@ -187,6 +448,11 @@ def _compute_source_revision(root: Path) -> str:
             pass
         h.update(b"\n")
     return h.hexdigest()[:16]
+
+
+def _compute_source_revision(root: Path) -> str:
+    manifest = collect_web_runtime_assets(root)
+    return _compute_source_revision_from_collected(root, manifest)
 
 
 def inspect_web_project(project_root: str | Path, *, project_id: str = "") -> dict[str, Any]:
@@ -204,8 +470,38 @@ def inspect_web_project(project_root: str | Path, *, project_id: str = "") -> di
     entry_html = "index.html" if "index.html" in files else ""
     has_package_json = "package.json" in files
     has_portable_port = "src/ports/browserPort.js" in files or "src/ports/portablePort.d.ts" in files
-    source_rev = _compute_source_revision(root) if exists else ""
+    if exists and not has_portable_port and "gamecraft.web.json" in files:
+        try:
+            gc_cfg = json.loads((root / "gamecraft.web.json").read_text(encoding="utf-8", errors="replace"))
+            if isinstance(gc_cfg, dict) and gc_cfg.get("portableContract"):
+                has_portable_port = True
+        except Exception:
+            pass
+    collected = collect_web_runtime_assets(root) if exists else {"files": [], "explicitRefs": set(), "missingRefs": [], "uncompiledTs": []}
+    source_rev = _compute_source_revision_from_collected(root, collected) if exists else ""
     portable = inspect_portable_compatibility(root) if exists else {"ok": False, "portableReady": False, "blockers": []}
+    profile_info = _detect_web_profile(
+        root,
+        files,
+        collected,
+        entry_html=entry_html,
+        has_portable_port=has_portable_port,
+    ) if exists else {
+        "profile": "unknown",
+        "moduleFormat": "unknown",
+        "runtimeAssets": [],
+        "runtimeAssetCount": 0,
+        "unsupported": ["project_root_missing"],
+        "expectedBuildStep": "unknown_entry",
+        "requiresUserApproval": False,
+        "runtimeAvailable": False,
+        "uncompiledFiles": [],
+        "scriptsDetected": [],
+        "customScriptsDetected": [],
+        "bareImports": [],
+        "bundlerConfigs": [],
+        "missingRefs": [],
+    }
 
     return {
         "ok": True,
@@ -221,6 +517,7 @@ def inspect_web_project(project_root: str | Path, *, project_id: str = "") -> di
         "fileCount": len(files),
         "files": files[:120],
         "portableCompatibility": portable,
+        **profile_info,
     }
 
 
@@ -343,10 +640,18 @@ def initialize_web_project(
     return info
 
 
-def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict[str, Any]:
+def build_web_project(
+    project_root: str | Path,
+    *,
+    project_id: str = "",
+    build_request_id: str = "",
+    expected_source_revision: str = "",
+    cancel_event: Any = None,
+) -> dict[str, Any]:
     """Validate local web project and emit an immutable runtime-only snapshot under `.gamecraft/builds/<artifact_id>`."""
     root = Path(project_root).resolve()
     pid = str(project_id or root.name)
+    breq_id = str(build_request_id or f"breq_{uuid.uuid4().hex[:10]}")
     entry_file = root / "index.html"
     if not entry_file.is_file():
         return {
@@ -355,6 +660,7 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
             "stage": "web.build",
             "error": "Entry file index.html is missing.",
             "buildPassed": False,
+            "buildRequestId": breq_id,
             "projectId": pid,
         }
 
@@ -370,6 +676,7 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
             "error": f"Uncompiled TypeScript entry referenced ({', '.join(uncompiled_ts)}); compile to JavaScript before building.",
             "uncompiledEntries": uncompiled_ts,
             "buildPassed": False,
+            "buildRequestId": breq_id,
             "projectId": pid,
         }
 
@@ -381,51 +688,99 @@ def build_web_project(project_root: str | Path, *, project_id: str = "") -> dict
             "error": f"Broken local runtime references: {', '.join(missing_refs)}",
             "missingRefs": missing_refs,
             "buildPassed": False,
+            "buildRequestId": breq_id,
             "projectId": pid,
         }
 
-    source_rev = _compute_source_revision(root)
+    source_rev = _compute_source_revision_from_collected(root, collected)
+    if expected_source_revision and source_rev != expected_source_revision:
+        return {
+            "ok": False,
+            "code": "STALE_REVISION",
+            "stage": "web.build",
+            "error": f"Source revision changed before build (expected {expected_source_revision}, actual {source_rev}).",
+            "expectedSourceRevision": expected_source_revision,
+            "sourceRevision": source_rev,
+            "buildPassed": False,
+            "buildRequestId": breq_id,
+            "projectId": pid,
+        }
+
     artifact_id = f"web_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     snapshot_dir = root / ".gamecraft" / "builds" / artifact_id
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = root / ".gamecraft" / "builds" / f".staging_{artifact_id}"
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
     digest_hash = hashlib.sha256()
     copied_files: list[str] = []
     file_hashes: dict[str, str] = {}
-    for p in collected["files"]:
-        rel_path = p.relative_to(root)
-        rel = rel_path.as_posix()
-        raw = p.read_bytes()
-        dst = snapshot_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(raw)
-        copied_files.append(rel)
-        fh = _sha256_bytes(raw)
-        file_hashes[rel] = fh
-        digest_hash.update(rel.encode("utf-8"))
-        digest_hash.update(b"\0")
-        digest_hash.update(raw)
+    try:
+        for p in collected["files"]:
+            if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                return {
+                    "ok": False,
+                    "code": "CANCELLED",
+                    "stage": "web.build",
+                    "error": "Build cancelled before publish; staging discarded.",
+                    "buildPassed": False,
+                    "buildRequestId": breq_id,
+                    "projectId": pid,
+                }
+            rel_path = p.relative_to(root)
+            rel = rel_path.as_posix()
+            raw = p.read_bytes()
+            dst = staging_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+            copied_files.append(rel)
+            fh = _sha256_bytes(raw)
+            file_hashes[rel] = fh
+            digest_hash.update(rel.encode("utf-8"))
+            digest_hash.update(b"\0")
+            digest_hash.update(raw)
 
-    artifact_digest = digest_hash.hexdigest()[:24]
-    manifest = {
-        "artifactId": artifact_id,
-        "artifactDigest": artifact_digest,
-        "projectId": pid,
-        "sourceRevision": source_rev,
-        "entry": "index.html",
-        "fileCount": len(copied_files),
-        "files": copied_files,
-        "fileHashes": file_hashes,
-        "builtAt": time.time(),
-    }
-    (snapshot_dir / ".build_manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+        # Ensure source did not mutate mid-build (T40: never publish partial/staging artifacts).
+        post_rev = _compute_source_revision(root)
+        if post_rev != source_rev:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return {
+                "ok": False,
+                "code": "STALE_REVISION",
+                "stage": "web.build",
+                "error": f"Source revision changed during build ({source_rev} -> {post_rev}); staging discarded.",
+                "sourceRevision": post_rev,
+                "buildPassed": False,
+                "buildRequestId": breq_id,
+                "projectId": pid,
+            }
+
+        artifact_digest = digest_hash.hexdigest()[:24]
+        manifest = {
+            "artifactId": artifact_id,
+            "artifactDigest": artifact_digest,
+            "buildRequestId": breq_id,
+            "projectId": pid,
+            "sourceRevision": source_rev,
+            "entry": "index.html",
+            "fileCount": len(copied_files),
+            "files": copied_files,
+            "fileHashes": file_hashes,
+            "builtAt": time.time(),
+        }
+        (staging_dir / ".build_manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(staging_dir, snapshot_dir)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     return {
         "ok": True,
         "projectId": pid,
+        "buildRequestId": breq_id,
         "sourceRevision": source_rev,
         "artifactId": artifact_id,
         "artifactDigest": artifact_digest,

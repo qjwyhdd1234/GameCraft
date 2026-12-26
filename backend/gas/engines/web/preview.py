@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import functools
 import http.server
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -60,10 +61,14 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
     : {};
   const boundProjectId = String(meta.projectId || "");
   const boundArtifactId = String(meta.artifactId || "");
+  const boundArtifactDigest = String(meta.artifactDigest || "");
   const boundLifecycleGen = Number(meta.lifecycleGen || 0);
+  const boundInstanceKind = String(meta.instanceKind || "user_preview");
   const params = new URLSearchParams(window.location.search || "");
   const token = params.get("_g") || "";
   const heldKeys = new Map();
+  const aiHeldKeys = new Map();
+  let bridgeFrameSeq = 0;
   const TEMPORAL = new Set(["tick","ticks","time","now","elapsed","elapsedms","frame","frames","dt","dtms","timestamp","uptime"]);
   let errorCount = 0;
   let rafCount = 0;
@@ -80,8 +85,23 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
   const post = (event, extra) => {
     try {
       if (window.parent && window.parent !== window) {
+        bridgeFrameSeq += 1;
         window.parent.postMessage(
-          Object.assign({ type: "gc_preview_event", token, event, ts: Date.now() }, extra || {}),
+          Object.assign(
+            {
+              type: "gc_preview_event",
+              token,
+              event,
+              ts: Date.now(),
+              instanceKind: boundInstanceKind,
+              projectId: boundProjectId,
+              artifactId: boundArtifactId,
+              artifactDigest: boundArtifactDigest,
+              previewGeneration: boundLifecycleGen,
+              frameId: `frm_${boundLifecycleGen}_${bridgeFrameSeq}`,
+            },
+            extra || {}
+          ),
           "*"
         );
       }
@@ -410,12 +430,34 @@ _PREVIEW_BRIDGE_JS = r"""(() => {
     scheduleInputObservation(seq, "pointer_down", beforeSnap);
   }, true);
 
+  const releaseAiKeys = () => {
+    const entries = Array.from(aiHeldKeys.values());
+    aiHeldKeys.clear();
+    for (const info of entries) {
+      if (heldKeys.has(info.code || info.key)) continue;
+      try {
+        window.dispatchEvent(
+          new KeyboardEvent("keyup", {
+            key: info.key,
+            code: info.code,
+            keyCode: info.keyCode,
+            which: info.keyCode,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+      } catch (_) {}
+    }
+  };
+
   window.addEventListener("message", (ev) => {
     const data = ev && ev.data;
     if (!data || data.type !== "gc_preview_cmd") return;
     if (token && data.token && data.token !== token) return;
     if (data.cmd === "release_keys") {
       releaseAllKeys();
+    } else if (data.cmd === "release_ai_keys") {
+      releaseAiKeys();
     } else if (data.cmd === "focus") {
       try {
         window.focus();
@@ -584,6 +626,9 @@ class _PreviewSession:
     thread: threading.Thread
     source_revision: str = ""
     artifact_digest: str = ""
+    build_request_id: str = ""
+    preview_session_id: str = field(default_factory=lambda: f"psess_{uuid.uuid4().hex[:10]}")
+    instance_kind: str = "user_preview"
     started_at: float = field(default_factory=time.time)
     logs: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=200))
 
@@ -596,15 +641,293 @@ class _PreviewSession:
 class _ProjectWebState:
     input_owner: str = "none"
     input_epoch: int = 0
+    input_seq: int = 0
     build_seq: int = 0
     control_epoch: int = 0
     latest_artifact_id: str = ""
     latest_source_revision: str = ""
     latest_artifact_digest: str = ""
+    latest_build_request_id: str = ""
     last_build_error: str = ""
+    last_build_failed: bool = False
+    last_failed_source_revision: str = ""
     last_export_zip_path: str = ""
+    build_history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=20))
+    frame_seq: int = 0
+    latest_frame_id: str = ""
+    latest_frame: dict[str, Any] = field(default_factory=dict)
+    viewport: dict[str, Any] = field(
+        default_factory=lambda: {
+            "width": 800,
+            "height": 600,
+            "dpr": 1.0,
+            "scale": 1.0,
+            "scrollX": 0.0,
+            "scrollY": 0.0,
+            "iframeOffsetX": 0.0,
+            "iframeOffsetY": 0.0,
+            "orientation": "landscape",
+        }
+    )
+    window_focused: bool = True
+    window_occluded: bool = False
+    active_window: bool = True
+    ai_held_keys: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ai_held_pointers: dict[int, dict[str, Any]] = field(default_factory=dict)
+    ai_held_touches: dict[int, dict[str, Any]] = field(default_factory=dict)
+    user_held_keys: set[str] = field(default_factory=set)
     external_window_proc: subprocess.Popen | None = None
     external_window_profile: str = ""
+
+
+_ALLOWED_INPUT_KINDS: frozenset[str] = frozenset(
+    {
+        "key_down",
+        "key_up",
+        "key_press",
+        "click",
+        "pointer_down",
+        "pointer_move",
+        "pointer_up",
+        "touch",
+        "scroll",
+        "wheel",
+    }
+)
+_FORBIDDEN_INPUT_KEYS: frozenset[str] = frozenset(
+    {"script", "js", "code_eval", "eval", "expression", "url", "href", "command", "shell"}
+)
+_SELF_REPORT_KEYS: frozenset[str] = frozenset(
+    {"pass", "passed", "verdict", "testpass", "testpassed", "testresult", "selfreport", "result", "verified"}
+)
+_SELF_REPORT_PASS_VALUES: frozenset[str] = frozenset(
+    {"pass", "passed", "true", "ok", "success", "verified", "win"}
+)
+
+
+def map_client_point_to_logical(
+    *,
+    x: float,
+    y: float,
+    content_rect: dict[str, Any] | None = None,
+    logical_size: dict[str, Any] | None = None,
+    viewport: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert client coordinates into target logical coordinates with DPR/zoom/scroll/iframe/letterbox guards."""
+    try:
+        fx = float(x)
+        fy = float(y)
+    except (TypeError, ValueError):
+        return {"ok": False, "code": "INVALID_ARGUMENT", "reason": "invalid_coordinates", "error": "x and y must be finite numbers."}
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return {"ok": False, "code": "INVALID_ARGUMENT", "reason": "non_finite_coordinates", "error": "Coordinates must be finite."}
+
+    vp = viewport if isinstance(viewport, dict) else {}
+    try:
+        dpr = float(vp.get("dpr", 1.0) or 1.0)
+        scale = float(vp.get("scale", vp.get("zoom", 1.0)) or 1.0)
+        scroll_x = float(vp.get("scrollX", 0.0) or 0.0)
+        scroll_y = float(vp.get("scrollY", 0.0) or 0.0)
+        iframe_ox = float(vp.get("iframeOffsetX", 0.0) or 0.0)
+        iframe_oy = float(vp.get("iframeOffsetY", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return {"ok": False, "code": "INVALID_ARGUMENT", "reason": "invalid_viewport", "error": "Invalid viewport transform numbers."}
+    if dpr <= 0 or scale <= 0 or not all(math.isfinite(v) for v in (dpr, scale, scroll_x, scroll_y, iframe_ox, iframe_oy)):
+        return {"ok": False, "code": "INVALID_ARGUMENT", "reason": "invalid_viewport_scale", "error": "Viewport dpr/scale must be positive finite numbers."}
+
+    rect = content_rect if isinstance(content_rect, dict) else {}
+    rx = float(rect.get("x", 0.0) or 0.0)
+    ry = float(rect.get("y", 0.0) or 0.0)
+    rw = float(rect.get("width", vp.get("width", 800.0)) or 0.0)
+    rh = float(rect.get("height", vp.get("height", 600.0)) or 0.0)
+    if rw <= 0 or rh <= 0 or not all(math.isfinite(v) for v in (rx, ry, rw, rh)):
+        return {"ok": False, "code": "INPUT_TAKEN_OVER", "reason": "empty_content_rect", "error": "Target content rectangle is empty or invalid."}
+
+    # Convert into iframe-local CSS coordinates taking scroll and zoom scale into account.
+    local_x = (fx - iframe_ox + scroll_x) / scale
+    local_y = (fy - iframe_oy + scroll_y) / scale
+
+    # Check outer content bounds first (outside viewport / container).
+    if local_x < rx or local_x > (rx + rw) or local_y < ry or local_y > (ry + rh):
+        return {
+            "ok": False,
+            "code": "INPUT_TAKEN_OVER",
+            "reason": "outside_content_rect",
+            "error": f"Point ({fx}, {fy}) is outside target content rect.",
+            "localX": round(local_x, 3),
+            "localY": round(local_y, 3),
+        }
+
+    # If explicit letterbox inner render rect is provided, reject clicks inside the black bars.
+    lb = vp.get("letterbox")
+    eff_x, eff_y, eff_w, eff_h = rx, ry, rw, rh
+    if isinstance(lb, dict) and {"x", "y", "width", "height"} <= set(lb.keys()):
+        lb_x = float(lb.get("x", 0.0) or 0.0)
+        lb_y = float(lb.get("y", 0.0) or 0.0)
+        lb_w = float(lb.get("width", 0.0) or 0.0)
+        lb_h = float(lb.get("height", 0.0) or 0.0)
+        if lb_w <= 0 or lb_h <= 0:
+            return {"ok": False, "code": "INPUT_TAKEN_OVER", "reason": "letterbox", "error": "Letterbox inner render rect is empty."}
+        if local_x < lb_x or local_x > (lb_x + lb_w) or local_y < lb_y or local_y > (lb_y + lb_h):
+            return {
+                "ok": False,
+                "code": "INPUT_TAKEN_OVER",
+                "reason": "letterbox",
+                "error": f"Point ({fx}, {fy}) falls inside letterbox margin and was rejected.",
+                "localX": round(local_x, 3),
+                "localY": round(local_y, 3),
+            }
+        eff_x, eff_y, eff_w, eff_h = lb_x, lb_y, lb_w, lb_h
+
+    log_cfg = logical_size if isinstance(logical_size, dict) else {}
+    lw = float(log_cfg.get("width", eff_w) or eff_w)
+    lh = float(log_cfg.get("height", eff_h) or eff_h)
+    if lw <= 0 or lh <= 0:
+        return {"ok": False, "code": "INVALID_ARGUMENT", "reason": "invalid_logical_size", "error": "Logical size must be positive."}
+
+    nx = (local_x - eff_x) / eff_w
+    ny = (local_y - eff_y) / eff_h
+    logical_x = nx * lw
+    logical_y = ny * lh
+    orientation = str(vp.get("orientation") or ("landscape" if rw >= rh else "portrait"))
+
+    return {
+        "ok": True,
+        "clientX": fx,
+        "clientY": fy,
+        "localX": round(local_x, 3),
+        "localY": round(local_y, 3),
+        "normalizedX": round(nx, 6),
+        "normalizedY": round(ny, 6),
+        "logicalX": round(logical_x, 3),
+        "logicalY": round(logical_y, 3),
+        "devicePixelX": round(logical_x * dpr, 3),
+        "devicePixelY": round(logical_y * dpr, 3),
+        "dpr": dpr,
+        "scale": scale,
+        "orientation": orientation,
+    }
+
+
+def _is_self_report_value(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val is True
+    if isinstance(val, str):
+        return val.strip().lower() in _SELF_REPORT_PASS_VALUES
+    return False
+
+
+def evaluate_verify_verdict(
+    *,
+    errors_clean: bool,
+    input_dispatched: bool,
+    state_changed_keys: list[str] | None = None,
+    dom_changed_keys: list[str] | None = None,
+    after_state: dict[str, Any] | None = None,
+    after_dom: dict[str, Any] | None = None,
+    expect: dict[str, Any] | None = None,
+    observed_target: dict[str, Any] | None = None,
+    before_frame_id: str = "",
+    after_frame_id: str = "",
+    expected_artifact_digest: str = "",
+    actual_artifact_digest: str = "",
+    expected_preview_generation: int | None = None,
+    actual_preview_generation: int | None = None,
+    passive_excluded: bool = False,
+    canvas_ready: bool = False,
+) -> dict[str, Any]:
+    """Strict host-side verification verdict guard (T47).
+
+    Rejects:
+    - stale frame / mismatched artifact digest or preview generation
+    - missing input dispatch
+    - runtime/console/404 errors
+    - forged self-reported PASS constants without real game state/DOM delta
+    - silent identical frames (no observed change)
+    - unmet explicit expect target (e.g. opposite direction)
+    """
+    st_keys = [str(k) for k in (state_changed_keys or [])]
+    dm_keys = [str(k) for k in (dom_changed_keys or [])]
+    flat_after = _flatten_state(after_state) if isinstance(after_state, dict) else {}
+    dom_after = after_dom if isinstance(after_dom, dict) else {}
+
+    if expected_artifact_digest and actual_artifact_digest and expected_artifact_digest != actual_artifact_digest:
+        return {"ok": False, "code": "STALE_REVISION", "reason": "artifact_digest_mismatch", "verifiedLevel": "none"}
+    if (
+        expected_preview_generation is not None
+        and actual_preview_generation is not None
+        and int(expected_preview_generation) != int(actual_preview_generation)
+    ):
+        return {"ok": False, "code": "STALE_FRAME", "reason": "preview_generation_mismatch", "verifiedLevel": "none"}
+    if before_frame_id and after_frame_id and before_frame_id == after_frame_id:
+        return {"ok": False, "code": "STALE_FRAME", "reason": "stale_frame_reused", "verifiedLevel": "none"}
+    if not errors_clean:
+        return {"ok": False, "code": "PROBE_FAILED", "reason": "runtime_errors", "verifiedLevel": "none"}
+    if not input_dispatched:
+        return {
+            "ok": False,
+            "code": "UNVERIFIED",
+            "reason": "input_not_dispatched",
+            "verifiedLevel": "render_verified" if canvas_ready else "browser_loaded",
+        }
+
+    # Check if every claimed change is solely a self-reported PASS/result flag.
+    real_state_keys = [
+        k for k in st_keys
+        if not (k.rsplit(".", 1)[-1].lower() in _SELF_REPORT_KEYS and _is_self_report_value(flat_after.get(k)))
+    ]
+    real_dom_keys = [
+        k for k in dm_keys
+        if not (k.lstrip("#.").lower() in _SELF_REPORT_KEYS and _is_self_report_value(dom_after.get(k)))
+    ]
+    had_any_key = bool(st_keys or dm_keys)
+    self_report_only = had_any_key and not (real_state_keys or real_dom_keys)
+
+    if self_report_only:
+        return {
+            "ok": False,
+            "code": "UNVERIFIED",
+            "reason": "self_reported_pass_rejected",
+            "verifiedLevel": "render_verified" if canvas_ready else "browser_loaded",
+        }
+
+    # Detect static self-reported PASS constants when no real change occurred.
+    static_self_report = False
+    if not real_state_keys and not real_dom_keys:
+        for k, v in flat_after.items():
+            if k.rsplit(".", 1)[-1].lower() in _SELF_REPORT_KEYS and _is_self_report_value(v):
+                static_self_report = True
+                break
+        if not static_self_report:
+            for k, v in dom_after.items():
+                if k.lstrip("#.").lower() in _SELF_REPORT_KEYS and _is_self_report_value(v):
+                    static_self_report = True
+                    break
+    if static_self_report:
+        return {
+            "ok": False,
+            "code": "UNVERIFIED",
+            "reason": "self_reported_pass_constant",
+            "verifiedLevel": "render_verified" if canvas_ready else "browser_loaded",
+        }
+
+    if isinstance(expect, dict) and isinstance(observed_target, dict) and not observed_target.get("matched"):
+        return {
+            "ok": False,
+            "code": "PASSIVE_DRIFT_EXCLUDED" if passive_excluded else "PROBE_FAILED",
+            "reason": "expect_not_matched",
+            "verifiedLevel": "render_verified" if canvas_ready else "browser_loaded",
+        }
+
+    if not (real_state_keys or real_dom_keys):
+        return {
+            "ok": False,
+            "code": "PASSIVE_DRIFT_EXCLUDED" if passive_excluded else "PROBE_FAILED",
+            "reason": "passive_drift_excluded" if passive_excluded else "no_observed_change",
+            "verifiedLevel": "render_verified" if canvas_ready else "browser_loaded",
+        }
+
+    return {"ok": True, "code": "", "reason": "", "verifiedLevel": "interaction_verified"}
 
 
 def start_ephemeral_preview(serve_dir: str | Path) -> tuple[str, http.server.ThreadingHTTPServer]:
@@ -682,11 +1005,93 @@ class WebPreviewManager:
             if stop_running:
                 self._stop_server_only(pid)
                 self.close_isolated_window(project_id=pid)
+                self._release_ai_inputs_locked(st, reason="project_invalidated")
                 if st.input_owner != "none":
                     st.input_owner = "none"
                     st.input_epoch += 1
                 self._generations[pid] = self._generations.get(pid, 0) + 1
             return st.control_epoch
+
+    def _release_ai_inputs_locked(
+        self,
+        st: _ProjectWebState,
+        *,
+        reason: str,
+        op_id: str | None = None,
+    ) -> dict[str, Any]:
+        released_keys: list[str] = []
+        for k, info in list(st.ai_held_keys.items()):
+            if op_id is not None and info.get("opId") != op_id:
+                continue
+            st.ai_held_keys.pop(k, None)
+            # Never emit release for a key currently held by the user!
+            if k not in st.user_held_keys:
+                released_keys.append(k)
+        released_pointers = list(st.ai_held_pointers.keys())
+        released_touches = list(st.ai_held_touches.keys())
+        st.ai_held_pointers.clear()
+        st.ai_held_touches.clear()
+        return {
+            "reason": reason,
+            "releasedKeys": sorted(released_keys),
+            "releasedPointers": sorted(released_pointers),
+            "releasedTouches": sorted(released_touches),
+            "preservedUserKeys": sorted(st.user_held_keys),
+        }
+
+    def record_user_key_state(self, *, project_id: str, key: str, pressed: bool) -> dict[str, Any]:
+        pid = str(project_id or "").strip()
+        norm_key = str(key or "").strip()
+        with self._lock:
+            st = self._state(pid)
+            if norm_key:
+                if pressed:
+                    st.user_held_keys.add(norm_key)
+                else:
+                    st.user_held_keys.discard(norm_key)
+            return {"ok": True, "projectId": pid, "userHeldKeys": sorted(st.user_held_keys)}
+
+    def release_ai_inputs(
+        self,
+        *,
+        project_id: str,
+        reason: str = "manual_release",
+        op_id: str | None = None,
+    ) -> dict[str, Any]:
+        pid = str(project_id or "").strip()
+        with self._lock:
+            st = self._state(pid)
+            report = self._release_ai_inputs_locked(st, reason=reason, op_id=op_id)
+            return {"ok": True, "projectId": pid, **report}
+
+    def set_window_focus(
+        self,
+        *,
+        project_id: str,
+        focused: bool | None = None,
+        occluded: bool | None = None,
+        active_window: bool | None = None,
+    ) -> dict[str, Any]:
+        pid = str(project_id or "").strip()
+        with self._lock:
+            st = self._state(pid)
+            if focused is not None:
+                st.window_focused = bool(focused)
+            if occluded is not None:
+                st.window_occluded = bool(occluded)
+            if active_window is not None:
+                st.active_window = bool(active_window)
+            released = None
+            if not st.window_focused or st.window_occluded or not st.active_window:
+                released = self._release_ai_inputs_locked(st, reason="focus_lost")
+            return {
+                "ok": True,
+                "projectId": pid,
+                "windowFocused": st.window_focused,
+                "windowOccluded": st.window_occluded,
+                "activeWindow": st.active_window,
+                "releasedAiInputs": released,
+            }
 
     def record_build(
         self,
@@ -695,21 +1100,41 @@ class WebPreviewManager:
         build_result: dict[str, Any],
         build_seq: int | None = None,
     ) -> bool:
-        """Record a build result. Rejects out-of-order older builds and preserves last working build on error."""
+        """Record a build result. Rejects out-of-order older builds (keeping them in history only) and preserves last working build on error."""
         pid = str(project_id or "").strip()
         with self._lock:
             st = self._state(pid)
+            breq_id = str(build_result.get("buildRequestId") or "")
+            hist_entry = {
+                "buildSeq": build_seq,
+                "buildRequestId": breq_id,
+                "artifactId": str(build_result.get("artifactId") or ""),
+                "artifactDigest": str(build_result.get("artifactDigest") or ""),
+                "sourceRevision": str(build_result.get("sourceRevision") or ""),
+                "ok": bool(build_result.get("ok")),
+                "error": str(build_result.get("error") or ""),
+                "superseded": False,
+                "ts": time.time(),
+            }
             if build_seq is not None and build_seq < st.build_seq:
+                hist_entry["superseded"] = True
+                st.build_history.append(hist_entry)
                 return False
+            st.build_history.append(hist_entry)
             if build_seq is not None and build_seq > st.build_seq:
                 st.build_seq = build_seq
             if build_result.get("ok"):
                 st.latest_artifact_id = str(build_result.get("artifactId") or st.latest_artifact_id)
                 st.latest_source_revision = str(build_result.get("sourceRevision") or st.latest_source_revision)
                 st.latest_artifact_digest = str(build_result.get("artifactDigest") or st.latest_artifact_digest)
+                st.latest_build_request_id = breq_id or st.latest_build_request_id
                 st.last_build_error = ""
+                st.last_build_failed = False
+                st.last_failed_source_revision = ""
             else:
                 st.last_build_error = str(build_result.get("error") or "Web build failed")
+                st.last_build_failed = True
+                st.last_failed_source_revision = str(build_result.get("sourceRevision") or "")
             return True
 
     def record_export(self, *, project_id: str, zip_path: str) -> None:
@@ -725,13 +1150,18 @@ class WebPreviewManager:
             return {"ok": False, "code": "INVALID_ARGUMENT", "error": f"Unsupported input owner: {owner}"}
         with self._lock:
             st = self._state(pid)
+            released_ai = None
+            if norm_owner != "ai" and (st.ai_held_keys or st.ai_held_pointers or st.ai_held_touches):
+                released_ai = self._release_ai_inputs_locked(st, reason=f"takeover_{norm_owner}")
             st.input_owner = norm_owner
             st.input_epoch += 1
             return {
                 "ok": True,
                 "projectId": pid,
                 "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
+                "releasedAiInputs": released_ai,
             }
 
     def release_input(self, *, project_id: str, expected_epoch: int | None = None) -> dict[str, Any]:
@@ -744,8 +1174,10 @@ class WebPreviewManager:
                     "projectId": pid,
                     "released": False,
                     "inputOwner": st.input_owner,
+                    "focusOwner": st.input_owner,
                     "inputEpoch": st.input_epoch,
                 }
+            released_ai = self._release_ai_inputs_locked(st, reason="release_input")
             if st.input_owner != "none":
                 st.input_owner = "none"
                 st.input_epoch += 1
@@ -754,8 +1186,373 @@ class WebPreviewManager:
                 "projectId": pid,
                 "released": True,
                 "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
+                "releasedAiInputs": released_ai,
             }
+
+    def record_frame(
+        self,
+        *,
+        project_id: str,
+        viewport: dict[str, Any] | None = None,
+        render_rect: dict[str, Any] | None = None,
+        visible_layers: list[str] | None = None,
+        evidence_id: str = "",
+        image_attached: bool = False,
+        dom_summary: dict[str, Any] | None = None,
+        state_summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pid = str(project_id or "").strip()
+        with self._lock:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            gen = self._generations.get(pid, 0)
+            st.frame_seq += 1
+            frame_id = f"frm_{gen}_{st.frame_seq}"
+            if isinstance(viewport, dict):
+                st.viewport = {**st.viewport, **viewport}
+            rr = dict(render_rect) if isinstance(render_rect, dict) else {
+                "x": 0,
+                "y": 0,
+                "width": st.viewport.get("width", 800),
+                "height": st.viewport.get("height", 600),
+            }
+            frame = {
+                "instanceKind": "user_preview",
+                "projectId": pid,
+                "artifactId": sess.artifact_id if sess else "",
+                "artifactDigest": sess.artifact_digest if sess else "",
+                "sourceRevision": sess.source_revision if sess else "",
+                "previewSessionId": sess.preview_session_id if sess else "",
+                "previewGeneration": gen,
+                "frameId": frame_id,
+                "evidenceId": str(evidence_id or ""),
+                "viewport": dict(st.viewport),
+                "renderRect": rr,
+                "visibleLayers": list(visible_layers or (["canvas"] if sess else [])),
+                "focusOwner": st.input_owner,
+                "imageAttached": bool(image_attached),
+                "visualReadClaimAllowed": bool(image_attached),
+                "domSummary": dict(dom_summary or {}),
+                "stateSummary": dict(state_summary or {}),
+                "capturedAt": time.time(),
+            }
+            st.latest_frame_id = frame_id
+            st.latest_frame = frame
+            return dict(frame)
+
+    def observe_frame(
+        self,
+        *,
+        project_id: str,
+        expected_project_id: str = "",
+        expected_artifact_digest: str = "",
+        expected_preview_generation: int | None = None,
+        instance_kind: str = "user_preview",
+        include_state: bool = True,
+    ) -> dict[str, Any]:
+        """Read-only frame observation (D-02). Never takes input focus or modifies input_owner."""
+        pid = str(project_id or "").strip()
+        if expected_project_id and expected_project_id != pid:
+            return {
+                "ok": False,
+                "code": "SCOPE_CHANGED",
+                "stage": "web.observe_frame",
+                "instanceKind": instance_kind,
+                "projectId": pid,
+                "data": {"reason": "project_switched"},
+                "error": f"Project scope changed (expected {expected_project_id}, active {pid}).",
+            }
+        with self._lock:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            gen = self._generations.get(pid, 0)
+            if sess is None or not sess.thread.is_alive():
+                return {
+                    "ok": False,
+                    "code": "TARGET_UNAVAILABLE",
+                    "stage": "web.observe_frame",
+                    "instanceKind": instance_kind,
+                    "projectId": pid,
+                    "previewGeneration": gen,
+                    "focusOwner": st.input_owner,
+                    "data": {"reason": "preview_not_running"},
+                    "error": "No running Web preview session to observe.",
+                }
+            if expected_artifact_digest and sess.artifact_digest and expected_artifact_digest != sess.artifact_digest:
+                return {
+                    "ok": False,
+                    "code": "STALE_REVISION",
+                    "stage": "web.observe_frame",
+                    "instanceKind": instance_kind,
+                    "projectId": pid,
+                    "artifactDigest": sess.artifact_digest,
+                    "previewGeneration": gen,
+                    "data": {"reason": "artifact_digest_mismatch"},
+                    "error": "Observed artifact digest does not match current preview.",
+                }
+            if expected_preview_generation is not None and int(expected_preview_generation) != gen:
+                return {
+                    "ok": False,
+                    "code": "STALE_FRAME",
+                    "stage": "web.observe_frame",
+                    "instanceKind": instance_kind,
+                    "projectId": pid,
+                    "artifactDigest": sess.artifact_digest,
+                    "previewGeneration": gen,
+                    "data": {"reason": "preview_generation_mismatch"},
+                    "error": "Preview generation does not match active preview.",
+                }
+            if not st.latest_frame or st.latest_frame.get("previewGeneration") != gen:
+                st.frame_seq += 1
+                frame_id = f"frm_{gen}_{st.frame_seq}"
+                frame = {
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": sess.artifact_id,
+                    "artifactDigest": sess.artifact_digest,
+                    "sourceRevision": sess.source_revision,
+                    "previewSessionId": sess.preview_session_id,
+                    "previewGeneration": gen,
+                    "frameId": frame_id,
+                    "evidenceId": "",
+                    "viewport": dict(st.viewport),
+                    "renderRect": {
+                        "x": 0,
+                        "y": 0,
+                        "width": st.viewport.get("width", 800),
+                        "height": st.viewport.get("height", 600),
+                    },
+                    "visibleLayers": ["preview_surface"],
+                    "focusOwner": st.input_owner,
+                    "imageAttached": False,
+                    "visualReadClaimAllowed": False,
+                    "domSummary": {},
+                    "stateSummary": {},
+                    "capturedAt": time.time(),
+                }
+                st.latest_frame_id = frame_id
+                st.latest_frame = frame
+            out = dict(st.latest_frame)
+            out["ok"] = True
+            out["focusOwner"] = st.input_owner
+            out["inputOwner"] = st.input_owner
+            out["serviceStarted"] = True
+            out["frameVisible"] = bool(out.get("renderRect", {}).get("width", 0) > 0 and out.get("renderRect", {}).get("height", 0) > 0)
+            if not include_state:
+                out.pop("stateSummary", None)
+            if not out.get("imageAttached"):
+                out["degradedMode"] = "text_only"
+                out["unverifiedItems"] = ["visual_pixels_not_attached"]
+            out["logs"] = list(sess.logs)[-20:]
+            return out
+
+    def dispatch_input(
+        self,
+        *,
+        project_id: str,
+        event: dict[str, Any],
+        expected_project_id: str = "",
+        expected_artifact_digest: str = "",
+        expected_preview_generation: int | None = None,
+        frame_id: str = "",
+        content_rect: dict[str, Any] | None = None,
+        logical_size: dict[str, Any] | None = None,
+        viewport: dict[str, Any] | None = None,
+        window_focused: bool | None = None,
+        occluded: bool | None = None,
+        active_window: bool | None = None,
+        cancel: bool = False,
+        escape: bool = False,
+        op_id: str = "",
+        simulate_error: str = "",
+    ) -> dict[str, Any]:
+        """Controlled structured input delivery to active local preview only (D-02 / T43 / T44)."""
+        pid = str(project_id or "").strip()
+        eff_op_id = str(op_id or f"in_{uuid.uuid4().hex[:8]}")
+
+        def _reject(code: str, reason: str, msg: str, *, release: bool = False, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+            with self._lock:
+                st_r = self._state(pid)
+                sess_r = self._sessions.get(pid)
+                gen_r = self._generations.get(pid, 0)
+                rel = self._release_ai_inputs_locked(st_r, reason=reason, op_id=eff_op_id if not release else None) if release else None
+                res_obj: dict[str, Any] = {
+                    "ok": False,
+                    "code": code,
+                    "stage": "web.input",
+                    "error": msg,
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactDigest": sess_r.artifact_digest if sess_r else "",
+                    "previewGeneration": gen_r,
+                    "frameId": st_r.latest_frame_id,
+                    "viewport": dict(st_r.viewport),
+                    "focusOwner": st_r.input_owner,
+                    "inputDispatched": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "data": {"reason": reason, **(extra or {})},
+                }
+                if rel is not None:
+                    res_obj["releasedAiInputs"] = rel
+                return res_obj
+
+        if not isinstance(event, dict):
+            return _reject("INVALID_ARGUMENT", "event_not_object", "Input event must be a JSON object.")
+        forbidden = sorted(k for k in event.keys() if str(k).lower() in _FORBIDDEN_INPUT_KEYS)
+        if forbidden:
+            return _reject(
+                "CAPABILITY_DENIED",
+                "arbitrary_script_forbidden",
+                f"Forbidden input payload fields: {', '.join(forbidden)}. Only structured local preview events are allowed.",
+            )
+        kind = str(event.get("kind") or "").strip().lower()
+        if kind not in _ALLOWED_INPUT_KINDS:
+            return _reject("INVALID_ARGUMENT", "unsupported_input_kind", f"Unsupported input event kind: {kind}")
+
+        if expected_project_id and expected_project_id != pid:
+            return _reject("SCOPE_CHANGED", "project_switched", f"Project switched (expected {expected_project_id}, active {pid}).", release=True)
+
+        with self._lock:
+            st = self._state(pid)
+            sess = self._sessions.get(pid)
+            gen = self._generations.get(pid, 0)
+            if sess is None or not sess.thread.is_alive():
+                return _reject("TARGET_UNAVAILABLE", "preview_not_running", "No running Web preview session.", release=True)
+            if expected_artifact_digest and sess.artifact_digest and expected_artifact_digest != sess.artifact_digest:
+                return _reject("STALE_REVISION", "artifact_digest_mismatch", "Artifact digest changed; input rejected.", release=True)
+            if expected_preview_generation is not None and int(expected_preview_generation) != gen:
+                return _reject("STALE_FRAME", "preview_generation_mismatch", "Preview generation changed; input rejected.", release=True)
+            if frame_id and st.latest_frame_id and frame_id != st.latest_frame_id:
+                return _reject("STALE_FRAME", "stale_frame", f"Stale frameId {frame_id} (latest {st.latest_frame_id}); input rejected.", release=True)
+
+            eff_focused = st.window_focused if window_focused is None else bool(window_focused)
+            eff_occluded = st.window_occluded if occluded is None else bool(occluded)
+            eff_active = st.active_window if active_window is None else bool(active_window)
+
+            if st.input_owner == "user":
+                return _reject("INPUT_TAKEN_OVER", "user_takeover", "User holds input control; AI input rejected.", release=True)
+            if escape:
+                return _reject("INPUT_TAKEN_OVER", "escape_pressed", "Escape triggered; AI held inputs released.", release=True)
+            if cancel:
+                return _reject("CANCELLED", "input_cancelled", "Input cancelled; AI held inputs released.", release=True)
+            if not eff_active:
+                return _reject("INPUT_TAKEN_OVER", "inactive_window", "Preview window is not active; AI input rejected.", release=True)
+            if not eff_focused:
+                return _reject("INPUT_TAKEN_OVER", "unfocused", "Preview window is unfocused; AI input rejected.", release=True)
+            if eff_occluded:
+                return _reject("INPUT_TAKEN_OVER", "occluded", "Preview window is occluded; AI input rejected.", release=True)
+
+            eff_vp = {**st.viewport, **(viewport if isinstance(viewport, dict) else {})}
+            mapped_point: dict[str, Any] | None = None
+            if kind in ("click", "pointer_down", "pointer_move", "pointer_up", "touch", "scroll", "wheel"):
+                if "x" in event or "y" in event:
+                    mapped_point = map_client_point_to_logical(
+                        x=event.get("x"),
+                        y=event.get("y"),
+                        content_rect=content_rect or st.latest_frame.get("renderRect"),
+                        logical_size=logical_size,
+                        viewport=eff_vp,
+                    )
+                    if not mapped_point.get("ok"):
+                        return _reject(
+                            str(mapped_point.get("code") or "INPUT_TAKEN_OVER"),
+                            str(mapped_point.get("reason") or "letterbox"),
+                            str(mapped_point.get("error") or "Point rejected."),
+                            extra={"point": mapped_point},
+                        )
+
+            try:
+                if simulate_error:
+                    raise RuntimeError(simulate_error)
+                hold_ms_raw = event.get("holdMs", 0)
+                if not isinstance(hold_ms_raw, (int, float)) or isinstance(hold_ms_raw, bool):
+                    return _reject("INVALID_ARGUMENT", "invalid_hold_ms", "holdMs must be a number in 0..1500.")
+                hold_ms = int(max(0, min(1500, hold_ms_raw)))
+
+                st.input_seq += 1
+                seq = st.input_seq
+                st.viewport = dict(eff_vp)
+                norm_key_val = ""
+                if kind in ("key_down", "key_up", "key_press"):
+                    raw_key = str(event.get("key") or "").strip()
+                    if not raw_key or len(raw_key) > 32:
+                        return _reject("INVALID_ARGUMENT", "invalid_key", "key must be a non-empty string up to 32 chars.")
+                    norm_key_val, key_code, key_vk = _normalize_cdp_key(raw_key)
+                    ledger_key = key_code or norm_key_val
+                    if kind == "key_down":
+                        st.ai_held_keys[ledger_key] = {"key": norm_key_val, "code": key_code, "vk": key_vk, "opId": eff_op_id}
+                    elif kind == "key_up":
+                        st.ai_held_keys.pop(ledger_key, None)
+                    elif kind == "key_press":
+                        # Atomic press/release: never leave key stuck in ai_held_keys.
+                        st.ai_held_keys.pop(ledger_key, None)
+                elif kind == "pointer_down":
+                    ptr_id = int(event.get("pointerId", 1))
+                    st.ai_held_pointers[ptr_id] = {"opId": eff_op_id, "point": mapped_point}
+                elif kind == "pointer_up":
+                    ptr_id = int(event.get("pointerId", 1))
+                    st.ai_held_pointers.pop(ptr_id, None)
+                elif kind == "touch":
+                    touch_id = int(event.get("touchId", 0))
+                    if hold_ms > 0:
+                        st.ai_held_touches.pop(touch_id, None)
+                    else:
+                        st.ai_held_touches[touch_id] = {"opId": eff_op_id, "point": mapped_point}
+
+                sess.logs.append(
+                    {
+                        "ts": time.time(),
+                        "level": "info",
+                        "source": "web.input",
+                        "message": f"seq={seq} kind={kind} key={norm_key_val} op={eff_op_id}",
+                    }
+                )
+                return {
+                    "ok": True,
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactId": sess.artifact_id,
+                    "artifactDigest": sess.artifact_digest,
+                    "previewGeneration": gen,
+                    "frameId": st.latest_frame_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "inputSeq": seq,
+                    "opId": eff_op_id,
+                    "eventKind": kind,
+                    "holdMs": hold_ms,
+                    "mappedPoint": mapped_point,
+                    "aiHeldKeys": sorted(st.ai_held_keys.keys()),
+                    "userHeldKeys": sorted(st.user_held_keys),
+                    "serviceStarted": True,
+                    "frameVisible": True,
+                    "inputDispatched": True,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                }
+            except Exception as exc:
+                rel = self._release_ai_inputs_locked(st, reason="dispatch_error")
+                return {
+                    "ok": False,
+                    "code": "PROBE_FAILED",
+                    "stage": "web.input",
+                    "error": f"Input dispatch failed; AI held inputs released: {exc}",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "artifactDigest": sess.artifact_digest,
+                    "previewGeneration": gen,
+                    "frameId": st.latest_frame_id,
+                    "viewport": dict(eff_vp),
+                    "focusOwner": st.input_owner,
+                    "inputDispatched": False,
+                    "targetChanged": False,
+                    "gameplayVerified": False,
+                    "releasedAiInputs": rel,
+                    "data": {"reason": "dispatch_error"},
+                }
 
     def start(
         self,
@@ -765,6 +1562,8 @@ class WebPreviewManager:
         artifact_id: str = "",
         source_revision: str = "",
         artifact_digest: str = "",
+        build_request_id: str = "",
+        expected_source_revision: str = "",
         build_seq: int | None = None,
         expected_control_epoch: int | None = None,
     ) -> dict[str, Any]:
@@ -794,19 +1593,31 @@ class WebPreviewManager:
                 st.build_seq = build_seq
             eff_rev = str(source_revision or "")
             eff_dig = str(artifact_digest or "")
+            eff_breq = str(build_request_id or "")
             manifest_path = root / ".build_manifest.json"
-            if (not eff_rev or not eff_dig) and manifest_path.is_file():
+            if (not eff_rev or not eff_dig or not eff_breq) and manifest_path.is_file():
                 try:
                     mf = json.loads(manifest_path.read_text(encoding="utf-8"))
                     eff_rev = eff_rev or str(mf.get("sourceRevision") or "")
                     eff_dig = eff_dig or str(mf.get("artifactDigest") or "")
+                    eff_breq = eff_breq or str(mf.get("buildRequestId") or "")
                 except Exception:
                     pass
+            if expected_source_revision and eff_rev and eff_rev != expected_source_revision:
+                return {
+                    "ok": False,
+                    "code": "STALE_REVISION",
+                    "stage": "web.preview",
+                    "error": f"Artifact sourceRevision {eff_rev} does not match expected {expected_source_revision}.",
+                }
             self._stop_server_only(pid)
+            self._release_ai_inputs_locked(st, reason="preview_restart")
             # Every new preview start/reload invalidates previous input leases (P0-02).
             st.input_owner = "none"
             st.input_epoch += 1
             next_gen = self._generations.get(pid, 0) + 1
+            st.latest_frame_id = ""
+            st.latest_frame = {}
             logs: deque[dict[str, Any]] = deque(maxlen=200)
             handler_cls = type(
                 f"PreviewHandler_{uuid.uuid4().hex[:6]}",
@@ -815,8 +1626,10 @@ class WebPreviewManager:
                     "log_sink": logs,
                     "inject_preview_bridge": True,
                     "bridge_meta": {
+                        "instanceKind": "user_preview",
                         "projectId": pid,
                         "artifactId": str(artifact_id or ""),
+                        "artifactDigest": eff_dig,
                         "lifecycleGen": next_gen,
                     },
                 },
@@ -836,6 +1649,7 @@ class WebPreviewManager:
                 thread=thread,
                 source_revision=eff_rev,
                 artifact_digest=eff_dig,
+                build_request_id=eff_breq,
                 logs=logs,
             )
             self._sessions[pid] = sess
@@ -846,9 +1660,14 @@ class WebPreviewManager:
                 st.latest_source_revision = eff_rev
             if eff_dig:
                 st.latest_artifact_digest = eff_dig
+            if eff_breq:
+                st.latest_build_request_id = eff_breq
             return {
                 "ok": True,
+                "instanceKind": "user_preview",
                 "projectId": pid,
+                "previewSessionId": sess.preview_session_id,
+                "buildRequestId": sess.build_request_id,
                 "artifactId": sess.artifact_id,
                 "sourceRevision": sess.source_revision,
                 "artifactDigest": sess.artifact_digest,
@@ -857,7 +1676,11 @@ class WebPreviewManager:
                 "serveDir": str(root),
                 "running": True,
                 "lifecycleGen": self._generations[pid],
+                "previewGeneration": self._generations[pid],
+                "frameId": st.latest_frame_id,
+                "viewport": dict(st.viewport),
                 "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
                 "buildSeq": st.build_seq,
                 "controlEpoch": st.control_epoch,
@@ -954,18 +1777,22 @@ class WebPreviewManager:
             st.build_seq += 1
             stopped_srv = self._stop_server_only(pid)
             closed_win = self.close_isolated_window(project_id=pid)
+            self._release_ai_inputs_locked(st, reason="preview_stop")
             if st.input_owner != "none":
                 st.input_owner = "none"
                 st.input_epoch += 1
             self._generations[pid] = self._generations.get(pid, 0) + 1
             return {
                 "ok": True,
+                "instanceKind": "user_preview",
                 "projectId": pid,
                 "running": False,
                 "stopped": bool(stopped_srv),
                 "closedExternalWindow": bool(closed_win),
                 "lifecycleGen": self._generations.get(pid, 0),
+                "previewGeneration": self._generations.get(pid, 0),
                 "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
                 "controlEpoch": st.control_epoch,
                 "buildSeq": st.build_seq,
@@ -977,48 +1804,71 @@ class WebPreviewManager:
             st = self._state(pid)
             sess = self._sessions.get(pid)
             ext_open = self._is_ext_window_alive(st)
+            gen = self._generations.get(pid, 0)
             if sess is None:
                 return {
                     "ok": True,
+                    "instanceKind": "user_preview",
                     "projectId": pid,
                     "running": False,
                     "url": "",
                     "port": 0,
+                    "previewSessionId": "",
+                    "buildRequestId": st.latest_build_request_id,
                     "artifactId": "",
                     "sourceRevision": "",
                     "artifactDigest": "",
                     "serveDir": "",
-                    "lifecycleGen": self._generations.get(pid, 0),
+                    "lifecycleGen": gen,
+                    "previewGeneration": gen,
+                    "frameId": "",
+                    "viewport": dict(st.viewport),
                     "uptimeSeconds": 0.0,
                     "inputOwner": st.input_owner,
+                    "focusOwner": st.input_owner,
                     "inputEpoch": st.input_epoch,
                     "buildSeq": st.build_seq,
                     "controlEpoch": st.control_epoch,
                     "latestArtifactId": st.latest_artifact_id,
                     "latestSourceRevision": st.latest_source_revision,
                     "lastBuildError": st.last_build_error,
+                    "lastBuildFailed": st.last_build_failed,
+                    "lastFailedSourceRevision": st.last_failed_source_revision,
+                    "showingStalePreview": False,
+                    "buildHistoryCount": len(st.build_history),
                     "lastExportZipPath": st.last_export_zip_path,
                     "externalWindowOpen": ext_open,
                 }
             return {
                 "ok": True,
+                "instanceKind": "user_preview",
                 "projectId": pid,
                 "running": bool(sess.thread.is_alive()),
                 "url": sess.url,
                 "port": sess.port,
+                "previewSessionId": sess.preview_session_id,
+                "buildRequestId": sess.build_request_id or st.latest_build_request_id,
                 "artifactId": sess.artifact_id,
                 "sourceRevision": sess.source_revision,
                 "artifactDigest": sess.artifact_digest,
                 "serveDir": str(sess.root_dir),
-                "lifecycleGen": self._generations.get(pid, 0),
+                "lifecycleGen": gen,
+                "previewGeneration": gen,
+                "frameId": st.latest_frame_id,
+                "viewport": dict(st.viewport),
                 "uptimeSeconds": round(max(0.0, time.time() - sess.started_at), 2),
                 "inputOwner": st.input_owner,
+                "focusOwner": st.input_owner,
                 "inputEpoch": st.input_epoch,
                 "buildSeq": st.build_seq,
                 "controlEpoch": st.control_epoch,
                 "latestArtifactId": st.latest_artifact_id,
                 "latestSourceRevision": st.latest_source_revision,
                 "lastBuildError": st.last_build_error,
+                "lastBuildFailed": st.last_build_failed,
+                "lastFailedSourceRevision": st.last_failed_source_revision,
+                "showingStalePreview": bool(st.last_build_failed or (st.latest_source_revision and sess.source_revision and st.latest_source_revision != sess.source_revision)),
+                "buildHistoryCount": len(st.build_history),
                 "lastExportZipPath": st.last_export_zip_path,
                 "externalWindowOpen": ext_open,
             }
@@ -1358,6 +2208,11 @@ def verify_web_preview(
     hold_ms: int = 260,
     expect: dict[str, str] | None = None,
     observe_selector: str | None = None,
+    project_id: str = "",
+    artifact_digest: str = "",
+    preview_generation: int = 1,
+    expected_artifact_digest: str = "",
+    expected_preview_generation: int | None = None,
 ) -> dict[str, Any]:
     """Run honest real headless Chromium/Edge verification against a local Web preview URL.
 
@@ -1933,6 +2788,7 @@ def verify_web_preview(
 
         js_errors: list[str] = []
         console_errors: list[str] = []
+        resource_404s: list[str] = []
         for ev in cdp.events:
             m = ev.get("method")
             p = ev.get("params") or {}
@@ -1944,7 +2800,11 @@ def verify_web_preview(
                 args_txt = " ".join(str(a.get("value") or a.get("description") or "") for a in (p.get("args") or []))
                 console_errors.append(args_txt.strip() or "console.error")
             elif m == "Log.entryAdded" and (p.get("entry") or {}).get("level") == "error":
-                console_errors.append(str((p.get("entry") or {}).get("text") or "log.error"))
+                entry_obj = p.get("entry") or {}
+                entry_txt = str(entry_obj.get("text") or "log.error")
+                console_errors.append(entry_txt)
+                if entry_obj.get("source") == "network" or "404" in entry_txt:
+                    resource_404s.append(entry_txt)
 
         errors_clean = len(js_errors) == 0 and len(console_errors) == 0
         has_canvas = bool(before_val.get("hasCanvas"))
@@ -1976,22 +2836,65 @@ def verify_web_preview(
         else:
             evidence_source = "none"
 
+        passive_excluded = bool(causal_control["excludedPassiveKeys"])
+        frame_id = f"vfrm_{preview_generation}_{uuid.uuid4().hex[:8]}"
+        verdict = evaluate_verify_verdict(
+            errors_clean=errors_clean,
+            input_dispatched=bool(dispatch_ok),
+            state_changed_keys=state_changed_keys if qualifying_state else [],
+            dom_changed_keys=dom_changed_keys if qualifying_dom else [],
+            after_state=after_state if isinstance(after_state, dict) else {},
+            after_dom=dom_after if isinstance(dom_after, dict) else {},
+            expect=expect,
+            observed_target=observed_target,
+            expected_artifact_digest=expected_artifact_digest,
+            actual_artifact_digest=artifact_digest,
+            expected_preview_generation=expected_preview_generation,
+            actual_preview_generation=preview_generation,
+            passive_excluded=passive_excluded,
+            canvas_ready=canvas_ready,
+        )
+
         if not errors_clean:
             verified_level = "none"
-        elif input_state_changed:
+        elif verdict["ok"]:
             verified_level = "interaction_verified"
         elif canvas_ready:
             verified_level = "render_verified"
         else:
             verified_level = "browser_loaded"
 
-        passed = bool(errors_clean and verified_level == "interaction_verified")
-        passive_excluded = bool(causal_control["excludedPassiveKeys"])
+        passed = bool(verdict["ok"])
+        if not passed:
+            input_state_changed = False
+            if verdict["reason"] in ("self_reported_pass_rejected", "self_reported_pass_constant"):
+                evidence_source = "none"
+        err_code = "" if passed else (
+            "PASSIVE_DRIFT_EXCLUDED" if (passive_excluded and verdict["code"] != "STALE_REVISION" and verdict["code"] != "STALE_FRAME" and verdict["reason"] != "self_reported_pass_rejected")
+            else str(verdict["code"] or "PROBE_FAILED")
+        )
+        viewport_info = {
+            "width": 800,
+            "height": 600,
+            "dpr": 1.0,
+            "scale": 1.0,
+            "scrollX": 0.0,
+            "scrollY": 0.0,
+            "orientation": "landscape",
+        }
 
         return {
             "ok": passed,
-            "code": "" if passed else ("PASSIVE_DRIFT_EXCLUDED" if passive_excluded else "PROBE_FAILED"),
+            "code": err_code,
+            "reason": str(verdict.get("reason") or ""),
             "stage": "web.verify",
+            "instanceKind": "isolated_verify",
+            "projectId": str(project_id or ""),
+            "artifactDigest": str(artifact_digest or ""),
+            "previewGeneration": int(preview_generation),
+            "frameId": frame_id,
+            "viewport": viewport_info,
+            "focusOwner": "ai",
             "verifiedLevel": verified_level,
             "evidenceSource": evidence_source,
             "browserBinary": Path(browser_bin).name,
@@ -2018,6 +2921,14 @@ def verify_web_preview(
             "inputStateChanged": input_state_changed,
             "changedKeys": changed_keys,
             "causalControl": causal_control,
+            "resource404s": resource_404s,
+            "stageChecklist": {
+                "serviceStarted": True,
+                "frameVisible": bool(canvas_ready or has_visible_canvas or bool(before_val.get("hasSvg")) or bool(dom_s1)),
+                "inputArrived": bool(dispatch_ok),
+                "targetChanged": bool(input_state_changed),
+                "gameplayVerified": bool(passed and (not causal_control["ran"] or causal_control["shiftedProbeConfirmed"])),
+            },
             "verificationAccounting": {
                 "inputDispatched": bool(dispatch_ok),
                 "requestedInputKey": requested_key,
@@ -2041,12 +2952,16 @@ def verify_web_preview(
                         console_errors[0]
                         if console_errors
                         else (
-                            f"Observed change in {', '.join(causal_control['excludedPassiveKeys'])} also occurred without input (passive timer/drift excluded)."
-                            if passive_excluded
+                            "Self-reported PASS flag without qualifying causal state/DOM delta rejected."
+                            if verdict.get("reason") in ("self_reported_pass_rejected", "self_reported_pass_constant")
                             else (
-                                "No qualifying input response observed in state or DOM/SVG. Inspect beforeState/heldState/beforeDom/heldDom or supply expect {path|selector, op}."
-                                if (canvas_ready or not has_visible_canvas)
-                                else "Canvas missing or blank in real browser."
+                                f"Observed change in {', '.join(causal_control['excludedPassiveKeys'])} also occurred without input (passive timer/drift excluded)."
+                                if passive_excluded
+                                else (
+                                    "No qualifying input response observed in state or DOM/SVG. Inspect beforeState/heldState/beforeDom/heldDom or supply expect {path|selector, op}."
+                                    if (canvas_ready or not has_visible_canvas)
+                                    else "Canvas missing or blank in real browser."
+                                )
                             )
                         )
                     )

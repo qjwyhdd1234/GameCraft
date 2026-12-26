@@ -65,23 +65,27 @@ def emit_web_preview_event(project_id: str, reason: str, root: Path | None = Non
 
 
 SCHEMAS: dict[str, str] = {
-    "web.inspect": "{} inspect Web project structure & sourceRevision",
+    "web.inspect": "{} inspect Web project profile, entry, moduleFormat, runtimeAssets, unsupported, expectedBuildStep, requiresUserApproval, runtimeAvailable & sourceRevision (read-only; never runs custom scripts)",
     "web.initialize": "{title?:str, overwrite?:bool} scaffold neutral Web shell",
-    "web.build": "{} validate refs & build immutable snapshot",
-    "web.preview": "{action?:'start'|'stop', artifactId?:str} control user preview",
-    "web.status": "{} check user preview status",
+    "web.build": "{expectedSourceRevision?:str} validate refs & build immutable snapshot bound to sourceRevision and buildRequestId",
+    "web.preview": "{action?:'start'|'stop', artifactId?:str} control user preview (instanceKind='user_preview')",
+    "web.status": "{} check user preview status (instanceKind, artifactDigest, previewGeneration, frameId, viewport, focusOwner)",
     "web.logs": "{limit?:int} read recent preview logs",
-    "web.verify": "{artifactId?:str, inputKey?:str (e.g. 'Space'|'ArrowRight'), holdMs?:50..1500, observeSelector?:str, expect?:{path?:str,selector?:str,attr?:str,op:'increase'|'decrease'|'change'}, timeoutSeconds?:num} isolated browser causal check (DOM/SVG/Canvas/state) + screenshot evidence; reports inputDispatched & observedTarget separately from user goal verdict",
+    "web.observe_frame": "{instanceKind?:'user_preview'|'isolated_verify', expectedArtifactDigest?:str, expectedPreviewGeneration?:int, includeState?:bool} read-only frame evidence, render rect, viewport, visible layers & focusOwner (never takes focus)",
+    "web.input": "{event:{kind:'key_down'|'key_up'|'key_press'|'click'|'pointer_down'|'pointer_move'|'pointer_up'|'touch'|'scroll', key?:str, x?:num, y?:num, deltaX?:num, deltaY?:num, holdMs?:0..1500, pointerId?:int, touchId?:int, button?:int}, frameId?:str, expectedArtifactDigest?:str, expectedPreviewGeneration?:int, contentRect?:{x:num,y:num,width:num,height:num}, logicalSize?:{width:num,height:num}, viewport?:{dpr?:num,scale?:num,scrollX?:num,scrollY?:num,iframeOffsetX?:num,iframeOffsetY?:num,letterbox?:{x:num,y:num,width:num,height:num}}, windowFocused?:bool, occluded?:bool, cancel?:bool, escape?:bool} send controlled structured input to active local preview only (hard-rejects script/URL, letterbox, stale frame, unfocused, scope change, or user takeover)",
+    "web.verify": "{artifactId?:str, inputKey?:str (e.g. 'Space'|'ArrowRight'), holdMs?:50..1500, observeSelector?:str, expect?:{path?:str,selector?:str,attr?:str,op:'increase'|'decrease'|'change'}, timeoutSeconds?:num, expectedArtifactDigest?:str, expectedPreviewGeneration?:int} isolated browser causal check (instanceKind='isolated_verify') + screenshot evidence; rejects self-reported PASS/silent/stale frames",
     "web.export": "{artifactId?:str} export clean static ZIP",
 }
 
 LABELS: dict[str, str] = {
-    "web.inspect": "检查 Web 游戏工程状态",
+    "web.inspect": "检查 Web 游戏工程状态与运行画像",
     "web.initialize": "初始化空白 Web 工程骨架",
     "web.build": "构建 Web 不可变快照",
     "web.preview": "启动/停止 Web 隔离预览服务",
     "web.status": "查看 Web 预览运行状态",
     "web.logs": "读取 Web 预览日志",
+    "web.observe_frame": "只读观察 Web 预览帧与渲染区域",
+    "web.input": "向受控 Web 本地预览发送结构化输入",
     "web.verify": "在隔离真实浏览器中验证 Web 游戏",
     "web.export": "导出 Web 静态游戏包",
 }
@@ -171,9 +175,17 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
 
     if name == "web.build":
         seq = _PREVIEW_MGR.next_build_seq(project_id=pid)
-        res = build_web_project(root, project_id=pid)
-        _PREVIEW_MGR.record_build(project_id=pid, build_result=res, build_seq=seq)
-        emit_web_preview_event(pid, "build", root=root)
+        breq_id = f"breq_{op_id}"
+        res = build_web_project(
+            root,
+            project_id=pid,
+            build_request_id=breq_id,
+            expected_source_revision=str(args.get("expectedSourceRevision") or "").strip(),
+        )
+        recorded = _PREVIEW_MGR.record_build(project_id=pid, build_result=res, build_seq=seq)
+        res["buildSeq"] = seq
+        res["appliedAsCurrent"] = bool(recorded)
+        emit_web_preview_event(pid, "build" if res.get("ok") else "build_failed", root=root)
         res["receipt"] = make_receipt(
             operation_id=op_id,
             project_id=pid,
@@ -244,6 +256,68 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         res = _PREVIEW_MGR.logs(project_id=pid, limit=int(args.get("limit") or 50))
         return _wrap_tx(res, mutated=False, summary=f"已读取 {len(res.get('logs') or [])} 条 Web 预览日志。")
 
+    if name == "web.observe_frame":
+        exp_gen_raw = args.get("expectedPreviewGeneration")
+        exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
+        res = _PREVIEW_MGR.observe_frame(
+            project_id=pid,
+            expected_project_id=str(args.get("expectedProjectId") or "").strip(),
+            expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
+            expected_preview_generation=exp_gen,
+            instance_kind=str(args.get("instanceKind") or "user_preview").strip() or "user_preview",
+            include_state=bool(args.get("includeState", True)),
+        )
+        return _wrap_tx(
+            res,
+            mutated=False,
+            summary=(
+                f"已只读观察帧 {res.get('frameId')}（instanceKind={res.get('instanceKind')}, focusOwner={res.get('focusOwner')}）"
+                if res.get("ok")
+                else str(res.get("error") or "无法观察 Web 预览帧")
+            ),
+        )
+
+    if name == "web.input":
+        exp_gen_raw = args.get("expectedPreviewGeneration")
+        exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
+        res = _PREVIEW_MGR.dispatch_input(
+            project_id=pid,
+            event=args.get("event") if isinstance(args.get("event"), dict) else args.get("event"),
+            expected_project_id=str(args.get("expectedProjectId") or "").strip(),
+            expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
+            expected_preview_generation=exp_gen,
+            frame_id=str(args.get("frameId") or "").strip(),
+            content_rect=args.get("contentRect") if isinstance(args.get("contentRect"), dict) else None,
+            logical_size=args.get("logicalSize") if isinstance(args.get("logicalSize"), dict) else None,
+            viewport=args.get("viewport") if isinstance(args.get("viewport"), dict) else None,
+            window_focused=args.get("windowFocused") if isinstance(args.get("windowFocused"), bool) else None,
+            occluded=args.get("occluded") if isinstance(args.get("occluded"), bool) else None,
+            active_window=args.get("activeWindow") if isinstance(args.get("activeWindow"), bool) else None,
+            cancel=bool(args.get("cancel", False)),
+            escape=bool(args.get("escape", False)),
+            op_id=op_id,
+        )
+        res["receipt"] = make_receipt(
+            operation_id=op_id,
+            project_id=pid,
+            source_revision=str(res.get("sourceRevision") or ""),
+            target="web",
+            artifact_id=str(res.get("artifactId") or ""),
+            artifact_digest=str(res.get("artifactDigest") or ""),
+            source_saved=True,
+            build_passed=True,
+            verified_level="none",
+        )
+        return _wrap_tx(
+            res,
+            mutated=bool(res.get("inputDispatched")),
+            summary=(
+                f"已向受控预览发送输入 {res.get('eventKind')} (seq={res.get('inputSeq')})"
+                if res.get("ok")
+                else str(res.get("error") or "输入被拒绝")
+            ),
+        )
+
     if name == "web.verify":
         artifact_id = str(args.get("artifactId") or "").strip()
         artifact_digest = ""
@@ -273,6 +347,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
 
         # Always spin up an ephemeral isolated HTTP server and run Edge verification off the main asyncio event loop!
         ephemeral_url, ephemeral_srv = await asyncio.to_thread(start_ephemeral_preview, serve_dir)
+        exp_gen_raw = args.get("expectedPreviewGeneration")
+        exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
         try:
             ver = await asyncio.to_thread(
                 verify_web_preview,
@@ -283,6 +359,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 hold_ms=args.get("holdMs", 260),
                 expect=args.get("expect"),
                 observe_selector=args.get("observeSelector"),
+                project_id=pid,
+                artifact_digest=artifact_digest,
+                preview_generation=1,
+                expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
+                expected_preview_generation=exp_gen,
             )
             ev_refs = [ver["screenshotPath"]] if ver.get("screenshotPath") else []
             if ev_refs and ctx.get("dataDir") and ctx.get("sessionId") and ctx.get("runId"):

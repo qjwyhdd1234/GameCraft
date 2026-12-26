@@ -431,4 +431,74 @@ describe("WebGamePreviewPane", () => {
       expect(onReturnToChat).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("displays '当前预览落后一次修改' when local revision diverges from preview revision even if stale flag is false", () => {
+    const divergedState: WebPreviewState = {
+      ...baseRunningState,
+      stale: false,
+      sourceRevision: "rev_old_11111111",
+      currentSourceRevision: "rev_new_22222222",
+      lastBuildError: "Unexpected token in main.js",
+    };
+    render(
+      <WebGamePreviewPane
+        projectId="proj_web_1"
+        projectName="星际避航者"
+        webState={divergedState}
+        onStateChange={vi.fn()}
+        onReturnToChat={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("web-stale-badge").textContent).toContain("当前预览落后一次修改");
+    expect(screen.getByTestId("web-build-error-banner").textContent).toContain("当前仍显示旧画面");
+    expect(screen.getByTestId("web-instance-kind").textContent).toContain("user_preview");
+  });
+
+  it("toggles takeover and release controls cleanly between none and user", async () => {
+    const onStateChange = vi.fn();
+    mockApi.takeoverWebPreview
+      .mockResolvedValueOnce({
+        ok: true,
+        state: { ...baseRunningState, inputOwner: "user", inputEpoch: 2 },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        state: { ...baseRunningState, inputOwner: "none", inputEpoch: 3 },
+      });
+
+    const { rerender } = render(
+      <WebGamePreviewPane
+        projectId="proj_web_1"
+        projectName="星际避航者"
+        webState={baseRunningState}
+        onStateChange={onStateChange}
+        onReturnToChat={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("web-takeover-btn"));
+    await waitFor(() => {
+      expect(mockApi.takeoverWebPreview).toHaveBeenCalledWith("proj_web_1", "user");
+    });
+
+    rerender(
+      <WebGamePreviewPane
+        projectId="proj_web_1"
+        projectName="星际避航者"
+        webState={{ ...baseRunningState, inputOwner: "user", inputEpoch: 2 }}
+        onStateChange={onStateChange}
+        onReturnToChat={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("web-takeover-btn").textContent).toContain("释放控制");
+    fireEvent.click(screen.getByTestId("web-takeover-btn"));
+    await waitFor(() => {
+      expect(mockApi.takeoverWebPreview).toHaveBeenCalledWith("proj_web_1", "none");
+    });
+  });
 });
