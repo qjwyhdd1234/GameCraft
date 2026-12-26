@@ -821,6 +821,13 @@ async def undo_in_lock(
                 from . import mesh as mesh_tools
 
                 fn, name = mesh_tools.invoke, "mesh.undo"
+            elif (
+                op["tool"] in ("effect.create", "effect.patch_layer", "effect.timeline")
+                or (isinstance(key, str) and key.startswith("effectundo:"))
+            ):
+                from . import effect as effect_tools
+
+                fn, name = effect_tools.invoke, "effect.undo"
             else:
                 fn, name = editors.invoke, "stage.undo"
             ctx["callId"] = uid("undo")
