@@ -1,7 +1,7 @@
 {
-  "version": "0.10.11",
+  "version": "0.10.12",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-26",
-  "notes": "GameCraft v0.10.11（Wave 1.4.3.1 稳定闭环版）：完成 Web 游戏自主制作、自然语言选择性撤销与人工修改保护闭环；加固默认导出防覆盖与 4 路并发/非硬链接卷独立目录安全发布；修正当前构建过期误报、导出恢复串包与历史快照去重隔离；修复 CI 双端全量后端测试环境与旧测试桩隔离问题，恢复 macOS ARM64 + Windows x64 双端自动发布。"
+  "notes": "GameCraft v0.10.12：统一接入 92 项 Agent 运行时工具（含四平台 2D/音频/动画只读检查、本地特效全流程、地图取回与云素材目录）；修复几何 QA 悬空误判（BVH 相交/双向表面与边接触/包含检测）、网格候选多错诊断与局部修补护栏、特效目标绑定与 EVIDENCE_MISMATCH 诊断、Agent 有界进展返修、以及 Roblox Studio 生产桥接与 Luau JSON 协议规范化；升级三元组安全 QA 沙盒。"
 }
