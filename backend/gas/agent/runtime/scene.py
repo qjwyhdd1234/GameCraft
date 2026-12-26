@@ -2014,8 +2014,11 @@ def _resolve_draft_placement(ctx: Json, args: Json) -> tuple[Json, Json, Json]:
         or (draft.get("meta") or {}).get("projectId")
         or (ctx.get("_draftProjects") or {}).get(draft_id)
     )
-    if draft_project and ctx.get("projectId") and str(draft_project) != str(ctx["projectId"]):
-        raise ValueError("草稿不属于当前工程，已停止入场。")
+    if ctx.get("projectId"):
+        if not draft_project:
+            raise ValueError("UNOWNED_DRAFT: 草稿无工程归属，禁止自动解析入场。")
+        if str(draft_project) != str(ctx["projectId"]):
+            raise ValueError("草稿不属于当前工程，已停止入场。")
     known = ctx.setdefault("_draftVersions", {})
     actual_version = str(draft.get("versionId") or "")
     target_draft = draft

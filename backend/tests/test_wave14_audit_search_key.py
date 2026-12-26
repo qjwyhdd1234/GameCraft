@@ -149,13 +149,22 @@ class TestWave141LoopCompactionLedgerAndDelivery(unittest.TestCase):
     def test_compact_prompt_tools_excludes_roblox_editors_for_web_projects(self) -> None:
         web_ctx = {"mode": "agent", "engineKind": "web", "webEnabled": True, "allowStudio": False, "worker": False}
         reg = rtools.registry(web_ctx)
-        self.assertNotIn("model.create", reg)
-        self.assertNotIn("stage.edit", reg)
+        # Phase 3 G09: local generic creation tools are shared across engines,
+        # while Roblox Studio target tools remain strictly excluded from Web.
+        self.assertIn("model.create", reg)
+        self.assertIn("stage.edit", reg)
+        self.assertIn("mesh.generate", reg)
+        self.assertIn("material.patch", reg)
+        self.assertNotIn("scene.patch", reg)
+        self.assertNotIn("script.sync", reg)
+        self.assertNotIn("playtest.control", reg)
+        self.assertNotIn("vfx.attach", reg)
         self.assertIn("web.verify", reg)
         self.assertIn("project.search", reg)
         compact = rtools.compact_prompt_tools(reg)
         self.assertIn("expect?:", compact["web.verify"])
-        self.assertLess(len(str(compact)), 5000)
+        self.assertIn("batches", compact["model.create"])
+        self.assertLess(len(str(compact)), 6500)
 
     def test_goal_coverage_matches_verified_goal_ids_and_delivery_flags_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -42,6 +42,9 @@ READS: frozenset[str] = frozenset(
         "web.observe_frame",
         "mini.check_portable",
         "mini.inspect_target",
+        "mesh.capabilities",
+        "mesh.inspect_glb",
+        "material.inspect",
         "memory.query",
         "memory.continuity",
     )
@@ -62,6 +65,11 @@ _EFFECTS: dict[str, str] = {
     "stage.edit": "edit",
     "stage.refine": "refine",
     "stage.undo": "undo",
+    "mesh.capabilities": "read",
+    "mesh.inspect_glb": "read",
+    "mesh.generate": "create",
+    "material.inspect": "read",
+    "material.patch": "modify",
     "task.create": "task",
     "task.resume": "task",
     "task.revise": "task",
@@ -308,9 +316,11 @@ def authorize_operation(
     """Authorize one typed tool call without inspecting any natural language text."""
     target = operation_target(tool, args)
     effect = operation_effect(tool)
-    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
-    if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+    engine_kind = str(ctx.get("engineKind") or "").strip().lower()
+    if not engine_kind:
         engine_kind = "roblox"
+    elif engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+        engine_kind = "unsupported"
     if engine_kind == "roblox" and tool.startswith(("web.", "mini.")):
         return _verdict(
             False,
@@ -319,10 +329,18 @@ def authorize_operation(
             target=target,
             effect=effect,
         )
-    if engine_kind in ("web", "mini_wx", "mini_tt") and tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")):
+    if engine_kind != "roblox" and tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")):
         return _verdict(
             False,
             reason=f"当前工程引擎（{engine_kind}）不支持 Roblox Studio 工具。",
+            code="engine_mismatch",
+            target=target,
+            effect=effect,
+        )
+    if engine_kind == "unsupported" and tool.startswith(("web.", "mini.")):
+        return _verdict(
+            False,
+            reason=f"当前工程引擎（{engine_kind}）不受支持。",
             code="engine_mismatch",
             target=target,
             effect=effect,
@@ -455,6 +473,8 @@ def authorize_operation(
         "project.stage",
         "project.commit_stage",
         "project.discard_stage",
+        "mesh.generate",
+        "material.patch",
     ):
         if ctx.get("worker"):
             return _verdict(

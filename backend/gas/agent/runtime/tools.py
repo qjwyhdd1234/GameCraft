@@ -56,6 +56,9 @@ READS = frozenset(
         "web.observe_frame",
         "mini.check_portable",
         "mini.inspect_target",
+        "mesh.capabilities",
+        "mesh.inspect_glb",
+        "material.inspect",
         "memory.query",
         "memory.continuity",
     )
@@ -89,6 +92,11 @@ LABELS = {
     "project.stage_info": "检查暂存摘要与冲突状态",
     "project.commit_stage": "校验并提交多文件暂存",
     "project.discard_stage": "丢弃未提交暂存",
+    "mesh.capabilities": "探测本地 3D 建模与预检能力",
+    "mesh.inspect_glb": "预检工程内 GLB 网格与材质结构",
+    "mesh.generate": "受控沙箱生成 3D 网格草稿",
+    "material.inspect": "读取草稿材质 PBR 与三渲二参数",
+    "material.patch": "按版本修改草稿材质与三渲二参数",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
@@ -165,9 +173,8 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             else playtest_reason
         )
     )
-    is_web_or_mini = engine_kind in ("web", "mini_wx", "mini_tt")
-    editors_enabled = (not is_worker) and (not is_web_or_mini)
-    editors_reason = "worker_forbidden" if is_worker else ("engine_mismatch" if is_web_or_mini else "")
+    editors_enabled = not is_worker
+    editors_reason = "worker_forbidden" if is_worker else ""
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
         (evidence, True, ""),
@@ -190,6 +197,12 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (memory_tools, bool(memory_enabled), "" if memory_enabled else "feature_disabled"),
     ]
+    try:
+        from . import mesh as _mesh_tools
+
+        module_specs.append((_mesh_tools, True, ""))
+    except Exception:
+        pass
 
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
@@ -213,6 +226,8 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                 "project.stage",
                 "project.commit_stage",
                 "project.discard_stage",
+                "mesh.generate",
+                "material.patch",
             ):
                 tool_enabled = False
                 tool_reason = "worker_forbidden"
@@ -369,7 +384,7 @@ def compact_prompt_tools(
     reg: dict[str, tuple[str, Any]],
     *,
     max_desc_chars: int = 260,
-    max_prose_chars: int = 32,
+    max_prose_chars: int = 12,
 ) -> dict[str, str]:
     """Return compact 1-line tool schemas for per-step LLM prompts (full schemas stay in tools.describe).
 

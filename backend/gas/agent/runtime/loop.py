@@ -74,6 +74,15 @@ _PRESERVED_SUMMARY_KEYS = (
     "hasMore",
     "returned",
     "total",
+    "totalParts",
+    "returnedParts",
+    "materials",
+    "materialRefs",
+    "rig",
+    "rigRef",
+    "parts",
+    "draftId",
+    "versionId",
     "view",
     "studioId",
     "studioPath",
@@ -249,7 +258,7 @@ def _compact_result_entry(entry):
     if isinstance(data_obj, dict):
         slim_data = {
             k: data_obj[k]
-            for k in ("targetRef", "evidenceId", "nextCursor", "hasMore", "errorCode", "modelId", "draftId", "versionId", "targetAcquisition")
+            for k in ("targetRef", "evidenceId", "nextCursor", "hasMore", "errorCode", "modelId", "draftId", "versionId", "targetAcquisition", "totalParts", "returnedParts")
             if k in data_obj and data_obj[k] is not None
         }
         raw_items = data_obj.get("items")

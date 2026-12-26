@@ -1904,20 +1904,51 @@ def create_app(
             "liveCount": 0,
             "reason": "studio_unavailable",
         }
+        studio_mode = "Edit"
+        studio_edit_bound = True
+        playtest_cross_turn = False
         if allow_studio and engine_kind == "roblox":
             try:
                 binding = await resolve_studio_binding(bridge, poll_attempts=1, poll_delay=0.05)
             except Exception:
                 pass
+            if binding.get("reason") == "studio_not_in_edit_mode" and isinstance(binding.get("liveStudio"), dict):
+                live_info = binding["liveStudio"]
+                live_id = str(live_info.get("id") or "").strip()
+                if live_id:
+                    from .agent.runtime.playtest import _is_playing_state
+
+                    cur_state: Any = None
+                    try:
+                        cur_state = await bridge.get_studio_state(studio_id=live_id)
+                    except Exception:
+                        cur_state = None
+                    from .engines.spatial_studio import _studio_state_flags, normalize_studio_state
+
+                    cs_flags = _studio_state_flags(normalize_studio_state(cur_state)) if cur_state is not None else {"empty": True}
+                    effective_state = live_info if (cs_flags.get("empty") or cs_flags.get("error")) else cur_state
+                    if _is_playing_state(effective_state):
+                        binding = {
+                            **binding,
+                            "studioBound": True,
+                            "studioId": live_id,
+                            "reason": "playtest_cross_turn",
+                        }
+                        studio_mode = "Play"
+                        studio_edit_bound = False
+                        playtest_cross_turn = True
         else:
             binding["reason"] = "engine_mismatch" if engine_kind != "roblox" else "studio_disabled"
         ctx = {
             "mode": str(mode or "agent"),
             "previewOnly": bool(preview_only),
             "worker": bool(worker),
-            "allowStudio": bool(allow_studio),
+            "allowStudio": bool(allow_studio) if engine_kind == "roblox" else False,
             "studioId": binding["studioId"] if binding["studioBound"] else "",
             "studioBound": bool(binding["studioBound"]),
+            "studioMode": studio_mode,
+            "studioEditBound": studio_edit_bound,
+            "playtestCrossTurn": playtest_cross_turn,
             "studioCount": int(binding["studioCount"]),
             "studioReason": str(binding.get("reason") or ""),
             "projectId": str((proj or {}).get("id") or ""),
@@ -6400,12 +6431,32 @@ def create_app(
 
     @app.post("/api/workbench/vfx/create")
     async def api_workbench_create_vfx(payload: dict[str, Any]):
-        preset = vfx_workbench.create_vfx_preset(
-            name=str(payload.get("name") or "Custom VFX"),
-            layers=list(payload.get("layers") or []),
-            description=str(payload.get("description") or ""),
-            vfx_id=payload.get("vfxId"),
-        )
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
+        try:
+            try:
+                preset = vfx_workbench.create_vfx_preset(
+                    name=str(payload.get("name") or "Custom VFX"),
+                    layers=list(payload.get("layers") or []),
+                    description=str(payload.get("description") or ""),
+                    vfx_id=payload.get("vfxId"),
+                    project_id=active_pid,
+                )
+            except TypeError:
+                preset = vfx_workbench.create_vfx_preset(
+                    name=str(payload.get("name") or "Custom VFX"),
+                    layers=list(payload.get("layers") or []),
+                    description=str(payload.get("description") or ""),
+                    vfx_id=payload.get("vfxId"),
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            code = "VFX_ID_CONFLICT" if "VFX_ID_CONFLICT" in msg else "UNVERIFIED"
+            status_code = 409 if code == "VFX_ID_CONFLICT" else 400
+            return JSONResponse({"ok": False, "code": code, "error": msg}, status_code=status_code)
+        if isinstance(preset, dict) and preset.get("ok") is False:
+            code = str(preset.get("code") or "")
+            status_code = 409 if code in ("VFX_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") else 400
+            return JSONResponse(preset, status_code=status_code)
         return {"ok": True, "preset": preset}
 
     @app.post("/api/workbench/vfx/{vfx_id}/preview")
@@ -6565,7 +6616,23 @@ def create_app(
             denied = _guard_workbench_draft(overwrite_id, allow_shared_read=False)
             if denied is not None:
                 return denied
-        return asset_workbench.import_roundtrip_package(dict(payload.get("package") or payload), overwrite_draft_id=overwrite_id)
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
+        pkg = dict(payload.get("package") or payload)
+        try:
+            res = asset_workbench.import_roundtrip_package(
+                pkg,
+                overwrite_draft_id=overwrite_id,
+                project_id=active_pid,
+                overwrite=bool(payload.get("overwrite", False)),
+                expected_version_id=str(payload.get("expectedVersionId") or ""),
+            )
+        except TypeError:
+            res = asset_workbench.import_roundtrip_package(pkg, overwrite_draft_id=overwrite_id)
+        if isinstance(res, dict) and res.get("ok") is False:
+            code = str(res.get("code") or "")
+            status_code = 409 if code in ("DRAFT_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") else 400
+            return JSONResponse(res, status_code=status_code)
+        return res
 
     @app.get("/api/workbench/assets/{draft_id}/audit")
     async def api_workbench_asset_audit(draft_id: str):
@@ -6642,7 +6709,32 @@ def create_app(
 
     @app.post("/api/workbench/vfx/import")
     async def api_workbench_vfx_import(payload: dict[str, Any]):
-        return vfx_workbench.import_vfx_bundle(dict(payload.get("bundle") or payload), new_vfx_id=str(payload.get("newVfxId") or ""), new_name=str(payload.get("newName") or ""))
+        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
+        bundle = dict(payload.get("bundle") or payload)
+        try:
+            try:
+                res = vfx_workbench.import_vfx_bundle(
+                    bundle,
+                    new_vfx_id=str(payload.get("newVfxId") or ""),
+                    new_name=str(payload.get("newName") or ""),
+                    project_id=active_pid,
+                )
+            except TypeError:
+                res = vfx_workbench.import_vfx_bundle(
+                    bundle,
+                    new_vfx_id=str(payload.get("newVfxId") or ""),
+                    new_name=str(payload.get("newName") or ""),
+                )
+        except ValueError as exc:
+            msg = str(exc)
+            code = "VFX_ID_CONFLICT" if "VFX_ID_CONFLICT" in msg else "UNVERIFIED"
+            status_code = 409 if code == "VFX_ID_CONFLICT" else 400
+            return JSONResponse({"ok": False, "code": code, "error": msg}, status_code=status_code)
+        if isinstance(res, dict) and res.get("ok") is False:
+            code = str(res.get("code") or "")
+            status_code = 409 if code in ("VFX_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") else 400
+            return JSONResponse(res, status_code=status_code)
+        return res
 
     @app.post("/api/workbench/vfx/{vfx_id}/clone")
     async def api_workbench_vfx_clone(vfx_id: str, payload: dict[str, Any] | None = None):
@@ -7576,9 +7668,26 @@ def create_app(
             return str(proj.get(key) or default)
         return str(getattr(proj, key, default) or default)
 
-    def _resolve_web_project(project_id: str | None) -> tuple[Any, Path]:
-        pid = str(project_id or "").strip() or str(cfg_store.get().activeProjectId or "")
-        proj = _require_project(pid)
+    def _resolve_web_project(project_id: str | None, *, require_web_engine: bool = False) -> tuple[Any, Path]:
+        explicit_pid = str(project_id or "").strip()
+        proj = cfg_store.get_project(explicit_pid or None)
+        if proj is None:
+            raise HTTPException(status_code=404, detail=f"Project not found: {explicit_pid}")
+        if require_web_engine:
+            ek = str(
+                _pget(proj, "engineKind")
+                or _pget(proj, "engine_kind")
+                or _pget(proj, "kind")
+                or "roblox"
+            ).strip().lower()
+            if ek not in ("web", "mini_wx", "mini_tt"):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "ENGINE_MISMATCH",
+                        "error": f"当前工程类型（{ek}）不支持 Web 构建、预览或导出。",
+                    },
+                )
         root = Path(_pget(proj, "root")).resolve()
         if not root.is_dir():
             raise HTTPException(status_code=404, detail=f"Project root not found: {root}")
@@ -7691,7 +7800,7 @@ def create_app(
 
     @app.post("/api/web/build")
     async def api_web_build(body: dict[str, Any] = Body(default={})):
-        proj, root = _resolve_web_project(body.get("projectId"))
+        proj, root = _resolve_web_project(body.get("projectId"), require_web_engine=True)
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
         seq = mgr.next_build_seq(project_id=pid)
@@ -7703,7 +7812,7 @@ def create_app(
 
     @app.post("/api/web/preview/start")
     async def api_web_preview_start(body: dict[str, Any] = Body(default={})):
-        proj, root = _resolve_web_project(body.get("projectId"))
+        proj, root = _resolve_web_project(body.get("projectId"), require_web_engine=True)
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
         artifact_id = str(body.get("artifactId") or "").strip()
@@ -7819,7 +7928,7 @@ def create_app(
 
     @app.post("/api/web/export")
     async def api_web_export(body: dict[str, Any] = Body(default={})):
-        proj, root = _resolve_web_project(body.get("projectId"))
+        proj, root = _resolve_web_project(body.get("projectId"), require_web_engine=True)
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
         artifact_id = str(body.get("artifactId") or "").strip()

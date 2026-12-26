@@ -55,8 +55,12 @@ class ScopeRef:
 
 
 def normalize_engine_kind(engine_kind: Any) -> str:
-    ek = str(engine_kind or "roblox").strip().lower()
-    return ek if ek in VALID_ENGINE_KINDS else "roblox"
+    raw = str(engine_kind or "").strip().lower()
+    if not raw:
+        return "roblox"
+    if raw in VALID_ENGINE_KINDS:
+        return raw
+    return "unsupported"
 
 
 def normalize_memory_mode(mode: Any, *, enabled: bool | None = None) -> tuple[bool, str]:
