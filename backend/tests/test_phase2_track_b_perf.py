@@ -594,5 +594,345 @@ class TestB04MultiFileStaging(unittest.TestCase):
             self.assertTrue(any(c["path"] == "b.js" for c in cm["conflicts"]))
 
 
+class TestPhase21StageSafetyAndLoopWiring(unittest.IsolatedAsyncioTestCase):
+    def _make_ctx(self, root: Path, data: Path, *, call_id: str = "c1", epoch: int = 3, boot_id: str = "boot_a"):
+        return {
+            "projectId": "p1",
+            "sessionId": "s1",
+            "runId": "r1",
+            "callId": call_id,
+            "engineKind": "web",
+            "mode": "agent",
+            "worker": False,
+            "root": root,
+            "dataDir": data,
+            "scopeEpoch": epoch,
+            "scopeBootId": boot_id,
+            "context_ok": lambda: True,
+        }
+
+    async def test_p001_external_save_after_stage_preserves_manual_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            data = Path(td) / "data"
+            root.mkdir()
+            data.mkdir()
+            fb = root / "b.js"
+            fa = root / "a.js"
+            fb.write_text("const before = 0;", encoding="utf-8")
+            ctx = self._make_ctx(root, data)
+            ver = (await project.invoke(None, "project.read", {"path": "b.js"}, ctx))["version"]
+            st = await project.invoke(
+                None,
+                "project.stage",
+                {
+                    "items": [
+                        {"op": "create", "path": "a.js", "expectedAbsent": True, "content": "const a = 1;"},
+                        {"op": "replace", "path": "b.js", "baseVersion": ver, "content": "const ai = 2;"},
+                    ]
+                },
+                ctx,
+            )
+            self.assertTrue(st["ok"], st)
+            orig_stage = project._stage
+            seen = []
+
+            def _after_stage(*a, **kw):
+                out = orig_stage(*a, **kw)
+                if a[1] == "const ai = 2;" and not seen:
+                    fb.write_text("const artist = 3;", encoding="utf-8")
+                    seen.append("saved")
+                return out
+
+            with patch.object(project, "_stage", side_effect=_after_stage):
+                cm = await project.invoke(
+                    None,
+                    "project.commit_stage",
+                    {"stageId": st["stageId"], "manifestDigest": st["manifestDigest"]},
+                    self._make_ctx(root, data, call_id="c2"),
+                )
+            self.assertEqual(seen, ["saved"])
+            self.assertFalse(cm["ok"])
+            self.assertEqual(cm["errorCode"], "STAGING_CONFLICT")
+            self.assertEqual(fb.read_text(encoding="utf-8"), "const artist = 3;")
+            self.assertFalse(fa.exists())
+
+    async def test_p002_readback_errors_first_mid_last_and_persistent_unknown(self) -> None:
+        for fail_name in ("a.js", "b.js", "c.js"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "proj"
+                data = Path(td) / "data"
+                root.mkdir()
+                data.mkdir()
+                fa, fb, fc = root / "a.js", root / "b.js", root / "c.js"
+                fa.write_text("const a0 = 0;", encoding="utf-8")
+                fb.write_text("const b0 = 0;", encoding="utf-8")
+                fc.write_text("const c0 = 0;", encoding="utf-8")
+                ctx = self._make_ctx(root, data)
+                va = (await project.invoke(None, "project.read", {"path": "a.js"}, ctx))["version"]
+                vb = (await project.invoke(None, "project.read", {"path": "b.js"}, ctx))["version"]
+                vc = (await project.invoke(None, "project.read", {"path": "c.js"}, ctx))["version"]
+                st = await project.invoke(
+                    None,
+                    "project.stage",
+                    {
+                        "items": [
+                            {"op": "replace", "path": "a.js", "baseVersion": va, "content": "const a1 = 1;"},
+                            {"op": "replace", "path": "b.js", "baseVersion": vb, "content": "const b1 = 1;"},
+                            {"op": "replace", "path": "c.js", "baseVersion": vc, "content": "const c1 = 1;"},
+                        ]
+                    },
+                    ctx,
+                )
+                orig_snap = project._snapshot
+                seen = []
+
+                def _once_fail(*a, **kw):
+                    if a[1] == fail_name and not seen and (root / fail_name).read_text(encoding="utf-8").endswith("= 1;"):
+                        seen.append(fail_name)
+                        raise OSError(f"transient readback failure on {fail_name}")
+                    return orig_snap(*a, **kw)
+
+                with patch.object(project, "_snapshot", side_effect=_once_fail):
+                    cm = await project.invoke(
+                        None,
+                        "project.commit_stage",
+                        {"stageId": st["stageId"], "manifestDigest": st["manifestDigest"]},
+                        self._make_ctx(root, data, call_id="c2"),
+                    )
+                self.assertEqual(seen, [fail_name])
+                self.assertFalse(cm["ok"])
+                self.assertEqual(cm["status"], "rolled_back", (fail_name, cm))
+                self.assertFalse(cm["mutated"])
+                self.assertEqual(fa.read_text(encoding="utf-8"), "const a0 = 0;")
+                self.assertEqual(fb.read_text(encoding="utf-8"), "const b0 = 0;")
+                self.assertEqual(fc.read_text(encoding="utf-8"), "const c0 = 0;")
+
+        # Persistent I/O failure on b.js must report `unknown`, `mutated=True`, never `rolled_back`.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            data = Path(td) / "data"
+            root.mkdir()
+            data.mkdir()
+            fa, fb = root / "a.js", root / "b.js"
+            fa.write_text("const a0 = 0;", encoding="utf-8")
+            fb.write_text("const b0 = 0;", encoding="utf-8")
+            ctx = self._make_ctx(root, data)
+            va = (await project.invoke(None, "project.read", {"path": "a.js"}, ctx))["version"]
+            vb = (await project.invoke(None, "project.read", {"path": "b.js"}, ctx))["version"]
+            st = await project.invoke(
+                None,
+                "project.stage",
+                {
+                    "items": [
+                        {"op": "replace", "path": "a.js", "baseVersion": va, "content": "const a1 = 1;"},
+                        {"op": "replace", "path": "b.js", "baseVersion": vb, "content": "const b1 = 1;"},
+                    ]
+                },
+                ctx,
+            )
+            orig_snap = project._snapshot
+
+            def _persistent_fail(*a, **kw):
+                if a[1] == "b.js" and fb.read_text(encoding="utf-8") == "const b1 = 1;":
+                    raise OSError("persistent readback failure on b.js")
+                return orig_snap(*a, **kw)
+
+            with patch.object(project, "_snapshot", side_effect=_persistent_fail):
+                cm = await project.invoke(
+                    None,
+                    "project.commit_stage",
+                    {"stageId": st["stageId"], "manifestDigest": st["manifestDigest"]},
+                    self._make_ctx(root, data, call_id="c2"),
+                )
+            self.assertFalse(cm["ok"])
+            self.assertEqual(cm["status"], "unknown")
+            self.assertTrue(cm["mutated"])
+            self.assertIn("b.js", cm.get("affectedFiles", []))
+
+            # Once disk reads recover, startup reconciliation restores b.js cleanly without touching unrelated files.
+            reports = project.reconcile_pending_stage_journals(data, root, project_id="p1", session_id="s1")
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["state"], "rolled_back")
+            self.assertEqual(fa.read_text(encoding="utf-8"), "const a0 = 0;")
+            self.assertEqual(fb.read_text(encoding="utf-8"), "const b0 = 0;")
+
+    async def test_p002_transactions_preserves_partial_unknown_and_marks_dirty(self) -> None:
+        from gas.agent.runtime import transactions
+        from gas.agent.runtime.contracts import Decision
+
+        class _FakeJournal:
+            def __init__(self):
+                self.marks = []
+            def reserve(self, rid, tool, fp, step):
+                return "call_x"
+            def mark(self, key, state, report=None):
+                self.marks.append((key, state, report))
+
+        fake_agent = MagicMock()
+        fake_agent.write_lock = asyncio.Lock()
+        fake_agent.journal = _FakeJournal()
+        fake_agent.steer_broker = MagicMock(has_pending=MagicMock(return_value=False))
+        fake_agent.viewport_stream = None
+
+        for status_val in ("partial", "unknown"):
+            async def _stub_tool(_a, _n, _args, _ctx, _st=status_val):
+                return {"ok": False, "verified": False, "mutated": True, "status": _st, "summary": _st}
+
+            ctx = {
+                "projectId": "p1",
+                "sessionId": "s1",
+                "runId": "run_1",
+                "mode": "agent",
+                "engineKind": "web",
+                "root": Path("."),
+                "context_ok": lambda: True,
+                "_sourceRevisionDirty": False,
+            }
+            dec = Decision(kind="call", tool="project.commit_stage", args={"stageId": "s", "manifestDigest": "d"}, message="")
+            res = await transactions.execute(fake_agent, ctx, dec, {"project.commit_stage": ("commit", _stub_tool)}, 1)
+            self.assertEqual(res["status"], status_val)
+            self.assertEqual(res["mutationStatus"], status_val)
+            self.assertTrue(ctx["_sourceRevisionDirty"])
+
+    async def test_p101_stage_epoch_and_boot_id_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            data = Path(td) / "data"
+            root.mkdir()
+            data.mkdir()
+            fa = root / "a.js"
+            st = await project.invoke(
+                None,
+                "project.stage",
+                {"items": [{"op": "create", "path": "a.js", "expectedAbsent": True, "content": "const a = 1;"}]},
+                self._make_ctx(root, data, epoch=3, boot_id="boot_1"),
+            )
+            self.assertTrue(st["ok"])
+            # Stale epoch on commit_stage rejected with zero disk write
+            cm_epoch = await project.invoke(
+                None,
+                "project.commit_stage",
+                {"stageId": st["stageId"], "manifestDigest": st["manifestDigest"]},
+                self._make_ctx(root, data, call_id="c2", epoch=5, boot_id="boot_1"),
+            )
+            self.assertFalse(cm_epoch["ok"])
+            self.assertEqual(cm_epoch["errorCode"], "EPOCH_STALE")
+            self.assertFalse(fa.exists())
+            # Stale boot_id (restart) rejected on both append and commit
+            cm_boot = await project.invoke(
+                None,
+                "project.commit_stage",
+                {"stageId": st["stageId"], "manifestDigest": st["manifestDigest"]},
+                self._make_ctx(root, data, call_id="c3", epoch=3, boot_id="boot_2"),
+            )
+            self.assertFalse(cm_boot["ok"])
+            self.assertEqual(cm_boot["errorCode"], "SCOPE_CHANGED")
+            app_stale = await project.invoke(
+                None,
+                "project.stage",
+                {
+                    "stageId": st["stageId"],
+                    "manifestDigest": st["manifestDigest"],
+                    "items": [{"op": "create", "path": "b.js", "expectedAbsent": True, "content": "const b = 2;"}],
+                },
+                self._make_ctx(root, data, call_id="c4", epoch=5, boot_id="boot_1"),
+            )
+            self.assertFalse(app_stale["ok"])
+            self.assertEqual(app_stale["errorCode"], "EPOCH_STALE")
+
+    async def test_p103_and_p104_loop_production_wiring(self) -> None:
+        from gas.engines.web.builder import _compute_source_revision
+        from gas.memory.store import ProjectMemoryStore
+
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td).resolve()
+            root = data / "proj_web"
+            root.mkdir()
+            prompts: list[dict] = []
+
+            async def _fake_ask(_system: str, prompt: str, _images=()):
+                prompts.append(json.loads(prompt))
+                return {"text": json.dumps({"kind": "finish", "message": "ok", "outcome": "answer"}), "reported_model": "gpt-test"}
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GAMECRAFT_DATA_DIR": str(data),
+                        "GAME_AGENT_STUDIO_DATA_DIR": str(data),
+                        "DREAMCRAFT_DATA_DIR": str(data),
+                    },
+                ),
+                patch("gas.config.APP_DATA_DIR", data),
+                patch("gas.agent.runtime.delivery.record_turn_diagnostic"),
+                patch.object(Provider, "ask", new=AsyncMock(side_effect=_fake_ask)),
+            ):
+                cfg = ConfigStore(data / "config.json")
+                pid = cfg.add_project(str(root), "QA", "web")["activeProjectId"]
+                cfg.save(
+                    {
+                        **cfg.load(),
+                        "memoryEnabled": True,
+                        "projectMemorySettings": {pid: {"enabled": True, "mode": "auto"}},
+                        "engine": {
+                            "provider": "openai_compat",
+                            "model": "gpt-test",
+                            "effort": "high",
+                            "openaiBaseUrl": "http://127.0.0.1:1/v1",
+                            "openaiApiKey": "fictional",
+                        },
+                    }
+                )
+                initialize_web_project(root, project_id=pid, title="QA")
+                mem = ProjectMemoryStore(root / ".gamecraft" / "memory.sqlite3")
+                rev = _compute_source_revision(root)
+                keep_marker = "GC_AUTO_CONFIRMED_99"
+                mem.remember(
+                    project_id=pid,
+                    authority_source="user_ui",
+                    authority="confirmed",
+                    category="preference",
+                    title=keep_marker,
+                    content="Always keep crisp pixel edges.",
+                    source_revision=rev,
+                )
+                gone = mem.remember(
+                    project_id=pid,
+                    authority_source="user_ui",
+                    authority="confirmed",
+                    category="decision",
+                    title="GC_FORGOTTEN_SECRET_DECISION",
+                    content="Old forgotten note.",
+                    source_revision=rev,
+                )
+                mem.forget(project_id=pid, memory_id=gone["memoryId"])
+
+                db = StudioDB(data / "db.sqlite")
+                sid = db.create_session(pid)["id"]
+                db.upsert_session_memory(
+                    session_id=sid,
+                    project_id=pid,
+                    summary_md=f"Keep working.\n[{gone['memoryId']}] GC_FORGOTTEN_SECRET_DECISION\nNext step ok.",
+                    facts={},
+                    compacted_count=1,
+                )
+                agent = AgentOrchestrator(cfg, db, MagicMock())
+                await agent.run_turn(
+                    session_id=sid,
+                    user_text="Continue my game.",
+                    mode="agent",
+                    allow_studio=False,
+                    request_id="p103_auto",
+                )
+                p_auto = prompts[0]
+                self.assertIn("memoryFragment", p_auto)
+                self.assertIn(keep_marker, json.dumps(p_auto["memoryFragment"], ensure_ascii=False))
+                self.assertNotIn(gone["memoryId"], json.dumps(p_auto))
+                # Cold-start capability tracker records outcome without injecting actionable advice on turn 1.
+                self.assertNotIn("capabilityAdvice", p_auto)
+                self.assertTrue((data / "capability_stats.json").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

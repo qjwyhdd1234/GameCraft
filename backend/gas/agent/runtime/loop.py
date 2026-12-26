@@ -1503,7 +1503,24 @@ async def run(agent, req):
         nonlocal first_playable_sec, last_verify_ok_sec, last_export_ok_sec, post_verify_observe_streak
         now_rel = round(time.monotonic() - start, 3)
         post_verify_observe_streak = 0
-        if tname in ("project.create", "project.patch", "project.replace_file", "web.initialize", "operation.undo"):
+        if tname in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "web.initialize", "operation.undo"):
+            if tname == "project.commit_stage":
+                # Invalidate read/web ledgers on committed, partial, unknown, and rolled_back stage commits.
+                if res.get("ok") is True and res.get("mutated"):
+                    if first_write_sec is None:
+                        first_write_sec = now_rel
+                elif res.get("status") not in ("partial", "unknown", "rolled_back"):
+                    return
+                ledger_files_read.clear()
+                ledger_search_hits.clear()
+                ledger_seen_meta.clear()
+                for bk in ("latestBuild", "latestVerify", "latestExport"):
+                    if isinstance(ledger_web.get(bk), dict):
+                        if bk == "latestExport" and ledger_web[bk].get("explicitArtifactRequested"):
+                            continue
+                        ledger_web[bk]["stale"] = True
+                ledger_web.pop("inspectedRevision", None)
+                return
             if res.get("ok") is not True or not res.get("mutated"):
                 return
             if first_write_sec is None:
@@ -1819,9 +1836,27 @@ async def run(agent, req):
 
             base["preview"] = _view(snapshot)
         memory = agent.db.get_session_memory(sid)
-        if memory:
-            mem_summary = memory.get("summary_md") or memory.get("summary") or ""
-            base["memory"] = str(mem_summary)[:1600]
+        raw_mem_summary = (memory.get("summary_md") or memory.get("summary") or "") if memory else ""
+        # P1-03: Host-driven memory projection (off=zero DB read, on_demand=strip forgotten only, auto=budgeted fragment).
+        try:
+            from ...memory.store import build_auto_memory_projection
+
+            mem_proj = build_auto_memory_projection(
+                ctx,
+                session_summary=str(raw_mem_summary) if raw_mem_summary else None,
+            )
+            if isinstance(mem_proj, dict):
+                if "sanitizedSummary" in mem_proj:
+                    san = mem_proj.get("sanitizedSummary")
+                    raw_mem_summary = "" if san is None else str(san)
+                if mem_proj.get("mode") == "auto" and isinstance(mem_proj.get("fragment"), dict):
+                    ctx["memoryFragment"] = mem_proj["fragment"]
+                elif mem_proj.get("mode") in ("off", "on_demand"):
+                    ctx.pop("memoryFragment", None)
+        except Exception:
+            pass
+        if raw_mem_summary:
+            base["memory"] = str(raw_mem_summary)[:1600]
         mem_fragment = ctx.get("memoryFragment")
         if (
             isinstance(mem_fragment, dict)
@@ -1830,19 +1865,59 @@ async def run(agent, req):
         ):
             base["memoryFragment"] = {
                 k: mem_fragment[k]
-                for k in ("state", "entries", "refs", "memoryEpoch", "dependencyVersions", "omitted")
+                for k in ("state", "entries", "refs", "memoryEpoch", "dependencyVersions", "omitted", "encodedSize", "estimatedTokens")
                 if k in mem_fragment
             }
+        # P1-04: Read-only capability profile context (neutral when samples insufficient; never alters authz/registry).
+        cap_bind_meta = {
+            **ctx,
+            "provider": binding.provider,
+            "model": binding.model,
+            "effort": binding.effort,
+            "protocol": (
+                getattr(client, "channel", {}).get("protocol", "")
+                if isinstance(getattr(client, "channel", None), dict)
+                else ""
+            ),
+        }
+        try:
+            from .capability_profile import build_turn_capability_context
+
+            cap_ctx_info = build_turn_capability_context(cap_bind_meta, data_dir=ctx.get("dataDir"))
+            if isinstance(cap_ctx_info, dict):
+                if isinstance(cap_ctx_info.get("capabilityProfile"), dict):
+                    ctx.setdefault("capabilityProfile", cap_ctx_info["capabilityProfile"])
+                if cap_ctx_info.get("hasActionableAdvice") is True and isinstance(cap_ctx_info.get("capabilityAdvice"), dict):
+                    ctx.setdefault("capabilityAdvice", cap_ctx_info["capabilityAdvice"])
+        except Exception:
+            pass
+        raw_cap_advice = ctx.get("capabilityAdvice")
         cap_profile = ctx.get("capabilityProfile")
-        if isinstance(cap_profile, dict) and isinstance(cap_profile.get("advice"), dict):
-            # Read-only presentation hint only; never touches permissions or tool registry.
-            safe_advice = {
-                k: v
-                for k, v in cap_profile["advice"].items()
-                if k in ("detail", "suggestedChangeBytes", "confidence")
-            }
-            if safe_advice:
-                base["capabilityAdvice"] = safe_advice
+        if isinstance(raw_cap_advice, dict):
+            # Support both compact_advice_slot output and plain advice dict.
+            adv_src = raw_cap_advice.get("advice") if isinstance(raw_cap_advice.get("advice"), dict) else raw_cap_advice
+            has_actionable = raw_cap_advice.get("hasActionableAdvice")
+            if has_actionable is None:
+                has_actionable = bool(adv_src.get("detail") and adv_src.get("detail") != "default")
+            if has_actionable:
+                safe_advice = {
+                    k: v
+                    for k, v in adv_src.items()
+                    if k in ("detail", "suggestedChangeBytes", "confidence")
+                }
+                if safe_advice:
+                    base["capabilityAdvice"] = safe_advice
+        elif isinstance(cap_profile, dict) and isinstance(cap_profile.get("advice"), dict):
+            adv_src = cap_profile["advice"]
+            if adv_src.get("detail") and adv_src.get("detail") != "default":
+                # Read-only presentation hint only; never touches permissions or tool registry.
+                safe_advice = {
+                    k: v
+                    for k, v in adv_src.items()
+                    if k in ("detail", "suggestedChangeBytes", "confidence")
+                }
+                if safe_advice:
+                    base["capabilityAdvice"] = safe_advice
         rules, _ = agent.rules_store.build_prompt_block(
             user_text="",
             workflow_domain=str(snapshot.get("editor") or ""),
@@ -2370,6 +2445,9 @@ async def run(agent, req):
                         run_id=rid,
                     )
                 break
+            if r.get("status") in ("unknown", "partial", "rolled_back"):
+                read_cache.clear()
+                _invalidate_ledger_on_write(d.tool, op_target, r, d.args)
             if r.get("status") == "unknown" or (r.get("status") == "partial" and d.tool not in tools.READS):
                 exit_kind = "error" if r.get("status") == "unknown" else "partial"
                 error_reason = summary
@@ -2943,4 +3021,56 @@ async def run(agent, req):
         elif final_status in ("waiting_user", "awaiting_approval", "partial"):
             agent.journal.record_task_progress(task_id, status=final_status, run_id=rid)
         # Preserve active_task and its openQuestion on recoverable errors/offline/timeout/cancel.
+    try:
+        from .capability_profile import record_turn_outcome
+
+        record_turn_outcome(
+            {
+                **ctx,
+                "provider": binding.provider,
+                "model": binding.model,
+                "effort": binding.effort,
+                "protocol": (
+                    getattr(client, "channel", {}).get("protocol", "")
+                    if isinstance(getattr(client, "channel", None), dict)
+                    else ""
+                ),
+            },
+            {
+                "runId": rid,
+                "turnId": rid,
+                "status": str(result.get("status") or exit_kind or ""),
+                "exitKind": exit_kind,
+                "errorCode": str(result.get("errorCode") or ""),
+                "toolArgsValid": not any(
+                    isinstance(ev, dict) and not ev.get("ok") and ev.get("errorCode") in ("INVALID_ARGS", "DECISION_SCHEMA")
+                    for ev in events
+                ),
+                "readbackVerified": bool(verified_writes) and all(bool(w.get("version")) for w in verified_writes if isinstance(w, dict)),
+                "hasReadback": any(isinstance(w, dict) and w.get("version") for w in verified_writes),
+                "toolCalls": len(events),
+                "toolFailures": sum(1 for ev in events if isinstance(ev, dict) and not ev.get("ok")),
+                "verifiedWrites": len(verified_writes),
+                "invalidResponses": invalid,
+                "reworkCount": max(
+                    0,
+                    len(verified_writes)
+                    - len({normalize_target(w.get("target", "")) for w in verified_writes if isinstance(w, dict)}),
+                ),
+                "elapsedSec": total_turn_sec,
+                "batchAttempted": any(
+                    isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" for ev in events
+                ),
+                "batchSucceeded": any(
+                    isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" and ev.get("ok")
+                    for ev in events
+                ),
+                "successfulPayloadBytes": sum(
+                    len(str(w.get("version") or "")) for w in verified_writes if isinstance(w, dict)
+                ) if verified_writes else None,
+            },
+            data_dir=ctx.get("dataDir"),
+        )
+    except Exception:
+        pass
     return await send_done(result)

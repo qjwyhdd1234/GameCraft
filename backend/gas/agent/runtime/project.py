@@ -140,6 +140,54 @@ _STAGE_MAX_FILES = 8
 _STAGE_MAX_TOTAL_BYTES = 192 * 1024
 _STAGE_TTL_SEC = 1800
 _STAGE_ID_RE = re.compile(r"^stage_[a-f0-9]{24}$")
+_PROCESS_BOOT_ID = secrets.token_hex(12)
+
+
+def _effective_boot_id(ctx: dict | None) -> str:
+    if isinstance(ctx, dict):
+        raw = str(ctx.get("scopeBootId") or "").strip()
+        if raw:
+            return raw
+    return _PROCESS_BOOT_ID
+
+
+def _file_identity(info: os.stat_result) -> dict[str, int]:
+    return {
+        "st_dev": int(info.st_dev),
+        "st_ino": int(info.st_ino),
+        "st_mode": int(info.st_mode),
+        "st_mtime_ns": int(info.st_mtime_ns),
+        "st_size": int(info.st_size),
+    }
+
+
+def _require_stage_epoch_match(manifest: dict, ctx: dict, *, op_name: str) -> None:
+    cur_boot = _effective_boot_id(ctx)
+    man_boot = manifest.get("scopeBootId")
+    if man_boot and man_boot != cur_boot:
+        raise _ProjectError(
+            "SCOPE_CHANGED",
+            f"Stage '{manifest.get('stageId')}' belongs to a previous process boot and cannot be used for {op_name}.",
+        )
+    cur_epoch = int(ctx.get("scopeEpoch") or 0)
+    man_epoch = manifest.get("scopeEpoch")
+    if man_epoch is not None and int(man_epoch) != cur_epoch:
+        raise _ProjectError(
+            "EPOCH_STALE",
+            f"Stage '{manifest.get('stageId')}' epoch ({man_epoch}) does not match active scopeEpoch ({cur_epoch}) for {op_name}.",
+        )
+
+
+def _invalidate_after_stage_change(ctx: dict, root: Path) -> None:
+    """Best-effort invalidation of revision marker and Web preview after stage publish/rollback."""
+    ctx["_sourceRevisionDirty"] = True
+    if _web_project(ctx):
+        try:
+            from .web import emit_web_preview_event
+
+            emit_web_preview_event(str(ctx.get("projectId") or ""), "source_changed", root=root)
+        except Exception:
+            pass
 
 _LIMIT = 32 * 1024
 _WEB_FILE_LIMIT = 64 * 1024
@@ -1238,6 +1286,23 @@ def _read_live_for_stage(root: Path, data: Path, path: str, limit: int) -> tuple
         return _snapshot(parent, parts[-1], max_bytes=limit)
 
 
+def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None) -> bool:
+    """Return True only when the live file provably matches this batch's AI-written artifact."""
+    expected_after_ver = item.get("afterVersion")
+    expected_staged_ver = item.get("expectedAfterVersion")
+    expected_digest = item.get("expectedAfterDigest") or item.get("afterDigest")
+    if expected_after_ver and cur_ver == expected_after_ver:
+        return True
+    if expected_staged_ver and cur_ver == expected_staged_ver:
+        return True
+    # When os.replace succeeded before readback could record afterVersion, match by
+    # content digest while confirming the file is no longer at its pre-write version.
+    if cur_content is not None and expected_digest and cur_ver != item.get("beforeVersion"):
+        if _hash(cur_content) == expected_digest:
+            return True
+    return False
+
+
 def _revert_applied_items(
     applied_items: list[dict],
     *,
@@ -1246,30 +1311,57 @@ def _revert_applied_items(
     limit: int,
     ctx: dict,
     reason_prefix: str = "external_modification_during_rollback",
-) -> tuple[list[dict], list[dict]]:
-    """Reverse-order rollback that only touches files still at this batch's written version."""
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Reverse-order rollback that only touches files still matching this batch's AI artifact.
+
+    Returns `(rolled_back, conflicts, read_errors)`.
+    - `conflicts`: live file differs from our AI artifact (third-party edit preserved).
+    - `read_errors`: I/O error prevented confirming/restoring ownership (state must be `unknown`).
+    """
     rolled_back: list[dict] = []
     conflicts: list[dict] = []
+    read_errors: list[dict] = []
     use_posix = _use_posix_dirfd()
     for item in reversed(applied_items):
         p = item["path"]
-        expected_after = item.get("afterVersion")
         parts = _parts(p)
         try:
             with ExitStack() as rev_stack:
                 live_dir = _directory(rev_stack, root, parts[:-1], data)
                 cur_content, cur_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
-                if cur_ver != expected_after:
+                # Already confirmed back at original state (e.g., before publish completed).
+                if item["op"] == "create" and cur_ver is None:
+                    rolled_back.append({"path": p, "restoredAction": "already_absent", "version": None})
+                    continue
+                if item["op"] != "create" and cur_content == item.get("beforeContent") and cur_ver in (
+                    item.get("beforeVersion"),
+                    item.get("restoredVersion"),
+                ):
+                    rolled_back.append({"path": p, "restoredAction": "already_original", "version": cur_ver})
+                    continue
+                if not _ownership_matches(item, cur_content, cur_ver):
                     conflicts.append(
                         {
                             "path": p,
                             "reason": reason_prefix,
-                            "expectedVersion": expected_after,
+                            "expectedVersion": item.get("afterVersion") or item.get("expectedAfterVersion"),
                             "actualVersion": cur_ver,
                         }
                     )
                     continue
                 if item["op"] == "create":
+                    # Re-check immediately before unlink to close race window.
+                    re_content, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                    if not _ownership_matches(item, re_content, re_ver):
+                        conflicts.append(
+                            {
+                                "path": p,
+                                "reason": reason_prefix,
+                                "expectedVersion": item.get("afterVersion") or item.get("expectedAfterVersion"),
+                                "actualVersion": re_ver,
+                            }
+                        )
+                        continue
                     if use_posix:
                         os.unlink(parts[-1], dir_fd=live_dir)
                         os.fsync(live_dir)
@@ -1283,6 +1375,18 @@ def _revert_applied_items(
                 else:
                     before_text = item["beforeContent"]
                     temp, restored_ver = _stage(live_dir, before_text, item.get("mode", 0o600), rev_stack, max_bytes=limit)
+                    # Final ownership check AFTER temp file is staged and BEFORE replace!
+                    re_content, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                    if not _ownership_matches(item, re_content, re_ver):
+                        conflicts.append(
+                            {
+                                "path": p,
+                                "reason": reason_prefix,
+                                "expectedVersion": item.get("afterVersion") or item.get("expectedAfterVersion"),
+                                "actualVersion": re_ver,
+                            }
+                        )
+                        continue
                     if use_posix:
                         os.replace(temp, parts[-1], src_dir_fd=live_dir, dst_dir_fd=live_dir)
                         os.fsync(live_dir)
@@ -1292,10 +1396,82 @@ def _revert_applied_items(
                         os.replace(str(live_dir / temp), str(target_file))
                     actual_text, actual_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
                     _require(actual_text == before_text and actual_ver == restored_ver, "Rollback readback conflict")
+                    item["restoredVersion"] = actual_ver
+                    item["publishState"] = "rolled_back"
                     rolled_back.append({"path": p, "restoredAction": "restored", "version": actual_ver})
         except Exception as exc:
-            conflicts.append({"path": p, "reason": "rollback_error", "error": str(exc)[:180]})
-    return rolled_back, conflicts
+            read_errors.append({"path": p, "reason": "rollback_read_error", "error": str(exc)[:180]})
+    return rolled_back, conflicts, read_errors
+
+
+def reconcile_pending_stage_journals(
+    data_dir: Path,
+    root: Path,
+    *,
+    project_id: str = "",
+    session_id: str = "",
+    engine_kind: str = "web",
+) -> list[dict]:
+    """Scan `.project-stages` for interrupted commit journals and reconcile safely.
+
+    Never overwrites third-party edits. Marks journals `rolled_back`, `partial`, or `unknown`.
+    """
+    storage = Path(data_dir) / ".project-stages"
+    if not storage.is_dir() or _is_reparse_or_link(storage):
+        return []
+    limit = _WEB_FILE_LIMIT if str(engine_kind).lower() in ("web", "mini_wx", "mini_tt") else _LIMIT
+    reports: list[dict] = []
+    ctx = {"projectId": project_id, "sessionId": session_id, "engineKind": engine_kind, "root": Path(root), "dataDir": Path(data_dir)}
+    for entry in sorted(storage.glob("stage_*.json")):
+        if _is_reparse_or_link(entry):
+            continue
+        try:
+            manifest = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        if project_id and manifest.get("projectId") != project_id:
+            continue
+        if session_id and manifest.get("sessionId") != session_id:
+            continue
+        state = str(manifest.get("state") or "")
+        if state not in ("committing", "publishing", "rolling_back", "unknown"):
+            continue
+        stage_id = str(manifest.get("stageId") or entry.stem)
+        candidates = [
+            it
+            for it in (manifest.get("items") or [])
+            if isinstance(it, dict) and (it.get("published") or it.get("applied") or it.get("publishState") in ("publishing", "published", "verified"))
+        ]
+        rolled_back, conflicts, read_errors = _revert_applied_items(
+            candidates,
+            root=Path(root),
+            data=Path(data_dir),
+            limit=limit,
+            ctx=ctx,
+            reason_prefix="external_modification_during_recovery",
+        )
+        final_state = "unknown" if read_errors else ("partial" if conflicts else "rolled_back")
+        manifest["state"] = final_state
+        manifest["rolledBack"] = rolled_back
+        manifest["conflicts"] = conflicts + read_errors
+        manifest["reconciledAt"] = time.time()
+        try:
+            _stage_file_write_atomic(storage, stage_id, manifest)
+        except Exception:
+            pass
+        reports.append(
+            {
+                "stageId": stage_id,
+                "previousState": state,
+                "state": final_state,
+                "rolledBack": rolled_back,
+                "conflicts": conflicts,
+                "readErrors": read_errors,
+            }
+        )
+    return reports
 
 
 def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folder, storage, pending, stack):
@@ -1315,7 +1491,7 @@ def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folde
             with suppress(FileNotFoundError):
                 parent = _directory(stack, root, parts[:-1], data)
                 _snapshot(parent, parts[-1], stack, max_bytes=limit)
-    rolled_back, conflicts = _revert_applied_items(
+    rolled_back, conflicts, read_errors = _revert_applied_items(
         items,
         root=root,
         data=data,
@@ -1323,8 +1499,10 @@ def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folde
         ctx=ctx,
         reason_prefix="external_modification_before_undo",
     )
+    all_issues = conflicts + read_errors
     if rolled_back:
         pending["mutated"] = True
+        _invalidate_after_stage_change(ctx, root)
     _prepare(
         folder,
         token,
@@ -1335,9 +1513,21 @@ def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folde
             path=",".join(it["path"] for it in items),
             targetUndoToken=undo_token,
             rolledBack=rolled_back,
-            conflicts=conflicts,
+            conflicts=all_issues,
         ),
     )
+    if read_errors:
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": True,
+            "status": "unknown",
+            "errorCode": "UNKNOWN_COMMIT",
+            "summary": f"批量撤销状态未知：已恢复 {len(rolled_back)} 项，{len(read_errors)} 项无法确认读回。",
+            "rolledBack": rolled_back,
+            "conflicts": all_issues,
+            "affectedFiles": [e["path"] for e in read_errors],
+        }
     if conflicts:
         status = "partial" if rolled_back else "conflict"
         return {
@@ -1440,6 +1630,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         if existing_stage_id:
             _require(bool(existing_digest), "Appending to a stage requires manifestDigest")
             manifest = _stage_file_load(storage, existing_stage_id, scope)
+            _require_stage_epoch_match(manifest, ctx, op_name="project.stage")
             if manifest.get("state") != "prepared":
                 raise _ProjectError("STAGING_CONFLICT", f"Stage '{existing_stage_id}' is in state '{manifest.get('state')}' and cannot accept new items.")
             if manifest.get("manifestDigest") != existing_digest:
@@ -1544,6 +1735,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             "projectId": ctx.get("projectId"),
             "sessionId": ctx.get("sessionId"),
             "scopeEpoch": scope_epoch,
+            "scopeBootId": _effective_boot_id(ctx),
             "state": "prepared",
             "manifestDigest": manifest_digest,
             "createdAt": now,
@@ -1582,6 +1774,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     stage_id = args.get("stageId")
     req_digest = args.get("manifestDigest")
     manifest = _stage_file_load(storage, stage_id, scope)
+    _require_stage_epoch_match(manifest, ctx, op_name="project.commit_stage")
     state = str(manifest.get("state") or "")
     if state == "committed":
         _require(manifest.get("manifestDigest") == req_digest, "manifestDigest mismatch")
@@ -1657,12 +1850,15 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     manifest["undoToken"] = commit_token
     _stage_file_write_atomic(storage, stage_id, manifest)
 
-    applied_items: list[dict] = []
+    published_items: list[dict] = []
+    verified_items: list[dict] = []
     failed_path = ""
     fail_error = ""
+    conflict_before_publish: dict | None = None
     try:
         for it in sorted_items:
             _require(ctx["context_ok"](), "Project context changed")
+            _require_stage_epoch_match(manifest, ctx, op_name="project.commit_stage")
             parts = _parts(it["path"])
             filename = parts[-1]
             if it["op"] == "create" and len(parts) > 1:
@@ -1674,12 +1870,58 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         cur_dir.mkdir(exist_ok=True)
             with ExitStack() as item_stack:
                 live_dir = _directory(item_stack, root, parts[:-1], data)
-                _, check_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
+                # Initial pre-stage snapshot + identity capture for recovery journal.
+                pre_content, pre_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
                 if it["op"] == "create":
-                    _require(check_ver is None, f"File created concurrently: {it['path']}")
+                    _require(pre_ver is None, f"File created concurrently: {it['path']}")
                 else:
-                    _require(check_ver == it.get("beforeVersion"), f"File changed before commit: {it['path']}")
+                    _require(pre_ver == it.get("beforeVersion"), f"File changed before commit: {it['path']}")
+                before_ident = None
+                if it["op"] != "create":
+                    with suppress(OSError):
+                        before_ident = _file_identity(os.lstat(live_dir / filename))
+
+                # Stage temp file FIRST; then perform FINAL ownership/epoch/version check
+                # AFTER temp file hits disk and immediately BEFORE publishing!
                 temp, staged_ver = _stage(live_dir, it["afterContent"], it.get("mode", 0o600), item_stack, max_bytes=limit)
+
+                # Persist `publishing` recovery entry before the actual replace syscall.
+                it["publishState"] = "publishing"
+                it["beforeIdentity"] = before_ident
+                it["expectedAfterVersion"] = staged_ver
+                it["expectedAfterDigest"] = _hash(it["afterContent"])
+                manifest["state"] = "publishing"
+                _stage_file_write_atomic(storage, stage_id, manifest)
+
+                # FINAL verification right after `_stage()` and before publish.
+                _require(ctx["context_ok"](), "Project context changed")
+                _require_stage_epoch_match(manifest, ctx, op_name="project.commit_stage")
+                fin_content, fin_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
+                if it["op"] == "create":
+                    if fin_ver is not None:
+                        conflict_before_publish = {
+                            "path": it["path"],
+                            "reason": "external_creation_before_publish",
+                            "expectedVersion": None,
+                            "actualVersion": fin_ver,
+                        }
+                        raise _ProjectError("STAGING_CONFLICT", f"File created concurrently before publish: {it['path']}")
+                else:
+                    fin_ident = None
+                    with suppress(OSError):
+                        fin_ident = _file_identity(os.lstat(live_dir / filename))
+                    ident_changed = bool(before_ident and fin_ident and before_ident["st_ino"] != fin_ident["st_ino"])
+                    if fin_ver != it.get("beforeVersion") or fin_content != it.get("beforeContent") or ident_changed:
+                        conflict_before_publish = {
+                            "path": it["path"],
+                            "reason": "external_modification_before_publish",
+                            "expectedVersion": it.get("beforeVersion"),
+                            "actualVersion": fin_ver,
+                        }
+                        raise _ProjectError("STAGING_CONFLICT", f"File modified externally before publish: {it['path']}")
+
+                # Publish step: record `published` IMMEDIATELY after replace/link succeeds
+                # and BEFORE calling `_snapshot()` for readback verification!
                 if use_posix:
                     if it["op"] == "create":
                         os.link(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir, follow_symlinks=False)
@@ -1695,42 +1937,86 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         os.unlink(str(live_dir / temp))
                     else:
                         os.replace(str(live_dir / temp), str(dst))
+                it["published"] = True
+                it["publishState"] = "published"
+                published_items.append(it)
                 pending["mutated"] = True
+                _stage_file_write_atomic(storage, stage_id, manifest)
+
+                # Separate readback verification step: any OSError or mismatch enters rollback
+                # with `it` ALREADY inside `published_items`!
                 actual, observed, _ = _snapshot(live_dir, filename, max_bytes=limit)
                 _require(actual == it["afterContent"] and observed == staged_ver, f"Readback conflict: {it['path']}")
                 it["applied"] = True
+                it["verified"] = True
+                it["publishState"] = "verified"
                 it["afterVersion"] = observed
-                applied_items.append(it)
+                verified_items.append(it)
                 _stage_file_write_atomic(storage, stage_id, manifest)
     except BaseException as exc:
         failed_path = it["path"] if "it" in locals() else ""
         fail_error = str(exc)[:240]
         manifest["state"] = "rolling_back"
         _stage_file_write_atomic(storage, stage_id, manifest)
-        rolled_back, rb_conflicts = _revert_applied_items(applied_items, root=root, data=data, limit=limit, ctx=ctx)
-        final_state = "partial" if rb_conflicts else "rolled_back"
+        rolled_back, rb_conflicts, read_errors = _revert_applied_items(
+            published_items,
+            root=root,
+            data=data,
+            limit=limit,
+            ctx=ctx,
+        )
+        all_conflicts = list(rb_conflicts)
+        if conflict_before_publish is not None:
+            all_conflicts.append(conflict_before_publish)
+        if read_errors:
+            final_state = "unknown"
+            mutated_out = True
+            pending["mutated"] = True
+        elif rb_conflicts:
+            final_state = "partial"
+            mutated_out = True
+            pending["mutated"] = True
+        else:
+            final_state = "conflict" if conflict_before_publish is not None else "rolled_back"
+            mutated_out = False
+            pending["mutated"] = False
         manifest["state"] = final_state
         manifest["rolledBack"] = rolled_back
-        manifest["conflicts"] = rb_conflicts
+        manifest["conflicts"] = all_conflicts
+        manifest["readErrors"] = read_errors
         manifest["failedPath"] = failed_path
         manifest["failError"] = fail_error
         _stage_file_write_atomic(storage, stage_id, manifest)
+        _invalidate_after_stage_change(ctx, root)
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
+        err_code = (
+            "UNKNOWN_COMMIT"
+            if final_state == "unknown"
+            else ("STAGING_CONFLICT" if all_conflicts else "COMMIT_ROLLED_BACK")
+        )
+        affected = sorted({*(e["path"] for e in read_errors), *(c["path"] for c in rb_conflicts)})
         return {
             "ok": False,
             "verified": False,
-            "mutated": bool(applied_items and final_state == "partial"),
+            "mutated": mutated_out,
             "status": final_state,
-            "errorCode": "STAGING_CONFLICT" if rb_conflicts else "COMMIT_ROLLED_BACK",
+            "errorCode": err_code,
             "summary": (
-                f"Stage commit failed at '{failed_path}'; rolled back {len(rolled_back)} file(s)"
-                + (f", preserved {len(rb_conflicts)} externally modified conflict(s)." if rb_conflicts else ".")
+                f"Stage commit failed at '{failed_path}'; "
+                + (
+                    f"state unknown for {len(read_errors)} file(s); reconciliation required."
+                    if final_state == "unknown"
+                    else f"rolled back {len(rolled_back)} file(s)"
+                    + (f", preserved {len(all_conflicts)} conflict(s)." if all_conflicts else ".")
+                )
             ),
             "stageId": stage_id,
             "failedPath": failed_path,
             "rolledBack": rolled_back,
-            "conflicts": rb_conflicts,
+            "conflicts": all_conflicts,
+            "readErrors": read_errors,
+            "affectedFiles": affected,
         }
 
     committed_changes = [

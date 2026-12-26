@@ -372,17 +372,31 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 r = {k: v for k, v in r.items() if k != "undoToken"}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)
-            if r.get("ok") is True and r.get("mutated") is True and tool in (
+            if state in ("partial", "unknown"):
+                mutation_status = state
+            elif state == "verified" and r.get("mutated"):
+                mutation_status = "verified"
+            elif r.get("status") == "rolled_back":
+                mutation_status = "rolled_back"
+            else:
+                mutation_status = "unknown" if r.get("mutated") else "none"
+            report.setdefault("mutationStatus", mutation_status)
+            if (
+                (r.get("ok") is True and r.get("mutated") is True)
+                or state in ("partial", "unknown")
+                or r.get("status") == "rolled_back"
+            ) and tool in (
                 "project.create",
                 "project.patch",
                 "project.replace_file",
+                "project.commit_stage",
                 "project.undo",
                 "operation.undo",
                 "web.initialize",
             ):
                 ctx["_sourceRevisionDirty"] = True
             journal.mark(key, state, report)
-            return dict(r, status=state, target=op_target, effect=effect)
+            return dict(r, status=state, mutationStatus=mutation_status, target=op_target, effect=effect)
         except BaseException:
             journal.mark(key, "unknown")
             raise
