@@ -868,6 +868,43 @@ def _resolve_skill_file_path(skill_id: str) -> Path | None:
     return None
 
 
+# Explicit numeral / Chinese / English alias normalization for read-only search_skills().
+# Never used for host-side intent routing or permission decisions.
+_SKILL_QUERY_CANONICAL_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"3\s*渲\s*2", re.IGNORECASE), "三渲二"),
+    (re.compile(r"三\s*渲\s*二"), "三渲二"),
+    (re.compile(r"3d\s*转\s*2d", re.IGNORECASE), "3d转2d 三渲二"),
+    (re.compile(r"赛璐珞"), "赛璐璐"),
+    (re.compile(r"cel[\s_\-]*shad(?:e|ing)", re.IGNORECASE), "cel toon 赛璐璐"),
+    (re.compile(r"toon[\s_\-]*shad(?:e|ing)", re.IGNORECASE), "toon cel 卡通渲染"),
+    (re.compile(r"low[\s_\-]*poly", re.IGNORECASE), "lowpoly 低多边形"),
+    (re.compile(r"pbr\s*材质|physically\s*based", re.IGNORECASE), "pbr 材质"),
+    (re.compile(r"rim[\s_\-]*light(?:ing)?", re.IGNORECASE), "rimlight 轮廓光"),
+    (re.compile(r"path\s*finding|nav\s*mesh", re.IGNORECASE), "pathfinding navmesh 寻路"),
+    (re.compile(r"sound\s*effect(?:s)?", re.IGNORECASE), "sfx 音效"),
+    (re.compile(r"pixel[\s_\-]*art", re.IGNORECASE), "像素风"),
+    (re.compile(r"sprite[\s_\-]*sheet", re.IGNORECASE), "sprite 图集"),
+    (re.compile(r"blend[\s_\-]*tree", re.IGNORECASE), "blendtree 混合树"),
+    (re.compile(r"safe[\s_\-]*area", re.IGNORECASE), "safearea 安全区"),
+    (re.compile(r"hit[\s_\-]*box", re.IGNORECASE), "hitbox 判定盒"),
+    (re.compile(r"hit[\s_\-]*stop", re.IGNORECASE), "hitstop 顿帧"),
+    (re.compile(r"data\s*store", re.IGNORECASE), "datastore 存档"),
+)
+
+
+def _normalize_skill_search_query(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    extra: list[str] = []
+    for pat, repl in _SKILL_QUERY_CANONICAL_REPLACEMENTS:
+        if pat.search(text):
+            extra.append(repl)
+    if not extra:
+        return text
+    return f"{text} {' '.join(extra)}"
+
+
 def _tokenize_skill_query(text: str) -> list[str]:
     """Extract lowercase ASCII tokens and CJK 2-grams for lightweight skill search."""
     raw = str(text or "").strip().lower()
@@ -978,8 +1015,11 @@ _SKILL_CONCEPT_TERMS: dict[str, tuple[str, ...]] = {
         "双马尾", "胡须", "眉毛", "头部", "表情", "face", "hair", "eye", "head",
     ),
     "stylized_lowpoly_npr_voxel": (
-        "低多边形", "lowpoly", "low-poly", "体素", "voxel", "三渲二", "卡通建模",
-        "描边", "像素风", "非pbr", "风格化建模", "npr", "cel", "stylized",
+        "低多边形", "lowpoly", "low-poly", "体素", "voxel", "三渲二", "3渲2",
+        "3d转2d", "赛璐璐", "赛璐珞", "卡通渲染", "卡通建模", "动漫描边",
+        "动漫风格", "描边", "轮廓线", "色带", "像素风", "像素艺术", "非pbr",
+        "风格化建模", "npr", "cel", "cel-shading", "toon", "outline", "pixel",
+        "stylized", "sprite", "图集", "atlas",
     ),
     "destructibles_damage_states": (
         "可破坏", "破碎", "碎裂", "断面", "碎片", "损坏状态", "断裂", "爆破",
@@ -1043,8 +1083,10 @@ _SKILL_CONCEPT_TERMS: dict[str, tuple[str, ...]] = {
         "湿润", "积水", "雨雾", "fog", "mist", "haze", "volumetric", "weather", "rain", "snow", "atmosphere",
     ),
     "stylized_anime_lighting_cel_rim": (
-        "二次元光照", "卡通光照", "轮廓光", "边缘光", "rimlight", "阴影色", "色阶",
-        "npr光照", "三渲二光照", "anime", "rim", "toon",
+        "二次元光照", "卡通光照", "卡通渲染", "轮廓光", "边缘光", "rimlight",
+        "阴影色", "色阶", "明暗分层", "明暗交界", "赛璐璐", "赛璐珞",
+        "npr光照", "三渲二光照", "三渲二", "3渲2", "3d转2d", "动漫描边",
+        "描边", "npr", "anime", "rim", "toon", "cel", "cel-shading", "outline",
     ),
     "lighting_performance_shadows_optimization": (
         "阴影闪烁", "阴影优化", "光照性能", "阴影剔除", "光源太多", "投影开销",
@@ -1375,9 +1417,10 @@ def search_skills(
     applicability, IDF-weighted domain concepts, and existing technical/colloquial
     patterns. Filler-only or unrelated queries return empty rather than noise.
     """
-    q = str(query or "").strip()
-    if not q:
+    q_raw = str(query or "").strip()
+    if not q_raw:
         return list_skills_catalog(cluster=cluster, limit=limit)
+    q = _normalize_skill_search_query(q_raw)
     q_low = q.lower()
     raw_tokens = _tokenize_skill_query(q)
     q_tokens = [tok for tok in raw_tokens if tok not in _SKILL_STOP_TOKENS]
@@ -1549,7 +1592,7 @@ def search_skills(
     return {
         "ok": True,
         "mode": "search",
-        "query": q,
+        "query": q_raw,
         "total": len(scored),
         "skills": [
             _public_skill_entry(e, score=s, match_basis=b)

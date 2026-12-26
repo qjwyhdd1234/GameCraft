@@ -732,6 +732,33 @@ class TestTrackFKnowledgeAndRecall(unittest.TestCase):
         self.assertEqual(noisy_strict, [], f"Pure chat controls matched skills: {noisy_strict}")
         self.assertEqual(noisy_ambiguous, [], f"Ambiguous controls returned >1 hit: {noisy_ambiguous}")
 
+    def test_g11_multilingual_numeral_stylized_recall_and_negatives(self) -> None:
+        desired = {"stylized_lowpoly_npr_voxel", "stylized_anime_lighting_cel_rim"}
+        queries = (
+            "3渲2的建模",
+            "三渲二 赛璐璐 描边",
+            "NPR toon shading",
+            "3D转2D动漫描边",
+        )
+        for q in queries:
+            res = search_skills(q, limit=5)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["query"], q)
+            ids = [s["id"] for s in res["skills"]]
+            self.assertTrue(
+                desired.intersection(ids),
+                f"Expected one of {sorted(desired)} in top-5 for {q!r}, got {ids}",
+            )
+
+        # Unrelated file-IO / rigid-body queries must not pull stylized NPR skills.
+        for neg_q in ("普通文件读写", "纯物理刚体碰撞", "读取项目 json 配置文件"):
+            res = search_skills(neg_q, limit=5)
+            ids = set(s["id"] for s in res["skills"])
+            self.assertFalse(
+                desired.intersection(ids),
+                f"Negative query {neg_q!r} wrongly matched stylized skills: {sorted(ids)}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
