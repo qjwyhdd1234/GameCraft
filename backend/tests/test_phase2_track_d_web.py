@@ -1029,5 +1029,216 @@ class TestTrackD03PhaserAndThreeDiagnostics(unittest.TestCase):
         self.assertIn("listeners", r_trend["leakedResources"])
 
 
+class TestTrackDP103CanvasSamplingAndControls(unittest.TestCase):
+    """P1-03: Full-canvas bounded scaling probe + same-page pause/resume/restart/wrong-key controls."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="gc_track_d_p103_")
+        self.proj = Path(self._tmp.name) / "canvas_proj"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_canvas_sampling_detects_content_outside_top_left_and_rejects_wrong_key(self) -> None:
+        browser_bin = web_preview._find_chromium_binary()
+        if not browser_bin:
+            self.skipTest("No local Chrome/Edge binary available")
+
+        initialize_web_project(self.proj, title="Canvas Split Test", project_id="p_p103")
+        game_js = self.proj / "src" / "game.js"
+        # Blank neutral template must remain browser_loaded (ok=False)
+        ctx = {"projectId": "p_p103", "projectRoot": str(self.proj), "engineKind": "web"}
+        r_blank = asyncio.run(web_rt.invoke(None, "web.verify", {}, ctx))
+        self.assertFalse(r_blank["ok"], r_blank)
+        self.assertEqual(r_blank["verifiedLevel"], "browser_loaded")
+        self.assertFalse(r_blank["canvasNonBlank"])
+
+        # 800x450 canvas: solid top-left 200x200 (would fool old unscaled sampler), real game content on right half.
+        split_code = """export function createGame(port){
+          const c = port.getCanvas().getContext("2d");
+          let paused = false, counter = 7;
+          function paint(){
+            c.fillStyle = paused ? "red" : "blue";
+            c.fillRect(0, 0, 800, 450);
+            c.fillStyle = "gold";
+            c.fillRect(400, 0, 400, 450);
+          }
+          paint();
+          window.addEventListener("keydown", e => {
+            if (e.code === "KeyP") paused = !paused;
+            if (e.code === "KeyR") counter = 0;
+            paint();
+          });
+          return { getState: () => ({ paused, counter }) };
+        }"""
+        game_js.write_text(split_code, encoding="utf-8")
+
+        r_p = asyncio.run(
+            web_rt.invoke(None, "web.verify", {"inputKey": "p", "expect": {"path": "paused", "op": "change"}}, ctx)
+        )
+        self.assertTrue(r_p["ok"], r_p)
+        self.assertTrue(r_p["canvasNonBlank"], r_p)
+        self.assertEqual(r_p["verifiedLevel"], "interaction_verified")
+
+        r_r = asyncio.run(
+            web_rt.invoke(None, "web.verify", {"inputKey": "r", "expect": {"path": "counter", "op": "decrease"}}, ctx)
+        )
+        self.assertTrue(r_r["ok"], r_r)
+        self.assertTrue(r_r["canvasNonBlank"], r_r)
+        self.assertEqual(r_r["verifiedLevel"], "interaction_verified")
+
+        # Unbound default key and wrong expected target must stay rejected
+        r_unbound = asyncio.run(web_rt.invoke(None, "web.verify", {}, ctx))
+        self.assertFalse(r_unbound["ok"], r_unbound)
+        self.assertTrue(r_unbound["canvasNonBlank"])
+        self.assertEqual(r_unbound["verifiedLevel"], "render_verified")
+
+        r_wrong = asyncio.run(
+            web_rt.invoke(None, "web.verify", {"inputKey": "p", "expect": {"path": "counter", "op": "decrease"}}, ctx)
+        )
+        self.assertFalse(r_wrong["ok"], r_wrong)
+
+    def test_same_page_pause_resume_restart_and_unbound_key_controls(self) -> None:
+        """Single live preview page: running advances -> P freezes -> P resumes -> R resets from non-initial state -> unbound key no-ops."""
+        browser_bin = web_preview._find_chromium_binary()
+        if not browser_bin:
+            self.skipTest("No local Chrome/Edge binary available")
+
+        initialize_web_project(self.proj, title="Same Page Loop", project_id="p_samepage")
+        (self.proj / "index.html").write_text(
+            """<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Same Page Loop</title></head>
+<body>
+  <canvas id="game-canvas" width="800" height="450"></canvas>
+  <script>
+    const cv = document.getElementById("game-canvas");
+    const g = cv.getContext("2d");
+    let progress = 0, paused = false, lastKey = "none";
+    function paint() {
+      g.fillStyle = "#102030";
+      g.fillRect(0, 0, 800, 450);
+      g.fillStyle = paused ? "#e5534b" : "#57ab5a";
+      g.fillRect(500, 200, 120, 60);
+    }
+    window.setInterval(() => {
+      if (!paused) { progress += 1; paint(); }
+    }, 50);
+    window.addEventListener("keydown", (ev) => {
+      lastKey = ev.code || ev.key;
+      if (ev.code === "KeyP") { paused = !paused; paint(); }
+      if (ev.code === "KeyR") { progress = 0; paused = false; paint(); }
+    });
+    paint();
+    window.__GAMECRAFT_WEB_STATE__ = () => ({ progress, paused, lastKey });
+  </script>
+</body>
+</html>""",
+            encoding="utf-8",
+        )
+        built = build_web_project(self.proj, project_id="p_samepage")
+        self.assertTrue(built["ok"], built)
+        mgr = web_rt.get_preview_manager()
+        started = mgr.start(
+            project_id="p_samepage",
+            serve_dir=built["snapshotDir"],
+            artifact_id=built["artifactId"],
+            source_revision=built["sourceRevision"],
+            artifact_digest=built["artifactDigest"],
+        )
+        self.assertTrue(started["ok"], started)
+        tmp_prof = tempfile.mkdtemp(prefix="gc_p103_samepage_")
+        proc = subprocess.Popen(
+            [
+                browser_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                f"--user-data-dir={tmp_prof}",
+                "--window-size=800,500",
+                started["url"],
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            ctx = {"projectId": "p_samepage", "projectRoot": str(self.proj)}
+            obs = {}
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                obs = asyncio.run(web_rt.invoke(None, "web.observe_frame", {}, ctx))
+                if obs.get("ok") and obs.get("pageConnected") and obs.get("frameVisible"):
+                    break
+                time.sleep(0.15)
+            self.assertTrue(obs.get("ok") and obs.get("pageConnected"), obs)
+
+            # 1) Confirm running advances progress > 0 (query live client state via unbound key 'z' ACK)
+            time.sleep(0.25)
+            res_init = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "z", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            self.assertTrue(res_init["ok"] and res_init["clientAcked"], res_init)
+            p_initial = int((res_init.get("stateSummary") or {}).get("progress") or 0)
+            self.assertGreater(p_initial, 0)
+
+            # 2) Press P -> pause & verify progress freezes
+            res_pause = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "p", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            self.assertTrue(res_pause["ok"] and res_pause["clientAcked"], res_pause)
+            st_pause = res_pause.get("stateSummary") or {}
+            self.assertTrue(st_pause.get("paused"), st_pause)
+            p_paused_1 = int(st_pause.get("progress") or 0)
+            time.sleep(0.25)
+            # Negative control: unbound key 'z' must not unpause or reset progress
+            res_unbound = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "z", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            self.assertTrue(res_unbound["ok"] and res_unbound["clientAcked"], res_unbound)
+            st_after_z = res_unbound.get("stateSummary") or {}
+            self.assertTrue(st_after_z.get("paused"), st_after_z)
+            self.assertEqual(int(st_after_z.get("progress") or 0), p_paused_1)
+
+            # 3) Press P again -> resume & verify progress continues advancing
+            res_resume = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "p", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            self.assertTrue(res_resume["ok"] and res_resume["clientAcked"], res_resume)
+            self.assertFalse((res_resume.get("stateSummary") or {}).get("paused"))
+            time.sleep(0.25)
+            res_prog = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "z", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            p_before_reset = int((res_prog.get("stateSummary") or {}).get("progress") or 0)
+            self.assertGreater(p_before_reset, p_paused_1)
+
+            # 4) Press R in non-initial state -> resets progress back toward 0 and continues advancing
+            res_reset = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "r", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            self.assertTrue(res_reset["ok"] and res_reset["clientAcked"], res_reset)
+            p_after_reset = int((res_reset.get("stateSummary") or {}).get("progress") or 0)
+            self.assertLess(p_after_reset, p_before_reset)
+            time.sleep(0.25)
+            res_post = asyncio.run(
+                web_rt.invoke(None, "web.input", {"event": {"kind": "key_press", "key": "z", "holdMs": 30}, "ackTimeoutSeconds": 3.0}, ctx)
+            )
+            p_post = int((res_post.get("stateSummary") or {}).get("progress") or 0)
+            self.assertGreater(p_post, p_after_reset)
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(tmp_prof, ignore_errors=True)
+            mgr.stop(project_id="p_samepage")
+
+
 if __name__ == "__main__":
     unittest.main()

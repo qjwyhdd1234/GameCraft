@@ -3473,10 +3473,11 @@ def verify_web_preview(
                         probe.height = Math.min(ch, 200);
                         const ctx = probe.getContext('2d');
                         if (ctx) {{
-                          ctx.drawImage(c, 0, 0, probe.width, probe.height, 0, 0, probe.width, probe.height);
+                          // Scale the full source into the bounded probe, including center and edges.
+                          ctx.drawImage(c, 0, 0, cw, ch, 0, 0, probe.width, probe.height);
                           const data = ctx.getImageData(0, 0, probe.width, probe.height).data;
                           const first = [data[0], data[1], data[2], data[3]];
-                          for (let i = 4; i < data.length; i += 16) {{
+                          for (let i = 4; i < data.length; i += 4) {{
                             if (data[i] !== first[0] || data[i+1] !== first[1] || data[i+2] !== first[2] || data[i+3] !== first[3]) {{
                               nonBlank = true;
                               break;
