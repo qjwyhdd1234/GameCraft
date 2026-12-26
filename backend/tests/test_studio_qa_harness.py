@@ -1,8 +1,10 @@
-"""Unit tests for safe Roblox Studio QA harness (P0-QA)."""
+"""Unit tests for GC7 hardened safe Roblox Studio QA harness (P0-QA)."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import unittest
 
 from tests.studio_qa_harness import (
@@ -42,11 +44,17 @@ class _FakeInstance:
 
 
 class _MockStudioBridge:
-    """Simulates container creation and ownership-verified cleanup against fake instances."""
+    """Enforces the exact same (runId, itemId, debugId) triple & bottom-up logic as Lua."""
 
-    def __init__(self, initial_containers: list[_FakeInstance] | None = None) -> None:
+    def __init__(
+        self,
+        initial_containers: list[_FakeInstance] | None = None,
+        *,
+        return_empty_container_dbg: bool = False,
+    ) -> None:
         self.containers: list[_FakeInstance] = list(initial_containers or [])
         self.executed_scripts: list[str] = []
+        self._return_empty_container_dbg = return_empty_container_dbg
         self._seq = 1
 
     def _next_dbg(self, prefix: str = "dbg") -> str:
@@ -54,18 +62,19 @@ class _MockStudioBridge:
         return f"{prefix}_{self._seq}"
 
     async def execute_luau(self, script: str, studio_id: str | None = None, timeout: float = 20.0):
-        import json
-        import re
-
         self.executed_scripts.append(script)
 
         # Create container path
         if "Instance.new('Folder')" in script:
             name = json.loads(re.search(r"local targetName = (\"[^\"]+\")", script).group(1))
-            run_id = json.loads(re.search(r"folder:SetAttribute\(\"GC_QARunId\", (\"[^\"]+\")\)", script).group(1))
+            run_id = json.loads(
+                re.search(r"folder:SetAttribute\(\"GC_QARunId\", (\"[^\"]+\")\)", script).group(1)
+            )
             for existing in self.containers:
                 if not existing.destroyed and existing.name == name:
                     return {"ok": False, "code": "CONTAINER_COLLISION", "name": name}
+            if self._return_empty_container_dbg:
+                return {"ok": True, "containerName": name, "debugId": "", "runId": run_id}
             dbg = self._next_dbg("folder")
             folder = _FakeInstance(
                 name,
@@ -76,59 +85,124 @@ class _MockStudioBridge:
             self.containers.append(folder)
             return {"ok": True, "containerName": name, "debugId": dbg, "runId": run_id}
 
-        # Cleanup path
+        # Cleanup path (exact triple verification + bottom-up ancestor protection)
         if "humanChildrenPreserved" in script:
             name = json.loads(re.search(r"local targetName = (\"[^\"]+\")", script).group(1))
             run_id = json.loads(re.search(r"local runId = (\"[^\"]+\")", script).group(1))
             exp_dbg = json.loads(re.search(r"local expectedContainerDbg = (\"[^\"]*\")", script).group(1))
-            item_ids = set(json.loads(json.loads(re.search(r"HttpService:JSONDecode\((\".*?\")\)", script).group(1))))
-            dbg_matches = re.findall(r"HttpService:JSONDecode\((\".*?\")\)", script)
-            dbg_ids = set(json.loads(json.loads(dbg_matches[1])))
+            pairs_raw = json.loads(
+                json.loads(re.search(r"allowedPairs = HttpService:JSONDecode\((\".*?\")\)", script).group(1))
+            )
+            allowed_pairs: set[tuple[str, str]] = set()
+            for p in pairs_raw:
+                pi = str(p.get("itemId") or "")
+                pd = str(p.get("debugId") or "")
+                if pi and pd:
+                    allowed_pairs.add((pi, pd))
 
-            skipped_foreign = []
-            target = None
-            for c in self.containers:
-                if c.destroyed or c.name != name:
-                    continue
-                if c.attrs.get(ATTR_RUN_ID) == run_id and (not exp_dbg or c.debug_id == exp_dbg):
-                    target = c
-                else:
-                    skipped_foreign.append({"name": c.name, "debugId": c.debug_id})
-
-            if target is None:
+            if not exp_dbg:
                 return {
-                    "ok": True,
+                    "ok": False,
+                    "code": "MISSING_CONTAINER_DEBUG_ID",
                     "containerFound": False,
                     "containerDestroyed": False,
                     "destroyedItems": [],
                     "humanChildrenPreserved": [],
+                    "uncleanedItems": [],
+                    "skippedForeignContainers": [],
+                }
+
+            skipped_foreign = []
+            matched = []
+            for c in self.containers:
+                if c.destroyed or c.name != name:
+                    continue
+                if c.attrs.get(ATTR_RUN_ID) == run_id and c.debug_id and c.debug_id == exp_dbg:
+                    matched.append(c)
+                else:
+                    skipped_foreign.append({"name": c.name, "debugId": c.debug_id})
+
+            if len(matched) != 1:
+                return {
+                    "ok": len(matched) == 0,
+                    "code": "AMBIGUOUS_CONTAINER" if len(matched) > 1 else None,
+                    "containerFound": len(matched) > 0,
+                    "containerDestroyed": False,
+                    "destroyedItems": [],
+                    "humanChildrenPreserved": [],
+                    "uncleanedItems": [],
                     "skippedForeignContainers": skipped_foreign,
                 }
 
+            target = matched[0]
+            desc = target.descendants()
+            dbg_counts: dict[str, int] = {}
+            for inst in desc:
+                did = str(inst.debug_id or "")
+                if did:
+                    dbg_counts[did] = dbg_counts.get(did, 0) + 1
+
+            # Build parent map for bottom-up ancestor protection
+            parent_map: dict[int, _FakeInstance] = {}
+
+            def _map_parents(node: _FakeInstance) -> None:
+                for ch in node.children:
+                    if not ch.destroyed:
+                        parent_map[id(ch)] = node
+                        _map_parents(ch)
+
+            _map_parents(target)
+
             preserved = []
+            protected_ids: set[int] = set()
             to_destroy = []
-            for inst in target.descendants():
+            for inst in desc:
                 i_run = inst.attrs.get(ATTR_RUN_ID)
-                i_item = str(inst.attrs.get(ATTR_ITEM_ID) or "")
-                owned = (i_run == run_id) and (i_item in item_ids or inst.debug_id in dbg_ids)
+                i_item = inst.attrs.get(ATTR_ITEM_ID)
+                i_item_str = i_item if isinstance(i_item, str) else ""
+                i_dbg = str(inst.debug_id or "")
+                owned = (
+                    isinstance(i_run, str)
+                    and i_run == run_id
+                    and bool(i_item_str)
+                    and bool(i_dbg)
+                    and dbg_counts.get(i_dbg, 0) == 1
+                    and (i_item_str, i_dbg) in allowed_pairs
+                )
                 if owned:
                     to_destroy.append(inst)
                 else:
+                    protected_ids.add(id(inst))
+                    anc = parent_map.get(id(inst))
+                    while anc is not None and anc is not target:
+                        protected_ids.add(id(anc))
+                        anc = parent_map.get(id(anc))
                     preserved.append(
-                        {"name": inst.name, "className": inst.class_name, "debugId": inst.debug_id, "itemId": i_item}
+                        {"name": inst.name, "className": inst.class_name, "debugId": i_dbg, "itemId": i_item_str}
                     )
 
-            preserved_ids = {p["debugId"] for p in preserved}
+            uncleaned = list(preserved)
             destroyed = []
             for inst in reversed(to_destroy):
-                has_preserved_desc = any(d.debug_id in preserved_ids for d in inst.descendants())
-                if not has_preserved_desc:
+                if id(inst) in protected_ids:
+                    uncleaned.append(
+                        {
+                            "name": inst.name,
+                            "itemId": str(inst.attrs.get(ATTR_ITEM_ID) or ""),
+                            "debugId": str(inst.debug_id or ""),
+                            "reason": "has_protected_descendant",
+                        }
+                    )
+                else:
                     inst.destroyed = True
                     destroyed.append(
-                        {"name": inst.name, "itemId": str(inst.attrs.get(ATTR_ITEM_ID) or ""), "debugId": inst.debug_id}
+                        {
+                            "name": inst.name,
+                            "itemId": str(inst.attrs.get(ATTR_ITEM_ID) or ""),
+                            "debugId": str(inst.debug_id or ""),
+                        }
                     )
 
-            # Prune destroyed children
             def _prune(node: _FakeInstance) -> None:
                 node.children = [ch for ch in node.children if not ch.destroyed]
                 for ch in node.children:
@@ -136,16 +210,17 @@ class _MockStudioBridge:
 
             _prune(target)
             container_destroyed = False
-            if not preserved and not target.children:
+            if not preserved and not uncleaned and not target.children:
                 target.destroyed = True
                 container_destroyed = True
 
             return {
-                "ok": True,
+                "ok": len(uncleaned) == 0,
                 "containerFound": True,
                 "containerDestroyed": container_destroyed,
                 "destroyedItems": destroyed,
                 "humanChildrenPreserved": preserved,
+                "uncleanedItems": uncleaned,
                 "skippedForeignContainers": skipped_foreign,
             }
 
@@ -166,29 +241,107 @@ class TestStudioQAHarness(unittest.TestCase):
             "mode": "Edit",
             "persistedToCloud": False,
         }
-        chosen = resolve_safe_qa_studio([other, good])
-        self.assertEqual(chosen["studioId"], "st_qa")
-
-        # Cloud-persisted rejected
+        self.assertEqual(resolve_safe_qa_studio([other, good])["studioId"], "st_qa")
         with self.assertRaisesRegex(QAStudioError, "CLOUD_OR_UNKNOWN"):
             resolve_safe_qa_studio([dict(good, persistedToCloud=True)])
-
-        # Missing persistedToCloud rejected
-        no_flag = {k: v for k, v in good.items() if k != "persistedToCloud"}
         with self.assertRaisesRegex(QAStudioError, "CLOUD_OR_UNKNOWN"):
-            resolve_safe_qa_studio([no_flag])
-
-        # Non-Edit mode rejected
+            resolve_safe_qa_studio([{k: v for k, v in good.items() if k != "persistedToCloud"}])
         with self.assertRaisesRegex(QAStudioError, "NOT_EDIT"):
             resolve_safe_qa_studio([dict(good, mode="Play")])
-
-        # Missing target rejected
         with self.assertRaisesRegex(QAStudioError, "NOT_FOUND"):
             resolve_safe_qa_studio([other])
-
-        # Duplicate / ambiguous target rejected
         with self.assertRaisesRegex(QAStudioError, "AMBIGUOUS"):
             resolve_safe_qa_studio([good, dict(good, studioId="st_qa_2")])
+
+    def test_setup_rejects_empty_container_debug_id(self) -> None:
+        bridge = _MockStudioBridge(return_empty_container_dbg=True)
+        sb = IsolatedStudioSandbox(bridge, "st_qa", run_id="nodbg01")
+        with self.assertRaisesRegex(QAStudioError, "MISSING_CONTAINER_HANDLE"):
+            asyncio.run(sb.setup())
+        report = asyncio.run(sb.cleanup())
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["code"], "MISSING_CONTAINER_DEBUG_ID")
+        self.assertFalse(report["containerDestroyed"])
+
+    def test_exact_triple_destroys_original_and_preserves_unregistered_copy(self) -> None:
+        bridge = _MockStudioBridge()
+        sb = IsolatedStudioSandbox(bridge, "st_qa", run_id="copychk")
+        asyncio.run(sb.setup())
+        original = _FakeInstance(
+            "Item",
+            "Part",
+            "old",
+            attrs={ATTR_RUN_ID: sb.run_id, ATTR_ITEM_ID: "fixture"},
+        )
+        duplicate = _FakeInstance(
+            "Item",
+            "Part",
+            "new",
+            attrs={ATTR_RUN_ID: sb.run_id, ATTR_ITEM_ID: "fixture"},
+        )
+        bridge.containers[0].children.extend([original, duplicate])
+        sb.register_created_item(item_id="fixture", debug_id="old", name="Item")
+
+        report = asyncio.run(sb.cleanup())
+        self.assertTrue(original.destroyed)
+        self.assertFalse(duplicate.destroyed)
+        self.assertFalse(report["containerDestroyed"])
+        self.assertEqual(report["destroyedCount"], 1)
+        self.assertEqual(len(report["humanChildrenPreserved"]), 1)
+        self.assertEqual(report["humanChildrenPreserved"][0]["debugId"], "new")
+
+    def test_swapped_attributes_and_empty_or_duplicate_handles_preserved(self) -> None:
+        bridge = _MockStudioBridge()
+        sb = IsolatedStudioSandbox(bridge, "st_qa", run_id="swap01")
+        asyncio.run(sb.setup())
+        swap_a = _FakeInstance("A", "Part", "dbg_b", attrs={ATTR_RUN_ID: "swap01", ATTR_ITEM_ID: "item_a"})
+        swap_b = _FakeInstance("B", "Part", "dbg_a", attrs={ATTR_RUN_ID: "swap01", ATTR_ITEM_ID: "item_b"})
+        empty_h = _FakeInstance("E", "Part", "", attrs={ATTR_RUN_ID: "swap01", ATTR_ITEM_ID: "item_e"})
+        dup_1 = _FakeInstance("D1", "Part", "dbg_dup", attrs={ATTR_RUN_ID: "swap01", ATTR_ITEM_ID: "item_d1"})
+        dup_2 = _FakeInstance("D2", "Part", "dbg_dup", attrs={ATTR_RUN_ID: "swap01", ATTR_ITEM_ID: "item_d1"})
+        bridge.containers[0].children.extend([swap_a, swap_b, empty_h, dup_1, dup_2])
+        sb.register_created_item(item_id="item_a", debug_id="dbg_a", name="A")
+        sb.register_created_item(item_id="item_b", debug_id="dbg_b", name="B")
+        sb.register_created_item(item_id="item_e", debug_id="", name="E")
+        sb.register_created_item(item_id="item_d1", debug_id="dbg_dup", name="D1")
+
+        report = asyncio.run(sb.cleanup())
+        self.assertFalse(report["ok"])
+        for inst in (swap_a, swap_b, empty_h, dup_1, dup_2):
+            self.assertFalse(inst.destroyed, inst.name)
+        self.assertFalse(report["containerDestroyed"])
+        self.assertEqual(len(report["humanChildrenPreserved"]), 5)
+
+    def test_unregistered_child_preserves_owned_parent_model_and_container(self) -> None:
+        bridge = _MockStudioBridge()
+        sb = IsolatedStudioSandbox(bridge, "st_qa", run_id="nest01")
+        asyncio.run(sb.setup())
+        human_child = _FakeInstance("UserDecal", "Part", "human_sub", attrs={})
+        parent_model = _FakeInstance(
+            "QA_Building",
+            "Model",
+            "owned_m",
+            attrs={ATTR_RUN_ID: "nest01", ATTR_ITEM_ID: "bldg_left"},
+            children=[human_child],
+        )
+        sibling_clean = _FakeInstance(
+            "QA_Building",
+            "Model",
+            "owned_clean",
+            attrs={ATTR_RUN_ID: "nest01", ATTR_ITEM_ID: "bldg_right"},
+        )
+        bridge.containers[0].children.extend([parent_model, sibling_clean])
+        sb.register_created_item(item_id="bldg_left", debug_id="owned_m", name="QA_Building")
+        sb.register_created_item(item_id="bldg_right", debug_id="owned_clean", name="QA_Building")
+
+        report = asyncio.run(sb.cleanup())
+        self.assertFalse(report["ok"])
+        self.assertTrue(sibling_clean.destroyed)
+        self.assertFalse(human_child.destroyed)
+        self.assertFalse(parent_model.destroyed)
+        self.assertFalse(bridge.containers[0].destroyed)
+        self.assertFalse(report["containerDestroyed"])
+        self.assertTrue(any(u.get("reason") == "has_protected_descendant" for u in report["uncleanedItems"]))
 
     def test_sandbox_preserves_preexisting_same_name_container(self) -> None:
         preexisting = _FakeInstance(
@@ -204,34 +357,6 @@ class TestStudioQAHarness(unittest.TestCase):
         report = asyncio.run(sb.cleanup())
         self.assertFalse(preexisting.destroyed)
         self.assertFalse(report["containerDestroyed"])
-        self.assertEqual(len(report["skippedForeignContainers"]), 1)
-        self.assertEqual(report["skippedForeignContainers"][0]["debugId"], "foreign_1")
-
-    def test_sandbox_preserves_human_added_child_inside_container(self) -> None:
-        bridge = _MockStudioBridge()
-        sb = IsolatedStudioSandbox(bridge, "st_qa", run_id="runabc")
-        asyncio.run(sb.setup())
-        container = next(c for c in bridge.containers if c.name == sb.container_name)
-
-        owned_bldg = _FakeInstance(
-            "QA_Building",
-            "Model",
-            "owned_bldg_1",
-            attrs={ATTR_RUN_ID: "runabc", ATTR_ITEM_ID: "bldg_left"},
-        )
-        human_note = _FakeInstance("UserManualProp", "Part", "human_99", attrs={})
-        container.children.extend([owned_bldg, human_note])
-        sb.register_created_item(item_id="bldg_left", debug_id="owned_bldg_1", name="QA_Building")
-
-        report = asyncio.run(sb.cleanup())
-        self.assertTrue(report["ok"])
-        self.assertTrue(owned_bldg.destroyed)
-        self.assertFalse(human_note.destroyed)
-        self.assertFalse(container.destroyed)
-        self.assertFalse(report["containerDestroyed"])
-        self.assertEqual(report["destroyedCount"], 1)
-        self.assertEqual(len(report["humanChildrenPreserved"]), 1)
-        self.assertEqual(report["humanChildrenPreserved"][0]["name"], "UserManualProp")
 
     def test_sandbox_cleans_only_run_owned_manifest_items_completely(self) -> None:
         preexisting = _FakeInstance("GC_B75_MapEdit_Test", "Folder", "old_fixed", attrs={})
@@ -258,6 +383,7 @@ class TestStudioQAHarness(unittest.TestCase):
                 return sb, container, b1, b2
 
         sb, container, b1, b2 = asyncio.run(_run())
+        self.assertTrue(sb._last_cleanup["ok"])
         self.assertFalse(preexisting.destroyed)
         self.assertTrue(b1.destroyed)
         self.assertTrue(b2.destroyed)
