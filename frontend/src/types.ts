@@ -1670,3 +1670,113 @@ export interface WebPreviewState {
   recentBuilds?: string[];
   recentExports?: string[];
 }
+
+// Phase 2 Track A-03: Host-driven delivery lifecycle & staleness contract
+export type HostDeliveryPhase =
+  | "preparing"
+  | "local_modified"
+  | "built"
+  | "preview_ready"
+  | "user_viewed"
+  | "input_received"
+  | "effect_observed"
+  | "goal_verified"
+  | "exported"
+  | "external_stale"
+  | "partial_cancelled";
+
+export interface HostLifecycleSummary {
+  phase: HostDeliveryPhase;
+  projectId: string;
+  sourceRevision?: string;
+  builtRevision?: string;
+  previewRevision?: string;
+  viewedRevision?: string;
+  exportedRevision?: string;
+  artifactId?: string;
+  artifactDigest?: string;
+  verifiedTargets: string[];
+  pendingTargets: string[];
+  previewBehindByEdit: boolean;
+  exportIsHistorical: boolean;
+  externalStale: boolean;
+  inFlightAction?: "build" | "export" | "preview" | null;
+  lastEvidenceId?: string;
+  lastOperationId?: string;
+  lastExportPath?: string;
+}
+
+// Phase 2 Track C-07: Project long-term memory panel contracts
+export type ProjectMemoryState =
+  | "fresh"
+  | "stale"
+  | "unknown"
+  | "superseded"
+  | "conflict"
+  | "forgotten";
+
+export type ProjectMemoryCategory =
+  | "decision"
+  | "architecture"
+  | "asset"
+  | "bug_fix"
+  | "preference"
+  | "journal"
+  | "milestone";
+
+export type ProjectMemoryScopeMode = "off" | "on_demand" | "auto";
+
+export interface ProjectMemoryDependency {
+  sourceKind: string;
+  sourceRef: string;
+  sourceVersion?: string;
+  dependencyMode?: "hard" | "soft" | string;
+}
+
+export interface ProjectMemoryItem {
+  memoryId: string;
+  projectId: string;
+  engineKind?: string;
+  category: ProjectMemoryCategory | string;
+  title: string;
+  content: string;
+  sourceRevision?: string;
+  revision: number;
+  state: ProjectMemoryState;
+  origin?: string;
+  authority?: "candidate" | "confirmed" | "verified_fact" | string;
+  visibility?: string;
+  subjectRef?: string;
+  pinned?: boolean;
+  forgotten?: boolean;
+  tags?: string[];
+  evidenceRefs?: string[];
+  dependencies?: ProjectMemoryDependency[];
+  lastValidatedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  conflictDetail?: string;
+}
+
+export interface ProjectMemoryListResponse {
+  ok: boolean;
+  projectId?: string;
+  enabled?: boolean;
+  memoryEpoch?: number;
+  indexEpoch?: number;
+  items: ProjectMemoryItem[];
+  nextCursor?: string | null;
+  total?: number;
+  error?: string;
+}
+
+export interface ProjectMemoryUpdatePayload {
+  title?: string;
+  content?: string;
+  category?: ProjectMemoryCategory | string;
+  tags?: string[];
+  pinned?: boolean;
+  authority?: "confirmed" | "candidate" | string;
+  expectedRevision: number;
+  requestId: string;
+}

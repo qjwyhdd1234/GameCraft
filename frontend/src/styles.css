@@ -13277,6 +13277,277 @@ a:focus {
   }
 }
 
+/* Phase 2 Track A-03 Host Lifecycle Strip & Track C-07 Project Memory Panel */
+.gc-host-lifecycle-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(15, 23, 42, 0.72);
+  font-size: 11.5px;
+  color: var(--ink-1, #e2e8f0);
+}
+.gc-host-lifecycle-strip.has-warning {
+  background: rgba(120, 53, 15, 0.28);
+  border-bottom-color: rgba(245, 158, 11, 0.4);
+}
+.gc-host-lifecycle-badges,
+.gc-host-lifecycle-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gc-hl-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(30, 41, 59, 0.65);
+  color: #cbd5e1;
+  font-size: 10.5px;
+}
+.gc-hl-badge.is-ok {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(6, 78, 59, 0.35);
+  color: #6ee7b7;
+}
+.gc-hl-badge.is-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(146, 64, 14, 0.32);
+  color: #fde68a;
+}
+
+.pm-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  color: var(--ink-1, #e2e8f0);
+  background: var(--bg-panel, #0f172a);
+}
+.pm-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.pm-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pm-title > div {
+  display: flex;
+  flex-direction: column;
+}
+.pm-sub {
+  font-size: 11px;
+  color: var(--ink-3, #94a3b8);
+}
+.pm-header-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pm-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.pm-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.pm-disabled-banner,
+.pm-conflict-banner,
+.pm-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 14px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+}
+.pm-disabled-banner {
+  background: rgba(51, 65, 85, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+.pm-disabled-banner p {
+  margin: 2px 0 0;
+  color: #cbd5e1;
+}
+.pm-conflict-banner {
+  background: rgba(146, 64, 14, 0.28);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+  flex-wrap: wrap;
+}
+.pm-error-banner {
+  background: rgba(127, 29, 29, 0.3);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+.pm-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 14px 20px;
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+.pm-bucket h4 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--ink-2, #cbd5e1);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pm-bucket h4 small {
+  color: var(--ink-3, #94a3b8);
+  font-weight: 400;
+}
+.pm-list {
+  display: grid;
+  gap: 8px;
+}
+.pm-card,
+.pm-summary-box {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(30, 41, 59, 0.5);
+  display: grid;
+  gap: 6px;
+}
+.pm-card.is-referenced {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+.pm-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.pm-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.pm-rev {
+  font-size: 10.5px;
+  color: var(--ink-3, #94a3b8);
+  white-space: nowrap;
+}
+.pm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
+.pm-badge.is-fresh { border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; background: rgba(6, 78, 59, 0.35); }
+.pm-badge.is-stale { border-color: rgba(245, 158, 11, 0.55); color: #fde68a; background: rgba(146, 64, 14, 0.3); }
+.pm-badge.is-unknown { border-color: rgba(148, 163, 184, 0.45); color: #e2e8f0; }
+.pm-badge.is-superseded { border-color: rgba(100, 116, 139, 0.45); color: #94a3b8; }
+.pm-badge.is-conflict { border-color: rgba(248, 113, 113, 0.6); color: #fecaca; background: rgba(127, 29, 29, 0.3); }
+.pm-badge.is-ref { border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; background: rgba(12, 74, 110, 0.35); }
+.pm-content {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-1, #e2e8f0);
+  white-space: pre-wrap;
+}
+.pm-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.pm-deps,
+.pm-actions,
+.pm-ref-ids {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pm-link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(12, 74, 110, 0.25);
+  color: #7dd3fc;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.pm-inline-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #fde68a;
+}
+.pm-edit-form {
+  display: grid;
+  gap: 6px;
+}
+.pm-edit-form input,
+.pm-edit-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.8);
+  color: #f8fafc;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.pm-forget-confirm {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(127, 29, 29, 0.28);
+  font-size: 11.5px;
+}
+.pm-forget-confirm p {
+  margin: 0 0 6px;
+}
+.pm-empty {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-3, #94a3b8);
+}
+.pm-load-more {
+  margin-top: 6px;
+}
+
 
 /* GameCraft macOS WKWebView Performance & Zero-Ghosting Resize Guard */
 .wb-slide-page { contain: layout paint; }

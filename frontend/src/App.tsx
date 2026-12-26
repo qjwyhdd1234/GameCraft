@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Copy,
   Crosshair,
+  Database,
   FolderGit2,
   Gamepad2,
   Keyboard,
@@ -47,6 +48,7 @@ import { WebGamePreviewPane } from "./components/WebGamePreviewPane";
 import { VoiceProposalDeck } from "./components/VoiceProposalDeck";
 const WorkerFleetPopover = lazy(() => import("./components/WorkerFleetPopover").then((m) => ({ default: m.WorkerFleetPopover })));
 const WorkflowRunDrawer = lazy(() => import("./components/WorkflowRunDrawer").then((m) => ({ default: m.WorkflowRunDrawer })));
+const ProjectMemoryPanel = lazy(() => import("./components/ProjectMemoryPanel").then((m) => ({ default: m.ProjectMemoryPanel })));
 import { useNativeVoice } from "./hooks/useNativeVoice";
 import { useControlPlane } from "./hooks/useControlPlane";
 import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
@@ -64,6 +66,7 @@ import type {
   EffortLevel,
   EngineConfig,
   GenexState,
+  HostLifecycleSummary,
   WebPreviewState,
   IntentResolution,
   OperationReceipt,
@@ -74,7 +77,9 @@ import type {
   ModelInfo,
   NetworkConfig,
   NetworkProxyStatus,
+  ProjectMemoryScopeMode,
   Session,
+  SessionMemory,
   Snapshot,
   SpatialPick,
   DraftOpenResult,
@@ -95,10 +100,166 @@ import type {
 } from "./types";
 
 type RightTab = "spatial" | "canvas";
-type DrawerTab = "diff" | "files" | "builds" | "workflow" | null;
+type DrawerTab = "diff" | "files" | "builds" | "workflow" | "memory" | null;
 const settingsTabs = ["models", "voice", "knowledge", "viewport", "toolchain", "workflow", "workspaces", "system", "shortcuts", "general"] as const;
 type SettingsTab = typeof settingsTabs[number];
 type ThemePref = "system" | "light" | "dark";
+
+export function deriveHostLifecycleSummary(input: {
+  projectId: string;
+  webState?: WebPreviewState | null;
+  latestReceipt?: OperationReceipt | null;
+  exportedRevision?: string | null;
+  inFlightAction?: "build" | "export" | "preview" | null;
+  externalStale?: boolean;
+}): HostLifecycleSummary {
+  const { projectId, webState, latestReceipt, exportedRevision, inFlightAction, externalStale } = input;
+  const sourceRev = webState?.currentSourceRevision || webState?.latestSourceRevision || undefined;
+  const builtRev = webState?.latestSourceRevision || (webState?.artifactId ? webState?.sourceRevision : undefined) || undefined;
+  const previewRev = webState?.running ? (webState?.sourceRevision || undefined) : undefined;
+  const hasExport = Boolean(webState?.lastExportZipPath || (webState?.recentExports && webState.recentExports.length > 0));
+  const resolvedExportRev = exportedRevision || (hasExport ? (webState?.sourceRevision || undefined) : undefined);
+
+  const previewBehindByEdit = Boolean(
+    webState?.stale === true ||
+      (previewRev && sourceRev && previewRev !== sourceRev) ||
+      (builtRev && sourceRev && builtRev !== sourceRev && Boolean(webState?.running))
+  );
+  const exportIsHistorical = Boolean(
+    hasExport && resolvedExportRev && sourceRev && resolvedExportRev !== sourceRev
+  );
+  const isPartialCancelled = Boolean(
+    latestReceipt && (latestReceipt.status === "cancelled" || latestReceipt.status === "partial")
+  );
+  const verifiedTargets = Array.isArray(latestReceipt?.verifiedTargets)
+    ? latestReceipt!.verifiedTargets
+    : [];
+  const isExternalStale = Boolean(externalStale || latestReceipt?.status === "stale");
+
+  let phase: HostLifecycleSummary["phase"] = "preparing";
+  if (isExternalStale) phase = "external_stale";
+  else if (isPartialCancelled) phase = "partial_cancelled";
+  else if (latestReceipt?.allGoalsVerified === true && verifiedTargets.length > 0) phase = "goal_verified";
+  else if (hasExport && !exportIsHistorical) phase = "exported";
+  else if (webState?.running && !previewBehindByEdit) phase = "preview_ready";
+  else if (previewBehindByEdit) phase = "local_modified";
+  else if (builtRev) phase = "built";
+  else if (sourceRev) phase = "local_modified";
+
+  return {
+    phase,
+    projectId,
+    sourceRevision: sourceRev,
+    builtRevision: builtRev,
+    previewRevision: previewRev,
+    viewedRevision: previewRev,
+    exportedRevision: resolvedExportRev,
+    artifactId: webState?.artifactId || webState?.latestArtifactId || undefined,
+    artifactDigest: webState?.artifactDigest || undefined,
+    verifiedTargets,
+    pendingTargets: isPartialCancelled && latestReceipt?.remainingCount
+      ? [`${latestReceipt.remainingCount} 项待完成`]
+      : [],
+    previewBehindByEdit,
+    exportIsHistorical,
+    externalStale: isExternalStale,
+    inFlightAction: inFlightAction ?? null,
+    lastEvidenceId: latestReceipt?.visualComparison?.afterEvidenceId || undefined,
+    lastOperationId: latestReceipt?.operationId || undefined,
+    lastExportPath: webState?.lastExportZipPath || webState?.recentExports?.[0] || undefined,
+  };
+}
+
+export const HostLifecycleStrip: React.FC<{
+  summary: HostLifecycleSummary;
+  onOpenDiff?: () => void;
+  onOpenEvidence?: () => void;
+  onLocateArtifact?: () => void;
+  onUndo?: () => void;
+  canUndo?: boolean;
+}> = ({ summary, onOpenDiff, onOpenEvidence, onLocateArtifact, onUndo, canUndo }) => {
+  const hasWarning = summary.previewBehindByEdit || summary.exportIsHistorical || summary.externalStale || summary.phase === "partial_cancelled";
+  const busy = Boolean(summary.inFlightAction);
+  return (
+    <div
+      className={`gc-host-lifecycle-strip ${hasWarning ? "has-warning" : ""}`}
+      data-testid="host-lifecycle-strip"
+      role="status"
+      aria-label="宿主执行与产物状态"
+    >
+      <div className="gc-host-lifecycle-badges">
+        {summary.sourceRevision && (
+          <span className="gc-hl-badge" data-testid="hl-badge-local">
+            本地修改 {summary.sourceRevision.slice(0, 8)}
+          </span>
+        )}
+        {summary.builtRevision && (
+          <span className="gc-hl-badge is-ok" data-testid="hl-badge-built">
+            已构建 {summary.builtRevision.slice(0, 8)}
+          </span>
+        )}
+        {summary.previewRevision && (
+          <span className={`gc-hl-badge ${summary.previewBehindByEdit ? "is-warn" : "is-ok"}`} data-testid="hl-badge-preview">
+            预览就绪 {summary.previewRevision.slice(0, 8)}
+          </span>
+        )}
+        {summary.verifiedTargets.length > 0 && (
+          <span className="gc-hl-badge is-ok" data-testid="hl-badge-verified">
+            已验证 {summary.verifiedTargets.length} 项
+          </span>
+        )}
+        {summary.previewBehindByEdit && (
+          <span className="gc-hl-badge is-warn" data-testid="hl-warn-preview-stale">
+            当前预览落后一次修改
+          </span>
+        )}
+        {summary.exportIsHistorical && (
+          <span className="gc-hl-badge is-warn" data-testid="hl-warn-export-historical">
+            导出的是历史版本
+          </span>
+        )}
+        {summary.externalStale && (
+          <span className="gc-hl-badge is-warn" data-testid="hl-warn-external-stale">
+            外部手改导致当前状态过期
+          </span>
+        )}
+        {summary.phase === "partial_cancelled" && (
+          <span className="gc-hl-badge is-warn" data-testid="hl-warn-partial">
+            已部分落地，可继续或撤销
+          </span>
+        )}
+      </div>
+      <div className="gc-host-lifecycle-actions">
+        {onOpenDiff && (
+          <button type="button" className="btn btn-ghost sm" data-testid="hl-btn-diff" onClick={onOpenDiff}>
+            查看差异
+          </button>
+        )}
+        {onOpenEvidence && (
+          <button type="button" className="btn btn-ghost sm" data-testid="hl-btn-evidence" onClick={onOpenEvidence}>
+            打开证据
+          </button>
+        )}
+        {onLocateArtifact && summary.lastExportPath && (
+          <button
+            type="button"
+            className="btn btn-ghost sm"
+            data-testid="hl-btn-locate-export"
+            disabled={busy}
+            onClick={onLocateArtifact}
+          >
+            定位产物
+          </button>
+        )}
+        {onUndo && canUndo && (
+          <button type="button" className="btn btn-ghost sm" data-testid="hl-btn-undo" disabled={busy} onClick={onUndo}>
+            撤销
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
 
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -136,6 +297,24 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
   const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("design");
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
+  const [projectMemoryEnabled, setProjectMemoryEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("gc_project_memory_enabled") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [projectMemoryScopeMode, setProjectMemoryScopeMode] = useState<ProjectMemoryScopeMode>(() => {
+    try {
+      const saved = window.localStorage.getItem("gc_project_memory_scope");
+      return saved === "auto" || saved === "off" || saved === "on_demand" ? saved : "on_demand";
+    } catch {
+      return "on_demand";
+    }
+  });
+  const [sessionMemoryForPanel, setSessionMemoryForPanel] = useState<SessionMemory | null>(null);
+  const [hostActionInFlight, setHostActionInFlight] = useState<"build" | "export" | "preview" | null>(null);
+  const [exportedRevByProject, setExportedRevByProject] = useState<Record<string, string>>({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maximizeWorkbench, setMaximizeWorkbench] = useState(false);
   const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
@@ -424,6 +603,11 @@ export default function App() {
     if (incomingGen >= 0) {
       webGenByProjectRef.current[pid] = incomingGen;
     }
+    if (next.lastExportZipPath && next.sourceRevision) {
+      setExportedRevByProject((prev) =>
+        prev[pid] === next.sourceRevision ? prev : { ...prev, [pid]: next.sourceRevision }
+      );
+    }
     setWebPreviewState((prev) => (merge ? { ...(prev || {}), ...next } : next));
   };
   const activeSessionRef = useRef<Session | null>(activeSession);
@@ -448,6 +632,25 @@ export default function App() {
       cancelled = true;
     };
   }, [activeProjectId, isWebProject]);
+
+  // Fetch current session summary only when the Project Memory drawer is open.
+  useEffect(() => {
+    if (drawerTab !== "memory" || !activeSession?.id) {
+      return;
+    }
+    const sid = activeSession.id;
+    let cancelled = false;
+    api.getSessionWorkflow(sid)
+      .then((wf) => {
+        if (!cancelled) setSessionMemoryForPanel(wf?.memory ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setSessionMemoryForPanel(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [drawerTab, activeSession?.id, workflowRefreshTick]);
 
   // Sync active session ID to built-in MCP gateway so Gemini Web edits/captures land in the same session!
   useEffect(() => {
@@ -3339,7 +3542,7 @@ export default function App() {
             onQuickPlaytest={handleQuickPlaytestFromIsland}
             usageSnap={usageSnap}
             onOpenUsage={() => setShowUsagePopover(true)}
-            drawerTab={drawerTab}
+            drawerTab={drawerTab === "memory" ? null : drawerTab}
             diffCount={diffCount}
             builds={builds}
             onToggleDrawer={(tab) => {
@@ -3610,11 +3813,26 @@ export default function App() {
                       ? "项目文件"
                       : drawerTab === "builds"
                       ? "构建清单"
+                      : drawerTab === "memory"
+                      ? "项目记忆"
                       : "运行记忆"}
                   </span>
                   <X size={11} />
                 </button>
               )}
+
+              <button
+                type="button"
+                className={`btn btn-ghost btn-icon sm ${drawerTab === "memory" ? "is-open" : ""}`}
+                data-testid="topbar-btn-project-memory"
+                onClick={() => {
+                  if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                  setDrawerTab((cur) => (cur === "memory" ? null : "memory"));
+                }}
+                title="项目记忆与会话摘要"
+              >
+                <Database size={14} />
+              </button>
 
               <button
                 className="btn btn-ghost btn-icon sm"
@@ -4107,6 +4325,59 @@ export default function App() {
           aria-hidden={wbPhase === "collapsed"}
         >
           <div className="workbench-pop-inner">
+          {(() => {
+            const lastAssistantWithReceipt = [...messages]
+              .reverse()
+              .find((m) => m.role === "assistant" && m.meta?.operationReceipt);
+            const latestReceipt = lastAssistantWithReceipt?.meta?.operationReceipt ?? null;
+            const showStrip =
+              isWebProject ||
+              Boolean(
+                latestReceipt &&
+                  (latestReceipt.status === "cancelled" ||
+                    latestReceipt.status === "partial" ||
+                    latestReceipt.status === "stale")
+              );
+            if (!showStrip) return null;
+            const summary = deriveHostLifecycleSummary({
+              projectId: activeProjectId,
+              webState:
+                webPreviewState && (!webPreviewState.projectId || webPreviewState.projectId === activeProjectId)
+                  ? webPreviewState
+                  : null,
+              latestReceipt,
+              exportedRevision: exportedRevByProject[activeProjectId] || null,
+              inFlightAction: hostActionInFlight,
+            });
+            return (
+              <HostLifecycleStrip
+                summary={summary}
+                canUndo={Boolean(latestReceipt && canUndoReceipt(latestReceipt))}
+                onOpenDiff={() => setDrawerTab("diff")}
+                onOpenEvidence={() => setDrawerTab(isWebProject ? "builds" : "workflow")}
+                onLocateArtifact={
+                  isWebProject
+                    ? () => {
+                        if (hostActionInFlight) return;
+                        setHostActionInFlight("export");
+                        api.openWebExportDir(activeProjectId)
+                          .then((res) => {
+                            if (res?.path) showToast(`已打开导出目录：${res.path}`);
+                          })
+                          .catch((e: any) => showToast(`打开导出目录失败：${e?.message || String(e)}`))
+                          .finally(() => setHostActionInFlight(null));
+                      }
+                    : undefined
+                }
+                onUndo={
+                  latestReceipt && canUndoReceipt(latestReceipt)
+                    ? () => void executeReceiptUndo(liveIntentResolution, latestReceipt)
+                    : undefined
+                }
+              />
+            );
+          })()}
+
           {drawerTab && (
             <div className="workbench-drawer-bar">
               <div className="seg-pill">
@@ -4121,6 +4392,9 @@ export default function App() {
                 </button>
                 <button className={drawerTab === "workflow" ? "active" : ""} onClick={() => setDrawerTab("workflow")}>
                   运行
+                </button>
+                <button className={drawerTab === "memory" ? "active" : ""} data-testid="drawer-tab-memory" onClick={() => setDrawerTab("memory")}>
+                  记忆
                 </button>
               </div>
               <button className="btn btn-ghost btn-icon sm" onClick={() => setDrawerTab(null)} title="关闭抽屉回到主视图">
@@ -4399,6 +4673,37 @@ export default function App() {
               refreshTick={workflowRefreshTick}
               onToast={showToast}
               onRefreshDiff={refreshWorkspaceAfterRestore}
+            />
+          )}
+
+          {drawerTab === "memory" && (
+            <ProjectMemoryPanel
+              projectId={activeProjectId}
+              projectName={activeProjectObj?.name}
+              sessionId={activeSession?.id}
+              sessionMemory={sessionMemoryForPanel}
+              referencedMemoryIds={(() => {
+                const lastMsg = [...messages].reverse().find((m) => m.role === "assistant");
+                const raw = (lastMsg?.meta as any)?.referencedMemoryIds || (lastMsg?.meta as any)?.workflow?.referencedMemoryIds;
+                return Array.isArray(raw) ? raw.map(String) : [];
+              })()}
+              enabled={projectMemoryEnabled}
+              scopeMode={projectMemoryScopeMode}
+              onToggleEnabled={(next) => {
+                setProjectMemoryEnabled(next);
+                try { window.localStorage.setItem("gc_project_memory_enabled", String(next)); } catch {}
+                showToast(next ? "已开启项目记忆（仅限当前工程）" : "已关闭项目记忆，基本功能仍完整可用");
+              }}
+              onChangeScopeMode={(next) => {
+                setProjectMemoryScopeMode(next);
+                try { window.localStorage.setItem("gc_project_memory_scope", next); } catch {}
+              }}
+              onToast={showToast}
+              onOpenFile={(relPath) => {
+                setExternalFilePath(relPath);
+                setDrawerTab("files");
+              }}
+              onOpenReceipt={() => setDrawerTab("workflow")}
             />
           )}
           </div>

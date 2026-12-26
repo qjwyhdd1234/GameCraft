@@ -29,6 +29,9 @@ import type {
   QaModelReport,
   QaScriptReport,
   WebPreviewState,
+  ProjectMemoryItem,
+  ProjectMemoryListResponse,
+  ProjectMemoryUpdatePayload,
   QaSecurityReport,
   QaUiReport,
   SearchFileItem,
@@ -179,11 +182,15 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
     }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
+      let body: any = null;
       try {
-        const err = await res.json();
-        detail = err?.detail || detail;
+        body = await res.json();
+        detail = body?.detail || body?.error || detail;
       } catch {}
-      throw new Error(detail);
+      const apiErr = new Error(detail) as Error & { status?: number; body?: any };
+      apiErr.status = res.status;
+      apiErr.body = body;
+      throw apiErr;
     }
     return res.json();
   } finally {
@@ -1160,5 +1167,113 @@ export const api = {
   getWebLogs: (projectId?: string, limit = 50) =>
     req<{ ok: boolean; running: boolean; logs: Array<{ ts: number; level: string; source: string; message: string }> }>(
       `/api/web/logs?limit=${limit}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ""}`
+    ),
+
+  // Phase 2 Track C-07: Project long-term memory management
+  listProjectMemories: async (
+    projectId: string,
+    opts?: { cursor?: string; state?: string; limit?: number }
+  ): Promise<ProjectMemoryListResponse> => {
+    const qs = new URLSearchParams();
+    if (opts?.cursor) qs.set("cursor", opts.cursor);
+    if (opts?.state && opts.state !== "all") qs.set("state", opts.state);
+    if (typeof opts?.limit === "number") qs.set("limit", String(opts.limit));
+    const query = qs.toString();
+    const raw = await req<any>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory${query ? `?${query}` : ""}`
+    );
+    const list = Array.isArray(raw?.items)
+      ? raw.items
+      : Array.isArray(raw?.memories)
+        ? raw.memories
+        : [];
+    const items: ProjectMemoryItem[] = list.map((it: any) => ({
+      memoryId: String(it.memoryId ?? it.memory_id ?? ""),
+      projectId: String(it.projectId ?? it.project_id ?? projectId),
+      engineKind: it.engineKind ?? it.engine_kind,
+      category: String(it.category ?? "decision"),
+      title: String(it.title ?? ""),
+      content: String(it.content ?? ""),
+      sourceRevision: it.sourceRevision ?? it.source_revision,
+      revision: typeof it.revision === "number" ? it.revision : Number(it.rev ?? 1),
+      state: (
+        it.state ??
+        it.status ??
+        (it.forgotten ? "forgotten" : it.stale === true ? "stale" : "unknown")
+      ) as ProjectMemoryItem["state"],
+      origin: it.origin,
+      authority: it.authority,
+      visibility: it.visibility,
+      subjectRef: it.subjectRef ?? it.subject_ref,
+      pinned: Boolean(it.pinned),
+      forgotten: Boolean(it.forgotten),
+      tags: Array.isArray(it.tags) ? it.tags : [],
+      evidenceRefs: Array.isArray(it.evidenceRefs)
+        ? it.evidenceRefs
+        : Array.isArray(it.evidence_refs)
+          ? it.evidence_refs
+          : [],
+      dependencies: Array.isArray(it.dependencies) ? it.dependencies : [],
+      lastValidatedAt: it.lastValidatedAt ?? it.last_validated_at ?? null,
+      createdAt: it.createdAt ?? it.created_at,
+      updatedAt: it.updatedAt ?? it.updated_at,
+      conflictDetail: it.conflictDetail ?? it.conflict_detail,
+    }));
+    return {
+      ok: raw?.ok !== false,
+      projectId: raw?.projectId ?? raw?.project_id ?? projectId,
+      enabled: raw?.enabled,
+      memoryEpoch: raw?.memoryEpoch ?? raw?.memory_epoch,
+      indexEpoch: raw?.indexEpoch ?? raw?.index_epoch,
+      items,
+      nextCursor: raw?.nextCursor ?? raw?.next_cursor ?? null,
+      total: typeof raw?.total === "number" ? raw.total : items.length,
+      error: raw?.error,
+    };
+  },
+  updateProjectMemory: (
+    projectId: string,
+    memoryId: string,
+    payload: ProjectMemoryUpdatePayload
+  ) =>
+    req<{ ok: boolean; item?: any; memory?: any; error?: string; conflict?: any }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(memoryId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    ),
+  forgetProjectMemory: (
+    projectId: string,
+    memoryId: string,
+    opts?: { requestId?: string; expectedRevision?: number } | string
+  ) => {
+    const requestId =
+      typeof opts === "string"
+        ? opts
+        : opts?.requestId || `forget_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const expectedRevision = typeof opts === "object" ? opts?.expectedRevision : undefined;
+    return req<{
+      ok: boolean;
+      forgotten?: boolean;
+      logicalForget?: boolean;
+      sourceUntouched?: boolean;
+      memoryId?: string;
+      error?: string;
+    }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/${encodeURIComponent(memoryId)}/forget`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          requestId,
+          ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
+        }),
+      }
+    );
+  },
+  rebuildProjectMemoryIndex: (projectId: string) =>
+    req<{ ok: boolean; indexedNodes?: number; indexEpoch?: number; error?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memory/rebuild-index`,
+      { method: "POST", body: JSON.stringify({}) }
     ),
 };
