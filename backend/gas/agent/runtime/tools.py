@@ -68,6 +68,9 @@ READS = frozenset(
         "map.layers",
         "map.scatter_preview",
         "map.inspect_region",
+        "media.inspect_2d",
+        "media.inspect_audio",
+        "media.inspect_animation",
         "memory.query",
         "memory.continuity",
     )
@@ -119,6 +122,9 @@ LABELS = {
     "map.scatter_preview": "确定性离线规划资产散布候选坐标",
     "map.inspect_region": "读取 Studio 指定区域地形与可建摘要",
     "map.extract_to_workbench": "取回单个 Studio 对象为本地工作台草稿",
+    "media.inspect_2d": "只读盘点与校验工程内 2D 图片资产",
+    "media.inspect_audio": "只读盘点与校验工程内音频资产",
+    "media.inspect_animation": "只读盘点与校验工程内动画与骨骼片段",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
@@ -241,6 +247,12 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         from . import map_tools as _map_tools
 
         module_specs.append((_map_tools, True, ""))
+    except Exception:
+        pass
+    try:
+        from . import media_assets as _media_tools
+
+        module_specs.append((_media_tools, True, ""))
     except Exception:
         pass
 
@@ -444,7 +456,7 @@ def compact_prompt_tools(
     reg: dict[str, tuple[str, Any]],
     *,
     max_desc_chars: int = 260,
-    max_prose_chars: int = 12,
+    max_prose_chars: int = 0,
 ) -> dict[str, str]:
     """Return compact 1-line tool schemas for per-step LLM prompts (full schemas stay in tools.describe).
 

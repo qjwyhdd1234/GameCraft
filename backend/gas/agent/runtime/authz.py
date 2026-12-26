@@ -54,6 +54,9 @@ READS: frozenset[str] = frozenset(
         "map.layers",
         "map.scatter_preview",
         "map.inspect_region",
+        "media.inspect_2d",
+        "media.inspect_audio",
+        "media.inspect_animation",
         "memory.query",
         "memory.continuity",
     )
@@ -92,6 +95,9 @@ _EFFECTS: dict[str, str] = {
     "map.scatter_preview": "read",
     "map.inspect_region": "read",
     "map.extract_to_workbench": "create",
+    "media.inspect_2d": "read",
+    "media.inspect_audio": "read",
+    "media.inspect_animation": "read",
     "task.create": "task",
     "task.resume": "task",
     "task.revise": "task",
@@ -210,6 +216,8 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("targetObjectId") or args.get("socketName") or args.get("vfxId") or args.get("undoToken") or "").strip()
     if tool.startswith("effect."):
         return str(args.get("vfxId") or "").strip()
+    if tool.startswith("media."):
+        return normalize_rel_path(args.get("path") or args.get("subdir") or "")
     if tool.startswith("entity."):
         return str(args.get("path") or args.get("id") or args.get("handle") or args.get("undoToken") or "").strip()
     if tool.startswith("web."):

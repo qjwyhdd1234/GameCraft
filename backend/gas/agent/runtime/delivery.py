@@ -134,9 +134,13 @@ def evaluate_goals(
                 "verifiedLevel": str(w.get("verifiedLevel") or ""),
                 "previewFidelity": str(w.get("previewFidelity") or ""),
                 "engineTriggered": w.get("engineTriggered"),
+                "serverMintedCreate": bool(w.get("serverMintedCreate", False)),
+                "serverMintedId": str(w.get("serverMintedId") or ""),
                 "stale": bool(w.get("stale", False)),
             }
         )
+
+    claimed_deferred_call_ids: set[str] = set()
 
     def _substantively_proves(g_id: str, g_target: str, g_effect: str, ev: dict, goal_meta: dict | None = None) -> tuple[bool, str]:
         g_meta = goal_meta if isinstance(goal_meta, dict) else {}
@@ -213,8 +217,21 @@ def evaluate_goals(
             if _is_abstract_target(g_target):
                 if not ((g_id and ev_gid == g_id) or g_target in ev_targets):
                     return False, "target_mismatch"
-            else:
-                if g_target not in ev_targets:
+            elif g_target not in ev_targets:
+                # Deferred binding ONLY for server-minted create assets explicitly linked by goalId.
+                ev_cid = str(ev.get("callId") or ev.get("id") or "").strip()
+                can_defer_bind = (
+                    g_effect == "create"
+                    and str(ev.get("effect") or "").strip().lower() == "create"
+                    and ev_tool in ("mesh.generate", "model.create", "effect.create")
+                    and bool(g_id and ev_gid == g_id)
+                    and ev.get("serverMintedCreate") is True
+                    and bool(str(ev.get("serverMintedId") or "").strip())
+                    and (not exp_pid or (bool(ev_pid) and ev_pid == exp_pid))
+                    and not _looks_like_concrete_selector_or_path(g_target)
+                    and (not ev_cid or ev_cid not in claimed_deferred_call_ids)
+                )
+                if not can_defer_bind:
                     return False, "target_mismatch"
         else:
             # Other effects (e.g. run, read): require matching target or matching goalId with compatible effect.
@@ -257,6 +274,7 @@ def evaluate_goals(
             continue
         matched_fresh = False
         saw_stale = False
+        mismatch_info: dict | None = None
         for idx, ev in enumerate(records):
             ev_gid = str(ev.get("goalId") or "").strip()
             if (
@@ -270,6 +288,14 @@ def evaluate_goals(
             if ok_ev:
                 matched_fresh = True
                 if (
+                    g_effect == "create"
+                    and ev.get("serverMintedCreate") is True
+                    and g_target not in _ev_target_set(ev)
+                ):
+                    ev_cid = str(ev.get("callId") or ev.get("id") or "").strip()
+                    if ev_cid:
+                        claimed_deferred_call_ids.add(ev_cid)
+                if (
                     g_effect in ("verify", "check")
                     and str(ev.get("tool") or "").strip().lower() == "web.verify"
                     and not ev_gid
@@ -278,6 +304,36 @@ def evaluate_goals(
                 break
             if reason == "stale":
                 saw_stale = True
+            elif reason in ("offline_preview_only", "effect_mismatch"):
+                ev_targets = _ev_target_set(ev)
+                ev_pid = str(ev.get("projectId") or "").strip()
+                same_scope = not exp_pid or not ev_pid or ev_pid == exp_pid
+                if same_scope and (g_target in ev_targets or (g_id and ev_gid == g_id)):
+                    if mismatch_info is None or reason == "offline_preview_only":
+                        obs_eff = str(ev.get("effect") or "")
+                        obs_tool = str(ev.get("tool") or "")
+                        pf = str(ev.get("previewFidelity") or "")
+                        et = ev.get("engineTriggered")
+                        detail = ""
+                        if pf or et is False:
+                            detail = f"（previewFidelity={pf or 'unknown'}，engineTriggered={et}）"
+                        mismatch_info = {
+                            "goalId": g_id,
+                            "tool": "",
+                            "target": g_target,
+                            "effect": g_effect,
+                            "errorCode": "EVIDENCE_MISMATCH",
+                            "requiredEffect": g_effect,
+                            "observedEffect": obs_eff,
+                            "observedTool": obs_tool,
+                            "previewFidelity": pf,
+                            "engineTriggered": et,
+                            "canReviseGoal": True,
+                            "reason": (
+                                f"目标 {g_target} 要求 {g_effect}，但仅有 {obs_tool or 'unknown'} "
+                                f"的 {obs_eff or 'unknown'} 证据{detail}；请补充真实运行/核验或修订目标。"
+                            ),
+                        }
         if not matched_fresh:
             if saw_stale:
                 unsatisfied.append(
@@ -290,6 +346,8 @@ def evaluate_goals(
                         "reason": f"目标 {g_target}（{g_effect}）对应证据已因后续源码改动而过期，尚未重新核验。",
                     }
                 )
+            elif mismatch_info is not None:
+                unsatisfied.append(mismatch_info)
             else:
                 unsatisfied.append(
                     {
@@ -719,6 +777,16 @@ def finish(
             "errorCode": str(ug.get("errorCode") or "GOAL_UNSATISFIED"),
             "reason": str(ug.get("reason") or "")[:180],
         }
+        for extra_k in (
+            "requiredEffect",
+            "observedEffect",
+            "observedTool",
+            "previewFidelity",
+            "engineTriggered",
+            "canReviseGoal",
+        ):
+            if extra_k in ug:
+                u_entry[extra_k] = ug[extra_k]
         ukey = (u_entry["errorCode"], u_entry["target"], u_entry["tool"])
         if ukey not in seen_unfinished_keys:
             seen_unfinished_keys.add(ukey)

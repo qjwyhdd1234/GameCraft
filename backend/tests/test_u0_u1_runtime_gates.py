@@ -511,6 +511,151 @@ class TestU0U1RuntimeGates(unittest.TestCase):
         self.assertEqual(summary["goalCoverage"], "satisfied")
         self.assertEqual(summary["status"], "partial")
 
+    def test_gc7_b1_b2_b3_c_failure_progress_candidate_recovery_deferred_bind_and_mismatch(self) -> None:
+        from gas.agent.runtime import delivery, loop
+
+        # B1: distinct failure signatures are allowed to continue; identical / fatal signatures differ
+        sig_a = loop._failure_progress_signature(
+            "mesh.generate",
+            {"title": "s1", "primitives": []},
+            {"errorCode": "INVALID_ARGUMENT", "data": {"candidateId": "c1", "validation": {"issues": [{"code": "MIN_SIZE", "field": "size"}]}}},
+            "invalid",
+        )
+        sig_b = loop._failure_progress_signature(
+            "mesh.generate",
+            {"candidateId": "c1", "primitivePatches": [{"index": 0}]},
+            {"errorCode": "QA_FAILED", "data": {"candidateId": "c1", "qa": {"errors": ["floating"]}}},
+            "qa failed",
+        )
+        sig_a_dup = loop._failure_progress_signature(
+            "mesh.generate",
+            {"title": "s1", "primitives": []},
+            {"errorCode": "INVALID_ARGUMENT", "data": {"candidateId": "c1", "validation": {"issues": [{"code": "MIN_SIZE", "field": "size"}]}}},
+            "invalid",
+        )
+        self.assertNotEqual(sig_a, sig_b)
+        self.assertEqual(sig_a, sig_a_dup)
+
+        # B2: candidate-chain recovery clears unmutated prior mesh.generate failure strictly in same (project, session, candidate)
+        prior_fail = {
+            "tool": "mesh.generate",
+            "target": "",
+            "projectId": "proj_a",
+            "sessionId": "sess_1",
+            "candidateId": "mcand_1",
+            "errorCode": "INVALID_ARGUMENT",
+            "status": "rejected",
+            "mutated": False,
+            "effect": "create",
+            "writeIntentDigest": "d1",
+            "callId": "call_1",
+        }
+        kept_ok, rec_ok = loop._reconcile_recovered_write_failures(
+            [prior_fail],
+            tool_name="mesh.generate",
+            op_target="draft_9",
+            data={"localSaved": True, "candidateId": "mcand_1", "recoveredFromCandidateId": "mcand_1"},
+            write_intent_digest="d2",
+            project_id="proj_a",
+            studio_id="",
+            call_id="call_2",
+            write_ok=True,
+            write_mutated=True,
+            write_verified=True,
+            session_id="sess_1",
+            args={"candidateId": "mcand_1"},
+        )
+        self.assertEqual(kept_ok, [])
+        self.assertEqual(len(rec_ok), 1)
+        # Cross-project / cross-session / mutated / non-mesh must NOT be recovered
+        for bad_fail, bad_kwargs in (
+            ({**prior_fail, "projectId": "proj_b"}, {"project_id": "proj_a", "session_id": "sess_1"}),
+            ({**prior_fail, "sessionId": "sess_2"}, {"project_id": "proj_a", "session_id": "sess_1"}),
+            ({**prior_fail, "candidateId": "mcand_other"}, {"project_id": "proj_a", "session_id": "sess_1"}),
+            ({**prior_fail, "mutated": True}, {"project_id": "proj_a", "session_id": "sess_1"}),
+            ({**prior_fail, "tool": "scene.patch"}, {"project_id": "proj_a", "session_id": "sess_1"}),
+        ):
+            kept_bad, rec_bad = loop._reconcile_recovered_write_failures(
+                [bad_fail],
+                tool_name="mesh.generate",
+                op_target="draft_9",
+                data={"localSaved": True, "candidateId": "mcand_1", "recoveredFromCandidateId": "mcand_1"},
+                write_intent_digest="d2",
+                studio_id="",
+                call_id="call_2",
+                write_ok=True,
+                write_mutated=True,
+                write_verified=True,
+                args={"candidateId": "mcand_1"},
+                **bad_kwargs,
+            )
+            self.assertEqual(len(kept_bad), 1)
+            self.assertEqual(rec_bad, [])
+
+        # B3: deferred create binding ONLY for server-minted create asset with explicit goalId (one-to-one, same project)
+        minted_ev = {
+            "callId": "cm1",
+            "goalId": "g1",
+            "projectId": "proj_a",
+            "tool": "mesh.generate",
+            "effect": "create",
+            "target": "draft_real_1",
+            "targetAliases": ["draft_real_1"],
+            "mutated": True,
+            "verified": True,
+            "serverMintedCreate": True,
+            "serverMintedId": "draft_real_1",
+            "stale": False,
+        }
+        cov_b3, unsat_b3 = delivery.evaluate_goals(
+            [{"id": "g1", "target": "mesh_draft_custom_item", "effect": "create"}],
+            goal_evidence=[minted_ev],
+            project_id="proj_a",
+        )
+        self.assertEqual(cov_b3, "satisfied")
+        self.assertEqual(unsat_b3, [])
+        # Cross-project rejected; explicit non-minted ID (serverMintedCreate=False) rejected
+        cov_b3_x, _ = delivery.evaluate_goals(
+            [{"id": "g1", "target": "mesh_draft_custom_item", "effect": "create"}],
+            goal_evidence=[dict(minted_ev, projectId="proj_b")],
+            project_id="proj_a",
+        )
+        self.assertEqual(cov_b3_x, "incomplete")
+        cov_b3_exp, _ = delivery.evaluate_goals(
+            [{"id": "g1", "target": "other_preset", "effect": "create"}],
+            goal_evidence=[dict(minted_ev, tool="effect.create", target="qa_frost", targetAliases=["qa_frost"], serverMintedCreate=False, serverMintedId="")],
+            project_id="proj_a",
+        )
+        self.assertEqual(cov_b3_exp, "incomplete")
+
+        # C: EVIDENCE_MISMATCH structured diagnostics when run goal receives offline effect.preview
+        prev_ev = {
+            "callId": "cp1",
+            "goalId": "g_run",
+            "projectId": "proj_a",
+            "tool": "effect.preview",
+            "effect": "read",
+            "target": "vfx_frost_burst",
+            "targetAliases": ["vfx_frost_burst"],
+            "mutated": False,
+            "verified": True,
+            "previewFidelity": "approximate_preview",
+            "engineTriggered": False,
+            "stale": False,
+        }
+        cov_c, unsat_c = delivery.evaluate_goals(
+            [{"id": "g_run", "target": "vfx_frost_burst", "effect": "run"}],
+            goal_evidence=[prev_ev],
+            project_id="proj_a",
+        )
+        self.assertEqual(cov_c, "incomplete")
+        self.assertEqual(unsat_c[0]["errorCode"], "EVIDENCE_MISMATCH")
+        self.assertEqual(unsat_c[0]["requiredEffect"], "run")
+        self.assertEqual(unsat_c[0]["observedEffect"], "read")
+        self.assertEqual(unsat_c[0]["previewFidelity"], "approximate_preview")
+        self.assertIs(unsat_c[0]["engineTriggered"], False)
+        self.assertIs(unsat_c[0]["canReviseGoal"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

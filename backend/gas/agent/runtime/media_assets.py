@@ -2,7 +2,7 @@
 
 Strictly read-only (`mutated=False`), deterministic, project-scoped, and symlink/traversal safe.
 Reuses `gas.engines.glb_preflight._parse_glb_json` for GLB animation/skin inspection.
-Not yet wired into `tools.py` / `authz.py` until integration budget sign-off.
+Wired into `tools.py` / `authz.py` / `contracts.py` across all four platforms.
 """
 
 from __future__ import annotations

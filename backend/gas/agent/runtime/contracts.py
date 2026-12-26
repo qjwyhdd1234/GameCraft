@@ -196,6 +196,9 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
         "map.layers",
         "map.scatter_preview",
         "map.inspect_region",
+        "media.inspect_2d",
+        "media.inspect_audio",
+        "media.inspect_animation",
     ):
         return "read"
     if t in ("mesh.generate", "effect.create", "map.extract_to_workbench"):

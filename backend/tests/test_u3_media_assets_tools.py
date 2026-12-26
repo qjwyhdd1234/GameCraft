@@ -206,6 +206,34 @@ class TestMediaAssetsTools(unittest.TestCase):
             self.assertEqual([i["path"] for i in la["data"]["items"]], ["ok.png"])
             self.assertEqual([i["path"] for i in lb["data"]["items"]], ["secret_b.png"])
 
+    def test_four_platform_registration_and_read_parity(self) -> None:
+        from gas.agent.runtime import authz, contracts, tools as rtools
+
+        self.assertEqual(rtools.READS, authz.READS)
+        self.assertEqual(len(rtools.READS), 49)
+        media_names = ("media.inspect_2d", "media.inspect_audio", "media.inspect_animation")
+        for name in media_names:
+            self.assertIn(name, rtools.READS)
+            self.assertEqual(authz.operation_effect(name), "read")
+            self.assertEqual(contracts.infer_operation_effect(name), "read")
+            self.assertEqual(authz.operation_target(name, {"path": "assets/hero.png"}), "assets/hero.png")
+        for engine in ("roblox", "web", "mini_wx", "mini_tt"):
+            ctx = {"projectId": f"p_{engine}", "engineKind": engine, "mode": "agent", "allowStudio": False, "webEnabled": True, "miniEnabled": True}
+            reg = rtools.registry(ctx)
+            for name in media_names:
+                self.assertIn(name, reg, f"{engine} missing {name}")
+                verdict = authz.authorize_operation(ctx, name, {})
+                self.assertTrue(verdict["allowed"], f"{engine} denied {name}: {verdict}")
+        # Read-only / previewOnly / worker retain read-only media access
+        for ro_ctx in (
+            {"projectId": "p1", "engineKind": "web", "mode": "ask", "allowStudio": False},
+            {"projectId": "p1", "engineKind": "web", "mode": "agent", "previewOnly": True, "allowStudio": False},
+            {"projectId": "p1", "engineKind": "roblox", "mode": "agent", "worker": True, "allowStudio": False},
+        ):
+            reg = rtools.registry(ro_ctx)
+            for name in media_names:
+                self.assertIn(name, reg)
+
 
 if __name__ == "__main__":
     unittest.main()

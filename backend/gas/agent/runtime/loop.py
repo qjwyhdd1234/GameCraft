@@ -861,6 +861,70 @@ def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
     return out
 
 
+def _failure_progress_signature(
+    tool_name: str,
+    args: dict | None,
+    result: dict | None,
+    summary: str = "",
+) -> tuple[str, str, str, str, str, str]:
+    """Non-sensitive failure signature used for bounded retry/oscillation convergence."""
+    res = result if isinstance(result, dict) else {}
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    a = args if isinstance(args, dict) else {}
+    tool = str(tool_name or "").strip()
+    err_code = str(res.get("errorCode") or res.get("code") or "").strip().upper()
+    stage = str(data.get("stage") or res.get("stage") or "").strip()
+    args_dig = digest(a)
+    cand_id = str(
+        data.get("candidateId")
+        or res.get("candidateId")
+        or data.get("recoveredFromCandidateId")
+        or a.get("candidateId")
+        or ""
+    ).strip()
+    issues_raw = (
+        (data.get("validation") or {}).get("issues")
+        if isinstance(data.get("validation"), dict)
+        else None
+    )
+    if not isinstance(issues_raw, list):
+        qa_obj = data.get("qa") if isinstance(data.get("qa"), dict) else (res.get("qa") if isinstance(res.get("qa"), dict) else {})
+        issues_raw = qa_obj.get("errors") if isinstance(qa_obj, dict) else None
+    if isinstance(issues_raw, list) and issues_raw:
+        parts: list[str] = []
+        for it in issues_raw[:12]:
+            if isinstance(it, dict):
+                parts.append(
+                    "|".join(
+                        str(it.get(k) or "")
+                        for k in ("code", "category", "field", "partIndex", "partName")
+                    )
+                )
+            else:
+                parts.append(str(it)[:80])
+        issue_sig = digest(sorted(parts))
+    else:
+        issue_sig = digest(str(summary or "")[:200])
+    return (tool, err_code, stage, args_dig, cand_id, issue_sig)
+
+
+_FATAL_CONVERGENCE_CODES: frozenset[str] = frozenset(
+    {
+        "EXECUTION_UNKNOWN",
+        "ENGINE_MISMATCH",
+        "SCOPE_CHANGED",
+        "CONTEXT_CHANGED",
+        "WRONG_PROJECT",
+        "CAPABILITY_DENIED",
+        "PERMISSION_DENIED",
+        "READ_ONLY",
+        "WORKER_FORBIDDEN",
+        "FORBIDDEN",
+        "UNAUTHORIZED",
+    }
+)
+
+
 def _reconcile_recovered_write_failures(
     unresolved_failures: list[dict],
     *,
@@ -875,14 +939,24 @@ def _reconcile_recovered_write_failures(
     write_mutated: bool,
     write_verified: bool,
     require_non_empty_studio_id: bool = False,
+    session_id: str = "",
+    args: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Move a prior write failure to recovered_failures only when all 6 verifiable retry conditions hold."""
+    """Move a prior write failure to recovered_failures when strict retry or candidate-chain conditions hold."""
     if not (write_ok and write_mutated and write_verified):
         return list(unresolved_failures), []
     verified_targets = _verified_write_targets(op_target, data)
     intent = str(write_intent_digest or "").strip()
     pid = str(project_id or "").strip()
     sid = str(studio_id or "").strip()
+    sess = str(session_id or "").strip()
+    d_obj = data if isinstance(data, dict) else {}
+    a_obj = args if isinstance(args, dict) else {}
+    recovered_cand_ids: set[str] = set()
+    if tool_name == "mesh.generate" and d_obj.get("localSaved") is True:
+        for raw_cid in (a_obj.get("candidateId"), d_obj.get("candidateId"), d_obj.get("recoveredFromCandidateId")):
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                recovered_cand_ids.add(raw_cid.strip())
     kept: list[dict] = []
     recovered: list[dict] = []
     for f in unresolved_failures:
@@ -893,6 +967,21 @@ def _reconcile_recovered_write_failures(
         f_intent = str(f.get("writeIntentDigest") or "").strip()
         f_pid = str(f.get("projectId") or "").strip()
         f_sid = str(f.get("studioId") or "").strip()
+        f_sess = str(f.get("sessionId") or "").strip()
+        f_cand = str(f.get("candidateId") or "").strip()
+        f_code = str(f.get("errorCode") or "").strip().upper()
+        provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
+        # Candidate-chain recovery strictly limited to mesh.generate within exact same (projectId, sessionId, candidateId)
+        candidate_chain_match = (
+            tool_name == "mesh.generate"
+            and f.get("tool") == "mesh.generate"
+            and bool(recovered_cand_ids)
+            and bool(f_pid and pid and f_pid == pid)
+            and bool(f_sess and sess and f_sess == sess)
+            and bool(f_cand and f_cand in recovered_cand_ids)
+            and f_code not in _FATAL_CONVERGENCE_CODES
+            and provably_unmutated
+        )
         same_project = (f_pid == pid) if (f_pid or pid) else (not require_non_empty_studio_id)
         if require_non_empty_studio_id:
             same_studio = bool(f_sid and sid and f_sid == sid)
@@ -900,8 +989,7 @@ def _reconcile_recovered_write_failures(
             same_studio = (f_sid == sid) if (f_sid or sid) else True
         same_target = bool(f_tgt) and (f_tgt in verified_targets)
         same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
-        provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
-        if same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated:
+        if candidate_chain_match or (same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated):
             recovered.append({**f, "recoveredByCallId": call_id, "recoveredTarget": op_target})
         else:
             kept.append(f)
@@ -1345,6 +1433,8 @@ async def run(agent, req):
     ledger_search_hits: dict[tuple[str, str], int] = {}
     ledger_seen_meta: set[tuple[str, str]] = set()
     goal_evidence: list[dict] = []
+    failure_streak_sigs: list[tuple[str, str, str, str, str, str]] = []
+    seen_write_fail_sigs: set[tuple[str, str, str, str, str, str]] = set()
     no_new_info_streak = 0
     post_verify_observe_streak = 0
     max_no_new_info_streak = 0
@@ -1726,14 +1816,24 @@ async def run(agent, req):
                 project_id=pid,
             )
             for ug in unsat:
-                gaps.append(
-                    {
-                        "code": ug.get("errorCode"),
-                        "goalId": ug.get("goalId"),
-                        "target": ug.get("target"),
-                        "effect": ug.get("effect"),
-                    }
-                )
+                gap_item = {
+                    "code": ug.get("errorCode"),
+                    "goalId": ug.get("goalId"),
+                    "target": ug.get("target"),
+                    "effect": ug.get("effect"),
+                }
+                for extra_k in (
+                    "requiredEffect",
+                    "observedEffect",
+                    "observedTool",
+                    "previewFidelity",
+                    "engineTriggered",
+                    "canReviseGoal",
+                    "reason",
+                ):
+                    if extra_k in ug:
+                        gap_item[extra_k] = ug[extra_k]
+                gaps.append(gap_item)
         if gaps:
             out["evidenceGaps"] = gaps[:6]
         if _has_fresh_verified_web_delivery() and not gaps:
@@ -2573,6 +2673,17 @@ async def run(agent, req):
                     or ""
                 ).strip()
                 ev_eng_trig = ev_data.get("engineTriggered") if isinstance(ev_data.get("engineTriggered"), bool) else r.get("engineTriggered")
+                ev_tool_l = str(d.tool or "").strip().lower()
+                server_minted_id = ""
+                if op_effect == "create" and r.get("mutated") is True and str(d.goalId or "").strip():
+                    if ev_tool_l in ("mesh.generate", "model.create"):
+                        cand_did = str(ev_data.get("draftId") or "").strip()
+                        if cand_did and not str(d.args.get("draftId") or "").strip():
+                            server_minted_id = cand_did
+                    elif ev_tool_l == "effect.create":
+                        cand_vid = str(ev_data.get("vfxId") or "").strip()
+                        if cand_vid and not str(d.args.get("vfxId") or "").strip():
+                            server_minted_id = cand_vid
                 goal_evidence.append(
                     {
                         "callId": str(ctx.get("callId") or ""),
@@ -2584,6 +2695,8 @@ async def run(agent, req):
                         "targetAliases": ev_aliases,
                         "mutated": bool(r.get("mutated")),
                         "verified": True,
+                        "serverMintedCreate": bool(server_minted_id),
+                        "serverMintedId": server_minted_id,
                         "sourceRevision": str(
                             r.get("sourceRevision")
                             or ev_receipt.get("sourceRevision")
@@ -2749,6 +2862,8 @@ async def run(agent, req):
                     write_ok=bool(r.get("ok")),
                     write_mutated=bool(r.get("mutated")),
                     write_verified=bool(r.get("verified")),
+                    session_id=sid,
+                    args=d.args,
                 )
                 if newly_recovered:
                     recovered_failures.extend(newly_recovered)
@@ -2773,6 +2888,8 @@ async def run(agent, req):
                             write_mutated=bool(r.get("mutated")),
                             write_verified=bool(r.get("verified")),
                             require_non_empty_studio_id=True,
+                            session_id=sid,
+                            args=d.args,
                         )
                 if cross_turn_recovered:
                     recovered_failures.extend([{**f, "crossTurn": True} for f in cross_turn_recovered])
@@ -2833,6 +2950,14 @@ async def run(agent, req):
                     reply = d.message.strip()
                     break
             elif not r.get("ok"):
+                r_fail_data = r.get("data") if isinstance(r.get("data"), dict) else {}
+                fail_cand_id = str(
+                    r_fail_data.get("candidateId")
+                    or r.get("candidateId")
+                    or r_fail_data.get("recoveredFromCandidateId")
+                    or (d.args.get("candidateId") if isinstance(d.args, dict) else "")
+                    or ""
+                ).strip()
                 fail_entry = dict(
                     tool=d.tool,
                     target=op_target,
@@ -2840,11 +2965,13 @@ async def run(agent, req):
                     queryText=op_qtext,
                     writeIntentDigest=op_write_intent,
                     expectKey=_verify_expect_key(d.args) if d.tool == "web.verify" else "",
-                    errorCode=str(r.get("errorCode") or ""),
+                    errorCode=str(r.get("errorCode") or r.get("code") or ""),
                     effect=op_effect,
                     status=str(r.get("status") or "rejected"),
                     mutated=bool(r.get("mutated", False)),
                     projectId=pid,
+                    sessionId=sid,
+                    candidateId=fail_cand_id,
                     studioId=str(ctx.get("studioId") or ""),
                     summary=summary,
                     reason=summary,
@@ -2939,16 +3066,30 @@ async def run(agent, req):
             results.append(dict(tool=d.tool, **summarize(r)))
             if len(results) > 8:
                 results.pop(0)
-            if (
-                len(events) >= 2
-                and not event["ok"]
-                and not events[-2]["ok"]
-                and event["tool"] == events[-2]["tool"]
-            ):
-                exit_kind = "error"
-                error_reason = summary
-                reply = summary
-                break
+            if event["ok"]:
+                failure_streak_sigs.clear()
+                if r.get("mutated") and r.get("verified"):
+                    seen_write_fail_sigs.clear()
+            else:
+                fail_sig = _failure_progress_signature(d.tool, d.args, r, summary)
+                fail_code = str(r.get("errorCode") or r.get("code") or "").strip().upper()
+                is_write_call = op_effect != "read"
+                is_fatal_fail = (
+                    r.get("status") == "unknown"
+                    or fail_code in _FATAL_CONVERGENCE_CODES
+                )
+                is_repeat_or_osc = (
+                    fail_sig in failure_streak_sigs
+                    or (is_write_call and fail_sig in seen_write_fail_sigs)
+                )
+                failure_streak_sigs.append(fail_sig)
+                if is_write_call:
+                    seen_write_fail_sigs.add(fail_sig)
+                if is_fatal_fail or is_repeat_or_osc or len(failure_streak_sigs) >= 4:
+                    exit_kind = "error"
+                    error_reason = summary
+                    reply = summary
+                    break
         else:
             exit_kind = "budget"
             budget_report, reply = _build_budget_report(
@@ -3057,6 +3198,11 @@ async def run(agent, req):
         and isinstance(active_task, dict)
         and (verified_writes or outcome == "completed" or exit_kind == "final")
     ):
+        recovered_call_keys = {
+            (str(f.get("runId") or ""), str(f.get("callId") or ""))
+            for f in recovered_failures
+            if isinstance(f, dict) and f.get("callId")
+        }
         seen_fail_calls = {
             str(f.get("callId") or "")
             for f in effective_unresolved_failures
@@ -3066,7 +3212,8 @@ async def run(agent, req):
             if not isinstance(pf, dict) or pf.get("effect") == "read":
                 continue
             pf_cid = str(pf.get("callId") or "")
-            if pf_cid and pf_cid in seen_fail_calls:
+            pf_rid = str(pf.get("runId") or "")
+            if pf_cid and (pf_cid in seen_fail_calls or (pf_rid, pf_cid) in recovered_call_keys):
                 continue
             if pf_cid:
                 seen_fail_calls.add(pf_cid)
