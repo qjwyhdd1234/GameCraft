@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
+import type { StageRenderMode, ToonMaterialProfile, ToonOutlineConfig } from "../types";
 
 export interface StagePart {
   name: string;
@@ -13,6 +14,107 @@ export interface StagePart {
   color: string;
   transparency?: number;
   material?: string;
+  roughness?: number;
+  metalness?: number;
+  toonProfile?: ToonMaterialProfile;
+}
+
+export interface NormalizedToonProfile {
+  shading: "pbr" | "toon";
+  bands: number;
+  shadowThreshold: number;
+  shadowSoftness: number;
+  shadowTint: string;
+  rimColor: string;
+  rimStrength: number;
+  lightAzimuth: number;
+  lightElevation: number;
+  roughness: number;
+  metalness: number;
+  outline: Required<ToonOutlineConfig>;
+}
+
+export function normalizeToonProfile(raw?: ToonMaterialProfile | null): NormalizedToonProfile {
+  const clamp = (v: number, lo: number, hi: number, fallback: number) =>
+    Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  const bands = Math.round(clamp(Number(raw?.bands ?? 3), 2, 5, 3));
+  const shadowThreshold = clamp(Number(raw?.shadowThreshold ?? 0.45), 0.05, 0.95, 0.45);
+  const shadowSoftness = clamp(Number(raw?.shadowSoftness ?? 0.0), 0, 0.5, 0);
+  const rimStrength = clamp(Number(raw?.rimStrength ?? 0.25), 0, 1, 0.25);
+  const lightAzimuth = clamp(Number(raw?.lightAzimuth ?? 42), -180, 180, 42);
+  const lightElevation = clamp(Number(raw?.lightElevation ?? 52), 5, 89, 52);
+  const roughness = clamp(Number(raw?.roughness ?? 0.52), 0, 1, 0.52);
+  const metalness = clamp(Number(raw?.metalness ?? 0.14), 0, 1, 0.14);
+  const outlineWidth = clamp(Number(raw?.outline?.width ?? 0.03), 0.002, 0.25, 0.03);
+  return {
+    shading: raw?.shading === "toon" ? "toon" : "pbr",
+    bands,
+    shadowThreshold,
+    shadowSoftness,
+    shadowTint: raw?.shadowTint || "#1e293b",
+    rimColor: raw?.rimColor || "#93c5fd",
+    rimStrength,
+    lightAzimuth,
+    lightElevation,
+    roughness,
+    metalness,
+    outline: {
+      enabled: Boolean(raw?.outline?.enabled),
+      width: outlineWidth,
+      color: raw?.outline?.color || "#0f172a",
+    },
+  };
+}
+
+export function buildToonGradientData(bandsRaw: number, thresholdRaw = 0.45, softnessRaw = 0): Uint8Array {
+  const bands = Math.round(Math.min(5, Math.max(2, Number.isFinite(bandsRaw) ? bandsRaw : 3)));
+  const threshold = Math.min(0.95, Math.max(0.05, Number.isFinite(thresholdRaw) ? thresholdRaw : 0.45));
+  const softness = Math.min(0.5, Math.max(0, Number.isFinite(softnessRaw) ? softnessRaw : 0));
+  const width = 64;
+  const data = new Uint8Array(width * 4);
+  const gamma = Math.log(0.5) / Math.log(threshold);
+  for (let i = 0; i < width; i++) {
+    const t = i / (width - 1);
+    const shifted = Math.pow(Math.max(0, Math.min(1, t)), gamma);
+    const scaled = shifted * bands;
+    const idx = Math.min(bands - 1, Math.floor(scaled));
+    const currV = 0.22 + (0.78 * idx) / Math.max(1, bands - 1);
+    let level = currV;
+    if (softness > 0.001 && idx > 0) {
+      const prevV = 0.22 + (0.78 * (idx - 1)) / Math.max(1, bands - 1);
+      const frac = scaled - idx;
+      const edge = Math.min(0.45, softness);
+      const blend = frac < edge ? frac / edge : 1;
+      level = prevV + (currV - prevV) * blend;
+    }
+    const byte = Math.max(0, Math.min(255, Math.round(level * 255)));
+    data[i * 4] = byte;
+    data[i * 4 + 1] = byte;
+    data[i * 4 + 2] = byte;
+    data[i * 4 + 3] = 255;
+  }
+  return data;
+}
+
+export function computeKeyLightPosition(
+  azimuthDeg: number,
+  elevationDeg: number,
+  distance = 16
+): [number, number, number] {
+  const az = (azimuthDeg * Math.PI) / 180;
+  const el = (elevationDeg * Math.PI) / 180;
+  const horiz = Math.cos(el) * distance;
+  return [Math.sin(az) * horiz, Math.sin(el) * distance, Math.cos(az) * horiz];
+}
+
+function makeToonGradientTexture(bands: number, threshold: number, softness: number): THREE.DataTexture {
+  const data = buildToonGradientData(bands, threshold, softness);
+  const tex = new THREE.DataTexture(data, 64, 1, THREE.RGBAFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 export interface StageSocket {
@@ -113,18 +215,26 @@ function makeGeom(p: StagePart): THREE.BufferGeometry {
 }
 
 function disposeObject3D(root: THREE.Object3D): void {
+  const disposedTex = new Set<object>();
+  const disposedMat = new Set<object>();
+  const disposedGeom = new Set<object>();
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    if (mesh.geometry && typeof mesh.geometry.dispose === "function") {
+    if (mesh.geometry && typeof mesh.geometry.dispose === "function" && !disposedGeom.has(mesh.geometry)) {
+      disposedGeom.add(mesh.geometry);
       mesh.geometry.dispose();
     }
     const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
     for (const mat of mats) {
-      if (!mat) continue;
+      if (!mat || disposedMat.has(mat)) continue;
+      disposedMat.add(mat);
       const m = mat as unknown as Record<string, unknown>;
-      for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap"]) {
+      for (const key of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap", "alphaMap", "gradientMap"]) {
         const tex = m[key] as { dispose?: () => void } | undefined;
-        if (tex && typeof tex.dispose === "function") tex.dispose();
+        if (tex && typeof tex.dispose === "function" && !disposedTex.has(tex)) {
+          disposedTex.add(tex);
+          tex.dispose();
+        }
       }
       if (typeof mat.dispose === "function") mat.dispose();
     }
@@ -168,10 +278,13 @@ export const RenderStage3D: React.FC<{
   vfx?: VfxStageState;
   entity?: EntityStageState;
   jumpTrigger?: number;
+  toonProfile?: ToonMaterialProfile | null;
+  renderMode?: StageRenderMode;
+  onRenderModeChange?: (mode: StageRenderMode) => void;
   stageCommand?: { seq: number; action: string; payload: Record<string, any> } | null;
 }> = ({
   mode, title, emptyMessage, fitOnLoad, active = true, parts, sockets = [], selectedPartName, onSelectPart, onTransformPart, onFrameCaptured, onRendered,
-  scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, stageCommand,
+  scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, toonProfile, renderMode, onRenderModeChange, stageCommand,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef(active);
@@ -196,12 +309,43 @@ export const RenderStage3D: React.FC<{
   const vfxObjectsRef = useRef<VfxSceneObjects>({ core: null, sparks: null, smoke: null, light: null, anchorY: 5.15 });
   const pendingFirstFrameRef = useRef<{ pending: boolean; parts: StagePart[] }>({ pending: false, parts: [] });
 
+  const normalizedToon = useMemo(() => normalizeToonProfile(toonProfile), [toonProfile]);
   const [wireframe, setWireframe] = useState(false);
+  const [localRenderMode, setLocalRenderMode] = useState<StageRenderMode>(
+    renderMode || (normalizedToon.shading === "toon" ? "toon" : "shaded")
+  );
+  const [lightAzimuth, setLightAzimuth] = useState<number>(normalizedToon.lightAzimuth);
+  const [lightElevation, setLightElevation] = useState<number>(normalizedToon.lightElevation);
+  const [outlineOverride, setOutlineOverride] = useState<boolean | null>(null);
   const [showSockets, setShowSockets] = useState(false);
   const [gizmoMode, setGizmoMode] = useState<"translate" | "rotate" | "scale" | "off">("translate");
   const [walkTest, setWalkTest] = useState(true);
   const [geometryRev, setGeometryRev] = useState(0);
   const jumpStartRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (renderMode) setLocalRenderMode(renderMode);
+  }, [renderMode]);
+  useEffect(() => {
+    setLightAzimuth(normalizedToon.lightAzimuth);
+    setLightElevation(normalizedToon.lightElevation);
+  }, [normalizedToon.lightAzimuth, normalizedToon.lightElevation]);
+
+  const effectiveRenderMode: StageRenderMode = wireframe ? "wireframe" : localRenderMode;
+  const geometryRenderMode: Exclude<StageRenderMode, "wireframe"> =
+    localRenderMode === "wireframe" ? "shaded" : localRenderMode;
+  const effectiveOutlineEnabled =
+    outlineOverride !== null ? outlineOverride : normalizedToon.outline.enabled;
+  const setStageRenderMode = (next: StageRenderMode) => {
+    if (next === "wireframe") {
+      setWireframe((prev) => !prev);
+      onRenderModeChange?.(wireframe ? localRenderMode : "wireframe");
+      return;
+    }
+    setWireframe(false);
+    setLocalRenderMode(next);
+    onRenderModeChange?.(next);
+  };
 
   // Live prop/state refs consumed by Layer 1 event listeners and Layer 4 animation loop
   const modeRef = useRef(mode);
@@ -241,6 +385,9 @@ export const RenderStage3D: React.FC<{
     () =>
       JSON.stringify({
         mode,
+        geometryRenderMode,
+        effectiveOutlineEnabled,
+        toon: normalizedToon,
         entityTrans: mode === "entity" ? (entity?.transparency ?? 0) : 0,
         parts: activeParts.map((p) => [
           p.name,
@@ -250,9 +397,12 @@ export const RenderStage3D: React.FC<{
           p.size,
           p.color,
           p.transparency ?? 0,
+          p.roughness ?? null,
+          p.metalness ?? null,
+          p.toonProfile ?? null,
         ]),
       }),
-    [mode, activeParts, entity?.transparency]
+    [mode, geometryRenderMode, effectiveOutlineEnabled, normalizedToon, activeParts, entity?.transparency]
   );
 
   const socketsKey = useMemo(
@@ -370,7 +520,7 @@ export const RenderStage3D: React.FC<{
     const curTint = tintHexRef.current;
     const curWire = wireframeRef.current;
     for (const mesh of meshesRef.current) {
-      const mat = mesh.material as THREE.MeshStandardMaterial | undefined;
+      const mat = mesh.material as THREE.MeshStandardMaterial | THREE.MeshToonMaterial | THREE.MeshNormalMaterial | undefined;
       if (!mat) continue;
       const meta = meshMetaRef.current.get(mesh.name);
       const isSel = Boolean(curSel && mesh.name === curSel);
@@ -379,10 +529,16 @@ export const RenderStage3D: React.FC<{
         : !curSel && curTint && curMode === "modeling"
           ? curTint
           : (meta?.color || "#94a3b8");
-      mat.color.set(col);
-      mat.wireframe = curWire;
-      mat.emissive.setHex(isSel ? 0x38bdf8 : 0x000000);
-      mat.emissiveIntensity = isSel ? 0.35 : 0;
+      if ("color" in mat && mat.color && effectiveRenderMode !== "clay") {
+        mat.color.set(col);
+      }
+      if ("wireframe" in mat) {
+        mat.wireframe = curWire;
+      }
+      if ("emissive" in mat && mat.emissive) {
+        mat.emissive.setHex(isSel ? 0x38bdf8 : 0x000000);
+        mat.emissiveIntensity = isSel ? 0.35 : 0;
+      }
     }
   };
 
@@ -570,16 +726,52 @@ export const RenderStage3D: React.FC<{
     for (const p of activeParts) {
       const tr = mode === "entity" && entity ? Math.max(p.transparency || 0, entity.transparency) : (p.transparency || 0);
       const baseColor = p.color || "#94a3b8";
-      const mat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(baseColor),
-        roughness: 0.52,
-        metalness: 0.14,
-        wireframe: wireframeRef.current,
-        transparent: tr > 0.01,
-        opacity: Math.max(0.08, 1 - tr),
-        emissive: new THREE.Color(0x000000),
-        emissiveIntensity: 0,
-      });
+      const partProfile = normalizeToonProfile({ ...toonProfile, ...p.toonProfile });
+      const useToon = geometryRenderMode === "toon" || (geometryRenderMode === "shaded" && partProfile.shading === "toon");
+      const opacity = Math.max(0.08, 1 - tr);
+      const isTransparent = tr > 0.01;
+      let mat: THREE.Material;
+      if (geometryRenderMode === "normals") {
+        mat = new THREE.MeshNormalMaterial({
+          transparent: isTransparent,
+          opacity,
+        });
+      } else if (geometryRenderMode === "clay") {
+        mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(0xcbd5e1),
+          roughness: 0.88,
+          metalness: 0.0,
+          transparent: isTransparent,
+          opacity,
+          emissive: new THREE.Color(0x000000),
+          emissiveIntensity: 0,
+        });
+      } else if (useToon) {
+        const gradTex = makeToonGradientTexture(
+          partProfile.bands,
+          partProfile.shadowThreshold,
+          partProfile.shadowSoftness
+        );
+        mat = new THREE.MeshToonMaterial({
+          color: new THREE.Color(baseColor),
+          gradientMap: gradTex,
+          transparent: isTransparent,
+          opacity,
+          emissive: new THREE.Color(0x000000),
+          emissiveIntensity: 0,
+        });
+      } else {
+        mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(baseColor),
+          roughness: p.roughness ?? partProfile.roughness,
+          metalness: p.metalness ?? partProfile.metalness,
+          wireframe: wireframeRef.current,
+          transparent: isTransparent,
+          opacity,
+          emissive: new THREE.Color(0x000000),
+          emissiveIntensity: 0,
+        });
+      }
       const mesh = new THREE.Mesh(makeGeom(p), mat);
       mesh.name = p.name;
       mesh.position.set(p.pos[0], p.pos[1], p.pos[2]);
@@ -588,6 +780,30 @@ export const RenderStage3D: React.FC<{
       partMeshGroup.add(mesh);
       meshes.push(mesh);
       metaMap.set(p.name, { color: baseColor, transparency: tr });
+
+      if (effectiveOutlineEnabled) {
+        const outlineW = partProfile.outline.width;
+        const sx = Math.max(0.05, Math.abs(p.size[0]));
+        const sy = Math.max(0.05, Math.abs(p.size[1]));
+        const sz = Math.max(0.05, Math.abs(p.size[2]));
+        const outlineMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(partProfile.outline.color),
+          side: THREE.BackSide,
+          transparent: isTransparent,
+          opacity: Math.max(0.15, opacity),
+        });
+        const outlineMesh = new THREE.Mesh(makeGeom(p), outlineMat);
+        outlineMesh.name = `outline:${p.name}`;
+        outlineMesh.userData.isOutline = true;
+        outlineMesh.position.copy(mesh.position);
+        outlineMesh.rotation.copy(mesh.rotation);
+        outlineMesh.scale.set(
+          sx * (1 + (outlineW * 2) / sx),
+          sy * (1 + (outlineW * 2) / sy),
+          sz * (1 + (outlineW * 2) / sz)
+        );
+        partMeshGroup.add(outlineMesh);
+      }
     }
 
     meshesRef.current = meshes;
@@ -595,6 +811,13 @@ export const RenderStage3D: React.FC<{
     applyInteractionMaterials();
     setGeometryRev((r) => r + 1);
   }, [partGeometryKey]);
+
+  useEffect(() => {
+    const key = keyLightRef.current;
+    if (!key) return;
+    const [lx, ly, lz] = computeKeyLightPosition(lightAzimuth, lightElevation, 16);
+    key.position.set(lx, ly, lz);
+  }, [lightAzimuth, lightElevation]);
 
   useEffect(() => {
     const subjectGroup = subjectRef.current;
@@ -897,13 +1120,51 @@ export const RenderStage3D: React.FC<{
               <button type="button" aria-pressed={gizmoMode === "translate"} onClick={() => setGizmoMode((m) => (m === "translate" ? "off" : "translate"))} title="移动操柄 (W)">移动</button>
               <button type="button" aria-pressed={gizmoMode === "rotate"} onClick={() => setGizmoMode((m) => (m === "rotate" ? "off" : "rotate"))} title="旋转操柄 (E)">旋转</button>
               <button type="button" aria-pressed={gizmoMode === "scale"} onClick={() => setGizmoMode((m) => (m === "scale" ? "off" : "scale"))} title="缩放操柄 (R)">缩放</button>
-              <button type="button" aria-pressed={wireframe} onClick={() => setWireframe((v) => !v)}>线框</button>
+              <button type="button" aria-pressed={effectiveRenderMode === "shaded"} data-testid="stage-mode-shaded" onClick={() => setStageRenderMode("shaded")}>材质</button>
+              <button type="button" aria-pressed={effectiveRenderMode === "toon"} data-testid="stage-mode-toon" onClick={() => setStageRenderMode("toon")}>三渲二</button>
+              <button type="button" aria-pressed={effectiveRenderMode === "clay"} data-testid="stage-mode-clay" onClick={() => setStageRenderMode("clay")}>灰模</button>
+              <button type="button" aria-pressed={effectiveRenderMode === "normals"} data-testid="stage-mode-normals" onClick={() => setStageRenderMode("normals")}>法线</button>
+              <button type="button" aria-pressed={wireframe} data-testid="stage-mode-wireframe" onClick={() => setStageRenderMode(wireframe ? "shaded" : "wireframe")}>线框</button>
+              <button type="button" aria-pressed={effectiveOutlineEnabled} data-testid="stage-outline-toggle" onClick={() => setOutlineOverride((v) => !(v !== null ? v : normalizedToon.outline.enabled))}>描边</button>
               <button type="button" aria-pressed={showSockets} onClick={() => setShowSockets((v) => !v)}>挂点</button>
             </>
           )}
           {mode === "entity" && <button type="button" aria-pressed={walkTest} onClick={() => setWalkTest((v) => !v)}>{walkTest ? "暂停步伐" : "步伐试测"}</button>}
         </div>
       </div>
+      {mode === "modeling" && (effectiveRenderMode === "toon" || normalizedToon.shading === "toon") && (
+        <div
+          className="gc-stage-entity-hud"
+          data-testid="stage-toon-light-bar"
+          style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 11, flexWrap: "wrap" }}
+        >
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span>主光方位 {lightAzimuth}°</span>
+            <input
+              type="range"
+              min={-180}
+              max={180}
+              step={1}
+              data-testid="stage-light-azimuth"
+              value={lightAzimuth}
+              onChange={(e) => setLightAzimuth(Number(e.target.value))}
+            />
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span>仰角 {lightElevation}°</span>
+            <input
+              type="range"
+              min={5}
+              max={89}
+              step={1}
+              data-testid="stage-light-elevation"
+              value={lightElevation}
+              onChange={(e) => setLightElevation(Number(e.target.value))}
+            />
+          </label>
+          <span>色带 {normalizedToon.bands} 级 · 描边 {effectiveOutlineEnabled ? `${normalizedToon.outline.width}` : "关"}</span>
+        </div>
+      )}
       {mode === "modeling" && !activeParts.length && (
         <div className="gc-empty-model" role="status">{emptyMessage || "在对话中描述模型，生成的部件会逐步出现在这里"}</div>
       )}

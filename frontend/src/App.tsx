@@ -78,6 +78,7 @@ import type {
   NetworkConfig,
   NetworkProxyStatus,
   ProjectMemoryScopeMode,
+  ProjectViewportKind,
   Session,
   SessionMemory,
   Snapshot,
@@ -169,6 +170,135 @@ export function deriveHostLifecycleSummary(input: {
     lastExportPath: webState?.lastExportZipPath || webState?.recentExports?.[0] || undefined,
   };
 }
+
+export interface PlatformViewportMeta {
+  kind: ProjectViewportKind;
+  label: string;
+  isWebLike: boolean;
+  isMiniGame: boolean;
+  isRoblox: boolean;
+  supportsLocalWorkbench: boolean;
+  supportsLiveStudio: boolean;
+  spatialTabLabel: string;
+  spatialTabTitle: string;
+  defaultCreatorTab: WorkbenchTab;
+  devToolsName?: string;
+}
+
+export function resolvePlatformViewportMeta(rawKind?: string | null): PlatformViewportMeta {
+  const k = String(rawKind || "roblox").trim().toLowerCase();
+  if (k === "web") {
+    return {
+      kind: "web",
+      label: "Web 网页游戏",
+      isWebLike: true,
+      isMiniGame: false,
+      isRoblox: false,
+      supportsLocalWorkbench: true,
+      supportsLiveStudio: false,
+      spatialTabLabel: "试玩",
+      spatialTabTitle: "Web 游戏隔离试玩与接管",
+      defaultCreatorTab: "workbench",
+    };
+  }
+  if (k === "mini_wx") {
+    return {
+      kind: "mini_wx",
+      label: "微信小游戏",
+      isWebLike: true,
+      isMiniGame: true,
+      isRoblox: false,
+      supportsLocalWorkbench: true,
+      supportsLiveStudio: false,
+      spatialTabLabel: "小游戏",
+      spatialTabTitle: "微信小游戏适配、开发者工具与本地预览",
+      defaultCreatorTab: "workbench",
+      devToolsName: "微信开发者工具",
+    };
+  }
+  if (k === "mini_tt") {
+    return {
+      kind: "mini_tt",
+      label: "抖音小游戏",
+      isWebLike: true,
+      isMiniGame: true,
+      isRoblox: false,
+      supportsLocalWorkbench: true,
+      supportsLiveStudio: false,
+      spatialTabLabel: "小游戏",
+      spatialTabTitle: "抖音小游戏适配、开发者工具与本地预览",
+      defaultCreatorTab: "workbench",
+      devToolsName: "抖音开发者工具",
+    };
+  }
+  if (k === "roblox") {
+    return {
+      kind: "roblox",
+      label: "Roblox Studio",
+      isWebLike: false,
+      isMiniGame: false,
+      isRoblox: true,
+      supportsLocalWorkbench: true,
+      supportsLiveStudio: true,
+      spatialTabLabel: "实机",
+      spatialTabTitle: "Roblox Studio 实机视口与指哪改哪",
+      defaultCreatorTab: "entity",
+    };
+  }
+  return {
+    kind: "unsupported",
+    label: `未支持工程 (${k})`,
+    isWebLike: false,
+    isMiniGame: false,
+    isRoblox: false,
+    supportsLocalWorkbench: true,
+    supportsLiveStudio: false,
+    spatialTabLabel: "工作台",
+    spatialTabTitle: "通用本地资产工作台",
+    defaultCreatorTab: "workbench",
+  };
+}
+
+export const MiniGameViewportPanel: React.FC<{
+  platform: PlatformViewportMeta;
+  projectId: string;
+  projectName?: string;
+  onOpenWorkbench: () => void;
+  onOpenLocalPreview?: () => void;
+  onReturnToChat: () => void;
+}> = ({ platform, projectId, projectName, onOpenWorkbench, onOpenLocalPreview, onReturnToChat }) => (
+  <div
+    className="web-preview-pane"
+    data-testid="minigame-viewport-panel"
+    data-platform={platform.kind}
+    style={{ display: "grid", alignContent: "center", justifyItems: "center", padding: 24, gap: 12, textAlign: "center" }}
+  >
+    <Gamepad2 size={34} />
+    <h3 style={{ margin: 0 }}>{projectName || projectId} · {platform.label}</h3>
+    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", fontSize: 12 }}>
+      <span className="gc-hl-badge" data-testid="mini-static-badge">静态适配：待检查/静态导出</span>
+      <span className="gc-hl-badge" data-testid="mini-devtools-badge">
+        {platform.devToolsName || "开发者工具"}：待探测（未验证真机）
+      </span>
+    </div>
+    <p style={{ margin: 0, maxWidth: 460, fontSize: 12.5, opacity: 0.8 }}>
+      本地建模、材质/三渲二草稿与特效预设可直接在本工程工作台使用。浏览器兼容预览不代表真机或官方模拟器已通过。
+    </p>
+    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+      <button type="button" className="btn btn-primary sm" data-testid="mini-open-workbench" onClick={onOpenWorkbench}>
+        打开本地建模工作台
+      </button>
+      {onOpenLocalPreview && (
+        <button type="button" className="btn btn-ghost sm" data-testid="mini-open-local-preview" onClick={onOpenLocalPreview}>
+          浏览器兼容预览
+        </button>
+      )}
+      <button type="button" className="btn btn-ghost sm" onClick={onReturnToChat}>
+        返回对话
+      </button>
+    </div>
+  </div>
+);
 
 export const HostLifecycleStrip: React.FC<{
   summary: HostLifecycleSummary;
@@ -576,8 +706,14 @@ export default function App() {
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeProjectObj = config?.projects?.find((p) => p.id === activeProjectId) || null;
-  const isWebProject = activeProjectObj?.kind === "web";
+  const platformMeta = resolvePlatformViewportMeta(activeProjectObj?.kind);
+  const isWebProject = platformMeta.kind === "web";
+  const isMiniProject = platformMeta.isMiniGame;
+  const [miniLocalPreviewOpen, setMiniLocalPreviewOpen] = useState(false);
   const [webPreviewState, setWebPreviewState] = useState<WebPreviewState | null>(null);
+  useEffect(() => {
+    setMiniLocalPreviewOpen(false);
+  }, [activeProjectId]);
   const webGenByProjectRef = useRef<Record<string, number>>({});
   const commitWebPreviewState = (pid: string, next: WebPreviewState | null, merge = false) => {
     if (!pid || pid !== activeProjectIdRef.current) return;
@@ -3481,7 +3617,7 @@ export default function App() {
           <DynamicIsland
             open={showAdvancedStatus}
             creatorOpen={!!creatorTab}
-            onOpenCreator={() => showCreator(creatorTab ?? "entity")}
+            onOpenCreator={() => showCreator(creatorTab ?? platformMeta.defaultCreatorTab)}
             onOpenEvolution={() => {
               setShowAdvancedStatus(false);
               setShowSettings(false);
@@ -3502,11 +3638,15 @@ export default function App() {
             needsYouCount={needsYouCount}
             workersTotal={workers.length}
             onStopAll={handleStopAllOps}
-            studioConnected={studioStatus.connected}
-            studioLabel={studioStatus.label}
+            studioConnected={platformMeta.isRoblox ? studioStatus.connected : false}
+            studioLabel={platformMeta.isRoblox ? studioStatus.label : platformMeta.label}
             onRefreshStudio={() => {
-              refreshStudio();
-              showToast("正在重新探测本机 Roblox Studio…");
+              if (platformMeta.isRoblox) {
+                refreshStudio();
+                showToast("正在重新探测本机 Roblox Studio…");
+              } else {
+                showToast(`当前为 ${platformMeta.label} 工程，无需连接 Roblox Studio`);
+              }
             }}
             proxyStatus={proxyStatus}
             onOpenProxy={() => setShowProxyPopover(true)}
@@ -3836,9 +3976,13 @@ export default function App() {
                     if (creatorTab === "workbench") { setCreatorSplitLive(true); setCreatorLive(true); }
                     navigateWorkbench("spatial");
                   }}
-                  title={isWebProject ? "Web 游戏隔离试玩与接管" : "Roblox Studio 实机视口与指哪改哪"}
+                  title={platformMeta.spatialTabTitle}
                 >
-                  {isWebProject ? <><Gamepad2 size={12} /> 试玩</> : <><Crosshair size={12} /> 实机</>}
+                  {platformMeta.isWebLike ? (
+                    <><Gamepad2 size={12} /> {platformMeta.spatialTabLabel}</>
+                  ) : (
+                    <><Crosshair size={12} /> {platformMeta.spatialTabLabel}</>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -4021,7 +4165,7 @@ export default function App() {
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
             <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
-              connected={studioStatus.connected} live={liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
+              connected={platformMeta.isRoblox ? studioStatus.connected : false} live={platformMeta.isRoblox && liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
               splitLive={creatorSplitLive}
               modelChat={modelChat && !creatorSplitLive}
               canvasOnly={creatorTab === "workbench" && modelCanvasOnly}
@@ -4260,8 +4404,12 @@ export default function App() {
                 } else if (action === "new") {
                   handleCreateSession();
                 } else if (action === "status") {
-                  refreshStudio();
-                  showToast("正在重新探测 Roblox Studio…");
+                  if (platformMeta.isRoblox) {
+                    refreshStudio();
+                    showToast("正在重新探测 Roblox Studio…");
+                  } else {
+                    showToast(`当前为 ${platformMeta.label} 工程，无需连接 Roblox Studio`);
+                  }
                 } else if (action === "prompt" && prompt) {
                   dispatchTurn(prompt);
                 }
@@ -4332,6 +4480,10 @@ export default function App() {
                 }
               }}
               onPlaceDeliverableInStudio={(d) => {
+                if (!platformMeta.isRoblox) {
+                  showToast(`当前为 ${platformMeta.label} 工程，请先在建模工作台保存草稿或导出产物`);
+                  return;
+                }
                 const ref = d.draftId
                   ? `草稿 ${d.draftId}`
                   : d.primaryAsset || d.name;
@@ -4471,9 +4623,9 @@ export default function App() {
                 className={`wb-slide-page wb-slide-spatial ${rightTab === "spatial" ? "is-active" : "is-inactive"}`}
                 aria-hidden={rightTab !== "spatial"}
               >
-                {isWebProject ? (
+                {isWebProject || (isMiniProject && miniLocalPreviewOpen) ? (
                   <WebGamePreviewPane
-                    key={activeProjectId}
+                    key={`${activeProjectId}:${platformMeta.kind}`}
                     projectId={activeProjectId}
                     projectName={activeProjectObj?.name}
                     webState={webPreviewState && (!webPreviewState.projectId || webPreviewState.projectId === activeProjectId) ? webPreviewState : null}
@@ -4485,6 +4637,28 @@ export default function App() {
                     onToast={showToast}
                     modalOpen={showSettings}
                   />
+                ) : isMiniProject ? (
+                  <MiniGameViewportPanel
+                    platform={platformMeta}
+                    projectId={activeProjectId}
+                    projectName={activeProjectObj?.name}
+                    onOpenWorkbench={() => showCreator("workbench")}
+                    onOpenLocalPreview={() => setMiniLocalPreviewOpen(true)}
+                    onReturnToChat={() => {
+                      const el = document.querySelector<HTMLTextAreaElement>(".chat-composer textarea, textarea");
+                      el?.focus();
+                    }}
+                  />
+                ) : !platformMeta.isRoblox ? (
+                  <div className="web-preview-pane" data-testid="unsupported-viewport-panel" style={{ display: "grid", alignContent: "center", justifyItems: "center", padding: 24, gap: 10, textAlign: "center" }}>
+                    <h3>{platformMeta.label}</h3>
+                    <p style={{ margin: 0, maxWidth: 420, fontSize: 12.5, opacity: 0.8 }}>
+                      此工程类型暂不支持实时目标视口，仍可打开本地建模与材质工作台。
+                    </p>
+                    <button type="button" className="btn btn-primary sm" onClick={() => showCreator("workbench")}>
+                      打开本地建模工作台
+                    </button>
+                  </div>
                 ) : (
                 <SpatialViewport
               projectId={activeProjectId}

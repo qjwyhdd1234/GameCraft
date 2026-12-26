@@ -1784,6 +1784,32 @@ export interface ProjectMemorySettingsResponse {
   error?: string;
 }
 
+// Phase 3 Track H1/C2/F2: Four-platform viewport kind & real Toon/Cel material contract
+export type ProjectViewportKind = "roblox" | "web" | "mini_wx" | "mini_tt" | "unsupported";
+
+export type StageRenderMode = "shaded" | "toon" | "clay" | "wireframe" | "normals";
+
+export interface ToonOutlineConfig {
+  enabled?: boolean;
+  width?: number;
+  color?: string;
+}
+
+export interface ToonMaterialProfile {
+  shading?: "pbr" | "toon";
+  bands?: number;
+  shadowThreshold?: number;
+  shadowSoftness?: number;
+  shadowTint?: string;
+  rimColor?: string;
+  rimStrength?: number;
+  outline?: ToonOutlineConfig;
+  lightAzimuth?: number;
+  lightElevation?: number;
+  roughness?: number;
+  metalness?: number;
+}
+
 export interface ProjectMemoryUpdatePayload {
   title?: string;
   content?: string;
