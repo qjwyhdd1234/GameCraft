@@ -684,16 +684,18 @@ def _compact_results_list(results: list, *, latest_batch_size: int = 0) -> list:
             s_line = entry.get("startLine")
             e_line = entry.get("endLine")
             c_off = entry.get("charOffset")
+            # One line may span several different slices. Only drop a copy
+            # when the newer result contains the same version and actual text.
+            content = entry.get("content")
             r_key = (
-                (norm_p, s_line, e_line, c_off or 0)
-                if (s_line is not None or e_line is not None or c_off)
-                else (norm_p, "full")
-            )
+                tool_name, norm_p, s_line, e_line, c_off or 0,
+                entry.get("version"), entry.get("nextCursor"), content,
+            ) if isinstance(content, str) and entry.get("version") else None
             if all_paths_mutated or (norm_p and norm_p in mutated_paths):
                 folded = _compact_result_entry(entry)
                 folded["supersededByMutation"] = True
                 out_rev.append(folded)
-            elif norm_p and entry.get("ok") is True and r_key in seen_read_keys:
+            elif r_key is not None and norm_p and entry.get("ok") is True and r_key in seen_read_keys:
                 folded = _compact_result_entry(entry)
                 folded["supersededByNewerRead"] = True
                 out_rev.append(folded)
@@ -701,7 +703,7 @@ def _compact_results_list(results: list, *, latest_batch_size: int = 0) -> list:
                 out_rev.append(_compact_result_entry(entry))
             else:
                 out_rev.append(entry)
-            if norm_p and entry.get("ok") is True:
+            if r_key is not None and norm_p and entry.get("ok") is True:
                 seen_read_keys.add(r_key)
         elif tool_name == "project.read_many":
             if all_paths_mutated:
@@ -1206,8 +1208,9 @@ def _reconcile_recovered_write_failures(
             and f_code not in _FATAL_CONVERGENCE_CODES
             and provably_unmutated
         )
-        # Same-turn typo recovery strictly limited to operation.undo `operation_not_found` (mutated=False, status=rejected).
-        same_turn_undo_id_typo_match = (
+        # A later undo of a different operation cannot prove the missing one was restored.
+        restored_ids = d_obj.get("undoneOperationIds")
+        same_turn_undo_receipt_match = (
             not require_non_empty_studio_id
             and tool_name == "operation.undo"
             and f.get("tool") == "operation.undo"
@@ -1216,7 +1219,10 @@ def _reconcile_recovered_write_failures(
             and f.get("status") == "rejected"
             and bool(f_pid and pid and f_pid == pid)
             and bool(f_sess and sess and f_sess == sess)
-            and (not cur_rid or f_rid == cur_rid)
+            and bool(cur_rid and f_rid == cur_rid)
+            and f_sid == sid
+            and isinstance(restored_ids, list)
+            and bool(f.get("target") and f["target"] in restored_ids)
         )
         same_project = (f_pid == pid) if (f_pid or pid) else (not require_non_empty_studio_id)
         if require_non_empty_studio_id:
@@ -1225,7 +1231,10 @@ def _reconcile_recovered_write_failures(
             same_studio = (f_sid == sid) if (f_sid or sid) else True
         same_target = bool(f_tgt) and (f_tgt in verified_targets)
         same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
-        if candidate_chain_match or same_turn_undo_id_typo_match or (same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated):
+        exact_retry = same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated
+        if tool_name == "operation.undo" and f_code == "OPERATION_NOT_FOUND":
+            exact_retry = False
+        if candidate_chain_match or same_turn_undo_receipt_match or exact_retry:
             recovered.append({**f, "recoveredByCallId": call_id, "recoveredTarget": op_target})
         else:
             kept.append(f)

@@ -89,6 +89,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     if unknown:
         return _reject(f"operation.undo 包含不支持的参数：{', '.join(unknown)}。")
 
+    # Distinguish omitted optional selectors from malformed explicit nulls.
+    if any(value is None for value in args.values()):
+        return _reject("撤回参数不能为 null，请明确操作范围和目标。", code="invalid_undo_selector")
     raw_op_id = args.get("operationId")
     raw_turn_id = args.get("turnId")
     raw_scope = args.get("scope")
@@ -137,6 +140,15 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         scope = raw_scope.strip().lower()
     else:
         return _reject("scope 仅支持 'operation'、'turn'、'map_item' 或 'atmosphere'。")
+
+    allowed_selectors = {
+        "turn": {"turnId"},
+        "operation": {"operationId", "turnId"},
+        "map_item": {"itemObjectId", "batchId"},
+        "atmosphere": {"atmosphereOpId"},
+    }
+    if set(args) - {"scope"} - allowed_selectors[scope]:
+        return _reject("撤回范围与目标参数不匹配。", code="conflicting_scope")
 
     if scope in ("map_item", "atmosphere"):
         if scope == "map_item" and (not ctx.get("studioId") or not ctx.get("allowStudio", True)):
@@ -187,7 +199,9 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 "单步撤回（scope='operation'）必须提供 operationId；请先调用 operation.history 确认目标或向用户澄清。",
                 code="missing_operation_id",
             )
-        found = journal.find_operation_for_undo(sid, pid, operation_id=op_id)
+        found = journal.find_operation_for_undo(sid, pid, operation_id=op_id, turn_id=turn_id)
+        if found and found.get("ambiguous"):
+            return _reject("操作标识不唯一，请用 operation.history 核对。", code="ambiguous_operation")
         if not found:
             return _reject(
                 f"未找到当前会话与工程下的操作 {op_id}，未执行撤回。",
@@ -206,7 +220,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             )
         resolved_turn_id = found["turnId"]
         undo_kwargs: dict[str, Any] = {
-            "operation_id": op_id,
+            "operation_id": found["operationId"],
             "scope": "operation",
             "current_run_id": ctx.get("runId"),
         }

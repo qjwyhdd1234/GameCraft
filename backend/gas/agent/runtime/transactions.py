@@ -762,37 +762,25 @@ async def undo_in_lock(
         candidates.append((op, item, key))
 
     if effective_scope == "operation":
-        selected = [
-            (op, item, key)
-            for (op, item, key) in candidates
-            if op["id"] == target_op_id or key == target_op_id
-        ]
-        if not selected:
-            alias_matches = [
-                (op, item, key)
-                for (op, item, key) in candidates
-                if _op_matches_alias(item, target_op_id)
+        # Resolve identity before filtering by state. Never redirect a replay
+        # of an already undone operation to a still-live sibling.
+        rows = [op for op in ops if op["tool"] != "operation.undo"]
+        matches = [op for op in rows if op["id"] == target_op_id]
+        if not matches:
+            matches = [
+                op for op in rows
+                if op["state"] in ("verified", "partial", "undone")
+                and (item := _op_result_dict(op)).get("undoToken")
+                and (item["undoToken"] == target_op_id or _op_matches_alias(item, target_op_id))
             ]
-            if len(alias_matches) == 1:
-                selected = alias_matches
-            elif len(alias_matches) > 1:
-                raise ValueError(
-                    f"操作标识 {target_op_id} 在当前会话与工程下匹配到多条可撤销记录，存在歧义，未执行撤回。"
-                )
-        if not selected:
-            already_undone = any(
-                op["tool"] != "operation.undo"
-                and op["state"] == "undone"
-                and (
-                    op["id"] == target_op_id
-                    or _op_result_dict(op).get("undoToken") == target_op_id
-                    or _op_matches_alias(_op_result_dict(op), target_op_id)
-                )
-                for op in ops
-            )
-            if already_undone:
-                raise ValueError(f"操作 {target_op_id} 已撤回，无需重复撤回。")
+        if len(matches) > 1:
+            raise ValueError("操作标识匹配到多条可撤销记录或历史记录，存在歧义，未执行撤回。")
+        if matches and matches[0]["state"] == "undone":
+            raise ValueError("操作已撤回，无需重复撤回。")
+        selected = [row for row in candidates if matches and row[0]["id"] == matches[0]["id"]]
+        if len(selected) != 1:
             raise ValueError("未找到指定的可撤销单步操作或该操作已撤销。")
+        target_op_id = selected[0][0]["id"]
         work_list = selected
     else:
         work_list = candidates

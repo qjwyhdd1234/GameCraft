@@ -517,21 +517,28 @@ class Journal:
                 "LIMIT ?",
                 (session, project, cap * 4 if undoable_only else cap),
             ).fetchall()
+            # Fetch all sibling tokens of each visible turn, irrespective of page size.
+            turns = sorted({row["run"] for row in rows})
+            tokens_by_run: dict[str, set[str]] = {}
+            if turns:
+                placeholders = ",".join("?" for _ in turns)
+                for sibling in c.execute(
+                    "SELECT run, CASE WHEN json_valid(result) THEN json_extract(result, '$.undoToken') END AS tok "
+                    f"FROM agent_operations WHERE run IN ({placeholders})", turns,
+                ):
+                    tok = sibling["tok"]
+                    if isinstance(tok, str) and tok:
+                        tokens_by_run.setdefault(sibling["run"], set()).add(tok)
         items = []
-        tokens_by_run: dict[str, set[str]] = {}
-        for row in rows:
-            try:
-                raw_res = json.loads(row["result"]) if row["result"] else {}
-            except (TypeError, ValueError):
-                raw_res = {}
-            tok = raw_res.get("undoToken") if isinstance(raw_res, dict) else None
-            if isinstance(tok, str) and tok:
-                tokens_by_run.setdefault(str(row["run"] or ""), set()).add(tok)
         for row in rows:
             pub = self._public_operation_row(row)
-            run_tokens = tokens_by_run.get(pub["turnId"])
-            if run_tokens and "turnSummary" in pub and any(t in pub["turnSummary"] for t in run_tokens):
-                pub.pop("turnSummary", None)
+            run_tokens = tokens_by_run.get(pub["turnId"], ())
+            for key in ("turnSummary", "summary", "changedLines"):
+                if any(t in pub.get(key, "") for t in run_tokens):
+                    if key == "summary":
+                        pub[key] = ""
+                    else:
+                        pub.pop(key, None)
             if undoable_only and not pub["undoable"]:
                 continue
             items.append(pub)
@@ -553,6 +560,25 @@ class Journal:
                     "LIMIT 1",
                     (op_id, session, project),
                 ).fetchone()
+                if not row:
+                    # Only resolve exact public aliases within this project and session.
+                    # Include already undone operations so a replay cannot be retargeted.
+                    matches = c.execute(
+                        "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                        "r.state AS run_state, r.updated AS updated "
+                        "FROM agent_operations op JOIN agent_runs r ON r.run=op.run "
+                        "WHERE r.session=? AND r.project=? AND (?='' OR op.run=?) "
+                        "AND op.tool!='operation.undo' AND op.state IN ('verified','partial','undone') "
+                        "AND CASE WHEN json_valid(op.result) THEN ("
+                        "json_extract(op.result, '$.undoToken') IS NOT NULL AND "
+                        "((json_type(op.result, '$.callId')='text' AND trim(json_extract(op.result, '$.callId'))=?) OR "
+                        "(json_type(op.result, '$.operationId')='text' AND trim(json_extract(op.result, '$.operationId'))=?))) "
+                        "ELSE 0 END LIMIT 2",
+                        (session, project, t_id, t_id, op_id, op_id),
+                    ).fetchall()
+                    if len(matches) > 1:
+                        return {"ambiguous": True}
+                    row = matches[0] if matches else None
                 if not row:
                     return None
                 pub = self._public_operation_row(row, include_run_state=True)
