@@ -1,12 +1,29 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MiniGameViewportPanel, resolvePlatformViewportMeta } from "../../App";
+import { CreatorWorkbenchPane, resolveDraftRenderInput } from "../CreatorWorkbenchPane";
 import {
   buildToonGradientData,
   computeKeyLightPosition,
   normalizeToonProfile,
 } from "../RenderStage3D";
+
+const capturedStageProps = vi.hoisted(() => ({ last: null as any }));
+
+vi.mock("../RenderStage3D", async () => {
+  const real = await vi.importActual<typeof import("../RenderStage3D")>("../RenderStage3D");
+  return {
+    ...real,
+    RenderStage3D: (p: any) => {
+      capturedStageProps.last = p;
+      React.useEffect(() => {
+        p.onRendered?.(p.parts || []);
+      }, [p.parts]);
+      return React.createElement("div", { "data-testid": "mock-stage-cel" }, p.title || "stage");
+    },
+  };
+});
 
 describe("Phase 3 Track H1: Four-platform workbench & Mini-game viewport branching", () => {
   afterEach(() => {
@@ -155,5 +172,117 @@ describe("Phase 3 Track C2/F2: Real Toon/Cel gradient ramp, outline config & dir
     expect(z1).toBeGreaterThan(10);
     expect(x2).toBeGreaterThan(10);
     expect(z2).toBeCloseTo(0, 4);
+  });
+
+  it("P1-04: enforces part -> material slot -> draft toonProfile precedence", () => {
+    const resolved = resolveDraftRenderInput({
+      draftId: "d_prec",
+      toonProfile: { shading: "toon", bands: 3, outline: { enabled: true, width: 0.04, color: "#111111" } },
+      materials: {
+        metal: { shading: "toon", bands: 4, roughness: 0.25, metalness: 0.9, outline: { width: 0.02 } },
+      },
+      parts: [
+        { name: "p_global", shape: "block", pos: [0, 0, 0], size: [1, 1, 1], color: "#aaa" },
+        { name: "p_slot", shape: "block", material: "metal", pos: [1, 0, 0], size: [1, 1, 1], color: "#bbb" },
+        {
+          name: "p_override",
+          shape: "block",
+          material: "metal",
+          toonProfile: { bands: 5, outline: { color: "#ff0055" } },
+          pos: [2, 0, 0],
+          size: [1, 1, 1],
+          color: "#ccc",
+        },
+      ],
+    });
+
+    expect(resolved.parts[0].toonProfile?.bands).toBe(3);
+    expect(resolved.parts[0].toonProfile?.outline?.width).toBe(0.04);
+
+    expect(resolved.parts[1].toonProfile?.bands).toBe(4);
+    expect(resolved.parts[1].toonProfile?.outline?.width).toBe(0.02);
+    expect(resolved.parts[1].toonProfile?.outline?.color).toBe("#111111");
+    expect(resolved.parts[1].roughness).toBe(0.25);
+    expect(resolved.parts[1].metalness).toBe(0.9);
+
+    expect(resolved.parts[2].toonProfile?.bands).toBe(5);
+    expect(resolved.parts[2].toonProfile?.outline?.width).toBe(0.02);
+    expect(resolved.parts[2].toonProfile?.outline?.color).toBe("#ff0055");
+  });
+
+  it("P1-04 (AgentMaterial audit parity): delivers 5 bands on reopen and updates 3 -> 5 bands live", async () => {
+    capturedStageProps.last = null;
+    const draftV1 = {
+      draftId: "a",
+      projectId: "proj-r1-md",
+      versionId: "v1",
+      name: "QABox",
+      toonProfile: { shading: "toon", bands: 3, outline: { enabled: true, width: 0.02, color: "#331122" } },
+      materials: { metal: { shading: "toon", bands: 3 } },
+      parts: [{ name: "grip", shape: "block", material: "metal", pos: [0, 0.5, 0], size: [1, 1, 1], color: "#336699" }],
+    };
+    const draftV2 = {
+      ...draftV1,
+      versionId: "v2",
+      toonProfile: { shading: "toon", bands: 5, outline: { enabled: true, width: 0.02, color: "#331122" } },
+      materials: { metal: { shading: "toon", bands: 5 } },
+    };
+    let currentDraft = draftV1;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/assets/a/draft")) {
+          return Response.json({ ok: true, draft: currentDraft });
+        }
+        return Response.json({ ok: true, drafts: [], presets: [], overlay: { added: [], overrides: {}, removed: [] } });
+      })
+    );
+
+    const { rerender } = render(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-r1-md"
+        session="s1"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef() as any}
+        onClose={() => {}}
+        draftRequest={{ draftId: "a", draftVersionId: "v1" } as any}
+      />
+    );
+
+    await waitFor(() => expect(capturedStageProps.last?.parts?.[0]?.name).toBe("grip"));
+    expect(capturedStageProps.last.parts[0].toonProfile?.bands).toBe(3);
+    expect(capturedStageProps.last.toonProfile?.bands).toBe(3);
+    expect(capturedStageProps.last.materials?.metal?.bands).toBe(3);
+
+    currentDraft = draftV2;
+    rerender(
+      <CreatorWorkbenchPane
+        tab="workbench"
+        project="proj-r1-md"
+        session="s1"
+        pick={null}
+        connected={false}
+        live={false}
+        onLive={() => {}}
+        onTabChange={() => {}}
+        agentRef={React.createRef() as any}
+        onClose={() => {}}
+        draftRequest={{ draftId: "a", draftVersionId: "v2" } as any}
+      />
+    );
+
+    await waitFor(() => {
+      const p = capturedStageProps.last;
+      const bands = p?.parts?.[0]?.toonProfile?.bands ?? p?.toonProfile?.bands ?? p?.materials?.metal?.bands ?? null;
+      expect(bands).toBe(5);
+    });
+    expect(capturedStageProps.last.toonProfile?.bands).toBe(5);
+    expect(capturedStageProps.last.materials?.metal?.bands).toBe(5);
+    vi.unstubAllGlobals();
   });
 });

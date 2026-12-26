@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, Pause, RefreshCw, Send, Sparkles, UserRound, X } from "lucide-react";
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { RenderStage3D, partBounds, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
-import type { DraftOpenResult, TurnDeliverable } from "../types";
+import type { DraftOpenResult, ToonMaterialProfile, TurnDeliverable } from "../types";
 import { api, getAuthHeaders } from "../api";
 
 export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
@@ -241,6 +241,112 @@ function loadOverlayFromStorage(projectId: string, draftId: string): ManualPartO
   }
 }
 
+function extractDraftToonFields(raw: any): Partial<ToonMaterialProfile> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const out: Partial<ToonMaterialProfile> = {};
+  if (raw.shading === "toon" || raw.shading === "pbr") out.shading = raw.shading;
+  if (typeof raw.bands === "number" && Number.isFinite(raw.bands)) out.bands = raw.bands;
+  if (typeof raw.shadowThreshold === "number" && Number.isFinite(raw.shadowThreshold)) out.shadowThreshold = raw.shadowThreshold;
+  if (typeof raw.shadowSoftness === "number" && Number.isFinite(raw.shadowSoftness)) out.shadowSoftness = raw.shadowSoftness;
+  if (typeof raw.shadowTint === "string" && raw.shadowTint.trim()) out.shadowTint = raw.shadowTint;
+  if (typeof raw.rimColor === "string" && raw.rimColor.trim()) out.rimColor = raw.rimColor;
+  if (typeof raw.rimStrength === "number" && Number.isFinite(raw.rimStrength)) out.rimStrength = raw.rimStrength;
+  if (typeof raw.roughness === "number" && Number.isFinite(raw.roughness)) out.roughness = raw.roughness;
+  if (typeof raw.metalness === "number" && Number.isFinite(raw.metalness)) out.metalness = raw.metalness;
+  else if (typeof raw.metallic === "number" && Number.isFinite(raw.metallic)) out.metalness = raw.metallic;
+  if (typeof raw.lightAzimuth === "number" && Number.isFinite(raw.lightAzimuth)) out.lightAzimuth = raw.lightAzimuth;
+  if (typeof raw.lightElevation === "number" && Number.isFinite(raw.lightElevation)) out.lightElevation = raw.lightElevation;
+  if (raw.outline && typeof raw.outline === "object") {
+    const outline: ToonMaterialProfile["outline"] = {};
+    if (typeof raw.outline.enabled === "boolean") outline.enabled = raw.outline.enabled;
+    if (typeof raw.outline.width === "number" && Number.isFinite(raw.outline.width)) outline.width = raw.outline.width;
+    if (typeof raw.outline.color === "string" && raw.outline.color.trim()) outline.color = raw.outline.color;
+    if (Object.keys(outline).length > 0) out.outline = outline;
+  }
+  if (Array.isArray(raw.lightDirection) && raw.lightDirection.length === 3) {
+    const [lx, ly, lz] = raw.lightDirection.map(Number);
+    const len = Math.hypot(lx, ly, lz);
+    if (Number.isFinite(len) && len > 1e-5) {
+      if (out.lightAzimuth === undefined) out.lightAzimuth = Math.round((Math.atan2(lx, lz) * 180) / Math.PI);
+      if (out.lightElevation === undefined) out.lightElevation = Math.round((Math.asin(Math.max(-1, Math.min(1, ly / len))) * 180) / Math.PI);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function mergeDraftToonProfiles(
+  base?: Partial<ToonMaterialProfile> | null,
+  slot?: Partial<ToonMaterialProfile> | null,
+  override?: Partial<ToonMaterialProfile> | null
+): ToonMaterialProfile | null {
+  if (!base && !slot && !override) return null;
+  const mergedOutline = {
+    ...(base?.outline || {}),
+    ...(slot?.outline || {}),
+    ...(override?.outline || {}),
+  };
+  const merged: ToonMaterialProfile = {
+    ...(base || {}),
+    ...(slot || {}),
+    ...(override || {}),
+    ...(Object.keys(mergedOutline).length > 0 ? { outline: mergedOutline } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : null;
+}
+
+export function resolveDraftRenderInput(
+  draft: any,
+  partsOverride?: StagePart[]
+): {
+  parts: StagePart[];
+  toonProfile: ToonMaterialProfile | null;
+  materials: Record<string, any> | null;
+} {
+  const rawMaterials =
+    draft?.materials && typeof draft.materials === "object" && !Array.isArray(draft.materials)
+      ? (draft.materials as Record<string, any>)
+      : null;
+  const topToon = extractDraftToonFields(draft?.toonProfile);
+  const rawParts: StagePart[] = Array.isArray(partsOverride)
+    ? partsOverride
+    : Array.isArray(draft?.parts)
+      ? draft.parts
+      : [];
+  const parts = rawParts.map((part: any) => {
+    const slotKey = String(part?.materialId || part?.material || "").trim();
+    const slotRaw = slotKey && rawMaterials ? rawMaterials[slotKey] : null;
+    const slotToon = extractDraftToonFields(slotRaw);
+    const partToon = extractDraftToonFields(part?.toonProfile);
+    const resolvedToon = mergeDraftToonProfiles(topToon, slotToon, partToon);
+    const nextRoughness =
+      typeof part?.roughness === "number"
+        ? part.roughness
+        : typeof slotToon?.roughness === "number"
+          ? slotToon.roughness
+          : undefined;
+    const nextMetalness =
+      typeof part?.metalness === "number"
+        ? part.metalness
+        : typeof slotToon?.metalness === "number"
+          ? slotToon.metalness
+          : undefined;
+    if (!resolvedToon && nextRoughness === undefined && nextMetalness === undefined) {
+      return part as StagePart;
+    }
+    return {
+      ...part,
+      ...(resolvedToon ? { toonProfile: resolvedToon } : {}),
+      ...(nextRoughness !== undefined ? { roughness: nextRoughness } : {}),
+      ...(nextMetalness !== undefined ? { metalness: nextMetalness } : {}),
+    } as StagePart;
+  });
+  return {
+    parts,
+    toonProfile: topToon,
+    materials: rawMaterials,
+  };
+}
+
 function computePartsDimensions(parts: StagePart[], scale: [number, number, number]): [number, number, number] {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
   for (const p of parts) {
@@ -405,6 +511,8 @@ export const CreatorWorkbenchPane: React.FC<{
   const [spatialAudit, setSpatialAudit] = useState<any>(null);
   const [selectedModelSubcat, setSelectedModelSubcat] = useState<string>("props");
   const [assetAudit, setAssetAudit] = useState<any>(null);
+  const [activeDraftToonProfile, setActiveDraftToonProfile] = useState<ToonMaterialProfile | null>(null);
+  const [activeDraftMaterials, setActiveDraftMaterials] = useState<Record<string, any> | null>(null);
   const [historicalPreview, setHistoricalPreview] = useState<{
     draftId: string;
     versionId: string;
@@ -418,6 +526,8 @@ export const CreatorWorkbenchPane: React.FC<{
     scaleXYZ?: [number, number, number];
     tintHex?: string;
     vfxSockets?: StageSocket[];
+    toonProfile?: ToonMaterialProfile | null;
+    materials?: Record<string, any> | null;
     studioPlacementPreflight?: any;
   } | null>(null);
   const editingRevisionRef = useRef(0);
@@ -1168,6 +1278,15 @@ export const CreatorWorkbenchPane: React.FC<{
         const histState = (hist.version && typeof hist.version.state === "object" && hist.version.state) || {};
         const resolvedName = String(hist.name || histState.name || d.name || draftId);
         const resolvedVersionId = String(hist.versionId || requestedVersionId);
+        const histRender = resolveDraftRenderInput(
+          {
+            ...d,
+            ...histState,
+            toonProfile: hist.toonProfile ?? histState.toonProfile ?? d.toonProfile,
+            materials: hist.materials ?? histState.materials ?? d.materials,
+          },
+          histParts
+        );
         setHistoricalPreview({
           draftId,
           versionId: resolvedVersionId,
@@ -1177,10 +1296,12 @@ export const CreatorWorkbenchPane: React.FC<{
           savedAt: typeof hist.savedAt === "string" ? hist.savedAt : undefined,
           name: resolvedName,
           category: String(histState.category || d.category || "props"),
-          parts: histParts,
+          parts: histRender.parts,
           scaleXYZ: Array.isArray(histState.scaleXYZ) && histState.scaleXYZ.length === 3 ? histState.scaleXYZ : (d.scaleXYZ || [1, 1, 1]),
           tintHex: String(histState.tintHex || ""),
           vfxSockets: Array.isArray(histState.vfxSockets) ? histState.vfxSockets : [],
+          toonProfile: histRender.toonProfile,
+          materials: histRender.materials,
           studioPlacementPreflight: hist.studioPlacementPreflight,
         });
         handledResult = {
@@ -1213,7 +1334,9 @@ export const CreatorWorkbenchPane: React.FC<{
         }
         overlay = remote && isOverlayNonEmpty(remote) ? remote : loadOverlayFromStorage(project, draftId) || overlay;
       }
-      const nextParts: StagePart[] = legacy && isOverlayNonEmpty(overlay) ? mergePartsWithOverlay(base, overlay) : d.parts;
+      const mergedParts: StagePart[] = legacy && isOverlayNonEmpty(overlay) ? mergePartsWithOverlay(base, overlay) : d.parts;
+      const resolvedRender = resolveDraftRenderInput(d, mergedParts);
+      const nextParts: StagePart[] = resolvedRender.parts;
       flushSync(() => {
         clearParametricOverlay();
         bumpEditingContext({ source: "draft", activeDraftId: draftId, draftVersionId: d.versionId, targetObjectId: null });
@@ -1232,6 +1355,8 @@ export const CreatorWorkbenchPane: React.FC<{
         setSelectedModelSubcat(d.category || "props");
         setScaleXYZSync(d.scaleXYZ || [1, 1, 1]);
         setTintHexSync(d.tintHex || "");
+        setActiveDraftToonProfile(resolvedRender.toonProfile);
+        setActiveDraftMaterials(resolvedRender.materials);
         setStagePartsSync(nextParts);
         setModelLoad(n => n + 1);
         setStageSocketsSync(d.vfxSockets || []);
@@ -1346,7 +1471,18 @@ export const CreatorWorkbenchPane: React.FC<{
       if (reqSeq !== refreshSeqRef.current) return;
       if (a?.assets) setAssets(old => JSON.stringify(old) === JSON.stringify(a.assets) ? old : a.assets);
       if (s?.ok) setMapState(s.state ?? s);
-      if (d?.drafts) setDrafts(d.drafts);
+      if (d?.drafts) {
+        setDrafts(d.drafts);
+        const curDraftId = editingCtxRef.current.activeDraftId;
+        if (curDraftId && !stageDirtyRef.current) {
+          const fresh = d.drafts.find((item: any) => item?.draftId === curDraftId);
+          if (fresh) {
+            const freshRender = resolveDraftRenderInput(fresh, stagePartsRef.current);
+            setActiveDraftToonProfile(freshRender.toonProfile);
+            setActiveDraftMaterials(freshRender.materials);
+          }
+        }
+      }
       if (v?.presets) setVfxPresets(v.presets.filter((p: any) => p.vfxId && p.vfxId !== "wind_lantern_flame"));
       if (vm?.ok && Array.isArray(vm.mounts)) {
         const nextBindings: Record<string, VfxBindingRecord> = {};
@@ -2615,7 +2751,7 @@ export const CreatorWorkbenchPane: React.FC<{
                 </button>
               </div>
             )}
-            <RenderStage3D key={`modeling-${stageReloadSeq}`} active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; setStagePreviewFailed(false); }} />
+            <RenderStage3D key={`modeling-${stageReloadSeq}`} active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} toonProfile={activeDraftToonProfile} materials={activeDraftMaterials} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; setStagePreviewFailed(false); }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">

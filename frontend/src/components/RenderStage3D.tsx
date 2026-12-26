@@ -14,9 +14,50 @@ export interface StagePart {
   color: string;
   transparency?: number;
   material?: string;
+  materialId?: string;
   roughness?: number;
   metalness?: number;
   toonProfile?: ToonMaterialProfile;
+}
+
+function mergeStageToonConfig(
+  base?: ToonMaterialProfile | null,
+  slot?: Record<string, any> | null,
+  override?: ToonMaterialProfile | null
+): ToonMaterialProfile | null {
+  if (!base && !slot && !override) return null;
+  const pick = (src: any): Partial<ToonMaterialProfile> => {
+    if (!src || typeof src !== "object") return {};
+    const out: Partial<ToonMaterialProfile> = {};
+    if (src.shading === "toon" || src.shading === "pbr") out.shading = src.shading;
+    if (typeof src.bands === "number" && Number.isFinite(src.bands)) out.bands = src.bands;
+    if (typeof src.shadowThreshold === "number" && Number.isFinite(src.shadowThreshold)) out.shadowThreshold = src.shadowThreshold;
+    if (typeof src.shadowSoftness === "number" && Number.isFinite(src.shadowSoftness)) out.shadowSoftness = src.shadowSoftness;
+    if (typeof src.shadowTint === "string" && src.shadowTint.trim()) out.shadowTint = src.shadowTint;
+    if (typeof src.rimColor === "string" && src.rimColor.trim()) out.rimColor = src.rimColor;
+    if (typeof src.rimStrength === "number" && Number.isFinite(src.rimStrength)) out.rimStrength = src.rimStrength;
+    if (typeof src.roughness === "number" && Number.isFinite(src.roughness)) out.roughness = src.roughness;
+    if (typeof src.metalness === "number" && Number.isFinite(src.metalness)) out.metalness = src.metalness;
+    else if (typeof src.metallic === "number" && Number.isFinite(src.metallic)) out.metalness = src.metallic;
+    if (typeof src.lightAzimuth === "number" && Number.isFinite(src.lightAzimuth)) out.lightAzimuth = src.lightAzimuth;
+    if (typeof src.lightElevation === "number" && Number.isFinite(src.lightElevation)) out.lightElevation = src.lightElevation;
+    if (src.outline && typeof src.outline === "object") out.outline = src.outline;
+    return out;
+  };
+  const b = pick(base);
+  const s = pick(slot);
+  const o = pick(override);
+  const outline = {
+    ...(b.outline || {}),
+    ...(s.outline || {}),
+    ...(o.outline || {}),
+  };
+  return {
+    ...b,
+    ...s,
+    ...o,
+    ...(Object.keys(outline).length > 0 ? { outline } : {}),
+  };
 }
 
 export interface NormalizedToonProfile {
@@ -279,12 +320,13 @@ export const RenderStage3D: React.FC<{
   entity?: EntityStageState;
   jumpTrigger?: number;
   toonProfile?: ToonMaterialProfile | null;
+  materials?: Record<string, any> | null;
   renderMode?: StageRenderMode;
   onRenderModeChange?: (mode: StageRenderMode) => void;
   stageCommand?: { seq: number; action: string; payload: Record<string, any> } | null;
 }> = ({
   mode, title, emptyMessage, fitOnLoad, active = true, parts, sockets = [], selectedPartName, onSelectPart, onTransformPart, onFrameCaptured, onRendered,
-  scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, toonProfile, renderMode, onRenderModeChange, stageCommand,
+  scaleVec = [1, 1, 1], tintHex, vfx, entity, jumpTrigger = 0, toonProfile, materials, renderMode, onRenderModeChange, stageCommand,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const activeRef = useRef(active);
@@ -310,9 +352,17 @@ export const RenderStage3D: React.FC<{
   const pendingFirstFrameRef = useRef<{ pending: boolean; parts: StagePart[] }>({ pending: false, parts: [] });
 
   const normalizedToon = useMemo(() => normalizeToonProfile(toonProfile), [toonProfile]);
+  const hasAnyToon = useMemo(() => {
+    if (normalizedToon.shading === "toon") return true;
+    if (materials && Object.values(materials).some((m) => m && typeof m === "object" && m.shading === "toon")) {
+      return true;
+    }
+    return Boolean(parts?.some((p) => p?.toonProfile?.shading === "toon"));
+  }, [normalizedToon.shading, materials, parts]);
+  const manualRenderModeRef = useRef<boolean>(Boolean(renderMode));
   const [wireframe, setWireframe] = useState(false);
   const [localRenderMode, setLocalRenderMode] = useState<StageRenderMode>(
-    renderMode || (normalizedToon.shading === "toon" ? "toon" : "shaded")
+    renderMode || (hasAnyToon ? "toon" : "shaded")
   );
   const [lightAzimuth, setLightAzimuth] = useState<number>(normalizedToon.lightAzimuth);
   const [lightElevation, setLightElevation] = useState<number>(normalizedToon.lightElevation);
@@ -324,8 +374,13 @@ export const RenderStage3D: React.FC<{
   const jumpStartRef = useRef<number>(0);
 
   useEffect(() => {
-    if (renderMode) setLocalRenderMode(renderMode);
-  }, [renderMode]);
+    if (renderMode) {
+      manualRenderModeRef.current = true;
+      setLocalRenderMode(renderMode);
+    } else if (!manualRenderModeRef.current) {
+      setLocalRenderMode(hasAnyToon ? "toon" : "shaded");
+    }
+  }, [renderMode, hasAnyToon]);
   useEffect(() => {
     setLightAzimuth(normalizedToon.lightAzimuth);
     setLightElevation(normalizedToon.lightElevation);
@@ -342,6 +397,7 @@ export const RenderStage3D: React.FC<{
       onRenderModeChange?.(wireframe ? localRenderMode : "wireframe");
       return;
     }
+    manualRenderModeRef.current = true;
     setWireframe(false);
     setLocalRenderMode(next);
     onRenderModeChange?.(next);
@@ -387,7 +443,9 @@ export const RenderStage3D: React.FC<{
         mode,
         geometryRenderMode,
         effectiveOutlineEnabled,
+        outlineOverride,
         toon: normalizedToon,
+        materials: materials || null,
         entityTrans: mode === "entity" ? (entity?.transparency ?? 0) : 0,
         parts: activeParts.map((p) => [
           p.name,
@@ -397,12 +455,13 @@ export const RenderStage3D: React.FC<{
           p.size,
           p.color,
           p.transparency ?? 0,
+          p.material || p.materialId || "",
           p.roughness ?? null,
           p.metalness ?? null,
           p.toonProfile ?? null,
         ]),
       }),
-    [mode, geometryRenderMode, effectiveOutlineEnabled, normalizedToon, activeParts, entity?.transparency]
+    [mode, geometryRenderMode, effectiveOutlineEnabled, outlineOverride, normalizedToon, materials, activeParts, entity?.transparency]
   );
 
   const socketsKey = useMemo(
@@ -726,7 +785,9 @@ export const RenderStage3D: React.FC<{
     for (const p of activeParts) {
       const tr = mode === "entity" && entity ? Math.max(p.transparency || 0, entity.transparency) : (p.transparency || 0);
       const baseColor = p.color || "#94a3b8";
-      const partProfile = normalizeToonProfile({ ...toonProfile, ...p.toonProfile });
+      const slotKey = String(p.materialId || p.material || "").trim();
+      const slotRaw = slotKey && materials ? materials[slotKey] : null;
+      const partProfile = normalizeToonProfile(mergeStageToonConfig(toonProfile, slotRaw, p.toonProfile));
       const useToon = geometryRenderMode === "toon" || (geometryRenderMode === "shaded" && partProfile.shading === "toon");
       const opacity = Math.max(0.08, 1 - tr);
       const isTransparent = tr > 0.01;
@@ -781,7 +842,8 @@ export const RenderStage3D: React.FC<{
       meshes.push(mesh);
       metaMap.set(p.name, { color: baseColor, transparency: tr });
 
-      if (effectiveOutlineEnabled) {
+      const partOutlineEnabled = outlineOverride !== null ? outlineOverride : partProfile.outline.enabled;
+      if (partOutlineEnabled) {
         const outlineW = partProfile.outline.width;
         const sx = Math.max(0.05, Math.abs(p.size[0]));
         const sy = Math.max(0.05, Math.abs(p.size[1]));
