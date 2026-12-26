@@ -1,10 +1,69 @@
-"""Batch 3.4 A1 Telemetry Baseline: Real request, tool, provider usage, and concurrency overlap metrics."""
+"""Batch 3.4 A1 & Phase 2 B-02 Telemetry: timing unions, milestones, and field-level usage tracking."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import time
 from typing import Any
+
+
+_SAFE_MILESTONE_KINDS: frozenset[str] = frozenset({"text", "diff", "preview", "error"})
+_SAFE_EVENT_NAMES: frozenset[str] = frozenset(
+    {
+        "requestAccepted",
+        "scopeReady",
+        "contextReady",
+        "sendStart",
+        "firstTransportChunk",
+        "firstModelText",
+        "decisionParsed",
+        "firstToolResult",
+        "previewServerReady",
+        "frameVisible",
+        "interactionObserved",
+        "goalVerified",
+        "delivered",
+    }
+)
+
+
+def _merge_interval_union_ms(intervals: list[tuple[float, float]]) -> float:
+    """Return the merged union length of (start, end) intervals in milliseconds."""
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return 0.0
+    merged_start, merged_end = valid[0]
+    union_span = 0.0
+    for s, e in valid[1:]:
+        if s <= merged_end:
+            if e > merged_end:
+                merged_end = e
+        else:
+            union_span += merged_end - merged_start
+            merged_start, merged_end = s, e
+    union_span += merged_end - merged_start
+    return round(max(0.0, union_span * 1000.0), 2)
+
+
+def _nonneg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return max(0, num)
+
+
+def _field_status(values: list[int | None]) -> str:
+    if not values:
+        return "unknown"
+    known_count = sum(1 for v in values if v is not None)
+    if known_count == 0:
+        return "unknown"
+    if known_count == len(values):
+        return "known"
+    return "partial"
 
 
 @dataclass
@@ -16,6 +75,8 @@ class ToolSpan:
     ok: bool = True
     batch_id: str = ""
     cache_hit: bool = False
+    call_id: str = ""
+    invalidated_reason: str = ""
 
     @property
     def duration_ms(self) -> float:
@@ -34,6 +95,12 @@ class ProviderSpan:
     completion_tokens: int | None = None
     cached_tokens: int | None = None
     invisible_tokens: int | None = None
+    tool_bytes: int | None = None
+    image_bytes: int | None = None
+    usage_source: str = ""
+    provider_reported: bool = False
+    attempt_id: str = ""
+    decision_step: int | None = None
     ok: bool = True
 
     @property
@@ -49,6 +116,17 @@ class ProviderSpan:
         )
 
     @property
+    def usage_field_status(self) -> dict[str, str]:
+        return {
+            "promptTokens": "known" if self.prompt_tokens is not None else "unknown",
+            "completionTokens": "known" if self.completion_tokens is not None else "unknown",
+            "cachedTokens": "known" if self.cached_tokens is not None else "unknown",
+            "invisibleTokens": "known" if self.invisible_tokens is not None else "unknown",
+            "toolBytes": "known" if self.tool_bytes is not None else "unknown",
+            "imageBytes": "known" if self.image_bytes is not None else "unknown",
+        }
+
+    @property
     def latency_ms(self) -> float:
         if self.ended_at <= 0:
             return 0.0
@@ -56,14 +134,31 @@ class ProviderSpan:
 
 
 class TurnTelemetry:
-    """Per-turn telemetry collector distinguishing first useful result, completion, invisible cost, and overlap."""
+    """Per-turn telemetry collector distinguishing first useful result, first user-visible milestone,
+    interval unions, completion, invisible cost, and field-level usage certainty.
 
-    def __init__(self, *, turn_id: str, project_id: str = "", enabled: bool = True) -> None:
+    Never stores raw prompts, source files, thinking text, API credentials, image bytes, or undoTokens.
+    """
+
+    def __init__(
+        self,
+        *,
+        turn_id: str,
+        project_id: str = "",
+        request_id: str = "",
+        run_id: str = "",
+        enabled: bool = True,
+        started_at: float | None = None,
+    ) -> None:
         self.turn_id = str(turn_id or "")
         self.project_id = str(project_id or "")
+        self.request_id = str(request_id or "")
+        self.run_id = str(run_id or turn_id or "")
         self.enabled = bool(enabled)
-        self.started_at = time.perf_counter()
+        self.started_at = float(time.perf_counter() if started_at is None else started_at)
         self.first_useful_at: float | None = None
+        self.first_user_visible_at: float | None = None
+        self.milestone_kind: str = ""
         self.first_write_at: float | None = None
         self.first_build_at: float | None = None
         self.first_render_at: float | None = None
@@ -72,14 +167,33 @@ class TurnTelemetry:
         self.completed_at: float | None = None
         self.tool_spans: list[ToolSpan] = []
         self.provider_spans: list[ProviderSpan] = []
+        self.events_at: dict[str, float] = {"requestAccepted": self.started_at}
+        self.cache_stats: dict[str, int] = {"hits": 0, "revalidated": 0, "invalidated": 0}
 
-    def mark_first_useful(self) -> None:
+    def mark_event(self, name: str, *, at: float | None = None) -> None:
+        if not self.enabled or name not in _SAFE_EVENT_NAMES:
+            return
+        if name not in self.events_at:
+            self.events_at[name] = float(time.perf_counter() if at is None else at)
+
+    def mark_first_useful(self, *, at: float | None = None) -> None:
         if self.enabled and self.first_useful_at is None:
-            self.first_useful_at = time.perf_counter()
+            self.first_useful_at = float(time.perf_counter() if at is None else at)
 
-    def mark_milestone(self, name: str) -> None:
+    def mark_first_user_visible(self, kind: str, *, at: float | None = None) -> None:
+        """Record the first genuinely user-visible milestone (never read/cache hits)."""
+        if not self.enabled or self.first_user_visible_at is not None:
+            return
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in _SAFE_MILESTONE_KINDS:
+            return
+        self.first_user_visible_at = float(time.perf_counter() if at is None else at)
+        self.milestone_kind = norm_kind
+
+    def mark_milestone(self, name: str, *, at: float | None = None) -> None:
         if not self.enabled:
             return
+        ts = float(time.perf_counter() if at is None else at)
         attr = {
             "write": "first_write_at",
             "build": "first_build_at",
@@ -88,11 +202,26 @@ class TurnTelemetry:
             "playable": "first_playable_at",
         }.get(name)
         if attr and getattr(self, attr) is None:
-            setattr(self, attr, time.perf_counter())
+            setattr(self, attr, ts)
+        ev_map = {
+            "render": "frameVisible",
+            "interaction_verified": "interactionObserved",
+        }
+        if name in ev_map:
+            self.mark_event(ev_map[name], at=ts)
 
-    def mark_completed(self) -> None:
+    def record_cache_stats(self, *, hits: int = 0, revalidated: int = 0, invalidated: int = 0) -> None:
+        if not self.enabled:
+            return
+        self.cache_stats["hits"] += max(0, int(hits))
+        self.cache_stats["revalidated"] += max(0, int(revalidated))
+        self.cache_stats["invalidated"] += max(0, int(invalidated))
+
+    def mark_completed(self, *, at: float | None = None) -> None:
         if self.enabled:
-            self.completed_at = time.perf_counter()
+            ts = float(time.perf_counter() if at is None else at)
+            self.completed_at = ts
+            self.mark_event("delivered", at=ts)
 
     def record_tool(
         self,
@@ -104,9 +233,13 @@ class TurnTelemetry:
         ok: bool,
         batch_id: str = "",
         cache_hit: bool = False,
+        call_id: str = "",
+        invalidated_reason: str = "",
     ) -> None:
         if not self.enabled:
             return
+        if not cache_hit:
+            self.mark_event("firstToolResult", at=ended_at)
         self.tool_spans.append(
             ToolSpan(
                 tool=str(tool),
@@ -116,6 +249,8 @@ class TurnTelemetry:
                 ok=bool(ok),
                 batch_id=str(batch_id or ""),
                 cache_hit=bool(cache_hit),
+                call_id=str(call_id or ""),
+                invalidated_reason=str(invalidated_reason or "")[:64],
             )
         )
 
@@ -130,20 +265,41 @@ class TurnTelemetry:
         completion_tokens: int | None = None,
         cached_tokens: int | None = None,
         invisible_tokens: int | None = None,
+        tool_bytes: int | None = None,
+        image_bytes: int | None = None,
+        usage_source: str = "",
+        provider_reported: bool | None = None,
+        attempt_id: str = "",
+        decision_step: int | None = None,
         ok: bool = True,
     ) -> None:
         if not self.enabled:
             return
+        pt = _nonneg_int(prompt_tokens)
+        ct = _nonneg_int(completion_tokens)
+        cat = _nonneg_int(cached_tokens)
+        it = _nonneg_int(invisible_tokens)
+        tb = _nonneg_int(tool_bytes)
+        ib = _nonneg_int(image_bytes)
+        any_tok = any(v is not None for v in (pt, ct, cat, it))
+        reported = bool(any_tok if provider_reported is None else provider_reported)
+        src = str(usage_source or ("provider_reported" if reported else "unknown"))[:48]
         self.provider_spans.append(
             ProviderSpan(
                 provider=str(provider),
                 model=str(model),
                 started_at=float(started_at),
                 ended_at=float(ended_at),
-                prompt_tokens=None if prompt_tokens is None else max(0, int(prompt_tokens)),
-                completion_tokens=None if completion_tokens is None else max(0, int(completion_tokens)),
-                cached_tokens=None if cached_tokens is None else max(0, int(cached_tokens)),
-                invisible_tokens=None if invisible_tokens is None else max(0, int(invisible_tokens)),
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cat,
+                invisible_tokens=it,
+                tool_bytes=tb,
+                image_bytes=ib,
+                usage_source=src,
+                provider_reported=reported,
+                attempt_id=str(attempt_id or ""),
+                decision_step=decision_step if isinstance(decision_step, int) else None,
                 ok=bool(ok),
             )
         )
@@ -151,44 +307,67 @@ class TurnTelemetry:
     def _compute_overlap_ms(self) -> float:
         if len(self.tool_spans) < 2:
             return 0.0
-        intervals = sorted((s.started_at, s.ended_at) for s in self.tool_spans if s.ended_at > s.started_at)
+        intervals = [(s.started_at, s.ended_at) for s in self.tool_spans if s.ended_at > s.started_at]
         if not intervals:
             return 0.0
-        total_span = sum(e - s for s, e in intervals)
-        merged_start, merged_end = intervals[0]
-        union_span = 0.0
-        for s, e in intervals[1:]:
-            if s <= merged_end:
-                merged_end = max(merged_end, e)
-            else:
-                union_span += merged_end - merged_start
-                merged_start, merged_end = s, e
-        union_span += merged_end - merged_start
-        return round(max(0.0, (total_span - union_span) * 1000.0), 2)
+        total_span = sum(e - s for s, e in intervals) * 1000.0
+        union_ms = _merge_interval_union_ms(intervals)
+        return round(max(0.0, total_span - union_ms), 2)
 
     def summary(self) -> dict[str, Any]:
-        end_ts = self.completed_at or time.perf_counter()
-        first_ms = (
-            round(max(0.0, (self.first_useful_at - self.started_at) * 1000.0), 2)
-            if self.first_useful_at is not None
-            else None
-        )
-        completion_ms = round(max(0.0, (end_ts - self.started_at) * 1000.0), 2)
+        end_ts = self.completed_at if self.completed_at is not None else time.perf_counter()
+
+        def _rel_ms(ts: float | None) -> float | None:
+            return round(max(0.0, (ts - self.started_at) * 1000.0), 2) if ts is not None else None
 
         def _sum_optional(attr: str) -> int | None:
             vals = [getattr(p, attr) for p in self.provider_spans if getattr(p, attr) is not None]
             return sum(vals) if vals else None
 
+        tool_intervals = [(s.started_at, s.ended_at) for s in self.tool_spans if s.ended_at > s.started_at]
+        model_intervals = [(p.started_at, p.ended_at) for p in self.provider_spans if p.ended_at > p.started_at]
+        tool_union_ms = _merge_interval_union_ms(tool_intervals)
+        model_union_ms = _merge_interval_union_ms(model_intervals)
+        external_union_ms = _merge_interval_union_ms(tool_intervals + model_intervals)
+        completion_ms = round(max(0.0, (end_ts - self.started_at) * 1000.0), 2)
+        host_remainder_ms = round(max(0.0, completion_ms - external_union_ms), 2)
+
+        tool_sum_ms = round(sum(s.duration_ms for s in self.tool_spans), 2)
         known_calls = sum(1 for p in self.provider_spans if p.usage_known)
         unknown_calls = len(self.provider_spans) - known_calls
-        def _rel_ms(ts: float | None) -> float | None:
-            return round(max(0.0, (ts - self.started_at) * 1000.0), 2) if ts is not None else None
+
+        usage_field_status = {
+            "promptTokens": _field_status([p.prompt_tokens for p in self.provider_spans]),
+            "completionTokens": _field_status([p.completion_tokens for p in self.provider_spans]),
+            "cachedTokens": _field_status([p.cached_tokens for p in self.provider_spans]),
+            "invisibleTokens": _field_status([p.invisible_tokens for p in self.provider_spans]),
+            "toolBytes": _field_status([p.tool_bytes for p in self.provider_spans]),
+            "imageBytes": _field_status([p.image_bytes for p in self.provider_spans]),
+        }
+        sources = sorted({p.usage_source for p in self.provider_spans if p.usage_source})
+        usage_details = {
+            "source": sources[0] if len(sources) == 1 else ("mixed" if sources else "unknown"),
+            "sources": sources,
+            "providerReported": any(p.provider_reported for p in self.provider_spans),
+            "toolBytes": _sum_optional("tool_bytes"),
+            "imageBytes": _sum_optional("image_bytes"),
+        }
+
+        events_ms = {name: _rel_ms(ts) for name, ts in self.events_at.items()}
 
         return {
             "turnId": self.turn_id,
             "projectId": self.project_id,
             "enabled": self.enabled,
-            "firstUsefulMs": first_ms,
+            "correlation": {
+                "requestId": self.request_id,
+                "runId": self.run_id,
+                "turnId": self.turn_id,
+                "projectId": self.project_id,
+            },
+            "firstUsefulMs": _rel_ms(self.first_useful_at),
+            "firstUserVisibleMs": _rel_ms(self.first_user_visible_at),
+            "milestoneKind": self.milestone_kind or None,
             "firstWriteMs": _rel_ms(self.first_write_at),
             "firstBuildMs": _rel_ms(self.first_build_at),
             "firstRenderMs": _rel_ms(self.first_render_at),
@@ -197,16 +376,25 @@ class TurnTelemetry:
             "completionMs": completion_ms,
             "toolCount": len(self.tool_spans),
             "toolCacheHits": sum(1 for s in self.tool_spans if s.cache_hit),
-            "toolTotalMs": round(sum(s.duration_ms for s in self.tool_spans), 2),
+            "toolTotalMs": tool_sum_ms,
+            "toolSumMs": tool_sum_ms,
+            "toolUnionMs": tool_union_ms,
+            "modelUnionMs": model_union_ms,
+            "externalUnionMs": external_union_ms,
+            "hostRemainderMs": host_remainder_ms,
             "concurrencyOverlapMs": self._compute_overlap_ms(),
             "providerCalls": len(self.provider_spans),
             "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
             "usageKnown": bool(self.provider_spans) and unknown_calls == 0,
             "usageUnknownCalls": unknown_calls,
+            "usageFieldStatus": usage_field_status,
+            "usageDetails": usage_details,
             "usage": {
                 "promptTokens": _sum_optional("prompt_tokens"),
                 "completionTokens": _sum_optional("completion_tokens"),
                 "cachedTokens": _sum_optional("cached_tokens"),
                 "invisibleTokens": _sum_optional("invisible_tokens"),
             },
+            "eventsMs": events_ms,
+            "cacheStats": dict(self.cache_stats),
         }

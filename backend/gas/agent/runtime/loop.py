@@ -8,7 +8,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ..telemetry import TurnMetricsAccumulator
-from . import delivery, intake, playtest, scene, tools, transactions
+from . import delivery, intake, playtest, read_freshness, scene, tools, transactions
 from .telemetry import TurnTelemetry
 from .contracts import (
     Decision,
@@ -350,6 +350,201 @@ def _client_supports_images(client) -> bool:
     return bool(fn)
 
 
+_STABLE_PREFIX_KEYS = (
+    "tools",
+    "mode",
+    "readOnly",
+    "origin",
+    "previewOnly",
+    "role",
+    "feature",
+    "preferences",
+)
+_CONTEXT_MIDDLE_KEYS = (
+    "user",
+    "task",
+    "pendingPlan",
+    "editor",
+    "studio",
+    "studioMode",
+    "selections",
+    "selectionCount",
+    "focused",
+    "files",
+    "memory",
+    "memoryFragment",
+    "capabilityAdvice",
+    "localHighlight",
+    "highlightVersion",
+)
+_DYNAMIC_SUFFIX_KEYS = (
+    "history",
+    "steering",
+    "userCorrections",
+    "pendingUserCorrection",
+    "ledger",
+    "preview",
+    "results",
+    "budget",
+)
+
+
+def serialize_model_payload(payload: dict) -> str:
+    """Serialize a model decision payload with stable prefix keys first.
+
+    Does NOT alter `contracts.encode` (which remains canonical sorted JSON for digests).
+    Decoding the output yields a dict deeply equal to `payload`.
+    """
+    if not isinstance(payload, dict):
+        return encode(payload)
+    ordered: dict = {}
+    for key in (*_STABLE_PREFIX_KEYS, *_CONTEXT_MIDDLE_KEYS, *_DYNAMIC_SUFFIX_KEYS):
+        if key in payload:
+            ordered[key] = payload[key]
+    for key in sorted(k for k in payload if k not in ordered):
+        ordered[key] = payload[key]
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _find_balanced_brace_end(text: str) -> int:
+    """Return index of the closing '}' matching the first '{', or -1 if unbalanced."""
+    start = text.find("{")
+    if start < 0:
+        return -1
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _safe_compact_prompt_tools(reg: dict[str, tuple[str, object]], *, max_desc_chars: int = 260) -> dict[str, str]:
+    """Compact tool descriptions while NEVER truncating inside the `{...}` parameter block."""
+    out: dict[str, str] = {}
+    for name, (desc, _handler) in reg.items():
+        text = " ".join(str(desc or "").split())
+        if len(text) <= max_desc_chars:
+            out[name] = text
+            continue
+        sig_end = _find_balanced_brace_end(text)
+        if sig_end >= 0:
+            if sig_end + 1 >= max_desc_chars:
+                # Preserve the full parameter signature verbatim so required fields are never lost.
+                out[name] = text[: sig_end + 1]
+            else:
+                out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
+        else:
+            out[name] = text[: max_desc_chars - 1] + "…"
+    return out
+
+
+def project_prompt_budget(
+    payload: dict,
+    *,
+    window_tokens: int | None = None,
+    output_reserve: int = 8192,
+    image_tokens: int = 0,
+    safety_tokens: int = 2048,
+    remaining_tokens: int | None = None,
+) -> dict:
+    """Shadow budget estimator for prompt sections (never triggers extra model calls)."""
+    section_sizes = {
+        "system": len(SYSTEM),
+        "tools": len(encode(payload.get("tools") or {})),
+        "memory": len(encode(payload.get("memory") or "")) + len(encode(payload.get("memoryFragment") or {})),
+        "advice": len(encode(payload.get("capabilityAdvice") or {})),
+        "history": len(encode(payload.get("history") or [])),
+        "results": len(encode(payload.get("results") or [])),
+        "ledger": len(encode(payload.get("ledger") or {})),
+    }
+    serialized = serialize_model_payload(payload)
+    total_chars = len(SYSTEM) + len(serialized)
+    est_tokens = max(1, (total_chars + 3) // 4) if total_chars > 0 else 0
+    allowance = None
+    over_budget_reason = ""
+    if window_tokens is not None:
+        w_cap = max(0, int(window_tokens) - int(output_reserve) - int(image_tokens) - int(safety_tokens))
+        r_cap = w_cap if remaining_tokens is None else max(0, int(remaining_tokens) - int(output_reserve) - int(image_tokens) - int(safety_tokens))
+        allowance = min(w_cap, r_cap)
+        if est_tokens > allowance:
+            over_budget_reason = "estimated_input_exceeds_allowance"
+    return {
+        "estimatedCost": est_tokens,
+        "totalChars": total_chars,
+        "sectionSizes": section_sizes,
+        "allowance": allowance,
+        "omittedRefs": [],
+        "overBudgetReason": over_budget_reason,
+    }
+
+
+def _extract_provider_usage_fields(usage_raw: dict, source: str) -> dict[str, int | None]:
+    """Extract normalized optional token counts keeping explicit 0 distinct from unknown None."""
+    if not isinstance(usage_raw, dict) or not usage_raw:
+        return {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "cached_tokens": None,
+            "invisible_tokens": None,
+        }
+
+    def _first(*candidates):
+        for val in candidates:
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                return max(0, int(val))
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    if source == "gemini" or "promptTokenCount" in usage_raw:
+        return {
+            "prompt_tokens": _first(usage_raw.get("promptTokenCount")),
+            "completion_tokens": _first(usage_raw.get("candidatesTokenCount")),
+            "cached_tokens": _first(usage_raw.get("cachedContentTokenCount")),
+            "invisible_tokens": _first(usage_raw.get("thoughtsTokenCount")),
+        }
+    p_det = usage_raw.get("prompt_tokens_details") or usage_raw.get("input_tokens_details") or {}
+    c_det = usage_raw.get("completion_tokens_details") or usage_raw.get("output_tokens_details") or {}
+    return {
+        "prompt_tokens": _first(usage_raw.get("prompt_tokens"), usage_raw.get("input_tokens")),
+        "completion_tokens": _first(usage_raw.get("completion_tokens"), usage_raw.get("output_tokens")),
+        "cached_tokens": _first(
+            p_det.get("cached_tokens") if isinstance(p_det, dict) else None,
+            usage_raw.get("cached_tokens"),
+            usage_raw.get("cached_input_tokens"),
+            usage_raw.get("cache_read_input_tokens"),
+            usage_raw.get("cache_read_tokens"),
+        ),
+        "invisible_tokens": _first(
+            c_det.get("reasoning_tokens") if isinstance(c_det, dict) else None,
+            c_det.get("thinking_tokens") if isinstance(c_det, dict) else None,
+            usage_raw.get("thought_tokens"),
+            usage_raw.get("reasoning_tokens"),
+            usage_raw.get("reasoning_output_tokens"),
+            usage_raw.get("thinking_tokens"),
+        ),
+    }
+
+
 def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[dict, dict]:
     """Drop empty default keys and trim older history to reduce prompt bloat without losing state or handles."""
     compact: dict = {}
@@ -423,7 +618,7 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
 
 
 _REQUIRED_VERIFICATION_READ_TOOLS = frozenset({"playtest.output", "script.check"})
-_NON_CACHEABLE_READ_TOOLS = frozenset({"playtest.output", "scene.capture", "task.inspect", "evidence.read"})
+_NON_CACHEABLE_READ_TOOLS = read_freshness.NON_CACHEABLE_READ_TOOLS
 _EXPLORATORY_READ_TOOLS = frozenset(
     {"scene.inspect", "scene.resolve", "scene.overview", "project.read", "project.read_range", "project.read_many", "project.list", "project.search", "script.inspect"}
 )
@@ -801,6 +996,9 @@ async def decide(client, prompt, acc, ctx, agent):
         except (TypeError, ValueError):
             pass
     t_tel_start = time.perf_counter()
+    turn_tel_pre = ctx.get("_turnTelemetry")
+    if turn_tel_pre is not None:
+        turn_tel_pre.mark_event("sendStart", at=t_tel_start)
     try:
         result = await client.ask(SYSTEM, prompt, tuple(base_images), **ask_kwargs)
     except BaseException as exc:
@@ -811,6 +1009,10 @@ async def decide(client, prompt, acc, ctx, agent):
                 model=str(getattr(getattr(client, "binding", None), "model", "") or ""),
                 started_at=t_tel_start,
                 ended_at=time.perf_counter(),
+                usage_source="unknown",
+                provider_reported=False,
+                attempt_id=attempt,
+                decision_step=ctx.get("_currentDecisionStep"),
                 ok=False,
             )
         vis_rcpt = getattr(exc, "visual_receipt", None)
@@ -901,16 +1103,27 @@ async def decide(client, prompt, acc, ctx, agent):
     )
     turn_tel_ref = ctx.get("_turnTelemetry")
     if turn_tel_ref is not None and isinstance(result, dict):
+        t_tel_end = time.perf_counter()
         usage_raw = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        u_source = str(result.get("usage_source") or getattr(getattr(client, "binding", None), "provider", "") or "")
+        extracted = _extract_provider_usage_fields(usage_raw, u_source)
+        img_bytes_total = sum(int(x.get("bytes") or 0) for x in verified_sent if isinstance(x, dict)) if verified_sent else (0 if not image_specs else None)
+        turn_tel_ref.mark_event("firstModelText", at=t_tel_end)
         turn_tel_ref.record_provider(
             provider=str(getattr(getattr(client, "binding", None), "provider", "") or ""),
             model=str(result.get("reported_model") or result.get("resolved_model") or getattr(getattr(client, "binding", None), "model", "") or ""),
             started_at=t_tel_start,
-            ended_at=time.perf_counter(),
-            prompt_tokens=usage_raw.get("prompt_tokens") if "prompt_tokens" in usage_raw else usage_raw.get("input_tokens"),
-            completion_tokens=usage_raw.get("completion_tokens") if "completion_tokens" in usage_raw else usage_raw.get("output_tokens"),
-            cached_tokens=usage_raw.get("cached_tokens"),
-            invisible_tokens=usage_raw.get("thought_tokens") if "thought_tokens" in usage_raw else usage_raw.get("reasoning_tokens"),
+            ended_at=t_tel_end,
+            prompt_tokens=extracted["prompt_tokens"],
+            completion_tokens=extracted["completion_tokens"],
+            cached_tokens=extracted["cached_tokens"],
+            invisible_tokens=extracted["invisible_tokens"],
+            tool_bytes=prompt_breakdown.get("results") if isinstance(prompt_breakdown, dict) else None,
+            image_bytes=img_bytes_total,
+            usage_source=u_source or "unknown",
+            provider_reported=any(v is not None for v in extracted.values()),
+            attempt_id=attempt,
+            decision_step=ctx.get("_currentDecisionStep"),
             ok=True,
         )
     return result["text"]
@@ -1343,21 +1556,25 @@ async def run(agent, req):
                     ge["stale"] = True
         elif tname == "web.preview" and res.get("ok"):
             action = str((targs or {}).get("action") or "start").strip().lower()
-            if action != "stop" and first_playable_sec is None:
-                first_playable_sec = now_rel
+            if action != "stop":
+                turn_tel.mark_event("previewServerReady")
+                if first_playable_sec is None:
+                    first_playable_sec = now_rel
         elif tname == "web.verify":
             if res.get("artifactId") and first_build_sec is None:
                 first_build_sec = now_rel
-            if first_render_sec is None and (
-                res.get("verifiedLevel") in ("render_verified", "interaction_verified")
-                or res.get("canvasNonBlank")
-                or res.get("hasSvg")
-            ):
-                first_render_sec = now_rel
+            if res.get("verifiedLevel") in ("render_verified", "interaction_verified") or res.get("canvasNonBlank") or res.get("hasSvg"):
+                turn_tel.mark_milestone("render")
+                turn_tel.mark_first_user_visible("preview")
+                if first_render_sec is None:
+                    first_render_sec = now_rel
             if res.get("ok"):
                 last_verify_ok_sec = now_rel
-                if first_interaction_verified_sec is None and res.get("verifiedLevel") == "interaction_verified":
-                    first_interaction_verified_sec = now_rel
+                if res.get("verifiedLevel") == "interaction_verified":
+                    turn_tel.mark_milestone("interaction_verified")
+                    turn_tel.mark_event("goalVerified")
+                    if first_interaction_verified_sec is None:
+                        first_interaction_verified_sec = now_rel
             obs_t = res.get("observedTarget") if isinstance(res.get("observedTarget"), dict) else None
             ledger_web["latestVerify"] = {
                 "ok": bool(res.get("ok")),
@@ -1491,7 +1708,14 @@ async def run(agent, req):
                 "自主决定立即 finish 交付、补充特定缺失证据、更换策略或 clarify 询问用户。"
             )
         return out if out else None
-    turn_tel = TurnTelemetry(turn_id=rid, project_id=pid, enabled=True)
+    turn_tel = TurnTelemetry(
+        turn_id=rid,
+        project_id=pid,
+        request_id=ctx["requestId"],
+        run_id=rid,
+        enabled=True,
+    )
+    turn_tel.mark_event("scopeReady")
     ctx["_turnTelemetry"] = turn_tel
     user_msg = {"content": req["user_text"]}
     state, reply = "", ""
@@ -1596,13 +1820,36 @@ async def run(agent, req):
             base["preview"] = _view(snapshot)
         memory = agent.db.get_session_memory(sid)
         if memory:
-            base["memory"] = str(memory.get("summary", ""))[:1600]
+            mem_summary = memory.get("summary_md") or memory.get("summary") or ""
+            base["memory"] = str(mem_summary)[:1600]
+        mem_fragment = ctx.get("memoryFragment")
+        if (
+            isinstance(mem_fragment, dict)
+            and mem_fragment.get("state") not in (None, "", "off", "empty")
+            and (mem_fragment.get("entries") or mem_fragment.get("refs"))
+        ):
+            base["memoryFragment"] = {
+                k: mem_fragment[k]
+                for k in ("state", "entries", "refs", "memoryEpoch", "dependencyVersions", "omitted")
+                if k in mem_fragment
+            }
+        cap_profile = ctx.get("capabilityProfile")
+        if isinstance(cap_profile, dict) and isinstance(cap_profile.get("advice"), dict):
+            # Read-only presentation hint only; never touches permissions or tool registry.
+            safe_advice = {
+                k: v
+                for k, v in cap_profile["advice"].items()
+                if k in ("detail", "suggestedChangeBytes", "confidence")
+            }
+            if safe_advice:
+                base["capabilityAdvice"] = safe_advice
         rules, _ = agent.rules_store.build_prompt_block(
             user_text="",
             workflow_domain=str(snapshot.get("editor") or ""),
         )
         if rules:
             base["preferences"] = rules[:1500]
+        turn_tel.mark_event("contextReady")
         policy = agent.policy_store.load()
         invalid = 0
         vp_stream = getattr(agent, "viewport_stream", None)
@@ -1674,7 +1921,7 @@ async def run(agent, req):
                 error_reason = reply
                 break
             registry = tools.registry(ctx)
-            base["tools"] = tools.compact_prompt_tools(registry)
+            base["tools"] = _safe_compact_prompt_tools(registry)
             base["readOnly"] = intake.read_only(ctx)
             if ledger_web and any(
                 e.get("tool") in ("web.build", "web.verify", "web.export") and not e.get("stale")
@@ -1726,9 +1973,11 @@ async def run(agent, req):
             await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
             model_tick = time.monotonic()
             ctx["_currentPromptBreakdown"] = prompt_breakdown
+            ctx["_currentDecisionStep"] = step
+            model_prompt_text = serialize_model_payload(compact_payload)
             try:
                 async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
-                    raw = await decide(client, encode(compact_payload), acc, ctx, agent)
+                    raw = await decide(client, model_prompt_text, acc, ctx, agent)
             finally:
                 model_total_sec += time.monotonic() - model_tick
             post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
@@ -1753,6 +2002,7 @@ async def run(agent, req):
                 results.append({"ok": False, "errorCode": code, "summary": hint + " 只回复一个含 kind 的 JSON 对象。"})
                 continue
             valid += 1
+            turn_tel.mark_event("decisionParsed")
             submitted_visuals = ctx.pop("_lastVisualAttemptImages", None)
             if submitted_visuals:
                 vs = _visual_state(ctx)
@@ -1843,48 +2093,42 @@ async def run(agent, req):
                     b_label = tools.LABELS.get(b_tool, b_tool)
                     await emit({"type": "tool_start", "id": f"{rid}_{step}_{idx}", "tool": b_tool, "detail": b_label})
 
-                def _read_cache_key(tname: str, targs: dict):
-                    if tname not in tools.READS or tname in _NON_CACHEABLE_READ_TOOLS:
-                        return None
-                    qk = infer_read_query_key(tname, targs, ctx, {})
-                    return (
-                        tname,
-                        qk,
-                        digest(targs),  # Recovery keys intentionally ignore pagination and limits.
-                        pid,
-                        str(ctx.get("studioId") or ""),
-                        bool(intake.read_only(ctx)),
-                        digest(ctx.get("sceneIdentity") or {}),
-                        digest(ctx.get("selection") or []),
-                        digest(ctx.get("sceneSelection") or []),
-                    )
-
                 async def _run_read_item(call_item):
                     started = time.perf_counter()
-                    ckey = _read_cache_key(call_item["tool"], call_item["args"])
-                    if ckey is not None and ckey in read_cache:
-                        cached = dict(read_cache[ckey])
-                        cached["reusedObservation"] = True
-                        if cached.get("summary") and "复用本轮" not in str(cached.get("summary")):
-                            cached["summary"] = f"{cached['summary']}（复用本轮已核验只读结果）"
-                        turn_tel.record_tool(
-                            tool=call_item["tool"], effect="read", started_at=started, ended_at=time.perf_counter(),
-                            ok=True, batch_id=str(step), cache_hit=True,
-                        )
-                        turn_tel.mark_first_useful()
-                        return call_item, cached, 0.0
-                    sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
-                    t0 = time.monotonic()
-                    res_item = await transactions.execute(agent, ctx, sub_dec, registry, step)
+                    cache_stats_local: dict[str, int] = {}
+
+                    async def _exec_sub():
+                        sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
+                        return await transactions.execute(agent, ctx, sub_dec, registry, step)
+
+                    res_item, cache_hit, dur_sec, inv_reason = await read_freshness.lookup_or_execute(
+                        read_cache,
+                        tool=call_item["tool"],
+                        args=call_item["args"],
+                        ctx=ctx,
+                        reads_set=tools.READS,
+                        read_only=bool(intake.read_only(ctx)),
+                        execute_fn=_exec_sub,
+                        stats=cache_stats_local,
+                    )
+                    turn_tel.record_cache_stats(
+                        hits=cache_stats_local.get("cacheHit", 0),
+                        revalidated=cache_stats_local.get("revalidated", 0),
+                        invalidated=cache_stats_local.get("invalidated", 0),
+                    )
                     turn_tel.record_tool(
-                        tool=call_item["tool"], effect="read", started_at=started, ended_at=time.perf_counter(),
-                        ok=bool(res_item.get("ok")), batch_id=str(step),
+                        tool=call_item["tool"],
+                        effect="read",
+                        started_at=started,
+                        ended_at=time.perf_counter(),
+                        ok=bool(res_item.get("ok")),
+                        batch_id=str(step),
+                        cache_hit=cache_hit,
+                        invalidated_reason=inv_reason,
                     )
                     if res_item.get("ok"):
                         turn_tel.mark_first_useful()
-                    if ckey is not None and res_item.get("ok") is True and res_item.get("verified") is True:
-                        read_cache[ckey] = dict(res_item)
-                    return call_item, res_item, round(time.monotonic() - t0, 3)
+                    return call_item, res_item, dur_sec
 
                 batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
                 latest_batch_size = len(batch_out)
@@ -2001,6 +2245,8 @@ async def run(agent, req):
                 exit_kind = d.kind
                 outcome = d.outcome
                 reply = d.message.strip()
+                if reply:
+                    turn_tel.mark_first_user_visible("text")
                 if d.kind in ("clarify", "propose"):
                     if ensure_task("waiting_user", open_question=reply) and hasattr(
                         agent.journal, "record_task_progress"
@@ -2015,33 +2261,42 @@ async def run(agent, req):
                 break
             label = tools.LABELS.get(d.tool, d.tool)
             await emit({"type": "tool_start", "id": f"{rid}_{step}", "tool": d.tool, "detail": label})
-            single_ckey = (
-                (
-                    d.tool,
-                    infer_read_query_key(d.tool, d.args, ctx, {}),
-                    digest(d.args),  # Match the exact requested page, range, and options.
-                    pid,
-                    str(ctx.get("studioId") or ""),
-                    bool(intake.read_only(ctx)),
-                    digest(ctx.get("sceneIdentity") or {}),
-                    digest(ctx.get("selection") or []),
-                    digest(ctx.get("sceneSelection") or []),
+            if d.tool in tools.READS:
+                t_tool_start = time.perf_counter()
+                cache_stats_local: dict[str, int] = {}
+
+                async def _exec_single():
+                    return await transactions.execute(agent, ctx, d, registry, step)
+
+                r, cache_hit, step_tool_dur, inv_reason = await read_freshness.lookup_or_execute(
+                    read_cache,
+                    tool=str(d.tool),
+                    args=d.args,
+                    ctx=ctx,
+                    reads_set=tools.READS,
+                    read_only=bool(intake.read_only(ctx)),
+                    execute_fn=_exec_single,
+                    stats=cache_stats_local,
                 )
-                if (d.tool in tools.READS and d.tool not in _NON_CACHEABLE_READ_TOOLS)
-                else None
-            )
-            if single_ckey is not None and single_ckey in read_cache:
-                cache_started = time.perf_counter()
-                r = dict(read_cache[single_ckey])
+                turn_tel.record_cache_stats(
+                    hits=cache_stats_local.get("cacheHit", 0),
+                    revalidated=cache_stats_local.get("revalidated", 0),
+                    invalidated=cache_stats_local.get("invalidated", 0),
+                )
+                if not cache_hit:
+                    tool_total_sec += step_tool_dur
                 turn_tel.record_tool(
-                    tool=str(d.tool), effect="read", started_at=cache_started, ended_at=time.perf_counter(),
-                    ok=True, cache_hit=True,
+                    tool=str(d.tool),
+                    effect=str(r.get("effect") or infer_operation_effect(d.tool, d.args)),
+                    started_at=t_tool_start,
+                    ended_at=time.perf_counter(),
+                    ok=bool(r.get("ok")),
+                    cache_hit=cache_hit,
+                    call_id=str(ctx.get("callId") or ""),
+                    invalidated_reason=inv_reason,
                 )
-                turn_tel.mark_first_useful()
-                r["reusedObservation"] = True
-                if r.get("summary") and "复用本轮" not in str(r.get("summary")):
-                    r["summary"] = f"{r['summary']}（复用本轮已核验只读结果）"
-                step_tool_dur = 0.0
+                if r.get("ok"):
+                    turn_tel.mark_first_useful()
             else:
                 tick = time.monotonic()
                 t_tool_start = time.perf_counter()
@@ -2056,11 +2311,12 @@ async def run(agent, req):
                     ended_at=t_tool_end,
                     ok=bool(r.get("ok")),
                     cache_hit=False,
+                    call_id=str(ctx.get("callId") or ""),
                 )
                 if r.get("ok"):
                     turn_tel.mark_first_useful()
-                if single_ckey is not None and r.get("ok") is True and r.get("verified") is True:
-                    read_cache[single_ckey] = dict(r)
+                elif not r.get("ok"):
+                    turn_tel.mark_first_user_visible("error")
             summary = str(r.get("summary") or r.get("error") or "")[:460]
             op_target = str(r.get("target") or infer_operation_target(d.tool, d.args, r))
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
@@ -2277,6 +2533,9 @@ async def run(agent, req):
                             active_task = refreshed_task
                             base["task"] = _task_prompt_view(active_task)
             if r.get("mutated") and r.get("verified"):
+                turn_tel.mark_milestone("write")
+                if d.tool in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "script.sync", "scene.patch"):
+                    turn_tel.mark_first_user_visible("diff")
                 data = r.get("data") or {}
                 ctx.setdefault("refs", {}).update(
                     {k: v for k, v in data.items() if k in ("modelId", "draftId", "versionId", "revision")}
@@ -2544,6 +2803,7 @@ async def run(agent, req):
         exit_kind, state = "error", "blocked"
         reply = str(exc)[:490] or type(exc).__name__
         error_reason = reply
+        turn_tel.mark_first_user_visible("error")
     finally:
         agent.running.pop(sid, None)
         vp_cleanup = getattr(agent, "viewport_stream", None)

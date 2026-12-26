@@ -457,4 +457,6 @@ class Provider:
             text=answer,
             reported_model=data.get("modelVersion") or data.get("model"),
             usage=data.get("usageMetadata") or data.get("usage"),
+            usage_source=proto,
+            provider_request_id=data.get("responseId") or data.get("id") or None,
         )

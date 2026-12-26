@@ -130,7 +130,16 @@ SCHEMAS: dict[str, str] = {
     "project.replace_file": "{path, baseVersion: read.version, content} replace an existing file atomically with version guard (max 32 KiB); prefer for full-file rewrites",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
+    "project.stage": "{items:[{op:'create'|'replace'|'patch',path,content?|oldText?,newText?,baseVersion?,expectedAbsent?}] (1..8, <=192 KiB total),stageId?,manifestDigest?} stage multi-file changes in isolation without modifying project files",
+    "project.stage_info": "{stageId,cursor?} inspect staged changes, digests and live conflicts",
+    "project.commit_stage": "{stageId,manifestDigest} re-verify versions, lock in deterministic order, write recovery log and apply staged changes with reverse rollback on failure",
+    "project.discard_stage": "{stageId} discard an uncommitted stage without touching project files",
 }
+
+_STAGE_MAX_FILES = 8
+_STAGE_MAX_TOTAL_BYTES = 192 * 1024
+_STAGE_TTL_SEC = 1800
+_STAGE_ID_RE = re.compile(r"^stage_[a-f0-9]{24}$")
 
 _LIMIT = 32 * 1024
 _WEB_FILE_LIMIT = 64 * 1024
@@ -465,7 +474,9 @@ def _write(name, args, ctx, pending, stack):
     original = {}
     if undo:
         original = _record(folder, args["undoToken"], scope)
-        _require(original and original["tool"] in ("project.create", "project.patch", "project.replace_file"), "Invalid undo token")
+        _require(original and original["tool"] in ("project.create", "project.patch", "project.replace_file", "project.commit_stage"), "Invalid undo token")
+        if original["tool"] == "project.commit_stage":
+            return _undo_committed_stage(original, args["undoToken"], token, digest, scope, ctx, folder, storage, pending, stack)
         path = original["path"]
     else:
         path = args["path"]
@@ -1115,6 +1126,667 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
     return res
 
 
+def _stage_storage_dir(stack, data: Path) -> Path:
+    use_posix = _use_posix_dirfd()
+    storage = data / ".project-stages"
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _require(not _is_reparse_or_link(storage), "Private stage storage unavailable")
+    if use_posix:
+        fd = _directory(stack, storage, [], data)
+        _require(os.fstat(fd).st_mode & 0o077 == 0, "Stage storage must be private")
+    return storage
+
+
+def _stage_file_write_atomic(storage: Path, stage_id: str, manifest: dict) -> None:
+    _require(bool(_STAGE_ID_RE.fullmatch(stage_id)), "Invalid stageId")
+    target = storage / f"{stage_id}.json"
+    _require(not _is_reparse_or_link(target), "Symlink or junction rejected")
+    tmp = storage / f".{stage_id}.{secrets.token_hex(6)}.tmp"
+    raw = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(str(tmp), str(target))
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(str(tmp))
+        raise
+
+
+def _stage_file_load(storage: Path, stage_id: str, scope: str) -> dict:
+    _require(isinstance(stage_id, str) and bool(_STAGE_ID_RE.fullmatch(stage_id)), "Invalid stageId")
+    target = storage / f"{stage_id}.json"
+    _require(not _is_reparse_or_link(target), "Symlink or junction rejected")
+    try:
+        fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        raise _ProjectError("NOT_FOUND", f"Stage '{stage_id}' not found.")
+    with os.fdopen(fd, "rb") as stream:
+        _require(stat.S_ISREG(os.fstat(fd).st_mode))
+        manifest = json.loads(stream.read(_STAGE_MAX_TOTAL_BYTES * 8))
+    _require(isinstance(manifest, dict) and manifest.get("scope") == scope, "Different project or session")
+    return manifest
+
+
+def _stage_scope(ctx: dict) -> tuple[str, list]:
+    root = ctx["root"]
+    ids = [ctx.get(k) for k in ("projectId", "sessionId")]
+    _require(all(x is not None and str(x).strip() for x in ids), "Missing project or session identifier")
+    info = root.stat()
+    return _hash(str(root), info.st_dev, info.st_ino, *ids[:2]), ids
+
+
+def _stage_manifest_digest(items: list[dict]) -> str:
+    canonical = sorted(
+        [
+            {
+                "op": it["op"],
+                "path": it["path"],
+                "beforeVersion": it.get("beforeVersion"),
+                "afterDigest": it["afterDigest"],
+                "bytes": it["bytes"],
+            }
+            for it in items
+        ],
+        key=lambda x: x["path"],
+    )
+    return _hash("stage_manifest_v1", canonical)
+
+
+def _stage_allowed_ext(op: str, filename: str, ctx: dict) -> bool:
+    suffix = Path(filename).suffix.lower()
+    if op == "create":
+        if _web_project(ctx):
+            return suffix in {
+                ".js", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".css",
+                ".json", ".svg", ".glsl", ".vert", ".frag", ".txt", ".md",
+            }
+        return suffix in {".lua", ".luau", ".txt"}
+    return suffix in _text_types(ctx)
+
+
+def _apply_crlf_safe_patch(content: str, old: str, new: str) -> str:
+    _require(bool(old) and bool(new), "oldText and newText must be non-empty strings")
+    rest = content.replace("\r\n", "")
+    if "\r\n" in content and "\r" not in rest and "\n" not in rest:
+        if "\n" in old and "\r" not in old:
+            old = old.replace("\n", "\r\n")
+        if "\n" in new and "\r" not in new:
+            new = new.replace("\n", "\r\n")
+    _require(old != new, "newText must differ from oldText")
+    _require(
+        max(len(old.encode()), len(new.encode())) <= _LIMIT,
+        f"oldText/newText exceeds {_LIMIT} byte limit; split into smaller patches or modules",
+    )
+    _require(
+        content.find(old) >= 0 and content.find(old) == content.rfind(old),
+        "oldText must match exactly once",
+    )
+    return content.replace(old, new, 1)
+
+
+def _read_live_for_stage(root: Path, data: Path, path: str, limit: int) -> tuple[str | None, str | None, int]:
+    parts = _parts(path)
+    with ExitStack() as sub:
+        try:
+            parent = _directory(sub, root, parts[:-1], data)
+        except FileNotFoundError:
+            return None, None, 0o600
+        return _snapshot(parent, parts[-1], max_bytes=limit)
+
+
+def _revert_applied_items(
+    applied_items: list[dict],
+    *,
+    root: Path,
+    data: Path,
+    limit: int,
+    ctx: dict,
+    reason_prefix: str = "external_modification_during_rollback",
+) -> tuple[list[dict], list[dict]]:
+    """Reverse-order rollback that only touches files still at this batch's written version."""
+    rolled_back: list[dict] = []
+    conflicts: list[dict] = []
+    use_posix = _use_posix_dirfd()
+    for item in reversed(applied_items):
+        p = item["path"]
+        expected_after = item.get("afterVersion")
+        parts = _parts(p)
+        try:
+            with ExitStack() as rev_stack:
+                live_dir = _directory(rev_stack, root, parts[:-1], data)
+                cur_content, cur_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                if cur_ver != expected_after:
+                    conflicts.append(
+                        {
+                            "path": p,
+                            "reason": reason_prefix,
+                            "expectedVersion": expected_after,
+                            "actualVersion": cur_ver,
+                        }
+                    )
+                    continue
+                if item["op"] == "create":
+                    if use_posix:
+                        os.unlink(parts[-1], dir_fd=live_dir)
+                        os.fsync(live_dir)
+                    else:
+                        target_file = live_dir / parts[-1]
+                        _require(not _is_reparse_or_link(target_file), "Symlink or junction rejected")
+                        os.unlink(str(target_file))
+                    _, check_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                    _require(check_ver is None, "Rollback readback conflict")
+                    rolled_back.append({"path": p, "restoredAction": "deleted", "version": None})
+                else:
+                    before_text = item["beforeContent"]
+                    temp, restored_ver = _stage(live_dir, before_text, item.get("mode", 0o600), rev_stack, max_bytes=limit)
+                    if use_posix:
+                        os.replace(temp, parts[-1], src_dir_fd=live_dir, dst_dir_fd=live_dir)
+                        os.fsync(live_dir)
+                    else:
+                        target_file = live_dir / parts[-1]
+                        _require(not _is_reparse_or_link(target_file), "Symlink or junction rejected")
+                        os.replace(str(live_dir / temp), str(target_file))
+                    actual_text, actual_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                    _require(actual_text == before_text and actual_ver == restored_ver, "Rollback readback conflict")
+                    rolled_back.append({"path": p, "restoredAction": "restored", "version": actual_ver})
+        except Exception as exc:
+            conflicts.append({"path": p, "reason": "rollback_error", "error": str(exc)[:180]})
+    return rolled_back, conflicts
+
+
+def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folder, storage, pending, stack):
+    root, data = ctx["root"], ctx["dataDir"]
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+    items = list(original.get("items") or [])
+    _require(items, "Empty committed stage record")
+    _require(ctx["context_ok"](), "Project context changed")
+    use_posix = _use_posix_dirfd()
+    if not use_posix:
+        for p in sorted(it["path"] for it in items):
+            parts = _parts(p)
+            _win_lock_path(storage, str((root.joinpath(*parts)).resolve(strict=False)), stack)
+    else:
+        for p in sorted(it["path"] for it in items):
+            parts = _parts(p)
+            with suppress(FileNotFoundError):
+                parent = _directory(stack, root, parts[:-1], data)
+                _snapshot(parent, parts[-1], stack, max_bytes=limit)
+    rolled_back, conflicts = _revert_applied_items(
+        items,
+        root=root,
+        data=data,
+        limit=limit,
+        ctx=ctx,
+        reason_prefix="external_modification_before_undo",
+    )
+    if rolled_back:
+        pending["mutated"] = True
+    _prepare(
+        folder,
+        token,
+        dict(
+            scope=scope,
+            digest=digest,
+            tool="project.undo",
+            path=",".join(it["path"] for it in items),
+            targetUndoToken=undo_token,
+            rolledBack=rolled_back,
+            conflicts=conflicts,
+        ),
+    )
+    if conflicts:
+        status = "partial" if rolled_back else "conflict"
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": bool(rolled_back),
+            "status": status,
+            "errorCode": "STAGING_CONFLICT",
+            "summary": f"批量撤销部分完成：已恢复 {len(rolled_back)} 项，保留 {len(conflicts)} 项冲突文件。",
+            "rolledBack": rolled_back,
+            "conflicts": conflicts,
+        }
+    return _ok(
+        f"project.undo verified ({len(rolled_back)} files)",
+        mutated=True,
+        rolledBack=rolled_back,
+        conflicts=[],
+        readback={"path": ",".join(r["path"] for r in rolled_back), "restoredAction": "batch_restored"},
+    )
+
+
+def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack) -> dict:
+    root, data = ctx["root"], ctx["dataDir"]
+    use_posix = _use_posix_dirfd()
+    limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+    scope, _ids = _stage_scope(ctx)
+    scope_epoch = int(ctx.get("scopeEpoch") or 0)
+    storage = _stage_storage_dir(stack, data)
+
+    if name == "project.stage_info":
+        _require(args.keys() <= {"stageId", "cursor"})
+        stage_id = args.get("stageId")
+        manifest = _stage_file_load(storage, stage_id, scope)
+        cursor_raw = args.get("cursor")
+        offset = 0
+        if cursor_raw is not None and str(cursor_raw).strip() != "":
+            _require(str(cursor_raw).isdigit(), "Invalid cursor")
+            offset = int(str(cursor_raw))
+        items = list(manifest.get("items") or [])
+        _require(0 <= offset <= len(items), "Cursor out of bounds")
+        page = items[offset : offset + 4]
+        changes = []
+        conflicts = list(manifest.get("conflicts") or [])
+        for it in page:
+            _, live_ver, _ = _read_live_for_stage(root, data, it["path"], limit)
+            if manifest.get("state") == "prepared" and live_ver != it.get("beforeVersion"):
+                conflicts.append(
+                    {
+                        "path": it["path"],
+                        "reason": "stale_base_version",
+                        "expectedVersion": it.get("beforeVersion"),
+                        "actualVersion": live_ver,
+                    }
+                )
+            changes.append(
+                {
+                    "op": it["op"],
+                    "path": it["path"],
+                    "beforeVersion": it.get("beforeVersion"),
+                    "afterDigest": it["afterDigest"],
+                    "bytes": it["bytes"],
+                    "applied": bool(it.get("applied", False)),
+                }
+            )
+        next_cursor = str(offset + len(page)) if offset + len(page) < len(items) else None
+        return _ok(
+            f"Stage {stage_id} ({manifest.get('state')}, {len(items)} files)",
+            stageId=stage_id,
+            state=manifest.get("state"),
+            manifestDigest=manifest.get("manifestDigest"),
+            scopeEpoch=manifest.get("scopeEpoch", scope_epoch),
+            expiresAt=manifest.get("expiresAt"),
+            changes=changes,
+            conflicts=conflicts,
+            totalFiles=len(items),
+            nextCursor=next_cursor,
+        )
+
+    _require(ctx.get("mode", "agent") == "agent", "Read-only context")
+    _require(not ctx.get("worker"), "Worker cannot modify staged files")
+    _require(ctx["context_ok"](), "Project context changed")
+
+    if name == "project.discard_stage":
+        _require(args.keys() == {"stageId"})
+        stage_id = args.get("stageId")
+        manifest = _stage_file_load(storage, stage_id, scope)
+        if manifest.get("state") in ("committing", "rolling_back"):
+            raise _ProjectError("STAGING_CONFLICT", "Cannot discard a stage while commit or rollback is in progress.")
+        target = storage / f"{stage_id}.json"
+        with suppress(FileNotFoundError):
+            os.unlink(str(target))
+        return _ok(f"Discarded stage {stage_id}", mutated=False, stageId=stage_id, discarded=True)
+
+    if name == "project.stage":
+        _require(args.keys() <= {"items", "stageId", "manifestDigest"})
+        raw_items = args.get("items")
+        _require(isinstance(raw_items, list) and 1 <= len(raw_items) <= _STAGE_MAX_FILES, "items must contain 1..8 entries")
+        existing_stage_id = args.get("stageId")
+        existing_digest = args.get("manifestDigest")
+        if existing_stage_id:
+            _require(bool(existing_digest), "Appending to a stage requires manifestDigest")
+            manifest = _stage_file_load(storage, existing_stage_id, scope)
+            if manifest.get("state") != "prepared":
+                raise _ProjectError("STAGING_CONFLICT", f"Stage '{existing_stage_id}' is in state '{manifest.get('state')}' and cannot accept new items.")
+            if manifest.get("manifestDigest") != existing_digest:
+                raise _ProjectError("STAGING_CONFLICT", "manifestDigest mismatch for stage append.")
+            if time.time() > float(manifest.get("expiresAt") or 0):
+                raise _ProjectError("STALE_REVISION", "Stage has expired; create a new stage.")
+            stage_id = existing_stage_id
+            staged_items = list(manifest.get("items") or [])
+        else:
+            stage_id = "stage_" + secrets.token_hex(12)
+            staged_items = []
+
+        seen_paths = {it["path"].casefold() for it in staged_items}
+        total_bytes = sum(int(it.get("bytes") or 0) for it in staged_items)
+        conflicts: list[dict] = []
+
+        for entry in raw_items:
+            _require(isinstance(entry, dict), "Each stage item must be an object")
+            op = str(entry.get("op") or "").strip().lower()
+            _require(op in ("create", "replace", "patch"), "Stage op must be create, replace, or patch")
+            rel_path = entry.get("path")
+            _require(isinstance(rel_path, str) and bool(rel_path.strip()), "Each stage item requires a relative path")
+            parts = _parts(rel_path)
+            canon_path = "/".join(parts)
+            if canon_path.casefold() in seen_paths:
+                raise _ProjectError("STAGING_CONFLICT", f"Duplicate or case-colliding path in stage: {canon_path}")
+            _require(_stage_allowed_ext(op, parts[-1], ctx), f"Unsupported project file: {canon_path}")
+            live_content, live_version, live_mode = _read_live_for_stage(root, data, canon_path, limit)
+            if op == "create":
+                if live_content is not None:
+                    conflicts.append({"path": canon_path, "reason": "already_exists", "actualVersion": live_version})
+                    continue
+                if "expectedAbsent" in entry and entry["expectedAbsent"] is not True:
+                    raise _ProjectError("STAGING_CONFLICT", f"create requires expectedAbsent=true: {canon_path}")
+                after_content = entry.get("content")
+                _require(isinstance(after_content, str) and bool(after_content.strip()), "Provide explicit file content")
+                _validate(after_content, max_bytes=limit)
+            elif op == "replace":
+                if live_content is None:
+                    conflicts.append({"path": canon_path, "reason": "not_found"})
+                    continue
+                base_ver = entry.get("baseVersion")
+                if base_ver != live_version:
+                    conflicts.append({"path": canon_path, "reason": "stale_base_version", "expectedVersion": base_ver, "actualVersion": live_version})
+                    continue
+                after_content = entry.get("content")
+                _require(isinstance(after_content, str) and bool(after_content.strip()), "Provide explicit file content")
+                _validate(after_content, max_bytes=limit)
+                _require(after_content != live_content, f"content must differ from existing file: {canon_path}")
+            else:
+                if live_content is None:
+                    conflicts.append({"path": canon_path, "reason": "not_found"})
+                    continue
+                base_ver = entry.get("baseVersion")
+                if base_ver != live_version:
+                    conflicts.append({"path": canon_path, "reason": "stale_base_version", "expectedVersion": base_ver, "actualVersion": live_version})
+                    continue
+                old_text = entry.get("oldText")
+                new_text = entry.get("newText")
+                _require(isinstance(old_text, str) and isinstance(new_text, str), "patch requires oldText and newText")
+                after_content = _apply_crlf_safe_patch(live_content, old_text, new_text)
+                _validate(after_content, max_bytes=limit)
+
+            item_bytes = len(after_content.encode("utf-8"))
+            if len(staged_items) + 1 > _STAGE_MAX_FILES:
+                raise _ProjectError("CONTENT_TOO_LARGE", f"Stage exceeds maximum {_STAGE_MAX_FILES} files.")
+            if total_bytes + item_bytes > _STAGE_MAX_TOTAL_BYTES:
+                raise _ProjectError("CONTENT_TOO_LARGE", f"Stage exceeds maximum {_STAGE_MAX_TOTAL_BYTES} UTF-8 bytes.")
+            total_bytes += item_bytes
+            seen_paths.add(canon_path.casefold())
+            staged_items.append(
+                {
+                    "op": op,
+                    "path": canon_path,
+                    "beforeVersion": live_version,
+                    "beforeContent": live_content,
+                    "afterContent": after_content,
+                    "afterDigest": _hash(after_content),
+                    "bytes": item_bytes,
+                    "mode": live_mode if live_content is not None else 0o600,
+                    "applied": False,
+                    "afterVersion": None,
+                }
+            )
+
+        if conflicts:
+            return {
+                "ok": False,
+                "verified": False,
+                "mutated": False,
+                "status": "conflict",
+                "errorCode": "STAGING_CONFLICT",
+                "summary": f"Stage rejected due to {len(conflicts)} conflict(s).",
+                "conflicts": conflicts,
+            }
+
+        manifest_digest = _stage_manifest_digest(staged_items)
+        now = time.time()
+        manifest = {
+            "stageId": stage_id,
+            "scope": scope,
+            "projectId": ctx.get("projectId"),
+            "sessionId": ctx.get("sessionId"),
+            "scopeEpoch": scope_epoch,
+            "state": "prepared",
+            "manifestDigest": manifest_digest,
+            "createdAt": now,
+            "expiresAt": now + _STAGE_TTL_SEC,
+            "totalBytes": total_bytes,
+            "items": staged_items,
+            "conflicts": [],
+            "rolledBack": [],
+            "operationId": str(ctx.get("callId") or ""),
+        }
+        _stage_file_write_atomic(storage, stage_id, manifest)
+        return _ok(
+            f"Staged {len(staged_items)} file(s) ({total_bytes} bytes); project untouched",
+            mutated=False,
+            staged=True,
+            stageId=stage_id,
+            manifestDigest=manifest_digest,
+            scopeEpoch=scope_epoch,
+            expiresAt=manifest["expiresAt"],
+            totalBytes=total_bytes,
+            changes=[
+                {
+                    "op": it["op"],
+                    "path": it["path"],
+                    "beforeVersion": it.get("beforeVersion"),
+                    "afterDigest": it["afterDigest"],
+                    "bytes": it["bytes"],
+                }
+                for it in staged_items
+            ],
+            conflicts=[],
+        )
+
+    # project.commit_stage
+    _require(args.keys() == {"stageId", "manifestDigest"})
+    stage_id = args.get("stageId")
+    req_digest = args.get("manifestDigest")
+    manifest = _stage_file_load(storage, stage_id, scope)
+    state = str(manifest.get("state") or "")
+    if state == "committed":
+        _require(manifest.get("manifestDigest") == req_digest, "manifestDigest mismatch")
+        return _ok(
+            f"Verified prior committed stage {stage_id} without rewriting",
+            mutated=False,
+            replayed=True,
+            stageId=stage_id,
+            manifestDigest=manifest.get("manifestDigest"),
+            status="committed",
+            changes=manifest.get("committedChanges") or [],
+            undoToken=manifest.get("undoToken"),
+        )
+    if state != "prepared":
+        raise _ProjectError("STAGING_CONFLICT", f"Stage '{stage_id}' is in state '{state}' and cannot be committed.")
+    if manifest.get("manifestDigest") != req_digest:
+        raise _ProjectError("STAGING_CONFLICT", "manifestDigest mismatch.")
+    if time.time() > float(manifest.get("expiresAt") or 0):
+        raise _ProjectError("STALE_REVISION", "Stage has expired; create a new stage.")
+
+    items = list(manifest.get("items") or [])
+    _require(1 <= len(items) <= _STAGE_MAX_FILES, "Invalid staged item list")
+    # Acquire per-file locks in deterministic sorted path order.
+    op_storage = data / ".project-ops"
+    op_storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    op_folder = _directory(stack, op_storage, [], data)
+    ids = [ctx[k] for k in ("projectId", "sessionId", "runId", "callId")]
+    _require(all(x is not None and str(x).strip() for x in ids), "Missing operation identifiers")
+    info = root.stat()
+    op_scope = _hash(str(root), info.st_dev, info.st_ino, *ids[:2])
+    commit_token = "project_" + _hash(op_scope, *ids[2:])[:32]
+    commit_digest = _hash(name, args)
+
+    sorted_items = sorted(items, key=lambda it: it["path"])
+    if not use_posix:
+        for it in sorted_items:
+            parts = _parts(it["path"])
+            _win_lock_path(op_storage, str((root.joinpath(*parts)).resolve(strict=False)), stack)
+
+    # Full pre-validation before ANY write occurs.
+    pre_conflicts: list[dict] = []
+    for it in sorted_items:
+        _require(ctx["context_ok"](), "Project context changed")
+        _, live_ver, _ = _read_live_for_stage(root, data, it["path"], limit)
+        if it["op"] == "create":
+            if live_ver is not None:
+                pre_conflicts.append({"path": it["path"], "reason": "already_exists", "actualVersion": live_ver})
+        elif live_ver != it.get("beforeVersion"):
+            pre_conflicts.append(
+                {
+                    "path": it["path"],
+                    "reason": "stale_base_version",
+                    "expectedVersion": it.get("beforeVersion"),
+                    "actualVersion": live_ver,
+                }
+            )
+    if pre_conflicts:
+        manifest["conflicts"] = pre_conflicts
+        _stage_file_write_atomic(storage, stage_id, manifest)
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": False,
+            "status": "conflict",
+            "errorCode": "STAGING_CONFLICT",
+            "summary": f"Commit aborted before writing: {len(pre_conflicts)} conflict(s).",
+            "stageId": stage_id,
+            "conflicts": pre_conflicts,
+        }
+
+    # Transition to committing and fsync recovery log BEFORE first replacement.
+    manifest["state"] = "committing"
+    manifest["undoToken"] = commit_token
+    _stage_file_write_atomic(storage, stage_id, manifest)
+
+    applied_items: list[dict] = []
+    failed_path = ""
+    fail_error = ""
+    try:
+        for it in sorted_items:
+            _require(ctx["context_ok"](), "Project context changed")
+            parts = _parts(it["path"])
+            filename = parts[-1]
+            if it["op"] == "create" and len(parts) > 1:
+                cur_dir = root
+                for seg in parts[:-1]:
+                    cur_dir = cur_dir / seg
+                    _require(not _is_reparse_or_link(cur_dir), "Symlink directory not allowed")
+                    if not cur_dir.exists():
+                        cur_dir.mkdir(exist_ok=True)
+            with ExitStack() as item_stack:
+                live_dir = _directory(item_stack, root, parts[:-1], data)
+                _, check_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
+                if it["op"] == "create":
+                    _require(check_ver is None, f"File created concurrently: {it['path']}")
+                else:
+                    _require(check_ver == it.get("beforeVersion"), f"File changed before commit: {it['path']}")
+                temp, staged_ver = _stage(live_dir, it["afterContent"], it.get("mode", 0o600), item_stack, max_bytes=limit)
+                if use_posix:
+                    if it["op"] == "create":
+                        os.link(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir, follow_symlinks=False)
+                        os.unlink(temp, dir_fd=live_dir)
+                    else:
+                        os.replace(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir)
+                    os.fsync(live_dir)
+                else:
+                    dst = live_dir / filename
+                    _require(not _is_reparse_or_link(dst), "Symlink or junction rejected")
+                    if it["op"] == "create":
+                        os.link(str(live_dir / temp), str(dst))
+                        os.unlink(str(live_dir / temp))
+                    else:
+                        os.replace(str(live_dir / temp), str(dst))
+                pending["mutated"] = True
+                actual, observed, _ = _snapshot(live_dir, filename, max_bytes=limit)
+                _require(actual == it["afterContent"] and observed == staged_ver, f"Readback conflict: {it['path']}")
+                it["applied"] = True
+                it["afterVersion"] = observed
+                applied_items.append(it)
+                _stage_file_write_atomic(storage, stage_id, manifest)
+    except BaseException as exc:
+        failed_path = it["path"] if "it" in locals() else ""
+        fail_error = str(exc)[:240]
+        manifest["state"] = "rolling_back"
+        _stage_file_write_atomic(storage, stage_id, manifest)
+        rolled_back, rb_conflicts = _revert_applied_items(applied_items, root=root, data=data, limit=limit, ctx=ctx)
+        final_state = "partial" if rb_conflicts else "rolled_back"
+        manifest["state"] = final_state
+        manifest["rolledBack"] = rolled_back
+        manifest["conflicts"] = rb_conflicts
+        manifest["failedPath"] = failed_path
+        manifest["failError"] = fail_error
+        _stage_file_write_atomic(storage, stage_id, manifest)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return {
+            "ok": False,
+            "verified": False,
+            "mutated": bool(applied_items and final_state == "partial"),
+            "status": final_state,
+            "errorCode": "STAGING_CONFLICT" if rb_conflicts else "COMMIT_ROLLED_BACK",
+            "summary": (
+                f"Stage commit failed at '{failed_path}'; rolled back {len(rolled_back)} file(s)"
+                + (f", preserved {len(rb_conflicts)} externally modified conflict(s)." if rb_conflicts else ".")
+            ),
+            "stageId": stage_id,
+            "failedPath": failed_path,
+            "rolledBack": rolled_back,
+            "conflicts": rb_conflicts,
+        }
+
+    committed_changes = [
+        {
+            "op": it["op"],
+            "path": it["path"],
+            "beforeVersion": it.get("beforeVersion"),
+            "version": it.get("afterVersion"),
+            "afterDigest": it["afterDigest"],
+            "bytes": it["bytes"],
+        }
+        for it in sorted_items
+    ]
+    _prepare(
+        op_folder,
+        commit_token,
+        dict(
+            scope=op_scope,
+            digest=commit_digest,
+            tool="project.commit_stage",
+            path=",".join(it["path"] for it in sorted_items),
+            items=[
+                {
+                    "op": it["op"],
+                    "path": it["path"],
+                    "beforeVersion": it.get("beforeVersion"),
+                    "beforeContent": it.get("beforeContent"),
+                    "afterVersion": it.get("afterVersion"),
+                    "mode": it.get("mode", 0o600),
+                }
+                for it in sorted_items
+            ],
+        ),
+    )
+    manifest["state"] = "committed"
+    manifest["committedChanges"] = committed_changes
+    _stage_file_write_atomic(storage, stage_id, manifest)
+    if _web_project(ctx):
+        try:
+            from .web import emit_web_preview_event
+
+            emit_web_preview_event(str(ctx.get("projectId") or ""), "source_changed", root=root)
+        except Exception:
+            pass
+    return _ok(
+        f"project.commit_stage verified ({len(committed_changes)} files)",
+        mutated=True,
+        status="committed",
+        stageId=stage_id,
+        manifestDigest=req_digest,
+        changes=committed_changes,
+        undoToken=commit_token,
+        conflicts=[],
+    )
+
+
 def _invoke(name, args, ctx, pending):
     _require(name in SCHEMAS and isinstance(args, dict) and len(args) <= 6)
     if name == "project.patch":
@@ -1131,7 +1803,7 @@ def _invoke(name, args, ctx, pending):
             size = len(value.encode())
             _require(size <= limit,
                      f"content exceeds {limit} byte limit ({size} UTF-8 bytes); split into smaller modules")
-    if name not in ("project.read_range", "project.read_many", "project.search"):
+    if name not in ("project.read_range", "project.read_many", "project.search", "project.stage", "project.stage_info", "project.commit_stage", "project.discard_stage"):
         _require(
             len(args) <= 4
             and all(isinstance(v, str) and len(v) <= (limit if k == "content" else _LIMIT) for k, v in args.items())
@@ -1148,6 +1820,8 @@ def _invoke(name, args, ctx, pending):
         "Unauthorized project context",
     )
     with ExitStack() as stack:
+        if name in ("project.stage", "project.stage_info", "project.commit_stage", "project.discard_stage"):
+            return _stage_op(name, args, ctx, pending, stack)
         if name in ("project.create", "project.patch", "project.replace_file", "project.undo"):
             res = _write(name, args, ctx, pending, stack)
             if res.get("ok") and res.get("mutated") and _web_project(ctx):
