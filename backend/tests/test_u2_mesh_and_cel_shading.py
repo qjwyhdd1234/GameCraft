@@ -964,6 +964,8 @@ class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):
         self.assertTrue(promoted["ok"], promoted)
         self.assertTrue(promoted["localSaved"])
         self.assertTrue(promoted["draftId"])
+        self.assertEqual(promoted["recoveredFromCandidateId"], cid)
+        self.assertIn("candidateRevision", promoted)
         self.assertIn("generatedArtifacts", promoted["meshSource"])
         for k in ("validateMs", "generateMs", "qaMs", "totalMs"):
             self.assertIn(k, promoted["timing"])
@@ -971,6 +973,85 @@ class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):
         reused = _run(mesh.invoke(None, "mesh.generate", {"candidateId": cid}, self.ctx_a))
         self.assertFalse(reused["ok"])
         self.assertEqual(reused["code"], "CANDIDATE_NOT_FOUND")
+
+    def test_p104_index_name_mismatch_and_qa_revalidation_guard(self):
+        # A1: (index, name) conflict must atomically reject without mutating primitives[0]
+        base_recipe = {
+            "backend": "blender",
+            "title": "MismatchTest",
+            "primitives": [
+                {"name": "pommel_tip", "type": "box", "pos": [0, 0.5, 0], "size": [1, 1, 1], "color": "#111111"},
+                {"name": "pommel_ring", "type": "box", "pos": [0, 1.5, 0], "size": [1, 1, 1], "color": "#222222"},
+            ],
+        }
+        merged, issues = mesh._apply_candidate_patches(
+            base_recipe,
+            {"primitivePatches": [{"index": 0, "name": "pommel_ring", "set": {"color": "#abcdef"}}]},
+        )
+        self.assertTrue(issues)
+        self.assertEqual(issues[0]["code"], "INDEX_NAME_MISMATCH")
+        self.assertEqual(issues[0]["actualName"], "pommel_tip")
+        self.assertEqual(issues[0]["requestedName"], "pommel_ring")
+        self.assertEqual(merged["primitives"][0]["color"], "#111111")
+        self.assertEqual(merged["primitives"][1]["color"], "#222222")
+
+        # Multi-patch atomic rollback: valid patch + conflicting patch must leave base untouched
+        merged2, issues2 = mesh._apply_candidate_patches(
+            base_recipe,
+            {
+                "primitivePatches": [
+                    {"index": 1, "name": "pommel_ring", "set": {"color": "#00ff00"}},
+                    {"index": 0, "name": "wrong_name", "set": {"color": "#ff0000"}},
+                ]
+            },
+        )
+        self.assertTrue(issues2)
+        self.assertEqual(merged2["primitives"][1]["color"], "#222222")
+        self.assertEqual(merged2["primitives"][0]["color"], "#111111")
+
+        # A2: Failed-QA candidate MUST NOT be promoted by disabling QA (runQa=False)
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "blender" not in caps["supportedBackends"]:
+            self.skipTest("Blender executable not installed")
+        qa_fail = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "blender",
+                    "title": "FloatingReject",
+                    "primitives": [
+                        {"name": "base", "type": "box", "pos": [0, 0.5, 0], "size": [1, 1, 1]},
+                        {"name": "floater", "type": "box", "pos": [0, 2.5, 0], "size": [0.4, 0.4, 0.4]},
+                    ],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(qa_fail["ok"])
+        self.assertEqual(qa_fail["code"], "QA_OR_PREFLIGHT_FAILED")
+        cid = qa_fail["candidateId"]
+        self.assertGreaterEqual(qa_fail["candidateRevision"], 1)
+
+        bypass = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {"backend": "blender", "title": "FloatingReject", "candidateId": cid, "runQa": False},
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(bypass["ok"])
+        self.assertEqual(bypass["code"], "QA_REVALIDATION_REQUIRED")
+        self.assertFalse(bypass["localSaved"])
+        self.assertFalse(bypass["verified"])
+        self.assertGreater(bypass["candidateRevision"], qa_fail["candidateRevision"])
+        self.store.reload_state()
+        self.assertEqual(len(self.store.list_drafts(project_id="proj_a")), 0)
+
+        # Schema documents mutually exclusive primitives vs candidateId+primitivePatches
+        self.assertIn("OR candidateId+primitivePatches", mesh.SCHEMAS["mesh.generate"])
+        self.assertIn("EITHER full `primitives` OR `candidateId`", mesh.DETAILED_SCHEMAS["mesh.generate"]["description"])
 
 
 if __name__ == "__main__":

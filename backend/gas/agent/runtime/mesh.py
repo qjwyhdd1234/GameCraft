@@ -189,8 +189,9 @@ TOOLS: list[tuple[str, str]] = [
     ),
     (
         "mesh.generate",
-        "{backend:'sculta'|'blender',title:str,primitives:Prim[],operations?:Op[],toonProfile?:Toon,"
-        "category?:str,previewSize?:int,runQa?:bool} sandboxed parametric mesh job -> GLB + immutable draft",
+        "{backend:'sculta'|'blender',title:str,primitives?:Prim[],candidateId?:str,primitivePatches?:Patch[],"
+        "operations?:Op[],toonProfile?:Toon,category?:str,previewSize?:int,runQa?:bool} "
+        "sandboxed parametric mesh (pass primitives OR candidateId+primitivePatches)",
     ),
     (
         "material.inspect",
@@ -245,7 +246,11 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
         "errorCodes": ["PATH_OUT_OF_SCOPE", "WRONG_PROJECT", "UNOWNED_DRAFT", "STALE_GLB_ARTIFACT", "NO_GLB_ARTIFACT", "INVALID_FORMAT"],
     },
     "mesh.generate": {
-        "description": "Sandboxed parametric mesh generation producing GLB + editable recipe source + immutable draft. Stages in temp dir and runs preflight + QA before publishing; arbitrary code/commands are forbidden.",
+        "description": (
+            "Sandboxed parametric mesh generation producing GLB + editable recipe source + immutable draft. "
+            "Provide EITHER full `primitives` OR `candidateId` + `primitivePatches` (never resend the entire recipe when patching a failed candidate). "
+            "Stages in temp dir and runs preflight + QA before publishing; arbitrary code/commands are forbidden."
+        ),
         "coordinateSystem": "Y-up meters, right-handed; rotations in radians (auto-converted to Z-up for Blender/Sculta).",
         "args": {
             "backend": {"type": "string", "required": True, "enum": ["sculta", "blender"]},
@@ -256,7 +261,8 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "tags": {"type": "array", "required": False, "items": "string", "maxItems": 12},
             "primitives": {
                 "type": "array",
-                "required": True,
+                "required": False,
+                "description": "Required when candidateId is omitted. Provide EITHER primitives OR candidateId + primitivePatches.",
                 "minItems": 1,
                 "maxItems": 64,
                 "items": {
@@ -335,8 +341,8 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
                     "lightElevation": {"type": "number", "min": -90.0, "max": 90.0, "unit": "deg"},
                 },
             },
-            "candidateId": {"type": "string", "required": False, "description": "Optional failed-candidate ID scoped to (projectId, sessionId) to patch and retry without rewriting the entire recipe."},
-            "primitivePatches": {"type": "array", "required": False, "description": "Patch entries [{index?:int,name?:str,set?:obj,merge?:obj}] applied to the failed candidate."},
+            "candidateId": {"type": "string", "required": False, "description": "Alternative to full primitives: failed-candidate ID scoped to (projectId, sessionId) to patch and retry."},
+            "primitivePatches": {"type": "array", "required": False, "description": "Patch entries [{index?:int,name?:str,set?:obj,merge?:obj}] applied to the failed candidate. When both index and name are given, they must match."},
             "removePrimitives": {"type": "array", "required": False, "description": "Primitive names or indices to remove from the failed candidate."},
             "addPrimitives": {"type": "array", "required": False, "description": "New primitive objects appended to the failed candidate."},
             "qaPage": {"type": "integer", "required": False, "default": 1, "min": 1},
@@ -422,6 +428,16 @@ def _prune_candidates_locked(now_ts: float) -> None:
         _CANDIDATE_STORE.popitem(last=False)
 
 
+def _geometry_digest(recipe_args: dict[str, Any]) -> str:
+    """Canonical digest of geometry-affecting recipe fields (primitives, operations, backend)."""
+    payload = {
+        "backend": str(recipe_args.get("backend") or "").strip().lower(),
+        "primitives": recipe_args.get("primitives") or [],
+        "operations": recipe_args.get("operations") or [],
+    }
+    return digest(payload)
+
+
 def _save_failed_candidate(
     ctx: dict[str, Any],
     *,
@@ -430,26 +446,38 @@ def _save_failed_candidate(
     validation: dict[str, Any] | None = None,
     qa_summary: dict[str, Any] | None = None,
     existing_candidate_id: str = "",
-) -> str:
+    qa_failed: bool | None = None,
+    qa_required: bool = False,
+    prior_revision: int = 0,
+) -> tuple[str, int]:
     pid, sid = _candidate_session_key(ctx)
     if not pid:
-        return ""
+        return "", 0
     now_ts = time.monotonic()
     cid = str(existing_candidate_id or "").strip() or f"mcand_{uuid.uuid4().hex[:10]}"
-    record = {
-        "candidateId": cid,
-        "projectId": pid,
-        "sessionId": sid,
-        "stage": stage,
-        "recipe": copy.deepcopy(recipe_args),
-        "validation": copy.deepcopy(validation),
-        "qa": copy.deepcopy(qa_summary),
-        "createdAt": _now_iso(),
-        "createdAtMono": now_ts,
-    }
+    geom_digest = _geometry_digest(recipe_args)
     with _CANDIDATE_LOCK:
         _prune_candidates_locked(now_ts)
         key = (pid, sid, cid)
+        prev = _CANDIDATE_STORE.get(key)
+        rev = max(prior_revision, int((prev or {}).get("candidateRevision") or 0)) + 1
+        eff_qa_failed = bool(qa_failed) if qa_failed is not None else bool((prev or {}).get("qaFailed", False))
+        eff_qa_required = bool(qa_required or eff_qa_failed or (prev or {}).get("qaRequired", False))
+        record = {
+            "candidateId": cid,
+            "candidateRevision": rev,
+            "projectId": pid,
+            "sessionId": sid,
+            "stage": stage,
+            "recipe": copy.deepcopy(recipe_args),
+            "validation": copy.deepcopy(validation),
+            "qa": copy.deepcopy(qa_summary),
+            "qaFailed": eff_qa_failed,
+            "qaRequired": eff_qa_required,
+            "geometryDigest": geom_digest,
+            "createdAt": _now_iso(),
+            "createdAtMono": now_ts,
+        }
         if key in _CANDIDATE_STORE:
             _CANDIDATE_STORE.move_to_end(key)
         _CANDIDATE_STORE[key] = record
@@ -458,7 +486,7 @@ def _save_failed_candidate(
         while len(session_keys) > _CANDIDATE_MAX_PER_SESSION:
             old_k = session_keys.pop(0)
             _CANDIDATE_STORE.pop(old_k, None)
-    return cid
+    return cid, rev
 
 
 def _load_failed_candidate(ctx: dict[str, Any], candidate_id: str) -> dict[str, Any] | None:
@@ -539,19 +567,41 @@ def _apply_candidate_patches(
                         "message": f"primitivePatches[{pi}] must be an object",
                     })
                     continue
+                has_idx = "index" in patch and patch["index"] is not None
+                has_name = bool(str(patch.get("name") or "").strip())
+                req_name = str(patch.get("name") or "").strip()
                 target_idx: int | None = None
-                if "index" in patch and patch["index"] is not None:
+                if has_idx:
                     raw_idx = patch["index"]
                     if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(prims):
                         target_idx = raw_idx
-                elif patch.get("name"):
-                    target_idx = _find_idx(str(patch["name"]))
+                        if has_name:
+                            actual_obj = prims[target_idx] if isinstance(prims[target_idx], dict) else {}
+                            actual_name = str(actual_obj.get("name") or "").strip()
+                            if actual_name != req_name:
+                                issues.append({
+                                    "code": "INDEX_NAME_MISMATCH",
+                                    "partIndex": target_idx,
+                                    "partName": req_name,
+                                    "index": target_idx,
+                                    "requestedName": req_name,
+                                    "actualName": actual_name,
+                                    "field": f"primitivePatches[{pi}]",
+                                    "actual": {"index": target_idx, "name": req_name},
+                                    "message": (
+                                        f"primitivePatches[{pi}] index/name mismatch: index {target_idx} "
+                                        f"is '{actual_name}', not '{req_name}'"
+                                    ),
+                                })
+                                continue
+                elif has_name:
+                    target_idx = _find_idx(req_name)
                 if target_idx is None:
                     issues.append({
                         "partIndex": patch.get("index"),
-                        "partName": str(patch.get("name") or ""),
+                        "partName": req_name,
                         "field": f"primitivePatches[{pi}]",
-                        "actual": patch.get("index") if "index" in patch else patch.get("name"),
+                        "actual": patch.get("index") if has_idx else patch.get("name"),
                         "message": f"primitivePatches[{pi}] target not found in candidate primitives",
                     })
                     continue
@@ -610,6 +660,9 @@ def _apply_candidate_patches(
             prims.extend(copy.deepcopy(additions))
 
     merged["primitives"] = prims
+    # Atomic rejection: if any patch entry errored (e.g. INDEX_NAME_MISMATCH), roll back to untouched base recipe!
+    if issues:
+        return copy.deepcopy(base_recipe), issues
     return merged, issues
 
 
@@ -2130,16 +2183,19 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     req_candidate_id = str(args.get("candidateId") or "").strip()
     effective_args: dict[str, Any] = copy.deepcopy(args)
     patch_issues: list[dict[str, Any]] = []
+    loaded_cand: dict[str, Any] | None = None
+    prior_cand_rev = 0
     if req_candidate_id:
-        cand = _load_failed_candidate(ctx, req_candidate_id)
-        if cand is None:
+        loaded_cand = _load_failed_candidate(ctx, req_candidate_id)
+        if loaded_cand is None:
             return _err(
                 "CANDIDATE_NOT_FOUND",
                 f"未找到当前会话工程内的失败候选配方：{req_candidate_id}（可能已过期、已转正或属于其他工程/会话）。",
                 stage="mesh.generate",
                 data={"candidateId": req_candidate_id, "draftId": "", "localSaved": False},
             )
-        effective_args, patch_issues = _apply_candidate_patches(cand["recipe"], args)
+        prior_cand_rev = int(loaded_cand.get("candidateRevision") or 0)
+        effective_args, patch_issues = _apply_candidate_patches(loaded_cand["recipe"], args)
 
     backend = str(effective_args.get("backend") or "").strip().lower()
     if backend not in ("sculta", "blender"):
@@ -2152,6 +2208,40 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
 
     category = str(effective_args.get("category") or "props").strip()[:40] or "props"
     run_qa = bool(effective_args.get("runQa", True))
+
+    # A2: Failed-QA candidates MUST be re-validated by QA; forbid promoting via runQa=False!
+    if loaded_cand is not None and (loaded_cand.get("qaFailed") or loaded_cand.get("qaRequired")) and not run_qa:
+        cand_id, cand_rev = _save_failed_candidate(
+            ctx,
+            recipe_args=effective_args,
+            stage="qa",
+            qa_summary=loaded_cand.get("qa"),
+            existing_candidate_id=req_candidate_id,
+            qa_failed=bool(loaded_cand.get("qaFailed", True)),
+            qa_required=True,
+            prior_revision=prior_cand_rev,
+        )
+        total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+        timing = {"validateMs": 0.0, "generateMs": 0.0, "qaMs": 0.0, "totalMs": total_ms}
+        fail_data = {
+            "backend": backend,
+            "draftId": "",
+            "localSaved": False,
+            "verified": False,
+            "qaPassed": False,
+            "qaExecuted": False,
+            "candidateId": cand_id,
+            "candidateRevision": cand_rev,
+            "canPatchCandidate": bool(cand_id),
+            "timing": timing,
+        }
+        return _err(
+            "QA_REVALIDATION_REQUIRED",
+            "该候选配方此前未通过网格 QA，禁止以 runQa=False 跳过 QA 转正为正式草稿；请修复几何并重新执行 QA。",
+            stage="mesh.generate",
+            data=fail_data,
+            extra={**fail_data, "mutated": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+        )
     try:
         preview_size = int(effective_args.get("previewSize", 512))
     except (TypeError, ValueError):
@@ -2203,12 +2293,15 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "issues": shown,
             "truncated": len(all_issues) > len(shown),
         }
-        cand_id = _save_failed_candidate(
+        cand_id, cand_rev = _save_failed_candidate(
             ctx,
             recipe_args=effective_args,
             stage="validation",
             validation=validation_report,
             existing_candidate_id=req_candidate_id,
+            qa_failed=bool((loaded_cand or {}).get("qaFailed", False)),
+            qa_required=bool((loaded_cand or {}).get("qaRequired", False)),
+            prior_revision=prior_cand_rev,
         )
         total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         timing = {"validateMs": validate_ms, "generateMs": 0.0, "qaMs": 0.0, "totalMs": total_ms}
@@ -2220,6 +2313,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "draftId": "",
             "localSaved": False,
             "candidateId": cand_id,
+            "candidateRevision": cand_rev,
             "canPatchCandidate": bool(cand_id),
             "validation": validation_report,
             "timing": timing,
@@ -2233,6 +2327,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "draftId": "",
                 "localSaved": False,
                 "candidateId": cand_id,
+                "candidateRevision": cand_rev,
                 "canPatchCandidate": bool(cand_id),
                 "validation": validation_report,
                 "timing": timing,
@@ -2426,12 +2521,15 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         # P1-02: QA / preflight failure MUST NOT persist any draft or publish files!
         overall_ok = preflight_passed and (qa_passed is not False)
         if not overall_ok:
-            cand_id = _save_failed_candidate(
+            cand_id, cand_rev = _save_failed_candidate(
                 ctx,
                 recipe_args=effective_args,
                 stage="qa",
                 qa_summary=qa_summary,
                 existing_candidate_id=req_candidate_id,
+                qa_failed=True,
+                qa_required=True,
+                prior_revision=prior_cand_rev,
             )
             total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
             timing = {
@@ -2447,6 +2545,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "backend": backend,
                 "jobId": job_id,
                 "candidateId": cand_id,
+                "candidateRevision": cand_rev,
                 "canPatchCandidate": bool(cand_id),
                 "glbPath": "",
                 "editableSourcePath": "",
@@ -2617,6 +2716,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "versionId": version_id,
             "backend": backend,
             "jobId": job_id,
+            **({"candidateId": req_candidate_id, "candidateRevision": prior_cand_rev + 1, "recoveredFromCandidateId": req_candidate_id} if req_candidate_id else {}),
             "glbPath": rel_glb,
             "editableSourcePath": rel_editable,
             "recipePath": rel_recipe,
