@@ -1,5 +1,6 @@
 """Bounded local text tools. The host supplies the authorized root and write gate."""
 
+import ctypes
 import fnmatch
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 from contextlib import ExitStack, suppress
@@ -141,6 +143,195 @@ _STAGE_MAX_TOTAL_BYTES = 192 * 1024
 _STAGE_TTL_SEC = 1800
 _STAGE_ID_RE = re.compile(r"^stage_[a-f0-9]{24}$")
 _PROCESS_BOOT_ID = secrets.token_hex(12)
+
+_WIN_REPLACEFILE_IGNORE_MERGE_ERRORS = 0x00000002
+_WIN_REPLACEFILE_IGNORE_ACL_ERRORS = 0x00000004
+_DARWIN_RENAME_SWAP = 0x00000002
+_LINUX_RENAME_EXCHANGE = 2
+_LINUX_AT_FDCWD = -100
+
+
+def _sha256_file(path: Path, max_bytes: int = 512 * 1024) -> tuple[str | None, int | None, bytes | None]:
+    """Return `(sha256_hex, size_bytes, raw_bytes)` for a regular non-link file, or `(None, None, None)`."""
+    try:
+        if _is_reparse_or_link(path):
+            return None, None, None
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > max_bytes:
+            return None, None, None
+        with path.open("rb") as stream:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, None, None
+        return hashlib.sha256(raw).hexdigest(), len(raw), raw
+    except OSError:
+        return None, None, None
+
+
+def _preserve_conflict_copy(
+    data_dir: Path,
+    rel_path: str,
+    raw_bytes: bytes | None,
+    *,
+    tag: str = "conflict",
+) -> str:
+    """Save an irreplaceable third-party version inside `<dataDir>/.project-conflicts`."""
+    if raw_bytes is None:
+        return ""
+    try:
+        folder = Path(data_dir) / ".project-conflicts"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", rel_path.replace("/", "__"))[:80]
+        target = folder / f"{safe_name}.{tag}.{secrets.token_hex(6)}"
+        fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return str(target)
+    except OSError:
+        return ""
+
+
+def _win32_replace_file(src: Path, dst: Path, backup_path: Path) -> None:
+    """Call Win32 ReplaceFileW so `dst`'s exact pre-swap contents land atomically in `backup_path`."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    replace_fn = kernel32.ReplaceFileW
+    replace_fn.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    replace_fn.restype = ctypes.c_int
+    flags = _WIN_REPLACEFILE_IGNORE_MERGE_ERRORS | _WIN_REPLACEFILE_IGNORE_ACL_ERRORS
+    ok = replace_fn(str(dst), str(src), str(backup_path), flags, None, None)
+    if not ok:
+        err = ctypes.get_last_error()
+        raise OSError(err, f"ReplaceFileW failed (winerror={err})", str(dst))
+
+
+def _darwin_rename_swap(src: Path, dst: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renamex_np", None)
+    if fn is None:
+        raise _ProjectError("PROTECTED_PUBLISH_UNSUPPORTED", "renamex_np unavailable on this macOS runtime.")
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    res = fn(os.fsencode(src), os.fsencode(dst), _DARWIN_RENAME_SWAP)
+    if res != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def _linux_rename_exchange(src: Path, dst: Path) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        raise _ProjectError("PROTECTED_PUBLISH_UNSUPPORTED", "renameat2 unavailable on this Linux runtime.")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    res = fn(_LINUX_AT_FDCWD, os.fsencode(src), _LINUX_AT_FDCWD, os.fsencode(dst), _LINUX_RENAME_EXCHANGE)
+    if res != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dst))
+
+
+def _protected_replace(src: Path, dst: Path, backup_path: Path) -> dict:
+    """Atomically swap `src` into `dst` while capturing the exact replaced `dst` into `backup_path`.
+
+    Never falls back to blind `os.replace` overwriting on unsupported platforms.
+    """
+    _require(not _is_reparse_or_link(dst), "Symlink or junction rejected")
+    _require(not _is_reparse_or_link(src), "Staged symlink rejected")
+    with suppress(FileNotFoundError):
+        os.unlink(str(backup_path))
+    if sys.platform == "win32":
+        _win32_replace_file(src, dst, backup_path)
+        return {"primitive": "win32_ReplaceFileW", "backupPath": str(backup_path)}
+    if sys.platform == "darwin":
+        _darwin_rename_swap(src, dst)
+        # After atomic swap, `src` holds the exact original contents that lived at `dst`.
+        os.replace(str(src), str(backup_path))
+        return {"primitive": "darwin_renamex_np_swap", "backupPath": str(backup_path)}
+    if sys.platform.startswith("linux"):
+        _linux_rename_exchange(src, dst)
+        os.replace(str(src), str(backup_path))
+        return {"primitive": "linux_renameat2_exchange", "backupPath": str(backup_path)}
+    raise _ProjectError(
+        "PROTECTED_PUBLISH_UNSUPPORTED",
+        f"Protected atomic replacement is unavailable on platform '{sys.platform}'.",
+    )
+
+
+def _protected_swap_with_verification(
+    *,
+    src: Path,
+    dst: Path,
+    backup_path: Path,
+    expected_before_sha256: str,
+    expected_after_sha256: str,
+    data_dir: Path,
+    rel_path: str,
+    max_bytes: int = 512 * 1024,
+) -> dict:
+    """Execute `_protected_replace` and immediately verify the exact captured original file.
+
+    If an independent writer modified or replaced `dst` in the nanosecond window before swap,
+    `backup_path` contains the exact artist/user version: we immediately restore it to `dst`
+    and preserve a conflict copy if a second concurrent edit occurred during the swap-back.
+    """
+    meta = _protected_replace(src, dst, backup_path)
+    actual_before_sha, _actual_before_bytes, backup_raw = _sha256_file(backup_path, max_bytes=max_bytes)
+    if actual_before_sha == expected_before_sha256:
+        return {"ok": True, "conflict": False, **meta, "backupSha256": actual_before_sha}
+
+    # Concurrent external save detected! `backup_path` holds the exact external version.
+    # Restore it immediately into `dst` while capturing whatever is in `dst` now.
+    restore_check = dst.parent / (".gc-rbchk-" + secrets.token_hex(8))
+    conflict_copies: list[str] = []
+    restored = False
+    try:
+        _protected_replace(backup_path, dst, restore_check)
+        rb_sha, _rb_bytes, rb_raw = _sha256_file(restore_check, max_bytes=max_bytes)
+        if rb_sha == expected_after_sha256:
+            # Clean swap-back: external version is back at `dst`, only our AI bytes were displaced.
+            restored = True
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(str(restore_check))
+        else:
+            # A SECOND external save happened between swap and swap-back!
+            # Preserve both copies so ZERO user content can ever be lost.
+            c1 = _preserve_conflict_copy(data_dir, rel_path, backup_raw, tag="ext_v1")
+            c2 = _preserve_conflict_copy(data_dir, rel_path, rb_raw, tag="ext_v2")
+            conflict_copies = [p for p in (c1, c2) if p]
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(str(restore_check))
+    except BaseException:
+        # Leave `backup_path` on disk and also copy it into `.project-conflicts`.
+        c_keep = _preserve_conflict_copy(data_dir, rel_path, backup_raw, tag="ext_preserved")
+        if c_keep:
+            conflict_copies.append(c_keep)
+        return {
+            "ok": False,
+            "conflict": True,
+            "restored": False,
+            "partial": True,
+            "conflictCopies": conflict_copies,
+            "actualBeforeSha256": actual_before_sha,
+            **meta,
+        }
+    return {
+        "ok": False,
+        "conflict": True,
+        "restored": restored,
+        "partial": not restored,
+        "conflictCopies": conflict_copies,
+        "actualBeforeSha256": actual_before_sha,
+        **meta,
+    }
 
 
 def _effective_boot_id(ctx: dict | None) -> str:
@@ -652,6 +843,7 @@ def _write(name, args, ctx, pending, stack):
         os.path.samestat(dir_stat, live_stat) and _snapshot(live, filename, max_bytes=limit)[1] == version,
         "File changed before commit",
     )
+    written_bytes = len(updated.encode("utf-8")) if isinstance(updated, str) else 0
     if use_posix:
         if create:
             # Atomic publication without overwriting even a racing creator.
@@ -659,7 +851,29 @@ def _write(name, args, ctx, pending, stack):
         elif updated is None:
             os.rename(filename, archive, src_dir_fd=live, dst_dir_fd=folder)
         else:
-            os.replace(temp, filename, src_dir_fd=live, dst_dir_fd=live)
+            backup_path = live / (".gc-bak-" + secrets.token_hex(8))
+            try:
+                swap_res = _protected_swap_with_verification(
+                    src=live / temp,
+                    dst=live / filename,
+                    backup_path=backup_path,
+                    expected_before_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    expected_after_sha256=hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+                    data_dir=data,
+                    rel_path=path,
+                    max_bytes=limit,
+                )
+            finally:
+                with suppress(FileNotFoundError, OSError):
+                    if backup_path.exists():
+                        os.unlink(str(backup_path))
+            if not swap_res.get("ok"):
+                if swap_res.get("partial"):
+                    pending.update(receipt, mutated=True, status="partial")
+                raise _ProjectError(
+                    "STAGING_CONFLICT",
+                    f"External modification detected during commit of {path}; preserved external content.",
+                )
         pending.update(receipt, mutated=True, status="unknown")
         if create:
             os.unlink(temp, dir_fd=live)
@@ -680,7 +894,29 @@ def _write(name, args, ctx, pending, stack):
             os.rename(dst_file, dst_archive)
         else:
             _require(not _is_reparse_or_link(live / filename), "Symlink or junction rejected")
-            os.replace(src_temp, dst_file)
+            backup_path = live / (".gc-bak-" + secrets.token_hex(8))
+            try:
+                swap_res = _protected_swap_with_verification(
+                    src=Path(src_temp),
+                    dst=Path(dst_file),
+                    backup_path=backup_path,
+                    expected_before_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                    expected_after_sha256=hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+                    data_dir=data,
+                    rel_path=path,
+                    max_bytes=limit,
+                )
+            finally:
+                with suppress(FileNotFoundError, OSError):
+                    if backup_path.exists():
+                        os.unlink(str(backup_path))
+            if not swap_res.get("ok"):
+                if swap_res.get("partial"):
+                    pending.update(receipt, mutated=True, status="partial")
+                raise _ProjectError(
+                    "STAGING_CONFLICT",
+                    f"External modification detected during commit of {path}; preserved external content.",
+                )
         pending.update(receipt, mutated=True, status="unknown")
         if create:
             os.unlink(src_temp)
@@ -712,7 +948,15 @@ def _write(name, args, ctx, pending, stack):
                 "version": after,
                 **({"changedLines": changed_preview} if changed_preview else {}),
             }
-    return _ok(f"{name} verified", mutated=True, baseVersion=version, version=after, **receipt, **extra_readback)
+    return _ok(
+        f"{name} verified",
+        mutated=True,
+        baseVersion=version,
+        version=after,
+        writtenBytes=written_bytes,
+        **receipt,
+        **extra_readback,
+    )
 
 
 def _parts(path):
@@ -1286,17 +1530,28 @@ def _read_live_for_stage(root: Path, data: Path, path: str, limit: int) -> tuple
         return _snapshot(parent, parts[-1], max_bytes=limit)
 
 
-def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None) -> bool:
-    """Return True only when the live file provably matches this batch's AI-written artifact."""
+def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None, *, live_ident: dict | None = None) -> bool:
+    """Return True only when the live file provably matches this batch's AI-written artifact.
+
+    For `op == "create"`, content match alone is insufficient: when `afterIdentity` was recorded,
+    `st_dev`/`st_ino` must also match so an externally deleted-and-recreated file is preserved.
+    """
     expected_after_ver = item.get("afterVersion")
     expected_staged_ver = item.get("expectedAfterVersion")
     expected_digest = item.get("expectedAfterDigest") or item.get("afterDigest")
+    after_ident = item.get("afterIdentity")
+    if item.get("op") == "create" and isinstance(after_ident, dict):
+        if not isinstance(live_ident, dict):
+            return False
+        if (
+            live_ident.get("st_dev") != after_ident.get("st_dev")
+            or live_ident.get("st_ino") != after_ident.get("st_ino")
+        ):
+            return False
     if expected_after_ver and cur_ver == expected_after_ver:
         return True
     if expected_staged_ver and cur_ver == expected_staged_ver:
         return True
-    # When os.replace succeeded before readback could record afterVersion, match by
-    # content digest while confirming the file is no longer at its pre-write version.
     if cur_content is not None and expected_digest and cur_ver != item.get("beforeVersion"):
         if _hash(cur_content) == expected_digest:
             return True
@@ -1329,7 +1584,10 @@ def _revert_applied_items(
             with ExitStack() as rev_stack:
                 live_dir = _directory(rev_stack, root, parts[:-1], data)
                 cur_content, cur_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
-                # Already confirmed back at original state (e.g., before publish completed).
+                live_ident = None
+                if cur_ver is not None:
+                    with suppress(OSError):
+                        live_ident = _file_identity(os.lstat(live_dir / parts[-1]))
                 if item["op"] == "create" and cur_ver is None:
                     rolled_back.append({"path": p, "restoredAction": "already_absent", "version": None})
                     continue
@@ -1339,7 +1597,7 @@ def _revert_applied_items(
                 ):
                     rolled_back.append({"path": p, "restoredAction": "already_original", "version": cur_ver})
                     continue
-                if not _ownership_matches(item, cur_content, cur_ver):
+                if not _ownership_matches(item, cur_content, cur_ver, live_ident=live_ident):
                     conflicts.append(
                         {
                             "path": p,
@@ -1350,9 +1608,12 @@ def _revert_applied_items(
                     )
                     continue
                 if item["op"] == "create":
-                    # Re-check immediately before unlink to close race window.
                     re_content, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
-                    if not _ownership_matches(item, re_content, re_ver):
+                    re_ident = None
+                    if re_ver is not None:
+                        with suppress(OSError):
+                            re_ident = _file_identity(os.lstat(live_dir / parts[-1]))
+                    if not _ownership_matches(item, re_content, re_ver, live_ident=re_ident):
                         conflicts.append(
                             {
                                 "path": p,
@@ -1375,25 +1636,33 @@ def _revert_applied_items(
                 else:
                     before_text = item["beforeContent"]
                     temp, restored_ver = _stage(live_dir, before_text, item.get("mode", 0o600), rev_stack, max_bytes=limit)
-                    # Final ownership check AFTER temp file is staged and BEFORE replace!
-                    re_content, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
-                    if not _ownership_matches(item, re_content, re_ver):
+                    expected_after_sha = hashlib.sha256((cur_content or "").encode("utf-8")).hexdigest()
+                    before_sha = hashlib.sha256(before_text.encode("utf-8")).hexdigest()
+                    backup_path = live_dir / (".gc-rbbak-" + secrets.token_hex(8))
+                    try:
+                        swap_res = _protected_swap_with_verification(
+                            src=live_dir / temp,
+                            dst=live_dir / parts[-1],
+                            backup_path=backup_path,
+                            expected_before_sha256=expected_after_sha,
+                            expected_after_sha256=before_sha,
+                            data_dir=data,
+                            rel_path=p,
+                            max_bytes=limit,
+                        )
+                    finally:
+                        with suppress(FileNotFoundError, OSError):
+                            if backup_path.exists():
+                                os.unlink(str(backup_path))
+                    if not swap_res.get("ok"):
                         conflicts.append(
                             {
                                 "path": p,
                                 "reason": reason_prefix,
-                                "expectedVersion": item.get("afterVersion") or item.get("expectedAfterVersion"),
-                                "actualVersion": re_ver,
+                                "conflictCopies": swap_res.get("conflictCopies") or [],
                             }
                         )
                         continue
-                    if use_posix:
-                        os.replace(temp, parts[-1], src_dir_fd=live_dir, dst_dir_fd=live_dir)
-                        os.fsync(live_dir)
-                    else:
-                        target_file = live_dir / parts[-1]
-                        _require(not _is_reparse_or_link(target_file), "Symlink or junction rejected")
-                        os.replace(str(live_dir / temp), str(target_file))
                     actual_text, actual_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
                     _require(actual_text == before_text and actual_ver == restored_ver, "Rollback readback conflict")
                     item["restoredVersion"] = actual_ver
@@ -1410,20 +1679,26 @@ def reconcile_pending_stage_journals(
     *,
     project_id: str = "",
     session_id: str = "",
+    run_id: str = "",
+    stage_id: str = "",
     engine_kind: str = "web",
 ) -> list[dict]:
-    """Scan `.project-stages` for interrupted commit journals and reconcile safely.
+    """Reconcile interrupted commit journals bound to explicit project/session/run/stage identity.
 
-    Never overwrites third-party edits. Marks journals `rolled_back`, `partial`, or `unknown`.
+    Never scans unrelated projects, never overwrites third-party edits, and refuses recreated files.
     """
     storage = Path(data_dir) / ".project-stages"
     if not storage.is_dir() or _is_reparse_or_link(storage):
         return []
     limit = _WEB_FILE_LIMIT if str(engine_kind).lower() in ("web", "mini_wx", "mini_tt") else _LIMIT
+    root_path = Path(root).resolve()
+    root_stat = root_path.stat()
+    expected_root_ident = (str(root_path), int(root_stat.st_dev), int(root_stat.st_ino))
     reports: list[dict] = []
-    ctx = {"projectId": project_id, "sessionId": session_id, "engineKind": engine_kind, "root": Path(root), "dataDir": Path(data_dir)}
-    for entry in sorted(storage.glob("stage_*.json")):
-        if _is_reparse_or_link(entry):
+    ctx = {"projectId": project_id, "sessionId": session_id, "engineKind": engine_kind, "root": root_path, "dataDir": Path(data_dir)}
+    entries = [storage / f"{stage_id}.json"] if stage_id and _STAGE_ID_RE.fullmatch(stage_id) else sorted(storage.glob("stage_*.json"))
+    for entry in entries:
+        if not entry.is_file() or _is_reparse_or_link(entry):
             continue
         try:
             manifest = json.loads(entry.read_text(encoding="utf-8"))
@@ -1435,10 +1710,15 @@ def reconcile_pending_stage_journals(
             continue
         if session_id and manifest.get("sessionId") != session_id:
             continue
+        if run_id and manifest.get("runId") and manifest.get("runId") != run_id:
+            continue
+        man_root_id = manifest.get("rootIdentity")
+        if isinstance(man_root_id, list) and tuple(man_root_id) != expected_root_ident:
+            continue
         state = str(manifest.get("state") or "")
         if state not in ("committing", "publishing", "rolling_back", "unknown"):
             continue
-        stage_id = str(manifest.get("stageId") or entry.stem)
+        sid_val = str(manifest.get("stageId") or entry.stem)
         candidates = [
             it
             for it in (manifest.get("items") or [])
@@ -1446,7 +1726,7 @@ def reconcile_pending_stage_journals(
         ]
         rolled_back, conflicts, read_errors = _revert_applied_items(
             candidates,
-            root=Path(root),
+            root=root_path,
             data=Path(data_dir),
             limit=limit,
             ctx=ctx,
@@ -1458,17 +1738,21 @@ def reconcile_pending_stage_journals(
         manifest["conflicts"] = conflicts + read_errors
         manifest["reconciledAt"] = time.time()
         try:
-            _stage_file_write_atomic(storage, stage_id, manifest)
+            _stage_file_write_atomic(storage, sid_val, manifest)
         except Exception:
             pass
+        if rolled_back:
+            _invalidate_after_stage_change(ctx, root_path)
         reports.append(
             {
-                "stageId": stage_id,
+                "stageId": sid_val,
                 "previousState": state,
                 "state": final_state,
                 "rolledBack": rolled_back,
                 "conflicts": conflicts,
                 "readErrors": read_errors,
+                "retryable": final_state == "unknown",
+                "affectedFiles": sorted({*(e["path"] for e in read_errors), *(c["path"] for c in conflicts)}),
             }
         )
     return reports
@@ -1846,7 +2130,11 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         }
 
     # Transition to committing and fsync recovery log BEFORE first replacement.
+    root_resolved = root.resolve()
+    root_stat = root_resolved.stat()
     manifest["state"] = "committing"
+    manifest["runId"] = str(ctx.get("runId") or "")
+    manifest["rootIdentity"] = [str(root_resolved), int(root_stat.st_dev), int(root_stat.st_ino)]
     manifest["undoToken"] = commit_token
     _stage_file_write_atomic(storage, stage_id, manifest)
 
@@ -1855,6 +2143,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     failed_path = ""
     fail_error = ""
     conflict_before_publish: dict | None = None
+    partial_swap_conflict = False
     try:
         for it in sorted_items:
             _require(ctx["context_ok"](), "Project context changed")
@@ -1870,7 +2159,6 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         cur_dir.mkdir(exist_ok=True)
             with ExitStack() as item_stack:
                 live_dir = _directory(item_stack, root, parts[:-1], data)
-                # Initial pre-stage snapshot + identity capture for recovery journal.
                 pre_content, pre_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
                 if it["op"] == "create":
                     _require(pre_ver is None, f"File created concurrently: {it['path']}")
@@ -1881,11 +2169,8 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                     with suppress(OSError):
                         before_ident = _file_identity(os.lstat(live_dir / filename))
 
-                # Stage temp file FIRST; then perform FINAL ownership/epoch/version check
-                # AFTER temp file hits disk and immediately BEFORE publishing!
                 temp, staged_ver = _stage(live_dir, it["afterContent"], it.get("mode", 0o600), item_stack, max_bytes=limit)
 
-                # Persist `publishing` recovery entry before the actual replace syscall.
                 it["publishState"] = "publishing"
                 it["beforeIdentity"] = before_ident
                 it["expectedAfterVersion"] = staged_ver
@@ -1893,7 +2178,6 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                 manifest["state"] = "publishing"
                 _stage_file_write_atomic(storage, stage_id, manifest)
 
-                # FINAL verification right after `_stage()` and before publish.
                 _require(ctx["context_ok"](), "Project context changed")
                 _require_stage_epoch_match(manifest, ctx, op_name="project.commit_stage")
                 fin_content, fin_ver, _ = _snapshot(live_dir, filename, max_bytes=limit)
@@ -1920,31 +2204,58 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         }
                         raise _ProjectError("STAGING_CONFLICT", f"File modified externally before publish: {it['path']}")
 
-                # Publish step: record `published` IMMEDIATELY after replace/link succeeds
-                # and BEFORE calling `_snapshot()` for readback verification!
-                if use_posix:
-                    if it["op"] == "create":
+                if it["op"] == "create":
+                    if use_posix:
                         os.link(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir, follow_symlinks=False)
                         os.unlink(temp, dir_fd=live_dir)
+                        os.fsync(live_dir)
                     else:
-                        os.replace(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir)
-                    os.fsync(live_dir)
+                        dst = live_dir / filename
+                        _require(not _is_reparse_or_link(dst), "Symlink or junction rejected")
+                        os.link(str(live_dir / temp), str(dst))
+                        os.unlink(str(live_dir / temp))
+                    with suppress(OSError):
+                        it["afterIdentity"] = _file_identity(os.lstat(live_dir / filename))
                 else:
                     dst = live_dir / filename
                     _require(not _is_reparse_or_link(dst), "Symlink or junction rejected")
-                    if it["op"] == "create":
-                        os.link(str(live_dir / temp), str(dst))
-                        os.unlink(str(live_dir / temp))
-                    else:
-                        os.replace(str(live_dir / temp), str(dst))
+                    backup_path = live_dir / (".gc-stgbak-" + secrets.token_hex(8))
+                    before_sha = hashlib.sha256((it.get("beforeContent") or "").encode("utf-8")).hexdigest()
+                    after_sha = hashlib.sha256(it["afterContent"].encode("utf-8")).hexdigest()
+                    try:
+                        swap_res = _protected_swap_with_verification(
+                            src=live_dir / temp,
+                            dst=dst,
+                            backup_path=backup_path,
+                            expected_before_sha256=before_sha,
+                            expected_after_sha256=after_sha,
+                            data_dir=data,
+                            rel_path=it["path"],
+                            max_bytes=limit,
+                        )
+                    finally:
+                        with suppress(FileNotFoundError, OSError):
+                            if backup_path.exists():
+                                os.unlink(str(backup_path))
+                    if not swap_res.get("ok"):
+                        conflict_before_publish = {
+                            "path": it["path"],
+                            "reason": "external_modification_during_protected_swap",
+                            "restored": bool(swap_res.get("restored")),
+                            "conflictCopies": swap_res.get("conflictCopies") or [],
+                        }
+                        if swap_res.get("partial"):
+                            partial_swap_conflict = True
+                        raise _ProjectError("STAGING_CONFLICT", f"External modification detected during commit of {it['path']}; external version preserved.")
+                    if use_posix:
+                        os.fsync(live_dir)
+
                 it["published"] = True
                 it["publishState"] = "published"
                 published_items.append(it)
                 pending["mutated"] = True
                 _stage_file_write_atomic(storage, stage_id, manifest)
 
-                # Separate readback verification step: any OSError or mismatch enters rollback
-                # with `it` ALREADY inside `published_items`!
                 actual, observed, _ = _snapshot(live_dir, filename, max_bytes=limit)
                 _require(actual == it["afterContent"] and observed == staged_ver, f"Readback conflict: {it['path']}")
                 it["applied"] = True
@@ -1972,7 +2283,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             final_state = "unknown"
             mutated_out = True
             pending["mutated"] = True
-        elif rb_conflicts:
+        elif rb_conflicts or partial_swap_conflict:
             final_state = "partial"
             mutated_out = True
             pending["mutated"] = True
@@ -1995,7 +2306,13 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             if final_state == "unknown"
             else ("STAGING_CONFLICT" if all_conflicts else "COMMIT_ROLLED_BACK")
         )
-        affected = sorted({*(e["path"] for e in read_errors), *(c["path"] for c in rb_conflicts)})
+        affected = sorted(
+            {
+                *(e["path"] for e in read_errors),
+                *(c["path"] for c in rb_conflicts),
+                *([conflict_before_publish["path"]] if (conflict_before_publish and partial_swap_conflict) else []),
+            }
+        )
         return {
             "ok": False,
             "verified": False,
@@ -2030,6 +2347,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         }
         for it in sorted_items
     ]
+    total_written_bytes = sum(int(ch.get("bytes") or 0) for ch in committed_changes)
     _prepare(
         op_folder,
         commit_token,
@@ -2045,6 +2363,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                     "beforeVersion": it.get("beforeVersion"),
                     "beforeContent": it.get("beforeContent"),
                     "afterVersion": it.get("afterVersion"),
+                    "afterIdentity": it.get("afterIdentity"),
                     "mode": it.get("mode", 0o600),
                 }
                 for it in sorted_items
@@ -2054,13 +2373,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     manifest["state"] = "committed"
     manifest["committedChanges"] = committed_changes
     _stage_file_write_atomic(storage, stage_id, manifest)
-    if _web_project(ctx):
-        try:
-            from .web import emit_web_preview_event
-
-            emit_web_preview_event(str(ctx.get("projectId") or ""), "source_changed", root=root)
-        except Exception:
-            pass
+    _invalidate_after_stage_change(ctx, root)
     return _ok(
         f"project.commit_stage verified ({len(committed_changes)} files)",
         mutated=True,
@@ -2068,6 +2381,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         stageId=stage_id,
         manifestDigest=req_digest,
         changes=committed_changes,
+        writtenBytes=total_written_bytes,
         undoToken=commit_token,
         conflicts=[],
     )

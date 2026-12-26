@@ -2623,6 +2623,10 @@ async def run(agent, req):
                     dict(tool=d.tool, callId=ctx.get("callId"), target=op_target, effect=op_effect, summary=host_summary)
                 )
                 target_aliases = sorted(_verified_write_targets(op_target, data))
+                wb_raw = r.get("writtenBytes")
+                if not isinstance(wb_raw, int) or isinstance(wb_raw, bool):
+                    wb_raw = data.get("writtenBytes") if isinstance(data, dict) else None
+                written_bytes_val = wb_raw if (isinstance(wb_raw, int) and not isinstance(wb_raw, bool) and wb_raw > 0) else None
                 op_entry = dict(
                     id=ctx.get("callId"),
                     callId=ctx.get("callId"),
@@ -2633,6 +2637,7 @@ async def run(agent, req):
                     goalId=d.goalId or "",
                     undoToken=r.get("undoToken"),
                     version=r.get("version"),
+                    writtenBytes=written_bytes_val,
                     runId=rid,
                 )
                 verified_writes.append(op_entry)
@@ -3024,6 +3029,66 @@ async def run(agent, req):
     try:
         from .capability_profile import record_turn_outcome
 
+        batch_attempted = any(
+            isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" for ev in events
+        )
+        batch_succeeded = (
+            any(
+                isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" and ev.get("ok")
+                for ev in events
+            )
+            if batch_attempted
+            else None
+        )
+        real_bytes_list = [
+            w["writtenBytes"]
+            for w in verified_writes
+            if isinstance(w, dict) and isinstance(w.get("writtenBytes"), int) and not isinstance(w.get("writtenBytes"), bool) and w["writtenBytes"] > 0
+        ]
+        written_bytes_total = sum(real_bytes_list) if real_bytes_list else None
+        has_any_write = bool(verified_writes) or any(
+            isinstance(ev, dict) and ev.get("effect") in ("create", "modify", "patch", "write", "edit", "delete")
+            for ev in events
+        )
+        has_visual_op = any(
+            isinstance(ev, dict) and str(ev.get("tool") or "").startswith(("scene.capture", "evidence.", "web.observe_frame"))
+            for ev in events
+        )
+        has_protocol_err = bool(invalid) or any(
+            isinstance(ev, dict) and not ev.get("ok") and ev.get("errorCode") in ("INVALID_ARGS", "DECISION_SCHEMA")
+            for ev in events
+        )
+        final_status_str = str(result.get("status") or exit_kind or "")
+        if has_protocol_err and not verified_writes:
+            cap_dim, cap_fixture, cap_task_kind = "tool_protocol", "tool_protocol_check", "tool_protocol_check"
+        elif batch_attempted:
+            cap_dim, cap_fixture, cap_task_kind = "code", "code_batch_commit", "code_batch_commit"
+        elif any(isinstance(w, dict) and w.get("tool") == "project.create" for w in verified_writes):
+            cap_dim, cap_fixture, cap_task_kind = "code", "code_single_create", "code_single_create"
+        elif any(isinstance(w, dict) and w.get("tool") in ("project.patch", "project.replace_file") for w in verified_writes):
+            cap_dim, cap_fixture, cap_task_kind = "code", "code_single_edit", "code_single_edit"
+        elif any(isinstance(w, dict) and str(w.get("tool") or "").startswith("scene.") for w in verified_writes):
+            cap_dim, cap_fixture, cap_task_kind = "spatial", "studio_scene_edit", "studio_scene_edit"
+        elif any(isinstance(ev, dict) and ev.get("tool") == "web.verify" for ev in events):
+            cap_dim, cap_fixture, cap_task_kind = "visual", "web_build_verify", "web_build_verify"
+        elif has_any_write:
+            cap_dim, cap_fixture, cap_task_kind = "code", "code_single_edit", "code_single_edit"
+        elif has_visual_op:
+            cap_dim, cap_fixture, cap_task_kind = "visual", "qa_readonly", "qa_readonly"
+        elif final_status_str == "answered" or not has_any_write:
+            cap_dim, cap_fixture, cap_task_kind = "qa_readonly", "qa_readonly", "qa_readonly"
+        else:
+            cap_dim, cap_fixture, cap_task_kind = "code", "turn", "turn"
+        readback_verified_val = (
+            all(bool(w.get("version") or w.get("tool") == "project.commit_stage") for w in verified_writes if isinstance(w, dict))
+            if verified_writes
+            else None
+        )
+        has_readback_val = any(
+            isinstance(w, dict) and (w.get("version") or w.get("tool") == "project.commit_stage")
+            for w in verified_writes
+        ) if verified_writes else False
+
         record_turn_outcome(
             {
                 **ctx,
@@ -3039,15 +3104,16 @@ async def run(agent, req):
             {
                 "runId": rid,
                 "turnId": rid,
-                "status": str(result.get("status") or exit_kind or ""),
+                "status": final_status_str,
                 "exitKind": exit_kind,
                 "errorCode": str(result.get("errorCode") or ""),
-                "toolArgsValid": not any(
-                    isinstance(ev, dict) and not ev.get("ok") and ev.get("errorCode") in ("INVALID_ARGS", "DECISION_SCHEMA")
-                    for ev in events
-                ),
-                "readbackVerified": bool(verified_writes) and all(bool(w.get("version")) for w in verified_writes if isinstance(w, dict)),
-                "hasReadback": any(isinstance(w, dict) and w.get("version") for w in verified_writes),
+                "dimension": cap_dim,
+                "fixtureId": cap_fixture,
+                "taskKind": cap_task_kind,
+                "toolArgsValid": not has_protocol_err,
+                "readbackVerified": readback_verified_val,
+                "hasReadback": has_readback_val,
+                "operationVerified": bool(result.get("operationVerified")),
                 "toolCalls": len(events),
                 "toolFailures": sum(1 for ev in events if isinstance(ev, dict) and not ev.get("ok")),
                 "verifiedWrites": len(verified_writes),
@@ -3058,16 +3124,9 @@ async def run(agent, req):
                     - len({normalize_target(w.get("target", "")) for w in verified_writes if isinstance(w, dict)}),
                 ),
                 "elapsedSec": total_turn_sec,
-                "batchAttempted": any(
-                    isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" for ev in events
-                ),
-                "batchSucceeded": any(
-                    isinstance(ev, dict) and ev.get("tool") == "project.commit_stage" and ev.get("ok")
-                    for ev in events
-                ),
-                "successfulPayloadBytes": sum(
-                    len(str(w.get("version") or "")) for w in verified_writes if isinstance(w, dict)
-                ) if verified_writes else None,
+                "batchAttempted": batch_attempted,
+                "batchSucceeded": batch_succeeded,
+                "successfulPayloadBytes": written_bytes_total,
             },
             data_dir=ctx.get("dataDir"),
         )

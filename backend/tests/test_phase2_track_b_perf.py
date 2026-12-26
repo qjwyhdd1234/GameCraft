@@ -564,19 +564,17 @@ class TestB04MultiFileStaging(unittest.TestCase):
             )
             self.assertTrue(st["ok"])
 
-            real_replace = os.replace
-            replace_count = {"n": 0}
+            real_protected = project._protected_replace
 
-            def _faulty_replace(src, dst, *args, **kwargs):
+            def _faulty_protected(src, dst, backup_path):
                 dst_name = Path(str(dst)).name
                 if dst_name == "c.js":
                     # Simulate user hand-editing b.js right before c.js fails!
                     fb.write_text("const b = 999_USER;", encoding="utf-8")
                     raise OSError("simulated disk failure on c.js")
-                replace_count["n"] += 1
-                return real_replace(src, dst, *args, **kwargs)
+                return real_protected(src, dst, backup_path)
 
-            with patch.object(project.os, "replace", side_effect=_faulty_replace):
+            with patch.object(project, "_protected_replace", side_effect=_faulty_protected):
                 cm = _run_async(
                     project.invoke(
                         None,
@@ -932,6 +930,280 @@ class TestPhase21StageSafetyAndLoopWiring(unittest.IsolatedAsyncioTestCase):
                 # Cold-start capability tracker records outcome without injecting actionable advice on turn 1.
                 self.assertNotIn("capabilityAdvice", p_auto)
                 self.assertTrue((data / "capability_stats.json").is_file())
+
+    async def test_phase22_late_save_subprocess_and_protected_swap_conflict(self) -> None:
+        import subprocess
+        import sys
+
+        for mode in ("late_inplace", "late_swap"):
+            with tempfile.TemporaryDirectory() as td:
+                data = Path(td).resolve()
+                root = data / "proj_web"
+                root.mkdir()
+                prompts: list[dict] = []
+                fa = root / "src" / "a.js"
+                fb = root / "src" / "b.js"
+                fa.parent.mkdir(parents=True)
+                fb.write_text("const before=0", encoding="utf-8")
+
+                def _find(node, key):
+                    if isinstance(node, dict) and key in node:
+                        return node
+                    for item in (node if isinstance(node, list) else node.values() if isinstance(node, dict) else ()):
+                        found = _find(item, key)
+                        if found:
+                            return found
+                    return None
+
+                script = [
+                    {"kind": "observe", "tool": "project.read", "args": {"path": "src/b.js"}},
+                    lambda p: {
+                        "kind": "call",
+                        "tool": "project.stage",
+                        "args": {
+                            "items": [
+                                {"op": "create", "path": "src/a.js", "content": "const a=1", "expectedAbsent": True},
+                                {"op": "replace", "path": "src/b.js", "baseVersion": _find(p["results"], "version")["version"], "content": "const ai=2"},
+                            ]
+                        },
+                        "final": False,
+                    },
+                    lambda p: {
+                        "kind": "call",
+                        "tool": "project.commit_stage",
+                        "args": {k: _find(p["results"], "manifestDigest")[k] for k in ("stageId", "manifestDigest")},
+                        "final": False,
+                    },
+                    {"kind": "finish", "message": "Done", "outcome": "completed"},
+                ]
+                queue = list(script)
+
+                async def _fake_ask(_system: str, prompt: str, _images=()):
+                    parsed = json.loads(prompt)
+                    prompts.append(parsed)
+                    item = queue.pop(0)
+                    if callable(item):
+                        item = item(parsed)
+                    return {"text": json.dumps(item, ensure_ascii=False), "reported_model": "gpt-test"}
+
+                events = []
+                real_protected = project._protected_replace
+
+                def _inject_late_save(src, dst, backup_path):
+                    if Path(dst).name == "b.js" and not events:
+                        writer = (
+                            "import sys, os\n"
+                            "from pathlib import Path\n"
+                            "p = Path(sys.argv[1])\n"
+                            "x = p if sys.argv[2] == 'late_inplace' else p.with_suffix('.editor.tmp')\n"
+                            "x.write_text('const artist=3', encoding='utf-8')\n"
+                            "if x != p: os.replace(x, p)\n"
+                        )
+                        subprocess.run([sys.executable, "-c", writer, str(fb), mode], check=True, timeout=5)
+                        assert fb.read_text(encoding="utf-8") == "const artist=3"
+                        events.append("independent_save_confirmed")
+                    return real_protected(src, dst, backup_path)
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "GAMECRAFT_DATA_DIR": str(data),
+                            "GAME_AGENT_STUDIO_DATA_DIR": str(data),
+                            "DREAMCRAFT_DATA_DIR": str(data),
+                        },
+                    ),
+                    patch("gas.config.APP_DATA_DIR", data),
+                    patch("gas.agent.runtime.delivery.record_turn_diagnostic"),
+                    patch.object(Provider, "ask", new=AsyncMock(side_effect=_fake_ask)),
+                    patch.object(project, "_protected_replace", side_effect=_inject_late_save),
+                ):
+                    cfg = ConfigStore(data / "config.json")
+                    pid = cfg.add_project(str(root), "QA", "web")["activeProjectId"]
+                    cfg.save(
+                        {
+                            **cfg.load(),
+                            "engine": {
+                                "provider": "openai_compat",
+                                "model": "gpt-test",
+                                "effort": "high",
+                                "openaiBaseUrl": "http://127.0.0.1:1/v1",
+                                "openaiApiKey": "fictional",
+                            },
+                        }
+                    )
+                    initialize_web_project(root, project_id=pid, title="QA")
+                    db = StudioDB(data / "db.sqlite")
+                    sid = db.create_session(pid)["id"]
+                    agent = AgentOrchestrator(cfg, db, MagicMock())
+                    out = await agent.run_turn(
+                        session_id=sid,
+                        user_text="Update both fixture modules.",
+                        mode="agent",
+                        allow_studio=False,
+                        request_id=f"late_{mode}",
+                    )
+                self.assertEqual(events, ["independent_save_confirmed"])
+                self.assertEqual(fb.read_text(encoding="utf-8"), "const artist=3")
+                self.assertFalse(fa.exists())
+                self.assertFalse(out.get("operationVerified"))
+
+        # Double concurrent save during swap-back must preserve conflict copies and report partial.
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td).resolve()
+            root = data / "proj_web"
+            root.mkdir()
+            dst = root / "b.js"
+            src = root / ".tmp_ai"
+            bak = root / ".tmp_bak"
+            dst.write_text("const artist_v1=3", encoding="utf-8")
+            src.write_text("const ai=2", encoding="utf-8")
+            real_protected = project._protected_replace
+            calls = {"n": 0}
+
+            def _double_save(s, d, b):
+                calls["n"] += 1
+                res = real_protected(s, d, b)
+                if calls["n"] == 1:
+                    # Second external save lands right before swap-back.
+                    dst.write_text("const artist_v2=4", encoding="utf-8")
+                return res
+
+            with patch.object(project, "_protected_replace", side_effect=_double_save):
+                swap = project._protected_swap_with_verification(
+                    src=src,
+                    dst=dst,
+                    backup_path=bak,
+                    expected_before_sha256=project.hashlib.sha256(b"const before=0").hexdigest(),
+                    expected_after_sha256=project.hashlib.sha256(b"const ai=2").hexdigest(),
+                    data_dir=data,
+                    rel_path="b.js",
+                )
+            self.assertFalse(swap["ok"])
+            self.assertTrue(swap["partial"])
+            self.assertEqual(len(swap["conflictCopies"]), 2)
+            saved_texts = {Path(p).read_text(encoding="utf-8") for p in swap["conflictCopies"]}
+            self.assertEqual(saved_texts, {"const artist_v1=3", "const artist_v2=4"})
+
+    async def test_phase22_production_reconcile_and_recreated_file_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td).resolve()
+            root = data / "proj_web"
+            root.mkdir()
+            fa = root / "src" / "a.js"
+            fb = root / "src" / "b.js"
+            fa.parent.mkdir(parents=True)
+            fb.write_text("const before=0", encoding="utf-8")
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GAMECRAFT_DATA_DIR": str(data),
+                        "GAME_AGENT_STUDIO_DATA_DIR": str(data),
+                        "DREAMCRAFT_DATA_DIR": str(data),
+                    },
+                ),
+                patch("gas.config.APP_DATA_DIR", data),
+                patch("gas.agent.runtime.delivery.record_turn_diagnostic"),
+            ):
+                cfg = ConfigStore(data / "config.json")
+                pid = cfg.add_project(str(root), "QA", "web")["activeProjectId"]
+                cfg.save(
+                    {
+                        **cfg.load(),
+                        "engine": {
+                            "provider": "openai_compat",
+                            "model": "gpt-test",
+                            "effort": "high",
+                            "openaiBaseUrl": "http://127.0.0.1:1/v1",
+                            "openaiApiKey": "fictional",
+                        },
+                    }
+                )
+                initialize_web_project(root, project_id=pid, title="QA")
+                db = StudioDB(data / "db.sqlite")
+                sid = db.create_session(pid)["id"]
+                agent = AgentOrchestrator(cfg, db, MagicMock())
+
+                def _find(node, key):
+                    if isinstance(node, dict) and key in node:
+                        return node
+                    for item in (node if isinstance(node, list) else node.values() if isinstance(node, dict) else ()):
+                        found = _find(item, key)
+                        if found:
+                            return found
+                    return None
+
+                queue = [
+                    {"kind": "observe", "tool": "project.read", "args": {"path": "src/b.js"}},
+                    lambda p: {
+                        "kind": "call",
+                        "tool": "project.stage",
+                        "args": {
+                            "items": [
+                                {"op": "create", "path": "src/a.js", "content": "const a=1", "expectedAbsent": True},
+                                {"op": "replace", "path": "src/b.js", "baseVersion": _find(p["results"], "version")["version"], "content": "const ai=2"},
+                            ]
+                        },
+                        "final": False,
+                    },
+                    lambda p: {
+                        "kind": "call",
+                        "tool": "project.commit_stage",
+                        "args": {k: _find(p["results"], "manifestDigest")[k] for k in ("stageId", "manifestDigest")},
+                        "final": False,
+                    },
+                    {"kind": "finish", "message": "Done", "outcome": "completed"},
+                ]
+
+                async def _fake_ask(_system: str, prompt: str, _images=()):
+                    item = queue.pop(0)
+                    if callable(item):
+                        item = item(json.loads(prompt))
+                    return {"text": json.dumps(item, ensure_ascii=False), "reported_model": "gpt-test"}
+
+                orig_snap = project._snapshot
+
+                def _persist_fail(*a, **kw):
+                    if a[1] == "b.js" and fb.read_text(encoding="utf-8") == "const ai=2":
+                        raise OSError("persistent read failure")
+                    return orig_snap(*a, **kw)
+
+                with (
+                    patch.object(Provider, "ask", new=AsyncMock(side_effect=_fake_ask)),
+                    patch.object(project, "_snapshot", side_effect=_persist_fail),
+                ):
+                    out = await agent.run_turn(
+                        session_id=sid,
+                        user_text="Update both fixture modules.",
+                        mode="agent",
+                        allow_studio=False,
+                        request_id="rec_test",
+                    )
+                self.assertEqual(out.get("mutationStatus"), "unknown")
+
+                # Because `src/a.js` was cleanly rolled back when `src/b.js` readback failed,
+                # simulate an external user creating `src/a.js` with identical bytes after crash!
+                # Reconcile MUST preserve the recreated `src/a.js` (different inode) and restore `src/b.js`.
+                manifest_path = next((data / ".project-stages").glob("stage_*.json"))
+                manifest_data = json.loads(manifest_path.read_text("utf-8"))
+                orig_ident = manifest_data["items"][0].get("afterIdentity")
+                dummy = root / "src" / "_hold.tmp"
+                dummy.write_bytes(b"hold")
+                fa.write_text("const a=1", encoding="utf-8")
+                cur_ident = project._file_identity(os.lstat(fa))
+
+                from gas.agent.runtime import transactions
+
+                rec = await transactions.reconcile(agent, pid, sid, out["runId"])
+                self.assertEqual(fb.read_text(encoding="utf-8"), "const before=0")
+                if orig_ident and orig_ident["st_ino"] != cur_ident["st_ino"]:
+                    self.assertTrue(fa.exists())
+                    self.assertEqual(rec["stageReconcile"][0]["state"], "partial")
+                else:
+                    self.assertIn(rec["stageReconcile"][0]["state"], ("rolled_back", "partial"))
+                dummy.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

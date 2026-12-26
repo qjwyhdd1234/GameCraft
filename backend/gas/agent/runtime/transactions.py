@@ -522,14 +522,64 @@ def _recover_model_draft(ctx, op):
 
 
 async def reconcile(agent, project, session, token):
-    from . import scene
+    from . import project as files, scene
 
     j = agent.journal
     recovered_drafts = []
+    stage_reconcile: list[dict] = []
     async with agent.write_lock:
         ctx = _bound(agent, project, session, token)
         for op in j.writes(token):
-            if op["tool"].startswith("scene."):
+            if op["tool"] == "project.commit_stage":
+                if op["state"] not in ("sent", "unknown", "partial", "rolling_back", "undoing"):
+                    continue
+                try:
+                    existing_res = json.loads(op.get("result") or "{}")
+                except (TypeError, ValueError):
+                    existing_res = {}
+                if not isinstance(existing_res, dict):
+                    existing_res = {}
+                stage_id = str(existing_res.get("stageId") or "").strip()
+                reports = files.reconcile_pending_stage_journals(
+                    ctx["dataDir"],
+                    ctx["root"],
+                    project_id=project,
+                    session_id=session,
+                    run_id=token,
+                    stage_id=stage_id,
+                    engine_kind=str(ctx.get("engineKind") or "web"),
+                )
+                for rep in reports:
+                    stage_reconcile.append(rep)
+                    new_state = str(rep.get("state") or "unknown")
+                    mutated_flag = new_state in ("partial", "unknown")
+                    updated_report = {
+                        **existing_res,
+                        "ok": False,
+                        "verified": False,
+                        "mutated": mutated_flag,
+                        "status": new_state,
+                        "mutationStatus": new_state,
+                        "stageId": rep.get("stageId") or stage_id,
+                        "rolledBack": rep.get("rolledBack") or [],
+                        "conflicts": rep.get("conflicts") or [],
+                        "readErrors": rep.get("readErrors") or [],
+                        "affectedFiles": rep.get("affectedFiles") or [],
+                        "retryable": bool(rep.get("retryable")),
+                        "undoable": False,
+                    }
+                    j.mark(op["id"], new_state, updated_report)
+                    j.event(
+                        token,
+                        "reconciled",
+                        dict(
+                            callId=op["id"],
+                            tool="project.commit_stage",
+                            stageId=rep.get("stageId") or stage_id,
+                            status=new_state,
+                        ),
+                    )
+            elif op["tool"].startswith("scene."):
                 if op["state"] not in ("sent", "unknown", "undoing"):
                     continue
                 receipt = await scene.recover(agent, ctx, op)
@@ -580,6 +630,28 @@ async def reconcile(agent, project, session, token):
             "runId": token,
             "operations": ops_out,
         }
+        if stage_reconcile:
+            out["stageReconcile"] = stage_reconcile
+            if hasattr(j, "update_run_recovery"):
+                final_stage_state = (
+                    "unknown"
+                    if any(r.get("state") == "unknown" for r in stage_reconcile)
+                    else ("partial" if any(r.get("state") == "partial" for r in stage_reconcile) else "rolled_back")
+                )
+                j.update_run_recovery(
+                    token,
+                    deliverable={
+                        "type": "stage_reconcile",
+                        "status": final_stage_state,
+                        "stageReconcile": stage_reconcile,
+                        "projectId": project,
+                        "sessionId": session,
+                        "runId": token,
+                    },
+                    session=session,
+                    project=project,
+                    state=final_stage_state,
+                )
         if recovered_drafts:
             primary = recovered_drafts[0]
             out["recoveredDrafts"] = recovered_drafts
