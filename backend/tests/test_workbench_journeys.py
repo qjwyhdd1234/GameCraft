@@ -77,7 +77,15 @@ class WorkbenchJourneys(unittest.IsolatedAsyncioTestCase):
         draft = (await self.post("workbench/assets/draft", name="Lantern", dimensions=[1, 2, 1],
             parts=[dict(name="Body", shape="block", size=[1,2,1], pos=[0,1,0], color="#ffffcc")]))["draft"]
         self.assertEqual((await self.client.get("workbench/assets")).json()["drafts"][0], draft)
-        url = "workbench/vfx/wind_lantern_flame/"
+        # Built-in shared preset is read-only across projects (P0-01): direct mutation returns 403,
+        # while cloning into a project-owned preset supports full offline single-layer editing.
+        self.assertEqual(
+            (await self.client.post("workbench/vfx/wind_lantern_flame/layer/layer_smoke", json={"patch": {"enabled": False}})).status_code,
+            403,
+        )
+        cloned = await self.post("workbench/vfx/wind_lantern_flame/clone", name="LanternFlameCopy")
+        self.assertTrue(cloned["ok"], cloned)
+        url = f"workbench/vfx/{cloned['vfxId']}/"
         original = await self.post(url + "preview")
         self.assertEqual(original["previewFidelity"], "approximate_preview")
         self.assertFalse((await self.post(url + "layer/absent", patch={"enabled": False}))["ok"])

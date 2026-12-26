@@ -1,6 +1,7 @@
 """Route single-object creation to the editor Agent. Geometry comes only from its replies."""
 from __future__ import annotations
 
+import copy
 import json
 import re
 
@@ -74,6 +75,49 @@ async def build_parts(*, instruction, context, editing, plan, publish, drain, in
     raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")
 
 
+def _geometry_sig(parts):
+    sig = []
+    for p in parts or []:
+        if not isinstance(p, dict):
+            continue
+        sig.append((
+            str(p.get("name") or ""),
+            str(p.get("shape") or "block").lower(),
+            tuple(round(float(x), 6) for x in (p.get("pos") or (0.0, 0.0, 0.0))),
+            tuple(round(float(x), 6) for x in (p.get("size") or (1.0, 1.0, 1.0))),
+            tuple(round(float(x), 6) for x in (p.get("rot") or (0.0, 0.0, 0.0))),
+        ))
+    return sig
+
+
+def invalidate_mesh_source_if_geometry_changed(mesh_source, origin_parts, new_parts, *, parent_draft_id="", parent_version_id=""):
+    """Return a fresh meshSource copy, invalidating stale GLB refs when geometry changed."""
+    if not isinstance(mesh_source, dict):
+        return None
+    ms = copy.deepcopy(mesh_source)
+    try:
+        changed = _geometry_sig(origin_parts) != _geometry_sig(new_parts)
+    except (TypeError, ValueError):
+        changed = True
+    if not changed:
+        return ms
+    sup_path = str(ms.get("glbPath") or ms.get("supersededGlbPath") or "")
+    sup_sha = str(ms.get("glbSha256") or ms.get("supersededGlbSha256") or "")
+    ms["geometryStale"] = True
+    ms["staleReason"] = "GEOMETRY_MODIFIED"
+    ms["supersededGlbPath"] = sup_path
+    ms["supersededGlbSha256"] = sup_sha
+    ms["glbPath"] = ""
+    ms["glbSha256"] = ""
+    ms["qaPassed"] = False
+    ms["preflightPassed"] = False
+    if parent_draft_id:
+        ms["parentDraftId"] = str(parent_draft_id)
+    if parent_version_id:
+        ms["parentVersionId"] = str(parent_version_id)
+    return ms
+
+
 def save_model(title, parts, context, *, manager=None):
     from ..config import APP_DATA_DIR
     from .creator_workbench_tools import AssetWorkbenchManager, workbench_service
@@ -84,6 +128,17 @@ def save_model(title, parts, context, *, manager=None):
                   - min(p["pos"][i] - p["size"][i]/2 for p in parts) for i in range(3)]
     if not all(.05 < span <= 500 for span in dimensions):
         raise ValueError("部件尺寸超出草稿范围，未保存。")
+    mesh_source = context.get("meshSource")
+    if isinstance(mesh_source, dict) and isinstance(context.get("parentParts"), list):
+        mesh_source = invalidate_mesh_source_if_geometry_changed(
+            mesh_source,
+            context.get("parentParts"),
+            parts,
+            parent_draft_id=str(context.get("draftId") or ""),
+            parent_version_id=str(context.get("versionId") or ""),
+        )
+    elif isinstance(mesh_source, dict):
+        mesh_source = copy.deepcopy(mesh_source)
     draft = manager.create_asset_draft(name=title, category=context.get("category") or "props", parts=parts, dimensions=dimensions,
                                        color_hex=parts[0]["color"], tags=list(context.get("tags") or ["agent_model"]), uv_verified=False,
                                        scale_xyz=context.get("scaleXYZ"), vfx_sockets=context.get("sockets"),
@@ -91,7 +146,7 @@ def save_model(title, parts, context, *, manager=None):
                                        rig=context.get("rig"),
                                        damage_states=context.get("damageStates"),
                                        toon_profile=context.get("toonProfile"),
-                                       mesh_source=context.get("meshSource"),
+                                       mesh_source=mesh_source,
                                        procedural_type=str(context.get("proceduralType") or ""),
                                        tree_recipe=context.get("treeRecipe"),
                                        project_id=context.get("projectId"),

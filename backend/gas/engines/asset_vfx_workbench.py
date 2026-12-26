@@ -13,11 +13,104 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 logger = logging.getLogger(__name__)
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.RLock] = {}
+_THREAD_FILE_LOCK_DEPTH = threading.local()
+
+
+def _norm_lock_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    key = _norm_lock_key(path)
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _cross_instance_lock(path: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    """Serialize mutations across separate manager instances and processes (re-entrant per thread)."""
+    key = _norm_lock_key(path)
+    tlock = _get_path_lock(path)
+    depths: Dict[str, int] = getattr(_THREAD_FILE_LOCK_DEPTH, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_FILE_LOCK_DEPTH.depths = depths
+    with tlock:
+        depth = depths.get(key, 0)
+        if depth > 0:
+            depths[key] = depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = depth
+            return
+        lock_path = path.with_name(f"{path.name}.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = None
+        locked = False
+        deadline = time.monotonic() + max(0.5, float(timeout_sec))
+        try:
+            fh = open(lock_path, "a+b")
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            while True:
+                try:
+                    if _msvcrt is not None:
+                        fh.seek(0)
+                        _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    if _fcntl is not None:
+                        _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    locked = False
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"workbench_lock_timeout:{path.name}")
+                    time.sleep(0.01)
+            depths[key] = 1
+            yield
+        finally:
+            depths.pop(key, None)
+            if fh is not None:
+                if locked:
+                    try:
+                        if _msvcrt is not None:
+                            fh.seek(0)
+                            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                        elif _fcntl is not None:
+                            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def _is_finite_number(val: Any) -> bool:
@@ -1245,9 +1338,9 @@ class AssetWorkbenchManager:
     """Modeling workbench: preflight validation, scoped in-place replacement & rollback."""
 
     def __init__(self, data_dir: Path) -> None:
-        self._lock = threading.RLock()
         self.path = Path(data_dir) / "asset_workbench.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = _get_path_lock(self.path)
         self._state = self._load()
 
     def _load(self) -> Dict[str, Any]:
@@ -3124,154 +3217,221 @@ class AssetWorkbenchManager:
         light_direction: Optional[List[float]] = None,
         toon_profile: Optional[Dict[str, Any]] = None,
         target_part: str = "",
+        expected_version_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        sync_parts_toon: bool = True,
         studio: Any = None,
         object_id: str = "",
     ) -> Dict[str, Any]:
-        draft = self._state.get("drafts", {}).get(draft_id)
-        if not draft:
-            return {"ok": False, "error": f"draft not found: {draft_id}"}
-        self._ensure_draft_meta(draft)
-        if draft.get("versionLocked"):
-            return {"ok": False, "error": "version_locked", "message": "资产处于版本锁定状态，请先解锁再修改材质。"}
-        cur = copy.deepcopy(draft["materials"].get(material_id) or {
-            "materialId": material_id,
-            "baseColor": draft.get("colorHex") or "#c8a97e",
-            "metallic": 0.0,
-            "roughness": 0.5,
-            "normalStrength": 0.3,
-            "emissiveColor": "#000000",
-            "emissiveStrength": 0.0,
-            "robloxMaterial": "SmoothPlastic",
-        })
-        try:
-            if base_color:
-                bc = str(base_color).strip()
-                if not _HEX_COLOR_RE.match(bc):
-                    return {"ok": False, "error": f"invalid base_color hex: {bc}"}
-                cur["baseColor"] = bc
-            if metallic is not None:
-                m_val = float(metallic)
-                if not math.isfinite(m_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["metallic"] = max(0.0, min(1.0, m_val))
-            if roughness is not None:
-                r_val = float(roughness)
-                if not math.isfinite(r_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["roughness"] = max(0.0, min(1.0, r_val))
-            if normal_strength is not None:
-                n_val = float(normal_strength)
-                if not math.isfinite(n_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["normalStrength"] = max(0.0, min(2.0, n_val))
-            if emissive_color:
-                ec = str(emissive_color).strip()
-                if not _HEX_COLOR_RE.match(ec):
-                    return {"ok": False, "error": f"invalid emissive_color hex: {ec}"}
-                cur["emissiveColor"] = ec
-            if emissive_strength is not None:
-                e_val = float(emissive_strength)
-                if not math.isfinite(e_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["emissiveStrength"] = max(0.0, min(10.0, e_val))
-            if roblox_material:
-                cur["robloxMaterial"] = str(roblox_material)
-            # Stylized toon / cel-shading & outline parameters (NPR/3渲2)
-            if isinstance(toon_profile, dict):
-                if shading == "" and toon_profile.get("shading"):
-                    shading = str(toon_profile["shading"])
-                if bands is None and toon_profile.get("bands") is not None:
-                    bands = int(toon_profile["bands"])
-                if shadow_threshold is None and toon_profile.get("shadowThreshold") is not None:
-                    shadow_threshold = float(toon_profile["shadowThreshold"])
-                if shadow_softness is None and toon_profile.get("shadowSoftness") is not None:
-                    shadow_softness = float(toon_profile["shadowSoftness"])
-                if not shadow_tint and toon_profile.get("shadowTint"):
-                    shadow_tint = str(toon_profile["shadowTint"])
-                if not rim_color and toon_profile.get("rimColor"):
-                    rim_color = str(toon_profile["rimColor"])
-                if rim_strength is None and toon_profile.get("rimStrength") is not None:
-                    rim_strength = float(toon_profile["rimStrength"])
-                if specular_step is None and toon_profile.get("specularStep") is not None:
-                    specular_step = float(toon_profile["specularStep"])
-                if outline is None and isinstance(toon_profile.get("outline"), dict):
-                    outline = toon_profile["outline"]
-                if light_direction is None and isinstance(toon_profile.get("lightDirection"), (list, tuple)):
-                    light_direction = list(toon_profile["lightDirection"])
-            if shading:
-                sh = str(shading).strip().lower()
-                if sh not in ("pbr", "toon", "cel", "stylized"):
-                    return {"ok": False, "error": f"invalid shading mode: {shading}"}
-                cur["shading"] = sh
-            if bands is not None:
-                cur["bands"] = max(2, min(8, int(bands)))
-            if shadow_threshold is not None:
-                st_val = float(shadow_threshold)
-                if not math.isfinite(st_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["shadowThreshold"] = max(0.0, min(1.0, st_val))
-            if shadow_softness is not None:
-                ss_val = float(shadow_softness)
-                if not math.isfinite(ss_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["shadowSoftness"] = max(0.0, min(1.0, ss_val))
-            if shadow_tint:
-                st_hex = str(shadow_tint).strip()
-                if not _HEX_COLOR_RE.match(st_hex):
-                    return {"ok": False, "error": f"invalid shadow_tint hex: {st_hex}"}
-                cur["shadowTint"] = st_hex
-            if rim_color:
-                rc_hex = str(rim_color).strip()
-                if not _HEX_COLOR_RE.match(rc_hex):
-                    return {"ok": False, "error": f"invalid rim_color hex: {rc_hex}"}
-                cur["rimColor"] = rc_hex
-            if rim_strength is not None:
-                rs_val = float(rim_strength)
-                if not math.isfinite(rs_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["rimStrength"] = max(0.0, min(2.0, rs_val))
-            if specular_step is not None:
-                sp_val = float(specular_step)
-                if not math.isfinite(sp_val):
-                    return {"ok": False, "error": "invalid numeric field in material profile"}
-                cur["specularStep"] = max(0.0, min(1.0, sp_val))
-            if isinstance(outline, dict):
-                out_norm: Dict[str, Any] = copy.deepcopy(cur.get("outline") or {})
-                if "enabled" in outline:
-                    out_norm["enabled"] = bool(outline["enabled"])
-                if outline.get("width") is not None:
-                    w_val = float(outline["width"])
-                    if not math.isfinite(w_val):
-                        return {"ok": False, "error": "invalid numeric field in outline.width"}
-                    out_norm["width"] = max(0.0, min(0.25, w_val))
-                if outline.get("color"):
-                    oc_hex = str(outline["color"]).strip()
-                    if not _HEX_COLOR_RE.match(oc_hex):
-                        return {"ok": False, "error": f"invalid outline.color hex: {oc_hex}"}
-                    out_norm["color"] = oc_hex
-                cur["outline"] = out_norm
-            if isinstance(light_direction, (list, tuple)) and len(light_direction) == 3:
-                ld_vals = [float(x) for x in light_direction]
-                if not all(math.isfinite(x) for x in ld_vals):
-                    return {"ok": False, "error": "invalid numeric field in lightDirection"}
-                cur["lightDirection"] = ld_vals
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "invalid numeric field in material profile"}
-        cur["updatedAt"] = _now_iso()
-        with self._lock:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            draft = self._state.get("drafts", {}).get(draft_id)
+            if not draft:
+                return {"ok": False, "error": f"draft not found: {draft_id}", "code": "NOT_FOUND"}
+            if project_id is not None:
+                _, access_err = self.check_draft_project_access(draft_id, project_id, allow_shared_read=False)
+                if access_err is not None:
+                    return access_err
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    rejected = copy.deepcopy(boundary_res)
+                    rejected["ok"] = False
+                    rejected.setdefault("draftId", draft_id)
+                    return rejected
+            self._ensure_draft_meta(draft)
+            if draft.get("versionLocked"):
+                return {"ok": False, "error": "version_locked", "message": "资产处于版本锁定状态，请先解锁再修改材质。"}
+            cur_vid = str(draft.get("versionId") or "").strip()
+            exp_vid = str(expected_version_id).strip() if expected_version_id is not None else ""
+            if exp_vid and exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "version_conflict",
+                    "code": "VERSION_CONFLICT",
+                    "conflict": True,
+                    "draftId": draft_id,
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                    "currentRevision": max(1, int(draft.get("revision") or 1)),
+                    "message": f"草稿版本冲突（期望 {exp_vid}，当前 {cur_vid}），已拒绝覆盖。",
+                }
+            cur = copy.deepcopy(draft["materials"].get(material_id) or {
+                "materialId": material_id,
+                "baseColor": draft.get("colorHex") or "#c8a97e",
+                "metallic": 0.0,
+                "roughness": 0.5,
+                "normalStrength": 0.3,
+                "emissiveColor": "#000000",
+                "emissiveStrength": 0.0,
+                "robloxMaterial": "SmoothPlastic",
+            })
+            try:
+                if base_color:
+                    bc = str(base_color).strip()
+                    if not _HEX_COLOR_RE.match(bc):
+                        return {"ok": False, "error": f"invalid base_color hex: {bc}"}
+                    cur["baseColor"] = bc
+                if metallic is not None:
+                    m_val = float(metallic)
+                    if not math.isfinite(m_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["metallic"] = max(0.0, min(1.0, m_val))
+                if roughness is not None:
+                    r_val = float(roughness)
+                    if not math.isfinite(r_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["roughness"] = max(0.0, min(1.0, r_val))
+                if normal_strength is not None:
+                    n_val = float(normal_strength)
+                    if not math.isfinite(n_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["normalStrength"] = max(0.0, min(2.0, n_val))
+                if emissive_color:
+                    ec = str(emissive_color).strip()
+                    if not _HEX_COLOR_RE.match(ec):
+                        return {"ok": False, "error": f"invalid emissive_color hex: {ec}"}
+                    cur["emissiveColor"] = ec
+                if emissive_strength is not None:
+                    e_val = float(emissive_strength)
+                    if not math.isfinite(e_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["emissiveStrength"] = max(0.0, min(10.0, e_val))
+                if roblox_material:
+                    cur["robloxMaterial"] = str(roblox_material)
+                # Stylized toon / cel-shading & outline parameters (NPR/3渲2)
+                if isinstance(toon_profile, dict):
+                    if shading == "" and toon_profile.get("shading"):
+                        shading = str(toon_profile["shading"])
+                    if bands is None and toon_profile.get("bands") is not None:
+                        bands = int(toon_profile["bands"])
+                    if shadow_threshold is None and toon_profile.get("shadowThreshold") is not None:
+                        shadow_threshold = float(toon_profile["shadowThreshold"])
+                    if shadow_softness is None and toon_profile.get("shadowSoftness") is not None:
+                        shadow_softness = float(toon_profile["shadowSoftness"])
+                    if not shadow_tint and toon_profile.get("shadowTint"):
+                        shadow_tint = str(toon_profile["shadowTint"])
+                    if not rim_color and toon_profile.get("rimColor"):
+                        rim_color = str(toon_profile["rimColor"])
+                    if rim_strength is None and toon_profile.get("rimStrength") is not None:
+                        rim_strength = float(toon_profile["rimStrength"])
+                    if specular_step is None and toon_profile.get("specularStep") is not None:
+                        specular_step = float(toon_profile["specularStep"])
+                    if outline is None and isinstance(toon_profile.get("outline"), dict):
+                        outline = toon_profile["outline"]
+                    if light_direction is None and isinstance(toon_profile.get("lightDirection"), (list, tuple)):
+                        light_direction = list(toon_profile["lightDirection"])
+                if shading:
+                    sh = str(shading).strip().lower()
+                    if sh not in ("pbr", "toon", "cel", "stylized"):
+                        return {"ok": False, "error": f"invalid shading mode: {shading}"}
+                    cur["shading"] = sh
+                if bands is not None:
+                    cur["bands"] = max(2, min(8, int(bands)))
+                if shadow_threshold is not None:
+                    st_val = float(shadow_threshold)
+                    if not math.isfinite(st_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["shadowThreshold"] = max(0.0, min(1.0, st_val))
+                if shadow_softness is not None:
+                    ss_val = float(shadow_softness)
+                    if not math.isfinite(ss_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["shadowSoftness"] = max(0.0, min(1.0, ss_val))
+                if shadow_tint:
+                    st_hex = str(shadow_tint).strip()
+                    if not _HEX_COLOR_RE.match(st_hex):
+                        return {"ok": False, "error": f"invalid shadow_tint hex: {st_hex}"}
+                    cur["shadowTint"] = st_hex
+                if rim_color:
+                    rc_hex = str(rim_color).strip()
+                    if not _HEX_COLOR_RE.match(rc_hex):
+                        return {"ok": False, "error": f"invalid rim_color hex: {rc_hex}"}
+                    cur["rimColor"] = rc_hex
+                if rim_strength is not None:
+                    rs_val = float(rim_strength)
+                    if not math.isfinite(rs_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["rimStrength"] = max(0.0, min(2.0, rs_val))
+                if specular_step is not None:
+                    sp_val = float(specular_step)
+                    if not math.isfinite(sp_val):
+                        return {"ok": False, "error": "invalid numeric field in material profile"}
+                    cur["specularStep"] = max(0.0, min(1.0, sp_val))
+                if isinstance(outline, dict):
+                    out_norm: Dict[str, Any] = copy.deepcopy(cur.get("outline") or {})
+                    if "enabled" in outline:
+                        out_norm["enabled"] = bool(outline["enabled"])
+                    if outline.get("width") is not None:
+                        w_val = float(outline["width"])
+                        if not math.isfinite(w_val):
+                            return {"ok": False, "error": "invalid numeric field in outline.width"}
+                        out_norm["width"] = max(0.0, min(0.25, w_val))
+                    if outline.get("color"):
+                        oc_hex = str(outline["color"]).strip()
+                        if not _HEX_COLOR_RE.match(oc_hex):
+                            return {"ok": False, "error": f"invalid outline.color hex: {oc_hex}"}
+                        out_norm["color"] = oc_hex
+                    cur["outline"] = out_norm
+                if isinstance(light_direction, (list, tuple)) and len(light_direction) == 3:
+                    ld_vals = [float(x) for x in light_direction]
+                    if not all(math.isfinite(x) for x in ld_vals):
+                        return {"ok": False, "error": "invalid numeric field in lightDirection"}
+                    cur["lightDirection"] = ld_vals
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid numeric field in material profile"}
+            cur["updatedAt"] = _now_iso()
             self._ensure_baseline_version_locked(draft, label="pre_material_edit")
-            prev_vid = str(draft.get("versionId") or "")
+            prev_vid = cur_vid
             next_rev = max(1, int(draft.get("revision") or 1)) + 1
             new_vid = f"mat_{next_rev}_{uuid.uuid4().hex[:6]}"
             draft["materials"][material_id] = cur
             if material_id == "primary" and base_color:
                 draft["colorHex"] = str(base_color).strip()
+            toon_keys = (
+                "shading",
+                "bands",
+                "shadowThreshold",
+                "shadowSoftness",
+                "shadowTint",
+                "rimColor",
+                "rimStrength",
+                "specularStep",
+                "outline",
+                "lightDirection",
+            )
+            toon_snapshot: Optional[Dict[str, Any]] = None
             if cur.get("shading") in ("toon", "cel", "stylized"):
-                draft["toonProfile"] = {
-                    k: copy.deepcopy(cur[k])
-                    for k in ("shading", "bands", "shadowThreshold", "shadowSoftness", "shadowTint", "rimColor", "rimStrength", "specularStep", "outline", "lightDirection")
-                    if k in cur
-                }
+                merged_toon = copy.deepcopy(draft["toonProfile"]) if isinstance(draft.get("toonProfile"), dict) else {}
+                for k in toon_keys:
+                    if k in cur:
+                        merged_toon[k] = copy.deepcopy(cur[k])
+                draft["toonProfile"] = merged_toon
+                toon_snapshot = merged_toon
+            elif cur.get("shading") == "pbr":
+                toon_snapshot = {"shading": "pbr"}
+                if isinstance(draft.get("toonProfile"), dict) and (
+                    material_id == "primary" or len(draft.get("materials") or {}) <= 1
+                ):
+                    draft["toonProfile"] = copy.deepcopy(toon_snapshot)
+            if sync_parts_toon and toon_snapshot is not None:
+                mat_count = len(draft.get("materials") or {})
+                target_p = str(target_part or "").strip()
+                for part in draft.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    p_name = str(part.get("name") or "").strip()
+                    if target_p and p_name != target_p:
+                        continue
+                    p_mat = str(part.get("materialId") or part.get("material") or "").strip()
+                    if (
+                        p_mat == material_id
+                        or (not p_mat and material_id == "primary")
+                        or (mat_count <= 1 and not target_p)
+                        or (target_p and p_name == target_p)
+                    ):
+                        part["toonProfile"] = copy.deepcopy(toon_snapshot)
             draft["previousVersionId"] = prev_vid
             draft["versionId"] = new_vid
             draft["revision"] = next_rev
@@ -3318,9 +3478,140 @@ class AssetWorkbenchManager:
             "luau": luau,
             "liveApplied": live_applied,
         }
+        if toon_snapshot is not None:
+            out["toonProfile"] = copy.deepcopy(toon_snapshot)
         if live_sync_error:
             out["liveSyncError"] = live_sync_error
         return out
+
+    def archive_or_delete_draft(
+        self,
+        draft_id: str,
+        *,
+        expected_version_id: str,
+        project_id: str,
+    ) -> Dict[str, Any]:
+        """Atomically archive (remove from active drafts) only when project and version match."""
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            draft = self._state.get("drafts", {}).get(draft_id)
+            if not draft:
+                return {"ok": False, "error": f"draft not found: {draft_id}", "code": "NOT_FOUND"}
+            _, access_err = self.check_draft_project_access(draft_id, project_id, allow_shared_read=False)
+            if access_err is not None:
+                return access_err
+            self._ensure_draft_meta(draft)
+            if draft.get("versionLocked"):
+                return {"ok": False, "error": "version_locked", "code": "VERSION_LOCKED"}
+            cur_vid = str(draft.get("versionId") or "").strip()
+            exp_vid = str(expected_version_id or "").strip()
+            if not exp_vid or exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "version_conflict",
+                    "code": "VERSION_CONFLICT",
+                    "conflict": True,
+                    "draftId": draft_id,
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                }
+            removed = self._state.get("drafts", {}).pop(draft_id)
+            removed["archivedAt"] = _now_iso()
+            self._state.setdefault("archivedDrafts", {})[draft_id] = removed
+            self._save()
+            return {
+                "ok": True,
+                "draftId": draft_id,
+                "archived": True,
+                "archivedVersionId": cur_vid,
+            }
+
+    def rollback_material_version(
+        self,
+        draft_id: str,
+        *,
+        target_version_id: str,
+        expected_current_version_id: str,
+        project_id: str,
+    ) -> Dict[str, Any]:
+        """Atomically roll back materials/toonProfile to target_version_id as a new version."""
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            draft = self._state.get("drafts", {}).get(draft_id)
+            if not draft:
+                return {"ok": False, "error": f"draft not found: {draft_id}", "code": "NOT_FOUND"}
+            _, access_err = self.check_draft_project_access(draft_id, project_id, allow_shared_read=False)
+            if access_err is not None:
+                return access_err
+            self._ensure_draft_meta(draft)
+            if draft.get("versionLocked"):
+                return {"ok": False, "error": "version_locked", "code": "VERSION_LOCKED"}
+            cur_vid = str(draft.get("versionId") or "").strip()
+            exp_vid = str(expected_current_version_id or "").strip()
+            if not exp_vid or exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "version_conflict",
+                    "code": "VERSION_CONFLICT",
+                    "conflict": True,
+                    "draftId": draft_id,
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                }
+            target_vid = str(target_version_id or "").strip()
+            target = next((v for v in (draft.get("versions") or []) if v.get("versionId") == target_vid), None)
+            if target is None:
+                return {
+                    "ok": False,
+                    "error": "version_not_found",
+                    "code": "VERSION_NOT_FOUND",
+                    "draftId": draft_id,
+                    "targetVersionId": target_vid,
+                }
+            target_state = copy.deepcopy(target.get("state") or {})
+            self._ensure_baseline_version_locked(draft, label="pre_material_rollback")
+            draft["materials"] = copy.deepcopy(target_state.get("materials") or {})
+            if "colorHex" in target_state and target_state.get("colorHex"):
+                draft["colorHex"] = target_state["colorHex"]
+            if isinstance(target_state.get("toonProfile"), dict):
+                draft["toonProfile"] = copy.deepcopy(target_state["toonProfile"])
+            else:
+                draft.pop("toonProfile", None)
+            target_parts_by_name = {
+                str(p.get("name") or ""): p
+                for p in (target_state.get("parts") or [])
+                if isinstance(p, dict) and p.get("name")
+            }
+            for part in draft.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                tp = target_parts_by_name.get(str(part.get("name") or ""))
+                if tp is None:
+                    continue
+                if isinstance(tp.get("toonProfile"), dict):
+                    part["toonProfile"] = copy.deepcopy(tp["toonProfile"])
+                else:
+                    part.pop("toonProfile", None)
+            next_rev = max(1, int(draft.get("revision") or 1)) + 1
+            new_vid = f"matrb_{next_rev}_{uuid.uuid4().hex[:6]}"
+            draft["previousVersionId"] = cur_vid
+            draft["restoredFromVersionId"] = target_vid
+            draft["versionId"] = new_vid
+            draft["revision"] = next_rev
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+            draft["updatedAt"] = _now_iso()
+            self._save()
+            return {
+                "ok": True,
+                "draftId": draft_id,
+                "versionId": new_vid,
+                "previousVersionId": cur_vid,
+                "restoredFromVersionId": target_vid,
+                "revision": next_rev,
+                "materials": copy.deepcopy(draft["materials"]),
+                "toonProfile": copy.deepcopy(draft.get("toonProfile")),
+            }
 
     async def update_material_profile_async(
         self,
@@ -4061,6 +4352,9 @@ DEFAULT_WIND_LANTERN_VFX: Dict[str, Any] = {
     "vfxId": "wind_lantern_flame",
     "name": "随风晃动的灯笼火光",
     "description": "雨夜营地灯笼分层特效：暖光、火星与轻烟三层独立可控",
+    "shared": True,
+    "revision": 1,
+    "versionId": "vfx_builtin_v1",
     "layers": [
         {
             "layerId": "layer_light",
@@ -4110,13 +4404,17 @@ class VfxWorkbenchManager:
     """Layered VFX editor: isolated layer edits, socket attach, explicit preview fidelity."""
 
     def __init__(self, data_dir: Path) -> None:
-        self._lock = threading.RLock()
         self.path = Path(data_dir) / "vfx_workbench.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._state = self._load()
-        if "wind_lantern_flame" not in self._state.setdefault("presets", {}):
-            self._state["presets"]["wind_lantern_flame"] = copy.deepcopy(DEFAULT_WIND_LANTERN_VFX)
-            self._save()
+        self._lock = _get_path_lock(self.path)
+        with _cross_instance_lock(self.path):
+            self._state = self._load()
+            presets = self._state.setdefault("presets", {})
+            if "wind_lantern_flame" not in presets:
+                presets["wind_lantern_flame"] = copy.deepcopy(DEFAULT_WIND_LANTERN_VFX)
+                self._save()
+            elif isinstance(presets.get("wind_lantern_flame"), dict) and not presets["wind_lantern_flame"].get("projectId"):
+                presets["wind_lantern_flame"].setdefault("shared", True)
 
     def _load(self) -> Dict[str, Any]:
         with self._lock:
@@ -4126,12 +4424,161 @@ class VfxWorkbenchManager:
         with self._lock:
             _atomic_write_json(self.path, self._state)
 
-    def list_presets(self) -> List[Dict[str, Any]]:
-        return [copy.deepcopy(p) for p in self._state.get("presets", {}).values()]
+    @staticmethod
+    def _ensure_vfx_version_meta(preset: Dict[str, Any]) -> None:
+        rev = max(1, int(preset.get("revision") or 1))
+        preset["revision"] = rev
+        if not str(preset.get("versionId") or "").strip():
+            preset["versionId"] = f"vfx_v{rev}"
 
-    def get_preset(self, vfx_id: str) -> Optional[Dict[str, Any]]:
-        p = self._state.get("presets", {}).get(vfx_id)
-        return copy.deepcopy(p) if p else None
+    def _bump_vfx_version(self, preset: Dict[str, Any], prefix: str = "vfx") -> tuple[str, str, int]:
+        self._ensure_vfx_version_meta(preset)
+        prev_vid = str(preset.get("versionId") or "")
+        next_rev = max(1, int(preset.get("revision") or 1)) + 1
+        new_vid = f"{prefix}_r{next_rev}_{uuid.uuid4().hex[:6]}"
+        preset["previousVersionId"] = prev_vid
+        preset["versionId"] = new_vid
+        preset["revision"] = next_rev
+        preset["updatedAt"] = _now_iso()
+        return prev_vid, new_vid, next_rev
+
+    def check_preset_project_access(
+        self,
+        preset_or_id: Union[str, Dict[str, Any]],
+        project_id: Optional[str],
+        *,
+        for_write: bool = False,
+        allow_shared_read: Optional[bool] = None,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Verify VFX preset ownership against active project (fail-closed when project_id is provided).
+
+        Returns (preset, err_dict), matching AssetWorkbenchManager.check_draft_project_access:
+        - (None, None) when preset does not exist
+        - (preset, None) when access is allowed
+        - (None, err_dict) when access is denied (WRONG_PROJECT/UNOWNED_PRESET/SHARED_READONLY/MISSING_ACTIVE_PROJECT)
+        """
+        if isinstance(preset_or_id, dict):
+            preset = preset_or_id
+            vid = str(preset.get("vfxId") or "")
+        else:
+            vid = str(preset_or_id or "").strip()
+            preset = self._state.get("presets", {}).get(vid)
+        if not isinstance(preset, dict):
+            return None, None
+        # Omitted project_id (None) keeps legacy unit-test compatibility.
+        if project_id is None:
+            return preset, None
+        req_pid = str(project_id).strip()
+        item_pid = str(preset.get("projectId") or "").strip()
+        is_shared = bool(preset.get("shared") or preset.get("isShared") or item_pid == "shared")
+        can_read_shared = (not for_write) if allow_shared_read is None else (bool(allow_shared_read) and not for_write)
+        if is_shared:
+            if not can_read_shared:
+                return None, {
+                    "ok": False,
+                    "error": "shared_preset_readonly",
+                    "code": "SHARED_READONLY",
+                    "vfxId": vid,
+                    "activeProjectId": req_pid,
+                    "detail": "内置共享特效预设只读，请先克隆到当前工程后再修改。",
+                }
+            return preset, None
+        if not req_pid:
+            return None, {
+                "ok": False,
+                "error": "missing_active_project",
+                "code": "MISSING_ACTIVE_PROJECT",
+                "vfxId": vid,
+                "presetProjectId": item_pid,
+                "activeProjectId": "",
+                "detail": "当前未激活工程，禁止访问或修改私有特效预设。",
+            }
+        if not item_pid:
+            return None, {
+                "ok": False,
+                "error": "unowned_preset",
+                "code": "UNOWNED_PRESET",
+                "vfxId": vid,
+                "presetProjectId": "",
+                "activeProjectId": req_pid,
+                "detail": "历史无归属特效预设不可自动授权给当前工程。",
+            }
+        if item_pid != req_pid:
+            return None, {
+                "ok": False,
+                "error": "wrong_project",
+                "code": "WRONG_PROJECT",
+                "vfxId": vid,
+                "presetProjectId": item_pid,
+                "activeProjectId": req_pid,
+                "detail": "特效预设不属于当前工程，已拒绝跨工程访问或修改。",
+            }
+        return preset, None
+
+    @staticmethod
+    def _check_expected_version(
+        preset: Dict[str, Any],
+        expected_version_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        VfxWorkbenchManager._ensure_vfx_version_meta(preset)
+        exp_vid = str(expected_version_id).strip() if expected_version_id is not None else ""
+        if not exp_vid:
+            return None
+        cur_vid = str(preset.get("versionId") or "").strip()
+        if exp_vid != cur_vid:
+            return {
+                "ok": False,
+                "error": "version_conflict",
+                "code": "VERSION_CONFLICT",
+                "conflict": True,
+                "vfxId": str(preset.get("vfxId") or ""),
+                "expectedVersionId": exp_vid,
+                "currentVersionId": cur_vid,
+                "currentRevision": max(1, int(preset.get("revision") or 1)),
+            }
+        return None
+
+    def list_presets(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        include_shared: bool = True,
+    ) -> List[Dict[str, Any]]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            all_presets = list(self._state.get("presets", {}).values())
+            if project_id is None:
+                return [copy.deepcopy(p) for p in all_presets]
+            req_pid = str(project_id).strip()
+            out: List[Dict[str, Any]] = []
+            for p in all_presets:
+                item_pid = str(p.get("projectId") or "").strip()
+                is_shared = bool(p.get("shared") or p.get("isShared") or item_pid == "shared")
+                if not req_pid:
+                    if include_shared and is_shared:
+                        out.append(copy.deepcopy(p))
+                    continue
+                if item_pid == req_pid or (include_shared and is_shared):
+                    out.append(copy.deepcopy(p))
+            return out
+
+    def get_preset(
+        self,
+        vfx_id: str,
+        *,
+        project_id: Optional[str] = None,
+        include_shared: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            p, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or p is None:
+                return None
+            if project_id is not None and not include_shared:
+                item_pid = str(p.get("projectId") or "").strip()
+                if bool(p.get("shared") or p.get("isShared") or item_pid == "shared"):
+                    return None
+            return copy.deepcopy(p)
 
     def create_vfx_preset(
         self,
@@ -4143,9 +4590,6 @@ class VfxWorkbenchManager:
         project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         req_vid = str(vfx_id).strip() if vfx_id else ""
-        if req_vid and req_vid in (self._state.get("presets") or {}):
-            raise ValueError(f"VFX_ID_CONFLICT: preset '{req_vid}' already exists")
-        vid = req_vid or f"vfx_{uuid.uuid4().hex[:8]}"
         normalized: List[Dict[str, Any]] = []
         for idx, raw in enumerate(layers or []):
             ltype = str(raw.get("type") or "particle")
@@ -4171,72 +4615,131 @@ class VfxWorkbenchManager:
                 "keyframes": copy.deepcopy(raw.get("keyframes") or []),
                 "revision": 1,
             })
-        preset = {
-            "vfxId": vid,
-            "name": name,
-            "description": description,
-            "layers": normalized,
-            "createdAt": _now_iso(),
-            **({"projectId": str(project_id).strip()} if project_id and str(project_id).strip() else {}),
-        }
-        with self._lock:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            if req_vid and req_vid in (self._state.get("presets") or {}):
+                raise ValueError(f"VFX_ID_CONFLICT: preset '{req_vid}' already exists")
+            vid = req_vid or f"vfx_{uuid.uuid4().hex[:8]}"
+            preset = {
+                "vfxId": vid,
+                "name": name,
+                "description": description,
+                "revision": 1,
+                "versionId": f"vfx_r1_{uuid.uuid4().hex[:6]}",
+                "layers": normalized,
+                "createdAt": _now_iso(),
+                **({"projectId": str(project_id).strip()} if project_id and str(project_id).strip() else {}),
+            }
             self._state.setdefault("presets", {})[vid] = preset
             self._save()
-        return copy.deepcopy(preset)
+            return copy.deepcopy(preset)
 
-    def preview_offline(self, vfx_id: str) -> Dict[str, Any]:
-        preset = self.get_preset(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+    def preview_offline(self, vfx_id: str, *, project_id: Optional[str] = None) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            preset = copy.deepcopy(preset)
         active_layers = [ly for ly in preset["layers"] if ly.get("enabled", True)]
         return {
             "ok": True,
             "vfxId": vfx_id,
             "name": preset["name"],
+            "versionId": preset.get("versionId"),
             "previewFidelity": "approximate_preview",
             "fidelityNote": "Offline preview is approximate; attach in live engine for verified render.",
             "activeLayerCount": len(active_layers),
             "layers": active_layers,
         }
 
-    def update_vfx_layer(self, vfx_id: str, layer_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        target = None
-        for ly in preset.get("layers", []):
-            if ly.get("layerId") == layer_id or ly.get("name") == layer_id:
-                target = ly
-                break
-        if target is None:
-            return {"ok": False, "error": f"layer not found: {layer_id}"}
-        if "delaySec" in patch:
-            try:
-                if not math.isfinite(float(patch["delaySec"])):
-                    return {"ok": False, "error": "non_finite_numeric_value:delaySec"}
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "invalid_numeric_value:delaySec"}
-        if isinstance(patch.get("params"), dict):
-            p_err = _validate_finite_vfx_value(patch["params"], "params")
-            if p_err:
-                return {"ok": False, "error": p_err}
-        if "keyframes" in patch:
-            kf_err = _validate_finite_vfx_value(patch["keyframes"], "keyframes")
-            if kf_err:
-                return {"ok": False, "error": kf_err}
-        for key in ("enabled", "delaySec", "loop", "trigger", "windSensitive", "keyframes", "name"):
-            if key in patch:
-                target[key] = copy.deepcopy(patch[key])
-        if isinstance(patch.get("params"), dict):
-            target.setdefault("params", {}).update(copy.deepcopy(patch["params"]))
-        target["revision"] = int(target.get("revision") or 1) + 1
-        self._save()
-        return {
-            "ok": True,
-            "vfxId": vfx_id,
-            "updatedLayer": copy.deepcopy(target),
-            "preset": copy.deepcopy(preset),
-        }
+    def update_vfx_layer(
+        self,
+        vfx_id: str,
+        layer_id: str,
+        patch: Dict[str, Any],
+        *,
+        project_id: Optional[str] = None,
+        expected_version_id: Optional[str] = None,
+        commit_boundary: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            if commit_boundary is not None:
+                boundary_res = commit_boundary()
+                if isinstance(boundary_res, dict) and boundary_res.get("ok") is False:
+                    rejected = copy.deepcopy(boundary_res)
+                    rejected["ok"] = False
+                    rejected.setdefault("vfxId", vfx_id)
+                    return rejected
+            ver_err = self._check_expected_version(preset, expected_version_id)
+            if ver_err is not None:
+                return ver_err
+            target = None
+            for ly in preset.get("layers", []):
+                if ly.get("layerId") == layer_id or ly.get("name") == layer_id:
+                    target = ly
+                    break
+            if target is None:
+                return {"ok": False, "error": f"layer not found: {layer_id}", "code": "LAYER_NOT_FOUND"}
+            if "delaySec" in patch:
+                try:
+                    if not math.isfinite(float(patch["delaySec"])):
+                        return {"ok": False, "error": "non_finite_numeric_value:delaySec"}
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "invalid_numeric_value:delaySec"}
+            if isinstance(patch.get("params"), dict):
+                p_err = _validate_finite_vfx_value(patch["params"], "params")
+                if p_err:
+                    return {"ok": False, "error": p_err}
+            if "keyframes" in patch:
+                kf_err = _validate_finite_vfx_value(patch["keyframes"], "keyframes")
+                if kf_err:
+                    return {"ok": False, "error": kf_err}
+            for key in ("enabled", "delaySec", "loop", "trigger", "windSensitive", "keyframes", "name"):
+                if key in patch:
+                    target[key] = copy.deepcopy(patch[key])
+            if isinstance(patch.get("params"), dict):
+                target.setdefault("params", {}).update(copy.deepcopy(patch["params"]))
+            target["revision"] = int(target.get("revision") or 1) + 1
+            prev_vid, new_vid, new_rev = self._bump_vfx_version(preset)
+            self._save()
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "versionId": new_vid,
+                "previousVersionId": prev_vid,
+                "revision": new_rev,
+                "updatedLayer": copy.deepcopy(target),
+                "preset": copy.deepcopy(preset),
+            }
+
+    def delete_vfx_preset(
+        self,
+        vfx_id: str,
+        *,
+        project_id: Optional[str] = None,
+        expected_version_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            ver_err = self._check_expected_version(preset, expected_version_id)
+            if ver_err is not None:
+                return ver_err
+            self._state.get("presets", {}).pop(vfx_id, None)
+            self._save()
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "deleted": True,
+                "deletedVersionId": str(preset.get("versionId") or ""),
+            }
 
     async def attach_vfx_to_socket(
         self,
@@ -4255,9 +4758,26 @@ class VfxWorkbenchManager:
         attach_part_name: str = "",
         local_offset: Optional[List[float]] = None,
     ) -> Dict[str, Any]:
-        preset = self.get_preset(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        if expected_project_id:
+            with _cross_instance_lock(self.path):
+                self.reload_state()
+                preset, access_err = self.check_preset_project_access(vfx_id, expected_project_id, for_write=False)
+                if access_err is not None:
+                    # Legacy caller compatibility: allow attach_vfx_sync when a preset created without projectId
+                    # is immediately attached in the same flow, while still blocking WRONG_PROJECT.
+                    if access_err.get("code") == "UNOWNED_PRESET":
+                        preset = self._state.get("presets", {}).get(vfx_id)
+                        if not isinstance(preset, dict):
+                            return {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                    else:
+                        return access_err
+                if preset is None:
+                    return {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                preset = copy.deepcopy(preset)
+        else:
+            preset = self.get_preset(vfx_id)
+            if not preset:
+                return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
         effective_layers = _normalize_vfx_layers_input(layers) if layers is not None else list(preset["layers"])
         if not effective_layers:
             effective_layers = list(preset["layers"])
@@ -4414,8 +4934,11 @@ class VfxWorkbenchManager:
     def reload_state(self) -> None:
         with self._lock:
             self._state = self._load()
-            if "wind_lantern_flame" not in self._state.setdefault("presets", {}):
-                self._state["presets"]["wind_lantern_flame"] = copy.deepcopy(DEFAULT_WIND_LANTERN_VFX)
+            presets = self._state.setdefault("presets", {})
+            if "wind_lantern_flame" not in presets:
+                presets["wind_lantern_flame"] = copy.deepcopy(DEFAULT_WIND_LANTERN_VFX)
+            elif isinstance(presets.get("wind_lantern_flame"), dict) and not presets["wind_lantern_flame"].get("projectId"):
+                presets["wind_lantern_flame"].setdefault("shared", True)
 
     def list_mounts(
         self,
@@ -4627,36 +5150,51 @@ class VfxWorkbenchManager:
         loop: bool = True,
         fps: int = 30,
         phases: Optional[List[Dict[str, Any]]] = None,
+        project_id: Optional[str] = None,
+        expected_version_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        self._ensure_preset_meta(preset)
-        try:
-            dur_raw = float(duration_sec)
-            if not math.isfinite(dur_raw):
-                return {"ok": False, "error": "non_finite_numeric_value:durationSec"}
-            dur = max(0.1, dur_raw)
-            fps_val = max(10, min(120, int(fps)))
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "invalid numeric field in timeline config"}
-        if phases is not None and (not isinstance(phases, list) or any(not isinstance(ph, dict) for ph in phases)):
-            return {"ok": False, "error": "phases must be a list of objects"}
-        tl = preset["timeline"]
-        tl["durationSec"] = dur
-        tl["loop"] = bool(loop)
-        tl["fps"] = fps_val
-        if phases is not None:
-            tl["phases"] = copy.deepcopy(phases)
-        else:
-            tl["phases"] = [
-                {"name": "anticipation", "startSec": 0.0, "endSec": round(dur * 0.2, 3)},
-                {"name": "impact", "startSec": round(dur * 0.2, 3), "endSec": round(dur * 0.55, 3)},
-                {"name": "afterglow", "startSec": round(dur * 0.55, 3), "endSec": round(dur, 3)},
-            ]
-        tl["updatedAt"] = _now_iso()
-        self._save()
-        return {"ok": True, "vfxId": vfx_id, "timeline": copy.deepcopy(tl)}
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            ver_err = self._check_expected_version(preset, expected_version_id)
+            if ver_err is not None:
+                return ver_err
+            self._ensure_preset_meta(preset)
+            try:
+                dur_raw = float(duration_sec)
+                if not math.isfinite(dur_raw):
+                    return {"ok": False, "error": "non_finite_numeric_value:durationSec"}
+                dur = max(0.1, dur_raw)
+                fps_val = max(10, min(120, int(fps)))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid numeric field in timeline config"}
+            if phases is not None and (not isinstance(phases, list) or any(not isinstance(ph, dict) for ph in phases)):
+                return {"ok": False, "error": "phases must be a list of objects"}
+            tl = preset["timeline"]
+            tl["durationSec"] = dur
+            tl["loop"] = bool(loop)
+            tl["fps"] = fps_val
+            if phases is not None:
+                tl["phases"] = copy.deepcopy(phases)
+            else:
+                tl["phases"] = [
+                    {"name": "anticipation", "startSec": 0.0, "endSec": round(dur * 0.2, 3)},
+                    {"name": "impact", "startSec": round(dur * 0.2, 3), "endSec": round(dur * 0.55, 3)},
+                    {"name": "afterglow", "startSec": round(dur * 0.55, 3), "endSec": round(dur, 3)},
+                ]
+            tl["updatedAt"] = _now_iso()
+            prev_vid, new_vid, new_rev = self._bump_vfx_version(preset)
+            self._save()
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "versionId": new_vid,
+                "previousVersionId": prev_vid,
+                "revision": new_rev,
+                "timeline": copy.deepcopy(tl),
+            }
 
     def add_timeline_cue(
         self,
@@ -4668,48 +5206,73 @@ class VfxWorkbenchManager:
         params: Optional[Dict[str, Any]] = None,
         phase: str = "",
         label: str = "",
+        project_id: Optional[str] = None,
+        expected_version_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        if action_type not in VALID_TIMELINE_CUE_TYPES:
-            return {"ok": False, "error": f"invalid cue action_type: {action_type}", "valid": sorted(VALID_TIMELINE_CUE_TYPES)}
-        self._ensure_preset_meta(preset)
-        if params is not None and not isinstance(params, dict):
-            return {"ok": False, "error": "cue params must be an object"}
-        tl = preset["timeline"]
-        try:
-            t_raw = float(time_sec)
-            if not math.isfinite(t_raw):
-                return {"ok": False, "error": "non_finite_numeric_value:timeSec"}
-            t = max(0.0, min(float(tl["durationSec"]), t_raw))
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "invalid time_sec value"}
-        resolved_phase = phase
-        if not resolved_phase:
-            for ph in tl.get("phases") or []:
-                if float(ph.get("startSec", 0.0)) <= t <= float(ph.get("endSec", tl["durationSec"])):
-                    resolved_phase = str(ph.get("name") or "")
-                    break
-        cue = {
-            "cueId": f"cue_{uuid.uuid4().hex[:6]}",
-            "timeSec": round(t, 3),
-            "actionType": action_type,
-            "layerId": str(layer_id or ""),
-            "phase": resolved_phase or "impact",
-            "label": str(label or f"{action_type}@{t:.2f}s"),
-            "params": copy.deepcopy(params or {}),
-        }
-        tl.setdefault("cues", []).append(cue)
-        tl["cues"].sort(key=lambda c: c["timeSec"])
-        self._save()
-        return {"ok": True, "vfxId": vfx_id, "cue": copy.deepcopy(cue), "cueCount": len(tl["cues"])}
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            ver_err = self._check_expected_version(preset, expected_version_id)
+            if ver_err is not None:
+                return ver_err
+            if action_type not in VALID_TIMELINE_CUE_TYPES:
+                return {"ok": False, "error": f"invalid cue action_type: {action_type}", "valid": sorted(VALID_TIMELINE_CUE_TYPES)}
+            self._ensure_preset_meta(preset)
+            if params is not None and not isinstance(params, dict):
+                return {"ok": False, "error": "cue params must be an object"}
+            tl = preset["timeline"]
+            try:
+                t_raw = float(time_sec)
+                if not math.isfinite(t_raw):
+                    return {"ok": False, "error": "non_finite_numeric_value:timeSec"}
+                t = max(0.0, min(float(tl["durationSec"]), t_raw))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid time_sec value"}
+            resolved_phase = phase
+            if not resolved_phase:
+                for ph in tl.get("phases") or []:
+                    if float(ph.get("startSec", 0.0)) <= t <= float(ph.get("endSec", tl["durationSec"])):
+                        resolved_phase = str(ph.get("name") or "")
+                        break
+            cue = {
+                "cueId": f"cue_{uuid.uuid4().hex[:6]}",
+                "timeSec": round(t, 3),
+                "actionType": action_type,
+                "layerId": str(layer_id or ""),
+                "phase": resolved_phase or "impact",
+                "label": str(label or f"{action_type}@{t:.2f}s"),
+                "params": copy.deepcopy(params or {}),
+            }
+            tl.setdefault("cues", []).append(cue)
+            tl["cues"].sort(key=lambda c: c["timeSec"])
+            prev_vid, new_vid, new_rev = self._bump_vfx_version(preset)
+            self._save()
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "versionId": new_vid,
+                "previousVersionId": prev_vid,
+                "revision": new_rev,
+                "cue": copy.deepcopy(cue),
+                "cueCount": len(tl["cues"]),
+            }
 
-    def preview_timeline_frames(self, vfx_id: str, *, sample_count: int = 8) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        self._ensure_preset_meta(preset)
+    def preview_timeline_frames(
+        self,
+        vfx_id: str,
+        *,
+        sample_count: int = 8,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            self._ensure_preset_meta(preset)
+            preset = copy.deepcopy(preset)
         tl = preset["timeline"]
         dur = max(0.1, float(tl.get("durationSec", 2.0)))
         n = max(2, min(60, int(sample_count)))
@@ -4753,72 +5316,118 @@ class VfxWorkbenchManager:
         pool_size: int = 8,
         auto_cleanup_sec: float = 3.0,
         conditions: Optional[Dict[str, Any]] = None,
+        project_id: Optional[str] = None,
+        expected_version_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        if event_type not in VALID_VFX_EVENT_TYPES:
-            return {"ok": False, "error": f"invalid event_type: {event_type}", "valid": sorted(VALID_VFX_EVENT_TYPES)}
-        self._ensure_preset_meta(preset)
-        if conditions is not None and not isinstance(conditions, dict):
-            return {"ok": False, "error": "conditions must be an object"}
-        try:
-            cd_raw = float(cooldown_sec)
-            clean_raw = float(auto_cleanup_sec)
-            if not (math.isfinite(cd_raw) and math.isfinite(clean_raw)):
-                return {"ok": False, "error": "non_finite_numeric_value:eventBinding"}
-            cd_val = max(0.0, cd_raw)
-            pool_val = max(1, int(pool_size))
-            clean_val = max(0.2, clean_raw)
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "invalid numeric field in event binding"}
-        binding = {
-            "bindingId": f"bind_{uuid.uuid4().hex[:6]}",
-            "vfxId": vfx_id,
-            "eventType": event_type,
-            "sourceTag": str(source_tag or ""),
-            "socketName": str(socket_name or "Socket_VFX"),
-            "cooldownSec": cd_val,
-            "poolSize": pool_val,
-            "autoCleanupSec": clean_val,
-            "conditions": copy.deepcopy(conditions or {}),
-            "createdAt": _now_iso(),
-        }
-        preset["eventBindings"].append(binding)
-        self._save()
-        luau = build_vfx_event_binding_luau(preset, binding)
-        return {"ok": True, "vfxId": vfx_id, "binding": copy.deepcopy(binding), "luau": luau}
-
-    def list_event_bindings(self, vfx_id: str = "") -> Dict[str, Any]:
-        if vfx_id:
-            preset = self._state.get("presets", {}).get(vfx_id)
-            if not preset:
-                return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=True)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            ver_err = self._check_expected_version(preset, expected_version_id)
+            if ver_err is not None:
+                return ver_err
+            if event_type not in VALID_VFX_EVENT_TYPES:
+                return {"ok": False, "error": f"invalid event_type: {event_type}", "valid": sorted(VALID_VFX_EVENT_TYPES)}
             self._ensure_preset_meta(preset)
-            return {"ok": True, "vfxId": vfx_id, "bindings": copy.deepcopy(preset["eventBindings"])}
-        all_bindings: List[Dict[str, Any]] = []
-        for p in self._state.get("presets", {}).values():
-            for b in p.get("eventBindings") or []:
-                all_bindings.append(copy.deepcopy(b))
-        return {"ok": True, "bindings": all_bindings}
+            if conditions is not None and not isinstance(conditions, dict):
+                return {"ok": False, "error": "conditions must be an object"}
+            try:
+                cd_raw = float(cooldown_sec)
+                clean_raw = float(auto_cleanup_sec)
+                if not (math.isfinite(cd_raw) and math.isfinite(clean_raw)):
+                    return {"ok": False, "error": "non_finite_numeric_value:eventBinding"}
+                cd_val = max(0.0, cd_raw)
+                pool_val = max(1, int(pool_size))
+                clean_val = max(0.2, clean_raw)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid numeric field in event binding"}
+            binding = {
+                "bindingId": f"bind_{uuid.uuid4().hex[:6]}",
+                "vfxId": vfx_id,
+                "eventType": event_type,
+                "sourceTag": str(source_tag or ""),
+                "socketName": str(socket_name or "Socket_VFX"),
+                "cooldownSec": cd_val,
+                "poolSize": pool_val,
+                "autoCleanupSec": clean_val,
+                "conditions": copy.deepcopy(conditions or {}),
+                "createdAt": _now_iso(),
+            }
+            preset["eventBindings"].append(binding)
+            prev_vid, new_vid, new_rev = self._bump_vfx_version(preset)
+            self._save()
+            luau = build_vfx_event_binding_luau(preset, binding)
+            return {
+                "ok": True,
+                "vfxId": vfx_id,
+                "versionId": new_vid,
+                "previousVersionId": prev_vid,
+                "revision": new_rev,
+                "binding": copy.deepcopy(binding),
+                "luau": luau,
+            }
 
-    def build_event_binding_luau(self, vfx_id: str, binding_id: str = "") -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        self._ensure_preset_meta(preset)
+    def list_event_bindings(
+        self,
+        vfx_id: str = "",
+        *,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            if vfx_id:
+                preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+                if err is not None or preset is None:
+                    return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                self._ensure_preset_meta(preset)
+                return {"ok": True, "vfxId": vfx_id, "bindings": copy.deepcopy(preset["eventBindings"])}
+            all_bindings: List[Dict[str, Any]] = []
+            req_pid = str(project_id).strip() if project_id is not None else None
+            for p in self._state.get("presets", {}).values():
+                if req_pid is not None:
+                    item_pid = str(p.get("projectId") or "").strip()
+                    is_shared = bool(p.get("shared") or p.get("isShared") or item_pid == "shared")
+                    if not (is_shared or (req_pid and item_pid == req_pid)):
+                        continue
+                for b in p.get("eventBindings") or []:
+                    all_bindings.append(copy.deepcopy(b))
+            return {"ok": True, "bindings": all_bindings}
+
+    def build_event_binding_luau(
+        self,
+        vfx_id: str,
+        binding_id: str = "",
+        *,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            self._ensure_preset_meta(preset)
+            preset = copy.deepcopy(preset)
         bindings = preset["eventBindings"]
         if not bindings:
             return {"ok": False, "error": "no_event_bindings"}
         target = next((b for b in bindings if b["bindingId"] == binding_id), bindings[-1]) if binding_id else bindings[-1]
         return {"ok": True, "vfxId": vfx_id, "bindingId": target["bindingId"], "luau": build_vfx_event_binding_luau(preset, target)}
 
-    def export_vfx_bundle(self, vfx_id: str, *, include_bindings: bool = True) -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        self._ensure_preset_meta(preset)
-        payload = copy.deepcopy(preset)
+    def export_vfx_bundle(
+        self,
+        vfx_id: str,
+        *,
+        include_bindings: bool = True,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            self._ensure_preset_meta(preset)
+            payload = copy.deepcopy(preset)
         if not include_bindings:
             payload["eventBindings"] = []
         checksum = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
@@ -4840,58 +5449,92 @@ class VfxWorkbenchManager:
     ) -> Dict[str, Any]:
         if not isinstance(bundle, dict) or not isinstance(bundle.get("preset"), dict):
             return {"ok": False, "error": "invalid_vfx_bundle"}
+        if project_id is not None and not str(project_id).strip():
+            return {
+                "ok": False,
+                "error": "missing_active_project",
+                "code": "MISSING_ACTIVE_PROJECT",
+                "detail": "当前未激活工程，禁止导入特效包。",
+            }
         incoming = copy.deepcopy(bundle["preset"])
         source_vid = str(incoming.get("vfxId") or "").strip()
         req_vid = str(new_vfx_id or "").strip()
-        if req_vid:
-            if req_vid in (self._state.get("presets") or {}):
-                return {
-                    "ok": False,
-                    "error": "VFX_ID_CONFLICT",
-                    "code": "VFX_ID_CONFLICT",
-                    "message": f"目标特效 ID '{req_vid}' 已存在，拒绝覆盖。",
-                }
-            vid = req_vid
-        else:
-            # Default safe behavior (G24): NEVER overwrite existing preset on import!
-            vid = f"vfx_{uuid.uuid4().hex[:8]}"
-            while vid in (self._state.get("presets") or {}):
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            if req_vid:
+                if req_vid in (self._state.get("presets") or {}):
+                    return {
+                        "ok": False,
+                        "error": "VFX_ID_CONFLICT",
+                        "code": "VFX_ID_CONFLICT",
+                        "message": f"目标特效 ID '{req_vid}' 已存在，拒绝覆盖。",
+                    }
+                vid = req_vid
+            else:
+                # Default safe behavior (G24): NEVER overwrite existing preset on import!
                 vid = f"vfx_{uuid.uuid4().hex[:8]}"
-        incoming["vfxId"] = vid
-        if source_vid:
-            incoming["importedFromVfxId"] = source_vid
-        if project_id and str(project_id).strip():
-            incoming["projectId"] = str(project_id).strip()
-        if new_name:
-            incoming["name"] = str(new_name)
-        incoming["importedAt"] = _now_iso()
-        self._ensure_preset_meta(incoming)
-        with self._lock:
+                while vid in (self._state.get("presets") or {}):
+                    vid = f"vfx_{uuid.uuid4().hex[:8]}"
+            incoming["vfxId"] = vid
+            incoming.pop("shared", None)
+            incoming.pop("isShared", None)
+            if source_vid:
+                incoming["importedFromVfxId"] = source_vid
+            if project_id is not None:
+                incoming["projectId"] = str(project_id).strip()
+            if new_name:
+                incoming["name"] = str(new_name)
+            incoming["revision"] = 1
+            incoming["versionId"] = f"vfx_r1_{uuid.uuid4().hex[:6]}"
+            incoming["importedAt"] = _now_iso()
+            self._ensure_preset_meta(incoming)
             self._state.setdefault("presets", {})[vid] = incoming
             self._save()
-        return {
-            "ok": True,
-            "vfxId": vid,
-            "importedFromVfxId": source_vid,
-            "importedAsCopy": not bool(req_vid),
-            "preset": copy.deepcopy(incoming),
-        }
+            return {
+                "ok": True,
+                "vfxId": vid,
+                "versionId": incoming["versionId"],
+                "importedFromVfxId": source_vid,
+                "importedAsCopy": not bool(req_vid),
+                "preset": copy.deepcopy(incoming),
+            }
 
-    def clone_vfx_preset(self, vfx_id: str, *, new_name: str = "", target_scene: str = "") -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
-        cloned = copy.deepcopy(preset)
-        new_id = f"vfx_{uuid.uuid4().hex[:8]}"
-        cloned["vfxId"] = new_id
-        cloned["name"] = str(new_name or f"{preset['name']} (副本)")
-        cloned["clonedFrom"] = vfx_id
-        if target_scene:
-            cloned["targetScene"] = str(target_scene)
-        cloned["createdAt"] = _now_iso()
-        self._state.setdefault("presets", {})[new_id] = cloned
-        self._save()
-        return {"ok": True, "sourceVfxId": vfx_id, "vfxId": new_id, "preset": copy.deepcopy(cloned)}
+    def clone_vfx_preset(
+        self,
+        vfx_id: str,
+        *,
+        new_name: str = "",
+        target_scene: str = "",
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+            if err is not None or preset is None:
+                return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+            cloned = copy.deepcopy(preset)
+            cloned.pop("shared", None)
+            cloned.pop("isShared", None)
+            new_id = f"vfx_{uuid.uuid4().hex[:8]}"
+            cloned["vfxId"] = new_id
+            cloned["name"] = str(new_name or f"{preset['name']} (副本)")
+            cloned["clonedFrom"] = vfx_id
+            cloned["revision"] = 1
+            cloned["versionId"] = f"vfx_r1_{uuid.uuid4().hex[:6]}"
+            if project_id is not None and str(project_id).strip():
+                cloned["projectId"] = str(project_id).strip()
+            if target_scene:
+                cloned["targetScene"] = str(target_scene)
+            cloned["createdAt"] = _now_iso()
+            self._state.setdefault("presets", {})[new_id] = cloned
+            self._save()
+            return {
+                "ok": True,
+                "sourceVfxId": vfx_id,
+                "vfxId": new_id,
+                "versionId": cloned["versionId"],
+                "preset": copy.deepcopy(cloned),
+            }
 
     async def batch_attach_vfx(
         self,
@@ -4904,9 +5547,26 @@ class VfxWorkbenchManager:
         expected_project_id: str = "",
         instance_refs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        preset = self.get_preset(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+        if expected_project_id:
+            with _cross_instance_lock(self.path):
+                self.reload_state()
+                preset, access_err = self.check_preset_project_access(vfx_id, expected_project_id, for_write=False)
+                if access_err is not None:
+                    # Legacy caller compatibility: allow attach_vfx_sync when a preset created without projectId
+                    # is immediately attached in the same flow, while still blocking WRONG_PROJECT.
+                    if access_err.get("code") == "UNOWNED_PRESET":
+                        preset = self._state.get("presets", {}).get(vfx_id)
+                        if not isinstance(preset, dict):
+                            return {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                    else:
+                        return access_err
+                if preset is None:
+                    return {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                preset = copy.deepcopy(preset)
+        else:
+            preset = self.get_preset(vfx_id)
+            if not preset:
+                return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
         target_list = list(targets or [])
         locked_sid = str(expected_studio_id or "").strip()
         if studio is not None and target_list:
@@ -5020,10 +5680,26 @@ class VfxWorkbenchManager:
             out["errorCode"] = halt_code
         return out
 
-    def audit_vfx_budget(self, vfx_id: str, *, target_platform: str = "mobile") -> Dict[str, Any]:
-        preset = self._state.get("presets", {}).get(vfx_id)
-        if not preset:
-            return {"ok": False, "error": f"vfx preset not found: {vfx_id}"}
+    def audit_vfx_budget(
+        self,
+        vfx_id: str,
+        *,
+        target_platform: str = "mobile",
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        # Do not clobber in-memory preset state when legacy callers mutate _state directly
+        # without an explicit project_id boundary check.
+        if project_id is not None:
+            with _cross_instance_lock(self.path):
+                self.reload_state()
+                preset, err = self.check_preset_project_access(vfx_id, project_id, for_write=False)
+                if err is not None or preset is None:
+                    return err or {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
+                preset = copy.deepcopy(preset)
+        else:
+            preset = self._state.get("presets", {}).get(vfx_id)
+            if not isinstance(preset, dict):
+                return {"ok": False, "error": f"vfx preset not found: {vfx_id}", "code": "NOT_FOUND"}
         layers = [ly for ly in preset.get("layers") or [] if ly.get("enabled", True)]
         est_particles = 0.0
         light_count = 0

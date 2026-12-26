@@ -8,7 +8,7 @@ import time
 from contextlib import closing, contextmanager
 
 from .. import editor_tasks as tasks
-from ..basic_models import save_model
+from ..basic_models import invalidate_mesh_source_if_geometry_changed, save_model
 from ..creator_workbench_tools import AssetWorkbenchManager, MapEditorEngine, workbench_service
 from ...engines.asset_vfx_workbench import compute_studio_placement_preflight
 from .contracts import digest, encode, uid
@@ -829,6 +829,14 @@ class _Call:
             "taskId": ctx.get("taskId") or ctx.get("turnId") or ctx.get("runId"),
             "operationId": ctx.get("operationId") or ctx.get("runId"),
         }
+        if not create and isinstance(origin.get("meshSource"), dict):
+            meta["meshSource"] = invalidate_mesh_source_if_geometry_changed(
+                origin["meshSource"],
+                origin.get("parts") or [],
+                parts,
+                parent_draft_id=str(origin.get("draftId") or ""),
+                parent_version_id=str(origin.get("versionId") or ""),
+            )
         after = None
         if frames:
             ctx["_previewFrameAcked"] = False
