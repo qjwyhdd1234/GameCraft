@@ -49,6 +49,16 @@ class TestMeshRuntimeContract(unittest.TestCase):
                 "material.patch": "modify",
             },
         )
+        # P2-01: DETAILED_SCHEMAS exposes nested Prim/Op/Toon/Outline definitions
+        self.assertEqual(set(mesh.DETAILED_SCHEMAS.keys()), set(expected_names))
+        gen_detail = mesh.DETAILED_SCHEMAS["mesh.generate"]
+        self.assertIn("primitives", gen_detail["args"])
+        self.assertIn("items", gen_detail["args"]["primitives"])
+        self.assertIn("enumByBackend", gen_detail["args"]["primitives"]["items"]["type"])
+        self.assertIn("operations", gen_detail["args"])
+        self.assertIn("toonProfile", gen_detail["args"])
+        self.assertIn("outline", gen_detail["args"]["toonProfile"]["fields"])
+        self.assertIn("STALE_GLB_ARTIFACT", mesh.DETAILED_SCHEMAS["mesh.inspect_glb"]["errorCodes"])
         for name, desc in mesh.TOOLS:
             end = _balanced_arg_block_end(desc)
             self.assertGreater(end, 0, f"Unbalanced arg block in {name}: {desc}")
@@ -313,7 +323,7 @@ class TestMeshCapabilitiesAndRealBackends(unittest.TestCase):
         recipe = json.loads((self.proj_a / gen["recipePath"]).read_text(encoding="utf-8"))
         self.assertEqual(recipe["toonProfile"]["shadowTint"], "#2b3058")
 
-        # Read back materials via material.inspect
+        # Read back materials via material.inspect and verify part-level toonProfile sync (P1-04)
         mat_insp = _run(
             mesh.invoke(None, "material.inspect", {"draftId": gen["draftId"]}, self.ctx_a)
         )
@@ -321,11 +331,47 @@ class TestMeshCapabilitiesAndRealBackends(unittest.TestCase):
         self.assertEqual(sorted(mat_insp["materialIds"]), ["accent", "grip", "primary"])
         self.assertEqual(mat_insp["toonProfile"]["rimColor"], "#8ad8ff")
         self.assertEqual(mat_insp["materials"]["primary"]["bands"], 3)
+        store_a = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        saved_draft = store_a.get_draft(gen["draftId"])
+        self.assertTrue(all((p.get("toonProfile") or {}).get("bands") == 3 for p in saved_draft["parts"]))
+        self.assertIn("undoToken", gen)
+
+        # Patch primary slot to 5 bands -> verify part sync + undoToken works
+        p5 = _run(
+            mesh.invoke(
+                None,
+                "material.patch",
+                {
+                    "draftId": gen["draftId"],
+                    "baseVersion": gen["versionId"],
+                    "materialId": "primary",
+                    "shading": "toon",
+                    "bands": 5,
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(p5["ok"], p5)
+        store_a.reload_state()
+        d5 = store_a.get_draft(gen["draftId"])
+        self.assertEqual(d5["toonProfile"]["bands"], 5)
+        blade_part = next(p for p in d5["parts"] if p["material"] == "primary")
+        self.assertEqual(blade_part["toonProfile"]["bands"], 5)
+
+        # Undo material patch via internal mesh.undo -> restores 3 bands cleanly
+        u_mat = _run(mesh.invoke(None, "mesh.undo", {"undoToken": p5["undoToken"]}, self.ctx_a))
+        self.assertTrue(u_mat["ok"], u_mat)
+        store_a.reload_state()
+        d_reverted = store_a.get_draft(gen["draftId"])
+        self.assertEqual(d_reverted["materials"]["primary"]["bands"], 3)
 
     def test_blender_qa_catches_floating_part_honestly(self):
         caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
         if "blender" not in caps["supportedBackends"]:
             self.skipTest("Blender executable not installed")
+
+        store_a = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        before_count = len(store_a.list_drafts(project_id="proj_a"))
 
         gen = _run(
             mesh.invoke(
@@ -348,9 +394,135 @@ class TestMeshCapabilitiesAndRealBackends(unittest.TestCase):
         self.assertTrue(gen["qaExecuted"])
         self.assertFalse(gen["qaPassed"])
         self.assertTrue(any("floating" in e for e in gen["qa"]["errors"]))
-        self.assertTrue(gen["localSaved"])
+        # P1-02: failed QA must NOT persist any draft or leave published artifacts behind!
+        self.assertEqual(gen["draftId"], "")
+        self.assertFalse(gen["localSaved"])
+        self.assertFalse(gen["mutated"])
+        self.assertFalse(gen["verified"])
         self.assertFalse(gen["studioApplied"])
         self.assertEqual(gen["targetCompatibility"], "not_tested")
+        store_a.reload_state()
+        self.assertEqual(len(store_a.list_drafts(project_id="proj_a")), before_count)
+        assets_dir = self.proj_a / ".gamecraft" / "assets"
+        self.assertFalse(assets_dir.exists() and any(assets_dir.iterdir()))
+
+    def test_late_project_switch_during_generate_discards_draft(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "blender" not in caps["supportedBackends"]:
+            self.skipTest("Blender executable not installed")
+
+        from unittest.mock import patch
+
+        flag = {"switched": False}
+        orig_runner = mesh.run_blender_script
+
+        def _switch_during_run(*args, **kwargs):
+            out = orig_runner(*args, **kwargs)
+            flag["switched"] = True
+            return out
+
+        ctx = dict(self.ctx_a, context_ok=lambda: not flag["switched"])
+        with patch.object(mesh, "run_blender_script", side_effect=_switch_during_run):
+            res = _run(
+                mesh.invoke(
+                    None,
+                    "mesh.generate",
+                    {
+                        "backend": "blender",
+                        "title": "Late Switch Cube",
+                        "primitives": [{"name": "box1", "type": "box", "size": [1, 1, 1], "pos": [0, 0.5, 0]}],
+                    },
+                    ctx,
+                )
+            )
+        self.assertTrue(flag["switched"])
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "SCOPE_CHANGED")
+        self.assertEqual(res["draftId"], "")
+        self.assertFalse(res["localSaved"])
+        self.assertFalse(res["mutated"])
+        store_a = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        store_a.reload_state()
+        self.assertEqual(len(store_a.list_drafts(project_id="proj_a")), 0)
+
+    def test_inspect_glb_rejects_stale_geometry_artifact(self):
+        draft = workbench_service(AssetWorkbenchManager, str(self.data_dir)).create_asset_draft(
+            name="StaleGlbDraft",
+            dimensions=[3, 1, 1],
+            parts=[{"name": "p", "shape": "block", "pos": [0, 0.5, 0], "size": [3, 1, 1], "color": "#334455"}],
+            project_id="proj_a",
+        )
+        store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        with store._lock:
+            stored = store._state["drafts"][draft["draftId"]]
+            stored["meshSource"] = {
+                "backend": "blender",
+                "geometryStale": True,
+                "staleReason": "GEOMETRY_MODIFIED",
+                "glbPath": "",
+                "supersededGlbPath": ".gamecraft/assets/mesh_old/model.glb",
+                "supersededGlbSha256": "deadbeef",
+            }
+            store._save()
+        res = _run(mesh.invoke(None, "mesh.inspect_glb", {"draftId": draft["draftId"]}, self.ctx_a))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "STALE_GLB_ARTIFACT")
+        self.assertTrue(res["geometryStale"])
+
+    def test_mesh_generate_undo_and_conflict_protection(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "sculta" not in caps["supportedBackends"]:
+            self.skipTest("Sculta CLI not installed")
+
+        gen = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "sculta",
+                    "title": "Undoable Cube",
+                    "previewSize": 256,
+                    "runQa": False,
+                    "primitives": [{"name": "c", "type": "box", "pos": [0, 0.5, 0], "size": [1, 1, 1]}],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(gen["ok"], gen)
+        did = gen["draftId"]
+        glb_file = self.proj_a / gen["glbPath"]
+        self.assertTrue(glb_file.is_file())
+
+        # Undo should cleanly remove unmodified draft and clean GLB directory
+        u_res = _run(mesh.invoke(None, "mesh.undo", {"undoToken": gen["undoToken"]}, self.ctx_a))
+        self.assertTrue(u_res["ok"], u_res)
+        self.assertFalse(glb_file.exists())
+        store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        store.reload_state()
+        self.assertIsNone(store.get_draft(did))
+
+        # Re-create and modify draft -> undo MUST conflict and preserve manual edit!
+        gen2 = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "sculta",
+                    "title": "Protected Cube",
+                    "previewSize": 256,
+                    "runQa": False,
+                    "primitives": [{"name": "c", "type": "box", "pos": [0, 0.5, 0], "size": [1, 1, 1]}],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(gen2["ok"], gen2)
+        store.update_material_profile(gen2["draftId"], material_id="primary", base_color="#112233")
+        u_conflict = _run(mesh.invoke(None, "mesh.undo", {"undoToken": gen2["undoToken"]}, self.ctx_a))
+        self.assertFalse(u_conflict["ok"])
+        self.assertEqual(u_conflict["code"], "VERSION_CONFLICT")
+        store.reload_state()
+        self.assertIsNotNone(store.get_draft(gen2["draftId"]))
 
 
 class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):

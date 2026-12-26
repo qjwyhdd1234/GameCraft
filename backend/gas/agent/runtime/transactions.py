@@ -817,6 +817,10 @@ async def undo_in_lock(
                 fn, name = vfx_entities.invoke, "entity.undo"
             elif op["tool"].startswith("project."):
                 fn, name = files.invoke, "project.undo"
+            elif op["tool"] in ("mesh.generate", "material.patch"):
+                from . import mesh as mesh_tools
+
+                fn, name = mesh_tools.invoke, "mesh.undo"
             else:
                 fn, name = editors.invoke, "stage.undo"
             ctx["callId"] = uid("undo")

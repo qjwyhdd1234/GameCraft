@@ -8,12 +8,14 @@ without granting any Roblox Studio write permission.
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import hashlib
 import inspect
 import json
 import math
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -216,6 +218,164 @@ EFFECTS: dict[str, str] = {
     "material.patch": "modify",
 }
 
+DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
+    "mesh.capabilities": {
+        "description": "Read-only probe of local Blender, Sculta/Forma, and GLB preflight availability. Never runs project scripts.",
+        "args": {},
+        "returns": ["installed", "accessible", "version", "supportedBackends", "supportedFormats", "supportedPrimitives", "supportedOperations", "reasonCode"],
+    },
+    "mesh.inspect_glb": {
+        "description": "Project-scoped GLB preflight and structure inspection. Rejects out-of-scope paths and stale GLBs on geometry-modified drafts.",
+        "args": {
+            "path": {"type": "string", "required": False, "description": "Project-relative .glb path inside project root."},
+            "draftId": {"type": "string", "required": False, "description": "Draft ID in the active project; rejects STALE_GLB_ARTIFACT if geometry changed."},
+            "maxTriangles": {"type": "integer", "required": False, "default": 20000, "min": 1},
+            "maxFileMb": {"type": "number", "required": False, "default": 20.0, "min": 0.01},
+            "maxOriginDistance": {"type": "number", "required": False, "default": 5.0, "min": 0.0},
+            "profile": {"type": "string", "required": False, "default": "roblox_default"},
+        },
+        "errorCodes": ["PATH_OUT_OF_SCOPE", "WRONG_PROJECT", "UNOWNED_DRAFT", "STALE_GLB_ARTIFACT", "NO_GLB_ARTIFACT", "INVALID_FORMAT"],
+    },
+    "mesh.generate": {
+        "description": "Sandboxed parametric mesh generation producing GLB + editable recipe source + immutable draft. Stages in temp dir and runs preflight + QA before publishing; arbitrary code/commands are forbidden.",
+        "coordinateSystem": "Y-up meters, right-handed; rotations in radians (auto-converted to Z-up for Blender/Sculta).",
+        "args": {
+            "backend": {"type": "string", "required": True, "enum": ["sculta", "blender"]},
+            "title": {"type": "string", "required": True, "minLength": 1, "maxLength": 80},
+            "category": {"type": "string", "required": False, "default": "props", "maxLength": 40},
+            "previewSize": {"type": "integer", "required": False, "default": 512, "min": 128, "max": 1024},
+            "runQa": {"type": "boolean", "required": False, "default": True},
+            "tags": {"type": "array", "required": False, "items": "string", "maxItems": 12},
+            "primitives": {
+                "type": "array",
+                "required": True,
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                    "name": {"type": "string", "required": False, "description": "Sanitized identifier; unique within recipe."},
+                    "type": {
+                        "type": "string",
+                        "required": False,
+                        "default": "box",
+                        "enumByBackend": {
+                            "blender": sorted(_BLENDER_PRIMITIVES),
+                            "sculta": sorted(_SCULTA_PRIMITIVES),
+                        },
+                    },
+                    "pos": {"type": "number[3]", "required": False, "default": [0.0, 0.5, 0.0], "min": -200.0, "max": 200.0, "unit": "m"},
+                    "size": {"type": "number[3]", "required": False, "default": [1.0, 1.0, 1.0], "min": 0.01, "max": 200.0, "unit": "m"},
+                    "rot": {"type": "number[3]", "required": False, "default": [0.0, 0.0, 0.0], "min": -62.84, "max": 62.84, "unit": "rad"},
+                    "radius": {"type": "number", "required": False, "min": 0.005, "max": 100.0, "unit": "m"},
+                    "radiusTop": {"type": "number", "required": False, "min": 0.0, "max": 100.0, "unit": "m"},
+                    "radiusBottom": {"type": "number", "required": False, "min": 0.005, "max": 100.0, "unit": "m"},
+                    "tubeRadius": {"type": "number", "required": False, "min": 0.005, "max": 50.0, "unit": "m"},
+                    "height": {"type": "number", "required": False, "min": 0.01, "max": 200.0, "unit": "m"},
+                    "segments": {"type": "integer", "required": False, "default": 24, "min": 6, "max": 64},
+                    "color": {"type": "hex", "required": False, "default": "#c8a97e", "pattern": "^#[0-9a-fA-F]{6}$"},
+                    "material": {"type": "string", "required": False, "default": "primary"},
+                    "metallic": {"type": "number", "required": False, "default": 0.0, "min": 0.0, "max": 1.0},
+                    "roughness": {"type": "number", "required": False, "default": 0.5, "min": 0.0, "max": 1.0},
+                    "emissiveColor": {"type": "hex", "required": False, "default": "#000000"},
+                    "emissiveStrength": {"type": "number", "required": False, "default": 0.0, "min": 0.0, "max": 10.0},
+                },
+            },
+            "operations": {
+                "type": "array",
+                "required": False,
+                "maxItems": 32,
+                "items": {
+                    "op": {
+                        "type": "string",
+                        "required": True,
+                        "enumByBackend": {
+                            "blender": sorted(_BLENDER_OPS),
+                            "sculta": sorted(_SCULTA_OPS),
+                        },
+                    },
+                    "target": {"type": "string", "required": True, "description": "Declared primitive name."},
+                    "other": {"type": "string", "required": False, "description": "Required for sculta cut/add/intersect; different primitive name."},
+                    "edges": {"type": "string", "required": False, "enum": sorted(_SCULTA_EDGE_SELECTORS), "default": "all"},
+                    "width": {"type": "number", "required": False, "min": 0.001, "max": 5.0, "default": 0.04},
+                    "segments": {"type": "integer", "required": False, "min": 1, "max": 6, "default": 2},
+                    "cuts": {"type": "integer", "required": False, "min": 1, "max": 3, "default": 1},
+                    "axis": {"type": "string", "required": False, "enum": ["x", "y", "z"], "default": "x"},
+                    "angle": {"type": "number", "required": False, "min": 1.0, "max": 180.0, "default": 35.0, "unit": "deg"},
+                },
+            },
+            "toonProfile": {
+                "type": "object",
+                "required": False,
+                "fields": {
+                    "shading": {"type": "string", "enum": ["pbr", "toon"], "default": "toon"},
+                    "bands": {"type": "integer", "min": 2, "max": 5, "default": 3},
+                    "shadowThreshold": {"type": "number", "min": 0.0, "max": 1.0, "default": 0.45},
+                    "shadowSoftness": {"type": "number", "min": 0.0, "max": 1.0, "default": 0.06},
+                    "shadowTint": {"type": "hex", "default": "#3a3e66"},
+                    "rimColor": {"type": "hex", "default": "#ffffff"},
+                    "rimStrength": {"type": "number", "min": 0.0, "max": 2.0, "default": 0.35},
+                    "specularStep": {"type": "number", "min": 0.0, "max": 1.0, "default": 0.7},
+                    "outline": {
+                        "type": "object",
+                        "fields": {
+                            "enabled": {"type": "boolean", "default": False},
+                            "width": {"type": "number", "min": 0.0, "max": 0.2, "default": 0.02},
+                            "color": {"type": "hex", "default": "#1a1a24"},
+                        },
+                    },
+                    "lightDirection": {"type": "number[3]", "default": [0.6, 0.8, 0.5], "description": "Non-zero vector."},
+                    "lightAzimuth": {"type": "number", "min": -360.0, "max": 360.0, "unit": "deg"},
+                    "lightElevation": {"type": "number", "min": -90.0, "max": 90.0, "unit": "deg"},
+                },
+            },
+        },
+        "forbiddenArgs": ["code", "script", "python", "command", "shell", "exec", "eval"],
+        "errorCodes": ["FORBIDDEN_ARGUMENT", "SCOPE_CHANGED", "BACKEND_NOT_INSTALLED", "QA_OR_PREFLIGHT_FAILED"],
+    },
+    "material.inspect": {
+        "description": "Read draft material slots, PBR/toon parameters, rig/sockets, and meshSource for the active project.",
+        "args": {
+            "draftId": {"type": "string", "required": True},
+            "versionId": {"type": "string", "required": False},
+            "materialId": {"type": "string", "required": False},
+        },
+    },
+    "material.patch": {
+        "description": "Optimistically patch one material slot using lock-internal version verification and commit boundary checks; creates a new version and supports undo.",
+        "args": {
+            "draftId": {"type": "string", "required": True},
+            "baseVersion": {"type": "string", "required": True, "description": "Must match current draft versionId."},
+            "materialId": {"type": "string", "required": False, "default": "primary"},
+            "baseColor": {"type": "hex"},
+            "metallic": {"type": "number", "min": 0.0, "max": 1.0},
+            "roughness": {"type": "number", "min": 0.0, "max": 1.0},
+            "normalStrength": {"type": "number", "min": 0.0, "max": 2.0},
+            "emissiveColor": {"type": "hex"},
+            "emissiveStrength": {"type": "number", "min": 0.0, "max": 10.0},
+            "robloxMaterial": {"type": "string"},
+            "targetPart": {"type": "string"},
+            "shading": {"type": "string", "enum": ["pbr", "toon"]},
+            "bands": {"type": "integer", "min": 2, "max": 5},
+            "shadowThreshold": {"type": "number", "min": 0.0, "max": 1.0},
+            "shadowSoftness": {"type": "number", "min": 0.0, "max": 1.0},
+            "shadowTint": {"type": "hex"},
+            "rimColor": {"type": "hex"},
+            "rimStrength": {"type": "number", "min": 0.0, "max": 2.0},
+            "specularStep": {"type": "number", "min": 0.0, "max": 1.0},
+            "outline": {
+                "type": "object",
+                "fields": {
+                    "enabled": {"type": "boolean"},
+                    "width": {"type": "number", "min": 0.0, "max": 0.2},
+                    "color": {"type": "hex"},
+                },
+            },
+            "lightDirection": {"type": "number[3]"},
+            "toonProfile": {"type": "object", "description": "Optional nested toon object merged before validation."},
+        },
+        "errorCodes": ["VERSION_CONFLICT", "VERSION_LOCKED", "WRONG_PROJECT", "UNOWNED_DRAFT", "SCOPE_CHANGED", "USER_STEER_PENDING"],
+    },
+}
+
 _CAP_CACHE: dict[str, Any] = {}
 _VERSION_PROBE_TIMEOUT_SEC = 10
 
@@ -342,6 +502,118 @@ def _store(ctx: dict[str, Any]) -> AssetWorkbenchManager:
     if not data_dir:
         raise ValueError("Host dataDir is required for asset workbench access.")
     return workbench_service(AssetWorkbenchManager, data_dir)
+
+
+def _check_commit_boundary(ctx: dict[str, Any], stage: str) -> dict[str, Any] | None:
+    """Enforce host commit boundary and context_ok right before any mutation or publish."""
+    boundary_cb = ctx.get("_checkCommitBoundary")
+    if callable(boundary_cb):
+        abort = boundary_cb()
+        if isinstance(abort, dict) and abort.get("ok") is False:
+            code = str(abort.get("code") or abort.get("error") or "SCOPE_CHANGED").upper()
+            status = str(abort.get("status") or "stale_target")
+            msg = str(abort.get("summary") or abort.get("message") or "提交边界校验未通过，已放弃本次写入。")
+            return _err(
+                code,
+                msg,
+                stage=stage,
+                data={"code": code, "status": status},
+                extra={
+                    "status": status,
+                    "mutated": False,
+                    "verified": False,
+                    "localSaved": False,
+                    "previewRendered": False,
+                    "studioApplied": False,
+                },
+            )
+    ctx_ok = ctx.get("context_ok")
+    if callable(ctx_ok) and not ctx_ok():
+        return _err(
+            "SCOPE_CHANGED",
+            "工程、会话或指令已变化，已放弃本次写入。",
+            stage=stage,
+            data={"code": "SCOPE_CHANGED", "status": "rejected"},
+            extra={
+                "status": "rejected",
+                "mutated": False,
+                "verified": False,
+                "localSaved": False,
+                "previewRendered": False,
+                "studioApplied": False,
+            },
+        )
+    return None
+
+
+def _encode_undo_token(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return "meshundo:" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_undo_token(token: Any) -> dict[str, Any]:
+    if not isinstance(token, str) or not token.startswith("meshundo:"):
+        raise ValueError("无效的网格/材质撤销凭据。")
+    body = token[len("meshundo:") :]
+    pad = "=" * ((4 - len(body) % 4) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode((body + pad).encode("ascii")).decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("网格/材质撤销凭据已损坏。") from exc
+    if not isinstance(data, dict) or data.get("kind") not in ("mesh_generate", "material_patch"):
+        raise ValueError("不支持的网格/材质撤销类型。")
+    return data
+
+
+async def _emit_model_frame_with_ack(
+    ctx: dict[str, Any],
+    *,
+    draft_id: str,
+    version_id: str,
+    title: str,
+    parts: list[dict[str, Any]],
+    toon_profile: dict[str, Any] | None,
+    materials: dict[str, dict[str, Any]],
+) -> bool:
+    """Emit a compliant model_frame event; return True ONLY on an explicit matching ACK dict."""
+    if not ctx.get("model_frames"):
+        return False
+    emit = ctx.get("emit")
+    if not callable(emit):
+        return False
+    event: dict[str, Any] = {
+        "type": "model_frame",
+        "turnId": ctx.get("turnId") or ctx.get("runId") or "",
+        "runId": ctx.get("runId") or "",
+        "callId": ctx.get("callId") or "",
+        "sessionId": ctx.get("sessionId") or "",
+        "seq": 1,
+        "draftId": draft_id,
+        "revision": version_id,
+        "projectId": ctx.get("projectId") or "",
+        "step": 1,
+        "title": title,
+        "parts": copy.deepcopy(parts),
+        "materials": copy.deepcopy(materials),
+        "label": "创建模型",
+    }
+    if toon_profile is not None:
+        event["toonProfile"] = copy.deepcopy(toon_profile)
+    try:
+        ack = await emit(event)
+    except Exception:
+        return False
+    if not isinstance(ack, dict) or ack.get("ok") is not True:
+        return False
+    if ack.get("draftId") is not None and str(ack.get("draftId")) != draft_id:
+        return False
+    if ack.get("revision") is not None and str(ack.get("revision")) != version_id:
+        return False
+    if ack.get("seq") is not None and ack.get("seq") != 1:
+        return False
+    if ack.get("step") is not None and ack.get("step") != 1:
+        return False
+    return True
 
 
 def _resolve_project_scope(
@@ -1060,7 +1332,10 @@ bpy.ops.export_scene.gltf(
 '''
 
 
-def _build_draft_parts(primitives: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _build_draft_parts(
+    primitives: list[dict[str, Any]],
+    toon_profile: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     for prim in primitives:
         shape = prim["type"]
@@ -1072,18 +1347,21 @@ def _build_draft_parts(primitives: list[dict[str, Any]]) -> list[dict[str, Any]]
             wb_shape = "ball"
         else:
             wb_shape = "block"
-        parts.append(
-            {
-                "name": prim["name"],
-                "shape": wb_shape,
-                "pos": list(prim["pos"]),
-                "size": list(prim["size"]),
-                "rot": list(prim["rot"]),
-                "color": prim["color"],
-                "material": prim["material"],
-                "sourceShape": shape,
-            }
-        )
+        part: dict[str, Any] = {
+            "name": prim["name"],
+            "shape": wb_shape,
+            "pos": list(prim["pos"]),
+            "size": list(prim["size"]),
+            "rot": list(prim["rot"]),
+            "color": prim["color"],
+            "material": prim["material"],
+            "roughness": prim["roughness"],
+            "metallic": prim["metallic"],
+            "sourceShape": shape,
+        }
+        if toon_profile is not None:
+            part["toonProfile"] = copy.deepcopy(toon_profile)
+        parts.append(part)
     return parts
 
 
@@ -1143,6 +1421,18 @@ def _persist_draft_mesh_meta(
         draft["materials"] = copy.deepcopy(materials)
         if toon_profile is not None:
             draft["toonProfile"] = copy.deepcopy(toon_profile)
+        # Keep part-level toonProfile synchronized with its referenced material slot / draft default
+        for part in draft.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            mat_id = str(part.get("material") or part.get("materialId") or "").strip()
+            slot = materials.get(mat_id) if mat_id else None
+            if isinstance(slot, dict) and slot.get("shading") is not None:
+                part["toonProfile"] = copy.deepcopy(
+                    {k: slot[k] for k in _TOON_ALLOWED_KEYS if k in slot and slot[k] is not None}
+                )
+            elif toon_profile is not None:
+                part["toonProfile"] = copy.deepcopy(toon_profile)
         draft["localSaved"] = True
         draft["previewRendered"] = False
         draft["studioApplied"] = False
@@ -1156,7 +1446,7 @@ def _invoke_material_update(
     draft_id: str,
     patch: dict[str, Any],
 ) -> dict[str, Any]:
-    """Call AssetWorkbenchManager.update_material_profile passing all supported PBR and Toon kwargs."""
+    """Call AssetWorkbenchManager.update_material_profile passing all supported PBR, Toon, and concurrency kwargs."""
     sig = inspect.signature(store.update_material_profile)
     params = sig.parameters
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -1201,14 +1491,24 @@ def _invoke_material_update(
     if filtered_toon and ("toon_profile" in params or accepts_kwargs):
         candidate_kwargs["toon_profile"] = filtered_toon
 
+    # Concurrency, project isolation, commit boundary, and part sync kwargs (P0-02 / P1-01 / P1-04)
+    guard_map = {
+        "expectedVersionId": "expected_version_id",
+        "projectId": "project_id",
+        "commitBoundary": "commit_boundary",
+        "syncPartsToon": "sync_parts_toon",
+    }
+    for src_k, dst_k in guard_map.items():
+        if src_k in patch and patch[src_k] is not None and (accepts_kwargs or dst_k in params):
+            candidate_kwargs[dst_k] = patch[src_k]
+
     # Only pass keys accepted by the actual method signature when **kwargs is absent
     call_kwargs = (
         candidate_kwargs
         if accepts_kwargs
         else {k: v for k, v in candidate_kwargs.items() if k in params}
     )
-    res = store.update_material_profile(draft_id, **call_kwargs)
-    return res
+    return store.update_material_profile(draft_id, **call_kwargs)
 
 
 def _handle_capabilities() -> dict[str, Any]:
@@ -1244,8 +1544,40 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
         if denied is not None:
             return denied
         mesh_src = (draft or {}).get("meshSource") if isinstance(draft, dict) else None
-        raw_path = str((mesh_src or {}).get("glbPath") or "").strip()
+        mesh_src_dict = mesh_src if isinstance(mesh_src, dict) else {}
+        if mesh_src_dict.get("geometryStale") is True:
+            stale_reason = str(mesh_src_dict.get("staleReason") or "GEOMETRY_MODIFIED")
+            return _err(
+                "STALE_GLB_ARTIFACT",
+                f"草稿 {raw_draft_id} 几何已修改（{stale_reason}），原 GLB 已失效，禁止继续把旧 GLB 当作当前产物。",
+                stage="mesh.inspect_glb",
+                data={
+                    "draftId": raw_draft_id,
+                    "geometryStale": True,
+                    "staleReason": stale_reason,
+                    "supersededGlbPath": mesh_src_dict.get("supersededGlbPath") or "",
+                    "supersededGlbSha256": mesh_src_dict.get("supersededGlbSha256") or "",
+                },
+                extra={
+                    "geometryStale": True,
+                    "staleReason": stale_reason,
+                    "draftId": raw_draft_id,
+                },
+            )
+        raw_path = str(mesh_src_dict.get("glbPath") or "").strip()
         if not raw_path:
+            if mesh_src_dict.get("supersededGlbPath"):
+                return _err(
+                    "STALE_GLB_ARTIFACT",
+                    f"草稿 {raw_draft_id} 当前无有效 GLB 产物（旧 GLB 已失效，需按新几何重新生成）。",
+                    stage="mesh.inspect_glb",
+                    data={
+                        "draftId": raw_draft_id,
+                        "geometryStale": True,
+                        "supersededGlbPath": mesh_src_dict.get("supersededGlbPath"),
+                    },
+                    extra={"geometryStale": True, "draftId": raw_draft_id},
+                )
             return _err(
                 "NO_GLB_ARTIFACT",
                 f"草稿 {raw_draft_id} 尚未关联 GLB 产物。",
@@ -1398,242 +1730,363 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     except Exception as exc:
         return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.generate")
 
-    # Isolated job directory strictly inside project root
+    # Stage in isolated temporary directory strictly inside project root.
+    # Nothing is published into .gamecraft/assets/ or AssetWorkbenchManager until
+    # boundary checks, GLB preflight, and Blender Mesh QA all pass.
     job_id = uuid.uuid4().hex[:10]
     assets_root = project_root / ".gamecraft" / "assets"
+    tmp_root = project_root / ".gamecraft" / ".tmp"
+    tmp_dir = tmp_root / f"mesh_{job_id}"
     job_dir = assets_root / f"mesh_{job_id}"
+    published = False
     try:
-        job_dir_resolved = job_dir.resolve()
-        if project_root.resolve() not in job_dir_resolved.parents:
+        root_res = project_root.resolve()
+        if root_res not in tmp_dir.resolve().parents or root_res not in job_dir.resolve().parents:
             return _err("PATH_OUT_OF_SCOPE", "生成目录越界。", stage="mesh.generate")
-        job_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return _err("IO_ERROR", f"创建沙箱资产目录失败：{exc}", stage="mesh.generate")
+        return _err("IO_ERROR", f"创建临时沙箱目录失败：{exc}", stage="mesh.generate")
 
-    recipe: dict[str, Any] = {
-        "schemaVersion": "gamecraft.mesh_recipe.v1",
-        "jobId": job_id,
-        "backend": backend,
-        "title": title,
-        "category": category,
-        "primitives": primitives,
-        "operations": operations,
-        "toonProfile": toon_profile,
-        "createdAt": _now_iso(),
-    }
-    recipe_path = job_dir / "recipe.json"
-    glb_path = job_dir / "model.glb"
-    png_path = job_dir / "preview.png"
-    rel_recipe = recipe_path.relative_to(project_root).as_posix()
-    rel_glb = glb_path.relative_to(project_root).as_posix()
-    rel_png: str | None = None
-
-    recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # Generate server-authored safe script
     try:
-        if backend == "sculta":
-            editable_path = job_dir / "source.sculta"
-            source_text = _build_sculta_script(primitives, operations)
-            editable_path.write_text(source_text, encoding="utf-8")
-            rel_editable = editable_path.relative_to(project_root).as_posix()
-            runner_res = await asyncio.to_thread(
-                run_sculta_eval,
-                project_root,
-                script_path=rel_editable,
-                out_mesh=rel_glb,
-                render_png=png_path.relative_to(project_root).as_posix(),
-                size=preview_size,
-                scene=True,
-                strict=True,
+        boundary_err = _check_commit_boundary(ctx, "mesh.generate")
+        if boundary_err is not None:
+            boundary_err["draftId"] = ""
+            return boundary_err
+
+        recipe: dict[str, Any] = {
+            "schemaVersion": "gamecraft.mesh_recipe.v1",
+            "jobId": job_id,
+            "backend": backend,
+            "title": title,
+            "category": category,
+            "primitives": primitives,
+            "operations": operations,
+            "toonProfile": toon_profile,
+            "createdAt": _now_iso(),
+        }
+        rel_dir = job_dir.relative_to(project_root).as_posix()
+        rel_recipe = f"{rel_dir}/recipe.json"
+        rel_glb = f"{rel_dir}/model.glb"
+        rel_editable = f"{rel_dir}/source.sculta" if backend == "sculta" else f"{rel_dir}/source.py"
+        rel_png: str | None = None
+
+        tmp_recipe_path = tmp_dir / "recipe.json"
+        tmp_glb_path = tmp_dir / "model.glb"
+        tmp_png_path = tmp_dir / "preview.png"
+        tmp_editable_path = tmp_dir / ("source.sculta" if backend == "sculta" else "source.py")
+        tmp_rel_editable = tmp_editable_path.relative_to(project_root).as_posix()
+        tmp_rel_glb = tmp_glb_path.relative_to(project_root).as_posix()
+        tmp_rel_png = tmp_png_path.relative_to(project_root).as_posix()
+
+        tmp_recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Generate server-authored safe script
+        try:
+            if backend == "sculta":
+                source_text = _build_sculta_script(primitives, operations)
+                tmp_editable_path.write_text(source_text, encoding="utf-8")
+                runner_res = await asyncio.to_thread(
+                    run_sculta_eval,
+                    project_root,
+                    script_path=tmp_rel_editable,
+                    out_mesh=tmp_rel_glb,
+                    render_png=tmp_rel_png,
+                    size=preview_size,
+                    scene=True,
+                    strict=True,
+                    timeout=90,
+                )
+            else:
+                source_text = _build_blender_script(recipe, tmp_glb_path)
+                tmp_editable_path.write_text(source_text, encoding="utf-8")
+                runner_res = await asyncio.to_thread(
+                    run_blender_script,
+                    tmp_dir,
+                    code=source_text,
+                    factory_startup=True,
+                    timeout=120,
+                )
+        except FileNotFoundError as exc:
+            return _err(
+                "BACKEND_NOT_INSTALLED",
+                f"后端 {backend} 未安装：{exc}",
+                stage="mesh.generate",
+                data={"backend": backend, "jobId": job_id, "draftId": "", "localSaved": False},
+                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+            )
+        except PermissionError as exc:
+            return _err(
+                "PATH_OUT_OF_SCOPE",
+                str(exc),
+                stage="mesh.generate",
+                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+            )
+        except Exception as exc:
+            return _err(
+                "BACKEND_EXECUTION_ERROR",
+                f"后端 {backend} 执行异常：{exc}",
+                stage="mesh.generate",
+                data={"backend": backend, "jobId": job_id, "draftId": "", "localSaved": False},
+                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+            )
+
+        # P1-01: Mandatory post-compute boundary re-check before QA publish or draft creation
+        boundary_err = _check_commit_boundary(ctx, "mesh.generate")
+        if boundary_err is not None:
+            boundary_err["draftId"] = ""
+            boundary_err["data"]["draftId"] = ""
+            boundary_err["data"]["localSaved"] = False
+            boundary_err["data"]["jobId"] = job_id
+            return boundary_err
+
+        if not runner_res.get("ok") or not tmp_glb_path.is_file() or tmp_glb_path.stat().st_size == 0:
+            diag = runner_res.get("diagnosis") or {}
+            err_kind = str(diag.get("errorKind") or "generation_failed")
+            return _err(
+                err_kind.upper(),
+                str(diag.get("fixHint") or runner_res.get("stderr") or f"{backend} 生成 GLB 失败。"),
+                stage="mesh.generate",
+                data={
+                    "backend": backend,
+                    "jobId": job_id,
+                    "draftId": "",
+                    "localSaved": False,
+                    "returncode": runner_res.get("returncode"),
+                    "errorKind": err_kind,
+                    "stderrTail": str(runner_res.get("stderr") or "")[-600:],
+                },
+                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+            )
+
+        # Mandatory GLB preflight check on the staged artifact
+        glb_bytes = tmp_glb_path.read_bytes()
+        glb_sha256 = hashlib.sha256(glb_bytes).hexdigest()
+        pf = inspect_glb_preflight(tmp_glb_path)
+        metrics = pf.get("metrics") or {}
+        triangles = int(metrics.get("triangleCount") or 0)
+        mesh_count = int(metrics.get("meshCount") or 0)
+        preflight_passed = bool(pf.get("passed"))
+
+        # Optional/automatic Blender Mesh QA BEFORE publishing or creating any draft
+        qa_executed = False
+        qa_passed: bool | None = None
+        qa_summary: dict[str, Any] | None = None
+        if run_qa and preflight_passed:
+            qa_res = await asyncio.to_thread(
+                run_blender_mesh_qa,
+                tmp_dir,
+                model_path=tmp_glb_path,
+                profile="game",
                 timeout=90,
             )
-            if png_path.is_file() and png_path.stat().st_size > 0:
-                rel_png = png_path.relative_to(project_root).as_posix()
-        else:
-            editable_path = job_dir / "source.py"
-            source_text = _build_blender_script(recipe, glb_path)
-            editable_path.write_text(source_text, encoding="utf-8")
-            rel_editable = editable_path.relative_to(project_root).as_posix()
-            runner_res = await asyncio.to_thread(
-                run_blender_script,
-                job_dir,
-                code=source_text,
-                factory_startup=True,
-                timeout=120,
-            )
-    except FileNotFoundError as exc:
-        return _err(
-            "BACKEND_NOT_INSTALLED",
-            f"后端 {backend} 未安装：{exc}",
-            stage="mesh.generate",
-            data={"backend": backend, "jobId": job_id, "recipePath": rel_recipe},
-        )
-    except PermissionError as exc:
-        return _err("PATH_OUT_OF_SCOPE", str(exc), stage="mesh.generate")
-    except Exception as exc:
-        return _err(
-            "BACKEND_EXECUTION_ERROR",
-            f"后端 {backend} 执行异常：{exc}",
-            stage="mesh.generate",
-            data={"backend": backend, "jobId": job_id},
-        )
+            if qa_res.get("available"):
+                qa_executed = bool(qa_res.get("ok"))
+                qa_passed = bool(qa_res.get("passed")) if qa_executed else False
+                rep = qa_res.get("report") if isinstance(qa_res.get("report"), dict) else {}
+                qa_summary = {
+                    "executed": qa_executed,
+                    "passed": qa_passed,
+                    "errorCount": len(rep.get("errors") or []) if rep else None,
+                    "warningCount": len(rep.get("warnings") or []) if rep else None,
+                    "errors": [str(x)[:200] for x in (rep.get("errors") or [])[:10]] if rep else [],
+                    "warnings": [str(x)[:200] for x in (rep.get("warnings") or [])[:10]] if rep else [],
+                    "error": qa_res.get("error") if not qa_executed else "",
+                }
+            else:
+                qa_summary = {
+                    "executed": False,
+                    "passed": None,
+                    "reason": str(qa_res.get("error") or "Blender QA 不可用"),
+                }
 
-    if not runner_res.get("ok") or not glb_path.is_file() or glb_path.stat().st_size == 0:
-        diag = runner_res.get("diagnosis") or {}
-        err_kind = str(diag.get("errorKind") or "generation_failed")
-        return _err(
-            err_kind.upper(),
-            str(diag.get("fixHint") or runner_res.get("stderr") or f"{backend} 生成 GLB 失败。"),
-            stage="mesh.generate",
-            data={
+        # P1-02: QA / preflight failure MUST NOT persist any draft or publish files!
+        overall_ok = preflight_passed and (qa_passed is not False)
+        if not overall_ok:
+            fail_receipt: dict[str, Any] = {
+                "ok": False,
+                "draftId": "",
+                "versionId": "",
                 "backend": backend,
                 "jobId": job_id,
-                "returncode": runner_res.get("returncode"),
-                "errorKind": err_kind,
+                "glbPath": "",
+                "editableSourcePath": "",
+                "recipePath": "",
+                "previewImagePath": None,
+                "glbSha256": glb_sha256,
+                "triangles": triangles,
+                "meshCount": mesh_count,
+                "preflightPassed": preflight_passed,
+                "preflight": pf,
+                "qaExecuted": qa_executed,
+                "qaPassed": qa_passed,
+                "qa": qa_summary,
+                "localSaved": False,
+                "previewRendered": False,
+                "studioApplied": False,
+                "targetCompatibility": "not_tested",
+            }
+            fail_summary = (
+                f"{backend} 网格预检或 QA 未通过（{triangles} 三角面，"
+                f"预检{'通过' if preflight_passed else '未通过'}，"
+                f"QA {'通过' if qa_passed is True else ('未通过' if qa_passed is False else '未执行')}），"
+                f"未保存正式草稿，临时产物已清理。"
+            )
+            return _err(
+                "QA_OR_PREFLIGHT_FAILED",
+                fail_summary,
+                stage="mesh.generate",
+                data=fail_receipt,
+                extra={**fail_receipt, "mutated": False, "verified": False},
+            )
+
+        # Final commit boundary re-check immediately before publishing artifacts & creating draft
+        boundary_err = _check_commit_boundary(ctx, "mesh.generate")
+        if boundary_err is not None:
+            boundary_err["draftId"] = ""
+            boundary_err["data"]["draftId"] = ""
+            boundary_err["data"]["localSaved"] = False
+            boundary_err["data"]["jobId"] = job_id
+            return boundary_err
+
+        # Atomic publish from temp staging dir into .gamecraft/assets/mesh_<job_id>/
+        assets_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tmp_dir), str(job_dir))
+        published = True
+        if (job_dir / "preview.png").is_file() and (job_dir / "preview.png").stat().st_size > 0:
+            rel_png = f"{rel_dir}/preview.png"
+
+        parts = _build_draft_parts(primitives, toon_profile)
+        materials = _build_materials_map(primitives, toon_profile)
+        dims = _compute_bounds_dims(primitives)
+        primary_color = primitives[0]["color"]
+        tags_raw = args.get("tags")
+        tags = [str(t)[:32] for t in tags_raw[:12] if isinstance(t, str) and t.strip()] if isinstance(tags_raw, list) else []
+        if backend not in tags:
+            tags.append(backend)
+        if toon_profile and toon_profile.get("shading") == "toon" and "toon" not in tags:
+            tags.append("toon")
+
+        draft_id = ""
+        try:
+            draft_base = store.create_asset_draft(
+                name=title,
+                category=category,
+                dimensions=dims,
+                color_hex=primary_color,
+                parts=parts,
+                tags=tags,
+                project_id=pid,
+            )
+            draft_id = str(draft_base["draftId"])
+            mesh_source = {
+                "backend": backend,
+                "jobId": job_id,
                 "recipePath": rel_recipe,
                 "editableSourcePath": rel_editable,
-                "stderrTail": str(runner_res.get("stderr") or "")[-600:],
-            },
-        )
-
-    # Mandatory GLB preflight check on the freshly produced artifact
-    glb_bytes = glb_path.read_bytes()
-    glb_sha256 = hashlib.sha256(glb_bytes).hexdigest()
-    pf = inspect_glb_preflight(glb_path)
-    metrics = pf.get("metrics") or {}
-    triangles = int(metrics.get("triangleCount") or 0)
-    mesh_count = int(metrics.get("meshCount") or 0)
-    preflight_passed = bool(pf.get("passed"))
-
-    # Optional/automatic Blender Mesh QA when available
-    qa_executed = False
-    qa_passed: bool | None = None
-    qa_summary: dict[str, Any] | None = None
-    if run_qa and preflight_passed:
-        qa_res = await asyncio.to_thread(
-            run_blender_mesh_qa,
-            job_dir,
-            model_path=glb_path,
-            profile="game",
-            timeout=90,
-        )
-        if qa_res.get("available"):
-            qa_executed = bool(qa_res.get("ok"))
-            qa_passed = bool(qa_res.get("passed")) if qa_executed else False
-            rep = qa_res.get("report") if isinstance(qa_res.get("report"), dict) else {}
-            qa_summary = {
-                "executed": qa_executed,
-                "passed": qa_passed,
-                "errorCount": len(rep.get("errors") or []) if rep else None,
-                "warningCount": len(rep.get("warnings") or []) if rep else None,
-                "errors": [str(x)[:200] for x in (rep.get("errors") or [])[:10]] if rep else [],
-                "warnings": [str(x)[:200] for x in (rep.get("warnings") or [])[:10]] if rep else [],
-                "error": qa_res.get("error") if not qa_executed else "",
+                "glbPath": rel_glb,
+                "previewImagePath": rel_png,
+                "glbSha256": glb_sha256,
+                "fileSizeBytes": len(glb_bytes),
+                "triangles": triangles,
+                "meshCount": mesh_count,
+                "preflightPassed": preflight_passed,
+                "qaExecuted": qa_executed,
+                "qaPassed": qa_passed,
+                "geometryStale": False,
+                "generatedAt": _now_iso(),
             }
-        else:
-            qa_summary = {
-                "executed": False,
-                "passed": None,
-                "reason": str(qa_res.get("error") or "Blender QA 不可用"),
+            draft = _persist_draft_mesh_meta(
+                store,
+                draft_id,
+                mesh_source=mesh_source,
+                toon_profile=toon_profile,
+                materials=materials,
+            )
+            version_id = str(draft.get("versionId") or draft_base["versionId"])
+        except Exception as exc:
+            # Roll back published asset directory if draft persistence failed
+            if published and job_dir.is_dir():
+                shutil.rmtree(job_dir, ignore_errors=True)
+            return _err(
+                "DRAFT_PERSIST_FAILED",
+                f"草稿落盘失败，已回滚本次发布产物：{exc}",
+                stage="mesh.generate",
+                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+            )
+
+        preview_rendered = await _emit_model_frame_with_ack(
+            ctx,
+            draft_id=draft_id,
+            version_id=version_id,
+            title=title,
+            parts=draft.get("parts") or parts,
+            toon_profile=toon_profile,
+            materials=materials,
+        )
+        if preview_rendered:
+            with store._lock:
+                stored = store._state.get("drafts", {}).get(draft_id)
+                if stored is not None and stored.get("versionId") == version_id:
+                    stored["previewRendered"] = True
+                    store._save()
+
+        undo_token = _encode_undo_token(
+            {
+                "kind": "mesh_generate",
+                "draftId": draft_id,
+                "projectId": pid,
+                "expectedVersionId": version_id,
+                "assetDir": rel_dir,
             }
-
-    # Register immutable draft in current project workbench
-    parts = _build_draft_parts(primitives)
-    materials = _build_materials_map(primitives, toon_profile)
-    dims = _compute_bounds_dims(primitives)
-    primary_color = primitives[0]["color"]
-    tags_raw = args.get("tags")
-    tags = [str(t)[:32] for t in tags_raw[:12] if isinstance(t, str) and t.strip()] if isinstance(tags_raw, list) else []
-    if backend not in tags:
-        tags.append(backend)
-    if toon_profile and toon_profile.get("shading") == "toon" and "toon" not in tags:
-        tags.append("toon")
-
-    draft_base = store.create_asset_draft(
-        name=title,
-        category=category,
-        dimensions=dims,
-        color_hex=primary_color,
-        parts=parts,
-        tags=tags,
-        project_id=pid,
-    )
-    draft_id = str(draft_base["draftId"])
-
-    mesh_source = {
-        "backend": backend,
-        "jobId": job_id,
-        "recipePath": rel_recipe,
-        "editableSourcePath": rel_editable,
-        "glbPath": rel_glb,
-        "previewImagePath": rel_png,
-        "glbSha256": glb_sha256,
-        "fileSizeBytes": len(glb_bytes),
-        "triangles": triangles,
-        "meshCount": mesh_count,
-        "preflightPassed": preflight_passed,
-        "qaExecuted": qa_executed,
-        "qaPassed": qa_passed,
-        "generatedAt": _now_iso(),
-    }
-    draft = _persist_draft_mesh_meta(
-        store,
-        draft_id,
-        mesh_source=mesh_source,
-        toon_profile=toon_profile,
-        materials=materials,
-    )
-    version_id = str(draft.get("versionId") or draft_base["versionId"])
-
-    overall_ok = preflight_passed and (qa_passed is not False)
-    receipt: dict[str, Any] = {
-        "ok": overall_ok,
-        "draftId": draft_id,
-        "versionId": version_id,
-        "backend": backend,
-        "jobId": job_id,
-        "glbPath": rel_glb,
-        "editableSourcePath": rel_editable,
-        "recipePath": rel_recipe,
-        "previewImagePath": rel_png,
-        "glbSha256": glb_sha256,
-        "triangles": triangles,
-        "meshCount": mesh_count,
-        "preflightPassed": preflight_passed,
-        "preflight": pf,
-        "qaExecuted": qa_executed,
-        "qaPassed": qa_passed,
-        "qa": qa_summary,
-        "meshSource": mesh_source,
-        "toonProfile": toon_profile,
-        "localSaved": True,
-        "previewRendered": False,
-        "studioApplied": False,
-        "targetCompatibility": "not_tested",
-    }
-    summary = (
-        f"已在受控沙箱通过 {backend} 生成 3D 网格「{title}」（{triangles} 三角面，"
-        f"预检{'通过' if preflight_passed else '未通过'}，"
-        f"QA {'通过' if qa_passed is True else ('未通过' if qa_passed is False else '未执行')}），"
-        f"已保存草稿 {draft_id}（未应用到 Studio，目标兼容待测试）。"
-    )
-    if not overall_ok:
-        return _err(
-            "QA_OR_PREFLIGHT_FAILED",
+        )
+        receipt: dict[str, Any] = {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": version_id,
+            "backend": backend,
+            "jobId": job_id,
+            "glbPath": rel_glb,
+            "editableSourcePath": rel_editable,
+            "recipePath": rel_recipe,
+            "previewImagePath": rel_png,
+            "glbSha256": glb_sha256,
+            "triangles": triangles,
+            "meshCount": mesh_count,
+            "preflightPassed": preflight_passed,
+            "preflight": pf,
+            "qaExecuted": qa_executed,
+            "qaPassed": qa_passed,
+            "qa": qa_summary,
+            "meshSource": mesh_source,
+            "toonProfile": toon_profile,
+            "localSaved": True,
+            "previewRendered": preview_rendered,
+            "studioApplied": False,
+            "targetCompatibility": "not_tested",
+        }
+        summary = (
+            f"已在受控沙箱通过 {backend} 生成 3D 网格「{title}」（{triangles} 三角面，"
+            f"预检通过，QA {'通过' if qa_passed is True else '未执行'}），"
+            f"已保存草稿 {draft_id}（{'预览已确认' if preview_rendered else '预览未重绘'}，"
+            f"未应用到 Studio，目标兼容待测试）。"
+        )
+        return _ok(
             summary,
-            stage="mesh.generate",
-            data=receipt,
-            extra=receipt,
+            receipt,
+            mutated=True,
+            verified=True,
+            status="verified",
+            extra={**receipt, "undoToken": undo_token},
         )
-    return _ok(
-        summary,
-        receipt,
-        mutated=True,
-        verified=True,
-        status="verified",
-        extra=receipt,
-    )
+    finally:
+        if not published and tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Clean empty .tmp container quietly
+        try:
+            if tmp_root.is_dir() and not any(tmp_root.iterdir()):
+                tmp_root.rmdir()
+        except OSError:
+            pass
 
 
 def _handle_material_inspect(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1728,8 +2181,15 @@ def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     pid, _root, scope_err = _resolve_project_scope(ctx, require_root=False)
     if scope_err is not None:
         return scope_err
+    # P0-02 + P1-01: Check commit boundary before reading/writing
+    boundary_err = _check_commit_boundary(ctx, "material.patch")
+    if boundary_err is not None:
+        return boundary_err
+
     try:
         store = _store(ctx)
+        if hasattr(store, "reload_state"):
+            store.reload_state()
     except Exception as exc:
         return _err("STORE_UNAVAILABLE", str(exc), stage="material.patch")
 
@@ -1829,68 +2289,86 @@ def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     other_slot_ids = sorted(k for k in before_mats.keys() if k != material_id)
     before_other_digest = digest({k: before_mats[k] for k in other_slot_ids})
 
+    # Attach atomic version, project, commit-boundary, and part-toon sync guards for lock-internal verification
+    patch["expectedVersionId"] = base_version
+    patch["projectId"] = pid
+    patch["commitBoundary"] = ctx.get("_checkCommitBoundary")
+    patch["syncPartsToon"] = True
+
     upd = _invoke_material_update(store, draft_id, patch)
     if not upd.get("ok"):
-        err_code = str(upd.get("code") or upd.get("error") or "MATERIAL_PATCH_FAILED").upper()
+        raw_err = str(upd.get("code") or upd.get("error") or "MATERIAL_PATCH_FAILED")
+        err_code = raw_err.upper()
+        extra_fail: dict[str, Any] = {
+            "mutated": False,
+            "verified": False,
+            "localSaved": False,
+            "previewRendered": False,
+            "studioApplied": False,
+        }
+        if upd.get("status"):
+            extra_fail["status"] = upd["status"]
         return _err(
             err_code,
             str(upd.get("message") or upd.get("error") or "材质修改失败。"),
             stage="material.patch",
             data=dict(upd),
+            extra=extra_fail,
         )
 
     after_draft = store.get_draft(draft_id) or {}
     new_vid = str(upd.get("versionId") or after_draft.get("versionId") or "").strip()
     if not new_vid or new_vid == cur_vid:
-        # Enforce strict version advancement when underlying workbench did not bump versionId
+        return _err(
+            "VERSION_NOT_ADVANCED",
+            "材质更新未生成新版本，已拒绝报告成功。",
+            stage="material.patch",
+            data={"draftId": draft_id, "previousVersionId": cur_vid, "currentVersionId": new_vid},
+            extra={"mutated": False, "verified": False, "localSaved": False},
+        )
+
+    # P1-04 fallback sync ONLY if underlying workbench didn't support sync_parts_toon
+    sig_params = inspect.signature(store.update_material_profile).parameters
+    if norm_toon is not None and "sync_parts_toon" not in sig_params:
         with store._lock:
             stored = store._state.get("drafts", {}).get(draft_id)
-            if stored is not None:
-                store._ensure_draft_meta(stored)
-                store._ensure_baseline_version_locked(stored, label="pre_material_patch")
-                new_vid = f"v{len(stored['versions']) + 1}_{uuid.uuid4().hex[:6]}"
-                stored["previousVersionId"] = cur_vid
-                stored["versionId"] = new_vid
-                stored["revision"] = max(1, int(stored.get("revision") or 1)) + 1
-                if norm_toon is not None:
-                    mat_obj = stored.setdefault("materials", {}).setdefault(material_id, {})
-                    for tk, tv in norm_toon.items():
-                        mat_obj[tk] = copy.deepcopy(tv)
-                    stored["toonProfile"] = copy.deepcopy(norm_toon)
-                stored["localSaved"] = True
-                stored["previewRendered"] = False
-                stored["studioApplied"] = False
+            if stored is not None and str(stored.get("versionId") or "") == new_vid:
+                mat_obj = stored.setdefault("materials", {}).setdefault(material_id, {})
+                for tk, tv in norm_toon.items():
+                    mat_obj[tk] = copy.deepcopy(tv)
+                stored["toonProfile"] = copy.deepcopy(norm_toon)
+                for part in stored.get("parts") or []:
+                    if not isinstance(part, dict):
+                        continue
+                    part_mat = str(part.get("material") or part.get("materialId") or "").strip()
+                    if part_mat == material_id or (not part_mat and material_id == "primary"):
+                        part["toonProfile"] = copy.deepcopy(norm_toon)
                 stored["updatedAt"] = _now_iso()
                 store._save()
         after_draft = store.get_draft(draft_id) or {}
-    elif norm_toon is not None:
-        # Ensure full normalized toon fields are preserved in material slot & draft toonProfile
-        after_mat = (after_draft.get("materials") or {}).get(material_id) or {}
-        missing_toon = any(after_mat.get(k) != v for k, v in norm_toon.items())
-        if missing_toon or after_draft.get("toonProfile") != norm_toon:
-            with store._lock:
-                stored = store._state.get("drafts", {}).get(draft_id)
-                if stored is not None:
-                    mat_obj = stored.setdefault("materials", {}).setdefault(material_id, {})
-                    for tk, tv in norm_toon.items():
-                        mat_obj[tk] = copy.deepcopy(tv)
-                    stored["toonProfile"] = copy.deepcopy(norm_toon)
-                    stored["updatedAt"] = _now_iso()
-                    store._save()
-            after_draft = store.get_draft(draft_id) or {}
 
-    after_parts_digest = digest(after_draft.get("parts") or [])
     after_rig_digest = digest(after_draft.get("rig") or {})
     after_mats = after_draft.get("materials") or {}
     after_other_digest = digest({k: after_mats[k] for k in other_slot_ids if k in after_mats})
+    # Check geometry fields of parts stayed untouched (toonProfile may legitimately sync)
+    def _geom_parts(plist: Any) -> list[dict[str, Any]]:
+        out = []
+        for p in plist or []:
+            if isinstance(p, dict):
+                out.append({k: v for k, v in p.items() if k != "toonProfile"})
+        return out
+
+    parts_geom_preserved = digest(_geom_parts(draft.get("parts"))) == digest(_geom_parts(after_draft.get("parts")))
+    parts_exact_preserved = before_parts_digest == digest(after_draft.get("parts") or [])
     updated_material = copy.deepcopy(after_mats.get(material_id) or upd.get("material") or {})
 
-    affected = [f"materials.{material_id}.{k}" for k in sorted(patch.keys()) if k not in ("materialId", "targetPart")]
+    affected = [f"materials.{material_id}.{k}" for k in sorted(patch.keys()) if k not in ("materialId", "targetPart", "expectedVersionId", "projectId", "commitBoundary", "syncPartsToon")]
     if norm_toon is not None:
         affected.append("toonProfile")
     rig = after_draft.get("rig") or {}
     unchanged = {
-        "partsPreserved": before_parts_digest == after_parts_digest,
+        "partsPreserved": parts_geom_preserved,
+        "partsExactPreserved": parts_exact_preserved,
         "partsCount": len(after_draft.get("parts") or []),
         "otherMaterialSlots": other_slot_ids,
         "otherMaterialSlotsPreserved": before_other_digest == after_other_digest,
@@ -1900,6 +2378,15 @@ def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         "socketCount": len(rig.get("sockets") or after_draft.get("vfxSockets") or []),
     }
 
+    undo_token = _encode_undo_token(
+        {
+            "kind": "material_patch",
+            "draftId": draft_id,
+            "projectId": pid,
+            "targetVersionId": cur_vid,
+            "expectedCurrentVersionId": new_vid,
+        }
+    )
     receipt = {
         "ok": True,
         "draftId": draft_id,
@@ -1917,9 +2404,175 @@ def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     }
     summary = (
         f"已更新草稿 {draft_id} 材质槽 {material_id}（版本 {cur_vid} -> {new_vid}，"
-        f"修改 {len(affected)} 项，部件/其他材质槽/骨骼完整保留，预览未重绘，未应用到 Studio）。"
+        f"修改 {len(affected)} 项，部件几何/其他材质槽/骨骼完整保留，预览未重绘，未应用到 Studio）。"
     )
-    return _ok(summary, receipt, mutated=True, verified=True, status="verified", extra=receipt)
+    return _ok(
+        summary,
+        receipt,
+        mutated=True,
+        verified=True,
+        status="verified",
+        extra={**receipt, "undoToken": undo_token},
+    )
+
+
+def _handle_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    """Internal host-only undo handler invoked by transactions.undo_in_lock (never exposed to LLM)."""
+    boundary_err = _check_commit_boundary(ctx, "mesh.undo")
+    if boundary_err is not None:
+        return boundary_err
+
+    pid, project_root, scope_err = _resolve_project_scope(ctx, require_root=False)
+    if scope_err is not None:
+        return scope_err
+    try:
+        tok = _decode_undo_token(args.get("undoToken"))
+    except ValueError as exc:
+        return _err("INVALID_UNDO_TOKEN", str(exc), stage="mesh.undo")
+
+    if str(tok.get("projectId") or "").strip() != pid:
+        return _err("WRONG_PROJECT", "撤销凭据不属于当前工程，已拒绝跨工程撤销。", stage="mesh.undo")
+
+    try:
+        store = _store(ctx)
+        if hasattr(store, "reload_state"):
+            store.reload_state()
+    except Exception as exc:
+        return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.undo")
+
+    draft_id = str(tok.get("draftId") or "").strip()
+    kind = tok["kind"]
+    if kind == "mesh_generate":
+        expected_vid = str(tok.get("expectedVersionId") or "").strip()
+        if hasattr(store, "archive_or_delete_draft"):
+            res = store.archive_or_delete_draft(
+                draft_id,
+                expected_version_id=expected_vid,
+                project_id=pid,
+            )
+            if not res.get("ok"):
+                return _err(
+                    str(res.get("code") or res.get("error") or "UNDO_CONFLICT").upper(),
+                    str(res.get("message") or res.get("error") or "草稿已被修改，无法自动撤销。"),
+                    stage="mesh.undo",
+                    data=dict(res),
+                )
+        else:
+            draft, denied = _check_draft_access(store, draft_id, pid)
+            if denied is not None or draft is None:
+                return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
+            if str(draft.get("versionId") or "") != expected_vid:
+                return _err(
+                    "VERSION_CONFLICT",
+                    f"草稿 {draft_id} 已被后续修改（当前 {draft.get('versionId')}，期望 {expected_vid}），已保留现场。",
+                    stage="mesh.undo",
+                )
+            with store._lock:
+                store._state.get("drafts", {}).pop(draft_id, None)
+                store._save()
+        # Safely remove generated asset dir if strictly inside project_root/.gamecraft/assets/
+        asset_dir_rel = str(tok.get("assetDir") or "").strip()
+        if project_root is not None and asset_dir_rel:
+            try:
+                target_dir = _resolve_safe_project_path(project_root, asset_dir_rel)
+                assets_base = (project_root / ".gamecraft" / "assets").resolve()
+                if assets_base in target_dir.parents and target_dir.is_dir():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+            except (PermissionError, OSError):
+                pass
+        return _ok(
+            f"已撤回网格生成草稿 {draft_id} 并清理对应生成产物。",
+            {"draftId": draft_id, "undoneKind": "mesh_generate"},
+            mutated=True,
+            verified=True,
+            status="verified",
+        )
+
+    # kind == "material_patch"
+    target_vid = str(tok.get("targetVersionId") or "").strip()
+    expected_cur_vid = str(tok.get("expectedCurrentVersionId") or "").strip()
+    if hasattr(store, "rollback_material_version"):
+        res = store.rollback_material_version(
+            draft_id,
+            target_version_id=target_vid,
+            expected_current_version_id=expected_cur_vid,
+            project_id=pid,
+        )
+        if not res.get("ok"):
+            return _err(
+                str(res.get("code") or res.get("error") or "UNDO_CONFLICT").upper(),
+                str(res.get("message") or res.get("error") or "材质版本已变化，无法自动撤销。"),
+                stage="mesh.undo",
+                data=dict(res),
+            )
+        new_vid = str(res.get("versionId") or "")
+    else:
+        draft, denied = _check_draft_access(store, draft_id, pid)
+        if denied is not None or draft is None:
+            return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
+        if str(draft.get("versionId") or "") != expected_cur_vid:
+            return _err(
+                "VERSION_CONFLICT",
+                f"草稿 {draft_id} 已被后续修改（当前 {draft.get('versionId')}，期望 {expected_cur_vid}），已保留人工修改。",
+                stage="mesh.undo",
+            )
+        with store._lock:
+            stored = store._state.get("drafts", {}).get(draft_id)
+            if stored is None:
+                return _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
+            store._ensure_draft_meta(stored)
+            prev = next((v for v in stored.get("versions") or [] if v.get("versionId") == target_vid), None)
+            if prev is None:
+                return _err("VERSION_NOT_FOUND", f"未找到历史版本 {target_vid}。", stage="mesh.undo")
+            st = copy.deepcopy(prev.get("state") or {})
+            stored["materials"] = copy.deepcopy(st.get("materials") or {})
+            if "toonProfile" in st:
+                stored["toonProfile"] = copy.deepcopy(st.get("toonProfile"))
+            else:
+                stored.pop("toonProfile", None)
+            if "colorHex" in st:
+                stored["colorHex"] = st["colorHex"]
+            for p in stored.get("parts") or []:
+                if not isinstance(p, dict):
+                    continue
+                mid = str(p.get("material") or p.get("materialId") or "").strip()
+                slot = (stored.get("materials") or {}).get(mid) if mid else None
+                if isinstance(slot, dict) and slot.get("shading") is not None:
+                    p["toonProfile"] = copy.deepcopy(
+                        {k: slot[k] for k in _TOON_ALLOWED_KEYS if k in slot and slot[k] is not None}
+                    )
+                elif isinstance(stored.get("toonProfile"), dict):
+                    p["toonProfile"] = copy.deepcopy(stored["toonProfile"])
+                else:
+                    p.pop("toonProfile", None)
+            ver_num = len(stored["versions"]) + 1
+            new_vid = f"v{ver_num}_{uuid.uuid4().hex[:6]}"
+            stored["previousVersionId"] = expected_cur_vid
+            stored["versionId"] = new_vid
+            stored["revision"] = max(1, int(stored.get("revision") or 1)) + 1
+            stored["versions"].append(
+                {
+                    "versionId": new_vid,
+                    "versionNumber": ver_num,
+                    "revision": stored["revision"],
+                    "label": f"undo_to_{target_vid}",
+                    "note": f"撤回材质修改并恢复至 {target_vid}",
+                    "author": "undo",
+                    "savedAt": _now_iso(),
+                    "state": store._snapshot_draft_state(stored),
+                }
+            )
+            stored["previewRendered"] = False
+            stored["studioApplied"] = False
+            stored["updatedAt"] = _now_iso()
+            store._save()
+    return _ok(
+        f"已撤回草稿 {draft_id} 的材质修改并恢复至 {target_vid} 快照（新版本 {new_vid}）。",
+        {"draftId": draft_id, "restoredFromVersionId": target_vid, "versionId": new_vid, "undoneKind": "material_patch"},
+        mutated=True,
+        verified=True,
+        status="verified",
+    )
 
 
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1934,4 +2587,6 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return await asyncio.to_thread(_handle_material_inspect, raw_args, ctx)
     if name == "material.patch":
         return await asyncio.to_thread(_handle_material_patch, raw_args, ctx)
+    if name == "mesh.undo":
+        return await asyncio.to_thread(_handle_undo, raw_args, ctx)
     return _err("UNKNOWN_TOOL", f"未知的网格/材质工具：{name}", stage=name)
