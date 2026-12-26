@@ -6476,10 +6476,12 @@ def create_app(
         if isinstance(res, dict) and res.get("ok") is False:
             code = str(res.get("code") or "")
             err_s = str(res.get("error") or "")
-            if code in ("WRONG_PROJECT", "UNOWNED_PRESET", "UNOWNED_DRAFT", "SCOPE_CHANGED") or err_s in ("wrong_project", "unowned_preset", "unowned_draft", "missing_active_project"):
+            if code in ("WRONG_PROJECT", "UNOWNED_PRESET", "UNOWNED_DRAFT", "SCOPE_CHANGED", "SHARED_READONLY") or err_s in ("wrong_project", "unowned_preset", "unowned_draft", "missing_active_project", "shared_preset_readonly"):
                 return JSONResponse(status_code=403, content=res)
             if code in ("VERSION_CONFLICT", "VFX_ID_CONFLICT", "DRAFT_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") or err_s in ("version_conflict", "vfx_id_conflict"):
                 return JSONResponse(status_code=409, content=res)
+            if code in ("INVALID_ARGUMENT", "INVALID_PAYLOAD", "UNVERIFIED"):
+                return JSONResponse(status_code=400, content=res)
         return res
 
     @app.get("/api/workbench/vfx")
@@ -6773,24 +6775,53 @@ def create_app(
             duration_sec = float(payload.get("durationSec", 2.0))
             fps = int(payload.get("fps", 30))
         except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "invalid numeric field in timeline payload"}, status_code=400)
+            return JSONResponse({"ok": False, "code": "INVALID_ARGUMENT", "error": "invalid numeric field in timeline payload"}, status_code=400)
+        raw_loop = payload.get("loop", True)
+        if not isinstance(raw_loop, bool):
+            return JSONResponse({"ok": False, "code": "INVALID_ARGUMENT", "error": "loop must be a boolean"}, status_code=400)
+        raw_replace_cues = payload.get("replaceCues") if "replaceCues" in payload else None
+        if raw_replace_cues is not None and not isinstance(raw_replace_cues, bool):
+            return JSONResponse({"ok": False, "code": "INVALID_ARGUMENT", "error": "replaceCues must be a boolean"}, status_code=400)
+        expected_ver = str(payload.get("expectedVersionId") or payload.get("expectedVersion") or "").strip() or None
+        extra_kwargs: dict[str, Any] = {}
+        if "cues" in payload:
+            extra_kwargs["cues"] = payload.get("cues")
+        if "replaceCues" in payload:
+            extra_kwargs["replace_cues"] = raw_replace_cues
+        if "eventBindings" in payload:
+            extra_kwargs["event_bindings"] = payload.get("eventBindings")
+        if expected_ver is not None:
+            extra_kwargs["expected_version_id"] = expected_ver
         try:
             res = vfx_workbench.configure_timeline(
                 vfx_id,
                 duration_sec=duration_sec,
-                loop=bool(payload.get("loop", True)),
+                loop=raw_loop,
                 fps=fps,
                 phases=payload.get("phases"),
                 project_id=active_pid,
+                **extra_kwargs,
             )
         except TypeError:
-            res = vfx_workbench.configure_timeline(
-                vfx_id,
-                duration_sec=duration_sec,
-                loop=bool(payload.get("loop", True)),
-                fps=fps,
-                phases=payload.get("phases"),
-            )
+            try:
+                res = vfx_workbench.configure_timeline(
+                    vfx_id,
+                    duration_sec=duration_sec,
+                    loop=raw_loop,
+                    fps=fps,
+                    phases=payload.get("phases"),
+                    project_id=active_pid,
+                    expected_version_id=expected_ver,
+                )
+            except TypeError:
+                res = vfx_workbench.configure_timeline(
+                    vfx_id,
+                    duration_sec=duration_sec,
+                    loop=raw_loop,
+                    fps=fps,
+                    phases=payload.get("phases"),
+                    project_id=active_pid,
+                )
         return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/timeline/cue")
@@ -6802,7 +6833,8 @@ def create_app(
         try:
             time_sec = float(payload.get("timeSec", 0.0))
         except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "invalid timeSec value"}, status_code=400)
+            return JSONResponse({"ok": False, "code": "INVALID_ARGUMENT", "error": "invalid timeSec value"}, status_code=400)
+        expected_ver = str(payload.get("expectedVersionId") or payload.get("expectedVersion") or "").strip() or None
         try:
             res = vfx_workbench.add_timeline_cue(
                 vfx_id,
@@ -6813,6 +6845,7 @@ def create_app(
                 phase=str(payload.get("phase") or ""),
                 label=str(payload.get("label") or ""),
                 project_id=active_pid,
+                expected_version_id=expected_ver,
             )
         except TypeError:
             res = vfx_workbench.add_timeline_cue(
@@ -6823,6 +6856,7 @@ def create_app(
                 params=payload.get("params"),
                 phase=str(payload.get("phase") or ""),
                 label=str(payload.get("label") or ""),
+                project_id=active_pid,
             )
         return _workbench_result_response(res)
 
@@ -6849,7 +6883,8 @@ def create_app(
             pool_size = int(payload.get("poolSize", 8))
             auto_cleanup_sec = float(payload.get("autoCleanupSec", 3.0))
         except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "invalid numeric field in event binding payload"}, status_code=400)
+            return JSONResponse({"ok": False, "code": "INVALID_ARGUMENT", "error": "invalid numeric field in event binding payload"}, status_code=400)
+        expected_ver = str(payload.get("expectedVersionId") or payload.get("expectedVersion") or "").strip() or None
         try:
             res = vfx_workbench.bind_event_trigger(
                 vfx_id,
@@ -6861,6 +6896,7 @@ def create_app(
                 auto_cleanup_sec=auto_cleanup_sec,
                 conditions=payload.get("conditions"),
                 project_id=active_pid,
+                expected_version_id=expected_ver,
             )
         except TypeError:
             res = vfx_workbench.bind_event_trigger(
@@ -6872,6 +6908,7 @@ def create_app(
                 pool_size=pool_size,
                 auto_cleanup_sec=auto_cleanup_sec,
                 conditions=payload.get("conditions"),
+                project_id=active_pid,
             )
         return _workbench_result_response(res)
 

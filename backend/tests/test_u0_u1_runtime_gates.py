@@ -289,6 +289,88 @@ class TestU0U1RuntimeGates(unittest.TestCase):
                 self.assertEqual(stale_res.status_code, 409, stale_res.text)
                 self.assertEqual(stale_res.json()["code"], "VERSION_CONFLICT")
 
+    def test_p0_c_http_vfx_timeline_cas_and_strict_bool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            proj_a = base / "proj_a"
+            data_dir.mkdir()
+            proj_a.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            cfg.add_project(str(proj_a), "A", "roblox")
+            client = TestClient(create_app(config_store=cfg, db=StudioDB(data_dir / "studio.db")))
+
+            created = client.post(
+                "/api/workbench/vfx/create",
+                json={"name": "TimelineCAS", "layers": [{"type": "particle", "name": "Glow", "params": {"rate": 10}}]},
+            )
+            self.assertEqual(created.status_code, 200)
+            preset = created.json()["preset"]
+            vid = preset["vfxId"]
+            v0 = preset["versionId"]
+
+            # String "false" for replaceCues / loop MUST return 400 INVALID_ARGUMENT
+            bad_bool = client.post(
+                f"/api/workbench/vfx/{vid}/timeline",
+                json={"durationSec": 5.0, "replaceCues": "false", "expectedVersionId": v0},
+            )
+            self.assertEqual(bad_bool.status_code, 400)
+            bad_loop = client.post(
+                f"/api/workbench/vfx/{vid}/timeline",
+                json={"durationSec": 5.0, "loop": "true", "expectedVersionId": v0},
+            )
+            self.assertEqual(bad_loop.status_code, 400)
+
+            # First CAS update 8.0s succeeds
+            r1 = client.post(
+                f"/api/workbench/vfx/{vid}/timeline",
+                json={"durationSec": 8.0, "expectedVersionId": v0},
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+
+            # Second update with stale v0 (3.5s) MUST return 409 and preserve 8.0s
+            r2 = client.post(
+                f"/api/workbench/vfx/{vid}/timeline",
+                json={"durationSec": 3.5, "expectedVersionId": v0},
+            )
+            self.assertEqual(r2.status_code, 409, r2.text)
+            self.assertEqual(r2.json()["code"], "VERSION_CONFLICT")
+            cur = client.get(f"/api/workbench/vfx/{vid}/export").json()["preset"]
+            self.assertEqual(cur["timeline"]["durationSec"], 8.0)
+
+    def test_map_and_cloud_tool_isolation_and_read_parity(self) -> None:
+        self.assertEqual(rtools.READS, authz.READS)
+        for name in ("map.layers", "map.scatter_preview", "cloud.capabilities", "reference.list"):
+            self.assertIn(name, rtools.READS)
+            for ek in ("roblox", "web", "mini_wx", "mini_tt"):
+                reg = set(rtools.registry({"projectId": "p1", "engineKind": ek, "mode": "agent"}))
+                self.assertIn(name, reg, f"{ek} missing {name}")
+
+        # Roblox Edit online gets map.inspect_region, map.extract_to_workbench, cloud.search_assets
+        edit_reg = set(
+            rtools.registry(
+                {"projectId": "p1", "engineKind": "roblox", "mode": "agent", "allowStudio": True, "studioId": "s1", "studioMode": "Edit"}
+            )
+        )
+        self.assertIn("map.inspect_region", edit_reg)
+        self.assertIn("map.extract_to_workbench", edit_reg)
+        self.assertIn("cloud.search_assets", edit_reg)
+
+        # Roblox Play / offline / worker / Web / Mini must NOT get map.extract_to_workbench
+        for bad_ctx in (
+            {"projectId": "p1", "engineKind": "roblox", "mode": "agent", "allowStudio": True, "studioId": "s1", "studioMode": "Play"},
+            {"projectId": "p1", "engineKind": "roblox", "mode": "agent", "allowStudio": False},
+            {"projectId": "p1", "engineKind": "roblox", "mode": "agent", "worker": True, "allowStudio": True, "studioId": "s1", "studioMode": "Edit"},
+            {"projectId": "p1", "engineKind": "web", "mode": "agent", "allowStudio": True, "studioId": "s1", "studioMode": "Edit"},
+            {"projectId": "p1", "engineKind": "mini_wx", "mode": "agent"},
+            {"projectId": "p1", "engineKind": "unregistered_test_only", "mode": "agent"},
+        ):
+            reg = set(rtools.registry(bad_ctx))
+            self.assertNotIn("map.extract_to_workbench", reg)
+            if bad_ctx.get("engineKind") != "roblox":
+                self.assertNotIn("cloud.search_assets", reg)
+                self.assertNotIn("map.inspect_region", reg)
+
 
 if __name__ == "__main__":
     unittest.main()

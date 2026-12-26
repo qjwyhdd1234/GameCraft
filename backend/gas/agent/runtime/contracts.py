@@ -189,9 +189,15 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
         "effect.list",
         "effect.inspect",
         "effect.preview",
+        "cloud.capabilities",
+        "cloud.search_assets",
+        "reference.list",
+        "map.layers",
+        "map.scatter_preview",
+        "map.inspect_region",
     ):
         return "read"
-    if t in ("mesh.generate", "effect.create"):
+    if t in ("mesh.generate", "effect.create", "map.extract_to_workbench"):
         return "create"
     if t in ("material.patch", "effect.patch_layer", "effect.timeline"):
         return "modify"

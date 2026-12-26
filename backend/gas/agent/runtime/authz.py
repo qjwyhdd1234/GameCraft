@@ -48,6 +48,12 @@ READS: frozenset[str] = frozenset(
         "effect.list",
         "effect.inspect",
         "effect.preview",
+        "cloud.capabilities",
+        "cloud.search_assets",
+        "reference.list",
+        "map.layers",
+        "map.scatter_preview",
+        "map.inspect_region",
         "memory.query",
         "memory.continuity",
     )
@@ -79,6 +85,13 @@ _EFFECTS: dict[str, str] = {
     "effect.patch_layer": "modify",
     "effect.timeline": "modify",
     "effect.preview": "read",
+    "cloud.capabilities": "read",
+    "cloud.search_assets": "read",
+    "reference.list": "read",
+    "map.layers": "read",
+    "map.scatter_preview": "read",
+    "map.inspect_region": "read",
+    "map.extract_to_workbench": "create",
     "task.create": "task",
     "task.resume": "task",
     "task.revise": "task",
@@ -338,7 +351,7 @@ def authorize_operation(
             target=target,
             effect=effect,
         )
-    if engine_kind != "roblox" and tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")):
+    if engine_kind != "roblox" and (tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")) or tool in ("cloud.search_assets", "map.inspect_region", "map.extract_to_workbench")):
         return _verdict(
             False,
             reason=f"当前工程引擎（{engine_kind}）不支持 Roblox Studio 工具。",
@@ -487,6 +500,7 @@ def authorize_operation(
         "effect.create",
         "effect.patch_layer",
         "effect.timeline",
+        "map.extract_to_workbench",
     ):
         if ctx.get("worker"):
             return _verdict(

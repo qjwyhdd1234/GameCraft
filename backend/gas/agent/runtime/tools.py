@@ -62,6 +62,12 @@ READS = frozenset(
         "effect.list",
         "effect.inspect",
         "effect.preview",
+        "cloud.capabilities",
+        "cloud.search_assets",
+        "reference.list",
+        "map.layers",
+        "map.scatter_preview",
+        "map.inspect_region",
         "memory.query",
         "memory.continuity",
     )
@@ -106,6 +112,13 @@ LABELS = {
     "effect.patch_layer": "局部修改本地特效单层参数",
     "effect.timeline": "配置本地特效时间线与事件元数据",
     "effect.preview": "离线预览本地特效粒子预算与时间线",
+    "cloud.capabilities": "探测 Open Cloud 与素材库只读能力",
+    "cloud.search_assets": "只读检索 Roblox 创作者目录素材",
+    "reference.list": "列出当前工程参考图与贴图元数据",
+    "map.layers": "读取当前工程地图图层、道路与锁定约束",
+    "map.scatter_preview": "确定性离线规划资产散布候选坐标",
+    "map.inspect_region": "读取 Studio 指定区域地形与可建摘要",
+    "map.extract_to_workbench": "取回单个 Studio 对象为本地工作台草稿",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
@@ -218,6 +231,18 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         module_specs.append((_effect_tools, True, ""))
     except Exception:
         pass
+    try:
+        from . import assets_cloud as _cloud_tools
+
+        module_specs.append((_cloud_tools, True, ""))
+    except Exception:
+        pass
+    try:
+        from . import map_tools as _map_tools
+
+        module_specs.append((_map_tools, True, ""))
+    except Exception:
+        pass
 
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
@@ -235,6 +260,12 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             if name in ("script.inspect", "script.sync", "script.undo"):
                 tool_enabled = has_studio_edit
                 tool_reason = edit_reason
+            elif name == "cloud.search_assets" and not is_roblox_engine:
+                tool_enabled = False
+                tool_reason = "engine_mismatch"
+            elif name in ("map.inspect_region", "map.extract_to_workbench") and not has_studio_edit:
+                tool_enabled = False
+                tool_reason = edit_reason
             elif is_worker and name in (
                 "memory.remember",
                 "memory.forget",
@@ -246,6 +277,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                 "effect.create",
                 "effect.patch_layer",
                 "effect.timeline",
+                "map.extract_to_workbench",
             ):
                 tool_enabled = False
                 tool_reason = "worker_forbidden"
