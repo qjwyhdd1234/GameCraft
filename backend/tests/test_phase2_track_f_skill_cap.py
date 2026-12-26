@@ -15,7 +15,9 @@ from gas.agent.knowledge import (
     search_skills,
 )
 from gas.agent.runtime.capability_profile import (
+    CONTROLLED_FIXTURE_IDS,
     DIMENSIONS,
+    EVALUATOR_VERSION,
     OutcomeWindowLedger,
     RuntimeCapabilityTracker,
     binding_bucket_key,
@@ -147,7 +149,7 @@ def _make_outcome(
     run_id: str = "run_eval",
     binding_rev: str = "b1",
     target_version: str = "v1",
-    evaluator_version: str = "e1",
+    evaluator_version: str | int = EVALUATOR_VERSION,
     legacy_unverified: bool = False,
     has_readback: bool = True,
 ) -> dict[str, object]:
@@ -365,14 +367,16 @@ class TestTrackFCapabilityProfile(unittest.TestCase):
                 self.assertTrue(res["excluded"], ex)
                 self.assertEqual(res["sampleCount"], 0, ex)
 
-            # 3) Record 20 verified first-pass turns across >=3 fixtures (+ duplicate check)
+            # 3) Record 20 verified first-pass turns across >=3 controlled fixtures (+ duplicate check)
+            controlled_samples = ("code_single_create", "code_single_edit", "code_batch_commit")
             first_rec = {
                 "runId": "r2",
                 "turnId": "t0",
                 "status": "completed",
                 "dimension": "code",
-                "fixtureId": "fx_0",
+                "fixtureId": "code_single_create",
                 "readbackVerified": True,
+                "operationVerified": True,
                 "toolArgsValid": True,
                 "batchAttempted": True,
                 "batchSucceeded": True,
@@ -383,6 +387,8 @@ class TestTrackFCapabilityProfile(unittest.TestCase):
             self.assertTrue(r_first["recorded"])
             self.assertFalse(r_first["deduplicated"])
             self.assertEqual(r_first["sampleCount"], 1)
+            self.assertEqual(r_first["outcome"], "resolved")
+            self.assertEqual(r_first["evaluatorVersion"], EVALUATOR_VERSION)
 
             r_dup = record_turn_outcome(ctx_a, first_rec, data_dir=data_dir)
             self.assertFalse(r_dup["recorded"])
@@ -397,8 +403,9 @@ class TestTrackFCapabilityProfile(unittest.TestCase):
                         "turnId": f"t{i}",
                         "status": "completed",
                         "dimension": "code",
-                        "fixtureId": f"fx_{i % 4}",
+                        "fixtureId": controlled_samples[i % len(controlled_samples)],
                         "readbackVerified": True,
+                        "operationVerified": True,
                         "toolArgsValid": True,
                         "reworkCount": 0,
                         "successfulPayloadBytes": 3072,
@@ -439,6 +446,187 @@ class TestTrackFCapabilityProfile(unittest.TestCase):
             self.assertFalse(t_after_reset["hasActionableAdvice"])
             self.assertIsNone(t_after_reset["capabilityAdvice"])
             self.assertEqual(t_after_reset["capabilityProfile"]["evidence"]["code"]["eligible"], 0)
+
+    def test_p1_02_evaluator_v2_isolation_readonly_and_tristate_batch(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            ctx = {
+                "provider": "fixture_prov",
+                "model": "fixture-learn",
+                "engineKind": "web",
+                "protocol": "json_decision",
+            }
+            bucket = build_turn_capability_context(ctx, data_dir=data_dir)["bindingKey"]
+            stats_path = data_dir / "capability_stats.json"
+
+            # Seed legacy v1 poisoned records on disk (must stay on disk, never pollute v2)
+            legacy_payload = {
+                "schemaVersion": 1,
+                "maxWindow": 50,
+                "buckets": {
+                    bucket: [
+                        {
+                            "bucketKey": bucket,
+                            "runId": "old_r1",
+                            "turnId": f"old_{i}",
+                            "goalId": f"old_{i}",
+                            "evaluatorVersion": "e1",
+                            "dimension": "code",
+                            "outcome": "unresolved_model",
+                            "fixtureId": "turn",
+                            "hasReadback": True,
+                            "batchAttempted": False,
+                            "batchSucceeded": False,
+                        }
+                        for i in range(12)
+                    ]
+                },
+                "seenKeys": [],
+                "longTermTotals": {},
+                "excludedTotals": {},
+            }
+            stats_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+            # v2 sees zero eligible code samples from legacy v1 poison
+            t_init = build_turn_capability_context(ctx, data_dir=data_dir)
+            self.assertEqual(t_init["capabilityProfile"]["evaluatorVersion"], EVALUATOR_VERSION)
+            self.assertEqual(t_init["capabilityProfile"]["evidence"]["code"]["eligible"], 0)
+            self.assertFalse(t_init["hasActionableAdvice"])
+
+            # Read-only Q&A turns -> dimension=qa_readonly, outcome=answered, NEVER pollute code
+            for i in range(3):
+                res_qa = record_turn_outcome(
+                    ctx,
+                    {
+                        "runId": f"qa_{i}",
+                        "turnId": f"qa_t{i}",
+                        "status": "answered",
+                        "operationVerified": False,
+                        "batchAttempted": False,
+                        "batchSucceeded": False,
+                    },
+                    data_dir=data_dir,
+                )
+                self.assertEqual(res_qa["dimension"], "qa_readonly")
+                self.assertEqual(res_qa["outcome"], "answered")
+                self.assertEqual(res_qa["fixtureId"], "qa_readonly")
+                self.assertEqual(res_qa["sampleCount"], 0)
+
+            # Single-file creates (20B and 3011B) with batchAttempted=False -> resolved, batchSucceeded=None
+            for tag, size_b in (("short", 20), ("long", 3011)):
+                r_edit = record_turn_outcome(
+                    ctx,
+                    {
+                        "runId": f"run_{tag}",
+                        "turnId": f"t_{tag}",
+                        "status": "completed",
+                        "dimension": "code",
+                        "fixtureId": "code_single_create",
+                        "operationVerified": True,
+                        "hasReadback": True,
+                        "readbackVerified": True,
+                        "toolArgsValid": True,
+                        "batchAttempted": False,
+                        "batchSucceeded": False,
+                        "writtenBytes": size_b,
+                    },
+                    data_dir=data_dir,
+                )
+                self.assertEqual(r_edit["outcome"], "resolved")
+                self.assertEqual(r_edit["dimension"], "code")
+                self.assertEqual(r_edit["fixtureId"], "code_single_create")
+
+            # Verify persisted disk rows: legacy v1 preserved, new v2 rows clean
+            saved = json.loads(stats_path.read_text(encoding="utf-8"))
+            rows = saved["buckets"][bucket]
+            legacy_rows = [r for r in rows if r.get("evaluatorVersion") == "e1"]
+            v2_rows = [r for r in rows if r.get("evaluatorVersion") == EVALUATOR_VERSION]
+            self.assertEqual(len(legacy_rows), 12)
+            self.assertEqual(len(v2_rows), 5)
+
+            by_run = {r["runId"]: r for r in v2_rows}
+            for i in range(3):
+                qr = by_run[f"qa_{i}"]
+                self.assertEqual(qr["dimension"], "qa_readonly")
+                self.assertEqual(qr["outcome"], "answered")
+                self.assertIsNone(qr["batchSucceeded"])
+                self.assertIsNone(qr["successfulPayloadBytes"])
+                self.assertNotIn("independentBatchUse", qr.get("diagnostics") or {})
+
+            for tag, size_b in (("short", 20), ("long", 3011)):
+                er = by_run[f"run_{tag}"]
+                self.assertEqual(er["outcome"], "resolved")
+                self.assertEqual(er["dimension"], "code")
+                self.assertEqual(er["successfulPayloadBytes"], size_b)
+                self.assertFalse(er["batchAttempted"])
+                self.assertIsNone(er["batchSucceeded"])
+                self.assertNotIn("independentBatchUse", er.get("diagnostics") or {})
+
+            # Synthetic arbitrary fixture IDs (like random run IDs) must be clamped to CONTROLLED_FIXTURE_IDS
+            for i in range(25):
+                record_turn_outcome(
+                    ctx,
+                    {
+                        "runId": f"syn_{i}",
+                        "turnId": f"syn_t{i}",
+                        "status": "completed",
+                        "dimension": "code",
+                        "fixtureId": f"random_user_word_{i}",
+                        "operationVerified": True,
+                        "readbackVerified": True,
+                    },
+                    data_dir=data_dir,
+                )
+            t_clamped = build_turn_capability_context(ctx, data_dir=data_dir)
+            # Only code_single_create + turn -> 2 controlled fixtures (< 3), MUST stay shadow!
+            self.assertEqual(t_clamped["capabilityProfile"]["evidence"]["code"]["fixtureCount"], 2)
+            self.assertFalse(t_clamped["hasActionableAdvice"])
+            self.assertIsNone(t_clamped["capabilityAdvice"])
+            self.assertIn("code_single_create", CONTROLLED_FIXTURE_IDS)
+            self.assertIn("code_single_edit", CONTROLLED_FIXTURE_IDS)
+            self.assertIn("code_batch_commit", CONTROLLED_FIXTURE_IDS)
+
+            # Adding a 3rd genuine controlled fixture unlocks soft advice (permissionDelta=[])
+            record_turn_outcome(
+                ctx,
+                {
+                    "runId": "real_batch_1",
+                    "turnId": "tb1",
+                    "status": "completed",
+                    "dimension": "code",
+                    "fixtureId": "code_batch_commit",
+                    "operationVerified": True,
+                    "readbackVerified": True,
+                    "batchAttempted": True,
+                    "batchSucceeded": True,
+                    "writtenBytes": 4096,
+                },
+                data_dir=data_dir,
+            )
+            t_ok = build_turn_capability_context(ctx, data_dir=data_dir)
+            self.assertEqual(t_ok["capabilityProfile"]["evidence"]["code"]["fixtureCount"], 3)
+            self.assertTrue(t_ok["hasActionableAdvice"])
+            self.assertEqual(t_ok["capabilityAdvice"]["permissionDelta"], [])
+
+            # Batch attempted and failed -> unresolved_model with batchSucceeded=False
+            r_bf = record_turn_outcome(
+                ctx,
+                {
+                    "runId": "real_batch_fail",
+                    "turnId": "tbf",
+                    "status": "completed",
+                    "dimension": "code",
+                    "fixtureId": "code_batch_commit",
+                    "operationVerified": True,
+                    "readbackVerified": True,
+                    "batchAttempted": True,
+                    "batchSucceeded": False,
+                },
+                data_dir=data_dir,
+            )
+            self.assertEqual(r_bf["outcome"], "unresolved_model")
 
 
 class TestTrackFKnowledgeAndRecall(unittest.TestCase):

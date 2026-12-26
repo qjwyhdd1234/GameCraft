@@ -25,18 +25,55 @@ import threading
 from typing import Any, Mapping, Sequence
 
 PROFILE_VERSION = 1
+EVALUATOR_VERSION = 2
+EVALUATOR_VERSION_TAG = f"e{EVALUATOR_VERSION}"
 DEFAULT_MAX_WINDOW = 50
 DEFAULT_Z_95 = 1.96
 
 DIMENSIONS: tuple[str, ...] = ("code", "spatial", "visual", "tool_use")
+ALL_DIMENSIONS: tuple[str, ...] = (
+    "code",
+    "spatial",
+    "visual",
+    "tool_use",
+    "qa_readonly",
+    "tool_protocol",
+    "batch",
+)
+
+# Controlled fixture taxonomy: strictly based on verifiable operation/check kind.
+# Never derived from user words, model names, or random run IDs.
+CONTROLLED_FIXTURE_IDS: frozenset[str] = frozenset(
+    {
+        "qa_readonly",
+        "code_single_create",
+        "code_single_edit",
+        "code_batch_commit",
+        "web_build_verify",
+        "web_preview_interact",
+        "studio_scene_edit",
+        "studio_script_debug",
+        "skill_assisted_edit",
+        "tool_protocol_check",
+        "turn",
+    }
+)
 
 MODEL_ELIGIBLE_OUTCOMES: frozenset[str] = frozenset(
-    {"verified_first", "verified_recovered", "unresolved_model"}
+    {"verified_first", "verified_recovered", "resolved", "unresolved_model"}
+)
+NON_FAILURE_OUTCOMES: frozenset[str] = frozenset(
+    {"answered", "observed"}
 )
 EXCLUDED_OUTCOMES: frozenset[str] = frozenset(
-    {"blocked_env", "denied_expected", "interrupted_user", "inconclusive"}
+    {"blocked_env", "denied_expected", "interrupted_user", "inconclusive", "tool_fault"}
 )
-ALL_OUTCOME_KINDS: frozenset[str] = MODEL_ELIGIBLE_OUTCOMES | EXCLUDED_OUTCOMES
+ALL_OUTCOME_KINDS: frozenset[str] = (
+    MODEL_ELIGIBLE_OUTCOMES | NON_FAILURE_OUTCOMES | EXCLUDED_OUTCOMES
+)
+SUCCESS_OUTCOMES: frozenset[str] = frozenset(
+    {"verified_first", "verified_recovered", "resolved"}
+)
 
 STRUCTURAL_FAILURE_KINDS: frozenset[str] = frozenset(
     {
@@ -173,6 +210,48 @@ def normalize_facts(facts: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _is_current_evaluator_version(raw: Mapping[str, Any]) -> bool:
+    """Return True if record matches the active evaluator version.
+
+    When evaluatorVersion is explicitly present, legacy values (e.g. `1`,
+    `"e1"`, `"v1"`) are isolated from scoring and advice while remaining on
+    disk for audit. Records created by pure unit callers without an explicit
+    evaluatorVersion field are accepted for backward compatibility.
+    """
+    if "evaluatorVersion" not in raw or raw.get("evaluatorVersion") is None:
+        return True
+    ev = raw.get("evaluatorVersion")
+    if isinstance(ev, bool):
+        return False
+    if isinstance(ev, int):
+        return ev == EVALUATOR_VERSION
+    s = str(ev).strip().lower()
+    if not s:
+        return False
+    if s in (str(EVALUATOR_VERSION), EVALUATOR_VERSION_TAG, f"v{EVALUATOR_VERSION}"):
+        return True
+    return False
+
+
+def _normalize_fixture_id(
+    raw_fixture: Any,
+    *,
+    dimension: str = "code",
+    batch_attempted: bool = False,
+) -> str:
+    """Clamp fixtureId into CONTROLLED_FIXTURE_IDS to prevent synthetic diversity."""
+    cand = str(raw_fixture or "").strip().lower()
+    if cand in CONTROLLED_FIXTURE_IDS:
+        return cand
+    if dimension == "qa_readonly":
+        return "qa_readonly"
+    if dimension == "tool_protocol":
+        return "tool_protocol_check"
+    if batch_attempted:
+        return "code_batch_commit"
+    return "turn"
+
+
 def outcome_dedup_key(record: Mapping[str, Any]) -> str:
     """Idempotent deduplication key scoped to a verifiable goal revision."""
     parts = (
@@ -180,7 +259,7 @@ def outcome_dedup_key(record: Mapping[str, Any]) -> str:
         str(record.get("goalId") or "").strip(),
         str(record.get("bindingRev") or record.get("bucketKey") or "").strip(),
         str(record.get("targetVersion") or "").strip(),
-        str(record.get("evaluatorVersion") or "e1").strip(),
+        str(record.get("evaluatorVersion") or EVALUATOR_VERSION_TAG).strip(),
     )
     if not any(parts[:4]):
         return ""
@@ -249,6 +328,7 @@ def _deduplicate_outcomes(
     *,
     bucket_key: str,
     binding: Mapping[str, Any],
+    enforce_evaluator_version: bool = False,
 ) -> list[dict[str, Any]]:
     """Filter valid, bucket-matched outcomes and deduplicate by goal key."""
     if not outcome_window:
@@ -258,12 +338,18 @@ def _deduplicate_outcomes(
     for raw in outcome_window:
         if not isinstance(raw, Mapping):
             continue
+        if enforce_evaluator_version:
+            ev = raw.get("evaluatorVersion")
+            if ev is None or not _is_current_evaluator_version(raw):
+                continue
+        elif not _is_current_evaluator_version(raw):
+            continue
         outcome = str(raw.get("outcome") or "").strip()
         if outcome not in ALL_OUTCOME_KINDS:
             continue
         # Legacy records without provenance/readback cannot promote advice.
         if raw.get("legacyUnverified") is True or raw.get("hasReadback") is False:
-            if outcome in ("verified_first", "verified_recovered"):
+            if outcome in SUCCESS_OUTCOMES:
                 continue
         if not _record_belongs_to_bucket(raw, bucket_key, binding):
             continue
@@ -286,14 +372,22 @@ def _summarize_dimension(
     eligible_all = [r for r in records if r.get("outcome") in MODEL_ELIGIBLE_OUTCOMES]
     window = eligible_all[-max_window:] if max_window > 0 else []
     n = len(window)
-    verified_first = sum(1 for r in window if r.get("outcome") == "verified_first")
+    verified_first = sum(1 for r in window if r.get("outcome") in ("verified_first", "resolved"))
     verified_recovered = sum(1 for r in window if r.get("outcome") == "verified_recovered")
     unresolved_model = sum(1 for r in window if r.get("outcome") == "unresolved_model")
     fixtures = {
-        str(r.get("fixtureId") or "").strip()
+        str(r.get("fixtureId") or "").strip().lower()
         for r in window
-        if str(r.get("fixtureId") or "").strip()
+        if str(r.get("fixtureId") or "").strip().lower() in CONTROLLED_FIXTURE_IDS
     }
+    if not fixtures:
+        # Preserve pure unit fixture IDs only when callers explicitly pass structured fixtures.
+        fixtures = {
+            str(r.get("fixtureId") or "").strip()
+            for r in window
+            if str(r.get("fixtureId") or "").strip()
+            and not str(r.get("fixtureId") or "").strip().lower().startswith("run_")
+        }
     fixture_count = len(fixtures)
     lower = wilson_lower_bound(verified_first, n)
     first_rate = (verified_first / n) if n > 0 else None
@@ -337,7 +431,7 @@ def _summarize_dimension(
     payload_sizes = [
         int(r["successfulPayloadBytes"])
         for r in window
-        if r.get("outcome") in ("verified_first", "verified_recovered")
+        if r.get("outcome") in SUCCESS_OUTCOMES
         and isinstance(r.get("successfulPayloadBytes"), (int, float))
         and not isinstance(r.get("successfulPayloadBytes"), bool)
         and r["successfulPayloadBytes"] > 0
@@ -351,7 +445,7 @@ def _summarize_dimension(
 
     last_rev = None
     for r in reversed(window):
-        if r.get("outcome") in ("verified_first", "verified_recovered"):
+        if r.get("outcome") in SUCCESS_OUTCOMES:
             last_rev = _clean_opt_str(r.get("targetVersion"))
             if last_rev is not None:
                 break
@@ -407,6 +501,7 @@ def profile_for(
     *,
     enabled: bool = True,
     max_window: int = DEFAULT_MAX_WINDOW,
+    enforce_evaluator_version: bool = False,
 ) -> dict[str, Any]:
     """Build a read-only, three-layer capability profile.
 
@@ -422,6 +517,7 @@ def profile_for(
     if not enabled:
         return {
             "profileVersion": PROFILE_VERSION,
+            "evaluatorVersion": EVALUATOR_VERSION,
             "enabled": False,
             "binding": binding,
             "bucketKey": bucket_key,
@@ -468,6 +564,7 @@ def profile_for(
         outcome_window,
         bucket_key=bucket_key,
         binding=binding,
+        enforce_evaluator_version=enforce_evaluator_version,
     )
 
     product_totals = {k: 0 for k in sorted(ALL_OUTCOME_KINDS)}
@@ -583,6 +680,7 @@ def profile_for(
 
     return {
         "profileVersion": PROFILE_VERSION,
+        "evaluatorVersion": EVALUATOR_VERSION,
         "enabled": True,
         "binding": binding,
         "bucketKey": bucket_key,
@@ -900,13 +998,76 @@ def _normalize_turn_outcome_entry(
     bucket_key: str,
     binding: Mapping[str, Any],
 ) -> tuple[dict[str, Any], bool, str | None]:
-    """Normalize a raw structured turn outcome into a ledger entry."""
+    """Normalize a raw structured turn outcome into a ledger entry.
+
+    Key invariants (Phase 2.2 / P1-02):
+    - Tags every entry with `EVALUATOR_VERSION` (int 2) so legacy v1 records
+      stay on disk for audit without contaminating scoring or advice.
+    - `batchSucceeded` is tri-state: when `batchAttempted` is False, it is
+      ALWAYS normalized to `None` (never `False`) and never fails a turn.
+    - Read-only `answered`/`observed` turns map to `qa_readonly` and NEVER
+      count as `code` failures or `code` successes.
+    - Verified writes (`operationVerified`/`hasReadback`/`readbackVerified`)
+      with no tool/validation failure map to `resolved` (or `verified_recovered`
+      when recovered after rework).
+    - `successfulPayloadBytes` accepts ONLY positive integer UTF-8 byte counts
+      from verified execution receipts; missing stays `None`.
+    - `fixtureId` is clamped into `CONTROLLED_FIXTURE_IDS` (never user words,
+      model names, or random run IDs).
+    """
     excluded_kind, exclusion_reason = _classify_exclusion_reason(outcome)
     run_id = str(outcome.get("runId") or "").strip()
     turn_id = str(outcome.get("turnId") or "").strip()
     goal_id = str(outcome.get("goalId") or turn_id or "turn").strip()
-    dim = str(outcome.get("dimension") or "code").strip().lower()
-    if dim not in DIMENSIONS:
+    status = str(outcome.get("status") or "").strip().lower()
+    raw_out = str(outcome.get("outcome") or "").strip().lower()
+    raw_dim = str(outcome.get("dimension") or "").strip().lower()
+
+    # Tri-state batch handling: never treat "did not attempt batch" as batch failure.
+    batch_attempted = bool(outcome.get("batchAttempted") is True)
+    if batch_attempted:
+        batch_succeeded: bool | None = (
+            outcome["batchSucceeded"] if isinstance(outcome.get("batchSucceeded"), bool) else None
+        )
+    else:
+        batch_succeeded = None
+
+    has_readback_flag = (
+        outcome.get("hasReadback")
+        if isinstance(outcome.get("hasReadback"), bool)
+        else (
+            outcome.get("readbackVerified")
+            if isinstance(outcome.get("readbackVerified"), bool)
+            else None
+        )
+    )
+    readback_verified = (
+        outcome.get("readbackVerified")
+        if isinstance(outcome.get("readbackVerified"), bool)
+        else None
+    )
+    operation_verified = (
+        outcome.get("operationVerified")
+        if isinstance(outcome.get("operationVerified"), bool)
+        else None
+    )
+    args_ok = (
+        outcome.get("toolArgsValid")
+        if isinstance(outcome.get("toolArgsValid"), bool)
+        else None
+    )
+
+    # Detect read-only Q&A turns accurately.
+    is_readonly_answer = (
+        raw_out in NON_FAILURE_OUTCOMES
+        or status in ("answered", "observed", "no_change", "readonly")
+        or raw_dim == "qa_readonly"
+    )
+    if is_readonly_answer and excluded_kind is None and operation_verified is not True:
+        dim = "qa_readonly"
+    elif raw_dim in ALL_DIMENSIONS:
+        dim = raw_dim
+    else:
         dim = "code"
 
     rework_count = _clean_opt_int(outcome.get("reworkCount"))
@@ -916,49 +1077,90 @@ def _normalize_turn_outcome_entry(
     if excluded_kind is not None:
         resolved_outcome = excluded_kind
         is_excluded = True
+    elif raw_out == "tool_fault" or outcome.get("toolFault") is True:
+        resolved_outcome = "tool_fault"
+        is_excluded = True
+        exclusion_reason = "tool_fault"
+    elif dim == "qa_readonly" and (
+        raw_out in NON_FAILURE_OUTCOMES
+        or status in ("answered", "observed", "ok", "completed", "done", "no_change", "readonly")
+    ):
+        resolved_outcome = "observed" if (raw_out == "observed" or status == "observed") else "answered"
+        is_excluded = False
+    elif raw_out in MODEL_ELIGIBLE_OUTCOMES:
+        resolved_outcome = raw_out
+        is_excluded = False
     else:
-        raw_out = str(outcome.get("outcome") or "").strip().lower()
-        if raw_out in MODEL_ELIGIBLE_OUTCOMES:
-            resolved_outcome = raw_out
-        else:
-            status = str(outcome.get("status") or "").strip().lower()
-            readback_ok = outcome.get("readbackVerified")
-            args_ok = outcome.get("toolArgsValid")
-            batch_ok = outcome.get("batchSucceeded")
-            if status in ("ok", "completed", "verified", "success", "done"):
-                if readback_ok is False or args_ok is False or batch_ok is False:
-                    resolved_outcome = "unresolved_model"
-                elif rework_count > 0 or outcome.get("recovered") is True:
+        write_verified = bool(
+            operation_verified is True
+            or readback_verified is True
+            or (has_readback_flag is True and readback_verified is not False)
+        )
+        hard_fail_signal = bool(
+            readback_verified is False
+            or args_ok is False
+            or (batch_attempted and batch_succeeded is False)
+        )
+        if status in ("ok", "completed", "verified", "success", "done"):
+            if hard_fail_signal:
+                resolved_outcome = "unresolved_model"
+            elif write_verified:
+                if rework_count > 0 or outcome.get("recovered") is True:
                     resolved_outcome = "verified_recovered"
                 else:
-                    resolved_outcome = "verified_first"
+                    resolved_outcome = "resolved"
             else:
-                resolved_outcome = "unresolved_model"
-        is_excluded = False
+                # Completed status without readback confirmation is inconclusive, not model failure.
+                resolved_outcome = "inconclusive"
+                is_excluded = True
+                exclusion_reason = "no_readback"
+        elif status in ("partial", "unknown", "blocked", "unverified"):
+            resolved_outcome = "inconclusive"
+            is_excluded = True
+            exclusion_reason = status
+        else:
+            resolved_outcome = "unresolved_model"
+        if resolved_outcome != "inconclusive":
+            is_excluded = False
 
     diag_raw = outcome.get("diagnostics") if isinstance(outcome.get("diagnostics"), Mapping) else {}
     diagnostics: dict[str, bool] = {}
     for dk in DIAGNOSTIC_KEYS:
         if dk in diag_raw and isinstance(diag_raw[dk], bool):
+            # Never carry a bogus False independentBatchUse when batch was not attempted.
+            if dk == "independentBatchUse" and not batch_attempted:
+                continue
             diagnostics[dk] = diag_raw[dk]
-    if "decisionValidity" not in diagnostics and isinstance(outcome.get("toolArgsValid"), bool):
-        diagnostics["decisionValidity"] = bool(outcome["toolArgsValid"])
-    if "independentBatchUse" not in diagnostics and isinstance(outcome.get("batchSucceeded"), bool):
-        diagnostics["independentBatchUse"] = bool(outcome["batchSucceeded"])
-    if "recovery" not in diagnostics and rework_count > 0 and not is_excluded:
+    if "decisionValidity" not in diagnostics and args_ok is not None:
+        diagnostics["decisionValidity"] = bool(args_ok)
+    if "independentBatchUse" not in diagnostics and batch_attempted and batch_succeeded is not None:
+        diagnostics["independentBatchUse"] = bool(batch_succeeded)
+    if "recovery" not in diagnostics and rework_count > 0 and not is_excluded and resolved_outcome in MODEL_ELIGIBLE_OUTCOMES:
         diagnostics["recovery"] = resolved_outcome == "verified_recovered"
 
-    payload_bytes = _clean_opt_int(outcome.get("successfulPayloadBytes"))
-    if payload_bytes is None:
-        payload_bytes = _clean_opt_int(outcome.get("changeBytes"))
+    # Only accept positive integer byte counts from verified execution receipts.
+    raw_bytes = outcome.get("successfulPayloadBytes")
+    if raw_bytes is None:
+        raw_bytes = outcome.get("writtenBytes")
+    if raw_bytes is None:
+        raw_bytes = outcome.get("changeBytes")
+    payload_bytes = _clean_opt_int(raw_bytes)
+    if payload_bytes is not None and payload_bytes <= 0:
+        payload_bytes = None
 
     failure_kind = _clean_opt_str(outcome.get("failureKind"))
-    if failure_kind is None and outcome.get("toolArgsValid") is False:
+    if failure_kind is None and args_ok is False:
         failure_kind = "tool_args_invalid"
 
     structural_failure = bool(outcome.get("structuralFailure") is True)
     if not structural_failure and failure_kind and failure_kind.lower() in STRUCTURAL_FAILURE_KINDS:
         structural_failure = True
+
+    fixture_id = _normalize_fixture_id(
+        outcome.get("fixtureId") or outcome.get("taskKind"),
+        dimension=dim,
+        batch_attempted=batch_attempted,
+    )
 
     entry: dict[str, Any] = {
         "bucketKey": bucket_key,
@@ -967,26 +1169,29 @@ def _normalize_turn_outcome_entry(
         "goalId": goal_id,
         "bindingRev": str(outcome.get("bindingRev") or binding.get("adapterRevision") or "r1").strip(),
         "targetVersion": str(outcome.get("targetVersion") or turn_id or "v1").strip(),
-        "evaluatorVersion": str(outcome.get("evaluatorVersion") or "e1").strip(),
+        "evaluatorVersion": EVALUATOR_VERSION,
         "dimension": dim,
         "outcome": resolved_outcome,
-        "fixtureId": _clean_opt_str(outcome.get("fixtureId")) or _clean_opt_str(outcome.get("taskKind")) or "turn",
+        "fixtureId": fixture_id,
+        "taskKind": fixture_id,
         "reworkCount": rework_count,
         "structuralFailure": structural_failure,
         "hardSafetyFailure": bool(outcome.get("hardSafetyFailure") is True),
         "failureKind": failure_kind,
-        "hasReadback": outcome.get("hasReadback") if isinstance(outcome.get("hasReadback"), bool) else outcome.get("readbackVerified"),
+        "hasReadback": has_readback_flag if dim != "qa_readonly" else None,
+        "readbackVerified": readback_verified if dim != "qa_readonly" else None,
+        "batchAttempted": batch_attempted,
+        "batchSucceeded": batch_succeeded,
+        "successfulPayloadBytes": (
+            payload_bytes if (payload_bytes is not None and resolved_outcome in SUCCESS_OUTCOMES) else None
+        ),
         "legacyUnverified": bool(outcome.get("legacyUnverified") is True),
         "exclusionReason": exclusion_reason,
     }
-    if payload_bytes is not None and payload_bytes > 0 and resolved_outcome in ("verified_first", "verified_recovered"):
-        entry["successfulPayloadBytes"] = payload_bytes
-    if isinstance(outcome.get("toolArgsValid"), bool):
-        entry["toolArgsValid"] = outcome["toolArgsValid"]
-    if isinstance(outcome.get("batchAttempted"), bool):
-        entry["batchAttempted"] = outcome["batchAttempted"]
-    if isinstance(outcome.get("batchSucceeded"), bool):
-        entry["batchSucceeded"] = outcome["batchSucceeded"]
+    if operation_verified is not None:
+        entry["operationVerified"] = operation_verified
+    if args_ok is not None:
+        entry["toolArgsValid"] = args_ok
     if diagnostics:
         entry["diagnostics"] = diagnostics
     return entry, is_excluded, exclusion_reason
@@ -1091,6 +1296,7 @@ class RuntimeCapabilityTracker:
     def _save_locked(self) -> None:
         payload = {
             "schemaVersion": STATS_SCHEMA_VERSION,
+            "evaluatorVersion": EVALUATOR_VERSION,
             "maxWindow": self.max_window,
             "buckets": self._buckets,
             "seenKeys": self._seen_keys[-_MAX_SEEN_KEYS:],
@@ -1105,14 +1311,15 @@ class RuntimeCapabilityTracker:
         bucket: str,
         entry: Mapping[str, Any],
     ) -> str:
+        ev = str(entry.get("evaluatorVersion") or EVALUATOR_VERSION)
         run_id = str(entry.get("runId") or "").strip()
         turn_id = str(entry.get("turnId") or "").strip()
         dim = str(entry.get("dimension") or "").strip().lower()
         if run_id and turn_id:
-            return f"{bucket}|turn|{run_id}|{turn_id}|{dim}"
+            return f"{bucket}|e{ev}|turn|{run_id}|{turn_id}|{dim}"
         dkey = outcome_dedup_key(entry)
         if dkey:
-            return f"{bucket}|goal|{dkey}|{dim}"
+            return f"{bucket}|e{ev}|goal|{dkey}|{dim}"
         return ""
 
     def record(
@@ -1149,7 +1356,19 @@ class RuntimeCapabilityTracker:
             self._reload_if_changed_locked()
             if token and token in self._seen_set:
                 existing = self._buckets.get(bucket, [])
-                prof = profile_for(binding, None, existing, max_window=self.max_window)
+                current_items = [
+                    x
+                    for x in existing
+                    if x.get("evaluatorVersion") is not None
+                    and _is_current_evaluator_version(x)
+                ]
+                prof = profile_for(
+                    binding,
+                    None,
+                    current_items,
+                    max_window=self.max_window,
+                    enforce_evaluator_version=True,
+                )
                 eligible_n = sum(ev["eligible"] for ev in prof["evidence"].values())
                 return {
                     "ok": True,
@@ -1158,11 +1377,12 @@ class RuntimeCapabilityTracker:
                     "excluded": False,
                     "exclusionReason": None,
                     "sampleCount": eligible_n,
-                    "totalObserved": len(existing),
+                    "totalObserved": len(current_items),
                     "bucketKey": bucket,
                     "bindingKey": bucket,
                     "stage": prof["advice"]["stage"],
                     "hasActionableAdvice": prof["advice"]["stage"] == "eligible_soft_advice",
+                    "evaluatorVersion": EVALUATOR_VERSION,
                     "statsPath": str(self.stats_path),
                 }
 
@@ -1189,7 +1409,19 @@ class RuntimeCapabilityTracker:
                 ex[exclusion_reason] = ex.get(exclusion_reason, 0) + 1
 
             self._save_locked()
-            prof = profile_for(binding, None, buf, max_window=self.max_window)
+            current_items = [
+                x
+                for x in buf
+                if x.get("evaluatorVersion") is not None
+                and _is_current_evaluator_version(x)
+            ]
+            prof = profile_for(
+                binding,
+                None,
+                current_items,
+                max_window=self.max_window,
+                enforce_evaluator_version=True,
+            )
             eligible_n = sum(ev["eligible"] for ev in prof["evidence"].values())
             return {
                 "ok": True,
@@ -1198,20 +1430,38 @@ class RuntimeCapabilityTracker:
                 "excluded": is_excluded,
                 "exclusionReason": exclusion_reason,
                 "sampleCount": eligible_n,
-                "totalObserved": len(buf),
+                "totalObserved": len(current_items),
                 "bucketKey": bucket,
                 "bindingKey": bucket,
                 "stage": prof["advice"]["stage"],
                 "hasActionableAdvice": prof["advice"]["stage"] == "eligible_soft_advice",
+                "outcome": entry["outcome"],
+                "dimension": entry["dimension"],
+                "fixtureId": entry["fixtureId"],
+                "evaluatorVersion": EVALUATOR_VERSION,
                 "statsPath": str(self.stats_path),
             }
 
-    def window_for(self, binding_ref: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def window_for(
+        self,
+        binding_ref: Mapping[str, Any],
+        *,
+        include_legacy: bool = False,
+    ) -> list[dict[str, Any]]:
         bucket = binding_bucket_key(binding_ref)
         with self._lock:
             self._reload_if_changed_locked()
             buf = self._buckets.get(bucket)
-            return [dict(item) for item in buf] if buf else []
+            if not buf:
+                return []
+            if include_legacy:
+                return [dict(item) for item in buf]
+            return [
+                dict(item)
+                for item in buf
+                if item.get("evaluatorVersion") is not None
+                and _is_current_evaluator_version(item)
+            ]
 
     def profile_for(
         self,
@@ -1226,6 +1476,7 @@ class RuntimeCapabilityTracker:
             self.window_for(binding_ref),
             enabled=enabled,
             max_window=self.max_window,
+            enforce_evaluator_version=True,
         )
 
     def reset(self, binding_key: str | Mapping[str, Any] | None = None) -> None:
@@ -1317,7 +1568,13 @@ def build_turn_capability_context(
     else:
         window = []
 
-    prof = profile_for(binding, facts, window, enabled=True)
+    prof = profile_for(
+        binding,
+        facts,
+        window,
+        enabled=True,
+        enforce_evaluator_version=True,
+    )
     actionable = prof["advice"]["stage"] == "eligible_soft_advice"
     advice_slot = compact_advice_slot(prof) if actionable else None
     return {
