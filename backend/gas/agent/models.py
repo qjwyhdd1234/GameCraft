@@ -1669,6 +1669,32 @@ def _planner_tool_attempt(provider: str, ev: dict[str, Any]) -> bool:
     return event not in ("thread.started", "turn.started", "turn.completed", "turn.failed", "error")
 
 
+def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
+    usage = att.get("usage")
+    reported_model = att.get("reported_model")
+    return {
+        "attemptIndex": index,
+        "attemptId": att.get("attempt_id"),
+        "ok": bool(att.get("ok")),
+        "duration_sec": att.get("duration_sec"),
+        "process_spawn_sec": att.get("process_spawn_sec"),
+        "first_transport_sec": att.get("first_transport_sec"),
+        "ttft_sec": att.get("ttft_sec"),
+        "intercepted": bool(att.get("planner_tool_attempted")),
+        "intercept_event": att.get("planner_tool_event") or "",
+        "usage": usage if isinstance(usage, dict) else None,
+        "usage_visible": bool(usage),
+        "resolved_model": att.get("resolved_model"),
+        "reported_model": reported_model,
+        "reported_model_present": bool(reported_model),
+        "cli_process_started": att.get("cli_process_started"),
+        "inner_llm_calls": att.get("inner_llm_calls"),
+        "provider_request_id": att.get("provider_request_id"),
+        "effective_effort": att.get("effective_effort"),
+        "error": att.get("error"),
+    }
+
+
 async def run_local_cli_turn(
     provider: str,
     prompt: str,
@@ -1734,6 +1760,7 @@ async def run_local_cli_turn(
         message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else str(exc)
         result.update(ok=False, error=message, text=message)
 
+    first_summary = _summarize_cli_attempt(result, 1)
     if editor_only and provider == "cli_codex" and result.get("planner_tool_attempted") is True:
         prev_outer_calls = int(result.get("outer_cli_calls") or 0)
         first_event = str(result.get("planner_tool_event") or "")
@@ -1754,7 +1781,18 @@ async def run_local_cli_turn(
             retry_attempt["planner_tool_retry_from_event"] = first_event
             if retry_attempt.get("ok") and not retry_attempt.get("planner_tool_attempted") and not retry_attempt.get("tool_events"):
                 retry_attempt["planner_tool_attempted"] = False
+            retry_summary = _summarize_cli_attempt(retry_attempt, 2)
+            retry_attempt["cli_attempts"] = [first_summary, retry_summary]
+            retry_attempt["usage_visible"] = bool(retry_attempt.get("usage"))
+            retry_attempt["reported_model_present"] = bool(retry_attempt.get("reported_model"))
+            retry_attempt["total_attempts_duration_sec"] = round(
+                float(result.get("duration_sec") or 0.0) + float(retry_attempt.get("duration_sec") or 0.0), 3
+            )
             return retry_attempt
+    result["cli_attempts"] = [first_summary]
+    result["usage_visible"] = bool(result.get("usage"))
+    result["reported_model_present"] = bool(result.get("reported_model"))
+    result["total_attempts_duration_sec"] = result.get("duration_sec")
     return result
 
 
@@ -2392,6 +2430,11 @@ async def _execute_cli(
             "cli_conversation_id": found_cid,
             "tool_events": tool_events,
             "usage": usage_info or None,
+            "usage_visible": bool(usage_info),
+            "reported_model_present": bool(attempt.get("reported_model")),
+            "process_spawn_sec": process_spawn_sec,
+            "first_transport_sec": first_transport_sec,
+            "ttft_sec": ttft_sec,
             "duration_sec": round(time.perf_counter() - t0, 2),
         }
     finally:
@@ -2449,6 +2492,8 @@ async def _execute_cli(
         "tool_events": tool_events,
         "denied_actions": denied_actions,
         "usage": usage_info or None,
+        "usage_visible": bool(usage_info),
+        "reported_model_present": bool(attempt.get("reported_model")),
         "usage_source": provider,
         "duration_sec": round(time.perf_counter() - t0, 3),
     }

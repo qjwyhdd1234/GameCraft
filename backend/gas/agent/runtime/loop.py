@@ -99,6 +99,10 @@ _PRESERVED_SUMMARY_KEYS = (
     "markerConfirmed",
     "editBound",
     "targetAcquisition",
+    "baseVersion",
+    "writtenBytes",
+    "changedLines",
+    "changeSummary",
 )
 
 
@@ -186,7 +190,8 @@ def _compact_result_entry(entry):
         return entry
     out = {}
     for k in ("tool", "ok", "status", "target", "summary", "errorCode", "hint", "evidenceId",
-              "path", "version", "startLine", "endLine", "totalLines", "lineCount", "charOffset",
+              "path", "version", "baseVersion", "writtenBytes", "changedLines", "changeSummary",
+              "startLine", "endLine", "totalLines", "lineCount", "charOffset",
               "nextStartLine", "eof", "artifactId", "sourceRevision", "artifactDigest",
               "verifiedLevel", "changedKeys", "nextCursor", "hasMore", "truncated",
               "reusedObservation", "mutated", "verified", "undoable"):
@@ -1376,7 +1381,20 @@ async def decide(client, prompt, acc, ctx, agent):
             acc.add_cli_result(info)
         else:
             acc.add_usage(None, responded=False, attempt_id=attempt)
-        agent.journal.event(ctx["runId"], "model.failed", {"attempt": attempt, "reason": type(exc).__name__})
+        fail_meta = {"attempt": attempt, "reason": type(exc).__name__}
+        if isinstance(info, dict):
+            for dk in (
+                "outer_cli_calls",
+                "planner_tool_retry_count",
+                "planner_tool_retry_from_event",
+                "usage_visible",
+                "reported_model_present",
+                "total_attempts_duration_sec",
+                "cli_attempts",
+            ):
+                if info.get(dk) is not None:
+                    fail_meta[dk] = info.get(dk)
+        agent.journal.event(ctx["runId"], "model.failed", fail_meta)
         if isinstance(vis_rcpt, dict) and isinstance(exc, ValueError):
             from .providers import PlanningFailure
 
@@ -1432,6 +1450,12 @@ async def decide(client, prompt, acc, ctx, agent):
             attempt=attempt,
             elapsed=round(time.monotonic() - start, 3),
             requested_model=result.get("requested_model") or getattr(getattr(client, "binding", None), "model", None),
+            usage_visible=result.get("usage_visible") if "usage_visible" in result else bool(result.get("usage")),
+            reported_model_present=(
+                result.get("reported_model_present")
+                if "reported_model_present" in result
+                else bool(result.get("reported_model"))
+            ),
             **{
                 k: result.get(k)
                 for k in (
@@ -1444,6 +1468,11 @@ async def decide(client, prompt, acc, ctx, agent):
                     "first_transport_sec",
                     "ttft_sec",
                     "stream_tail_sec",
+                    "outer_cli_calls",
+                    "planner_tool_retry_count",
+                    "planner_tool_retry_from_event",
+                    "total_attempts_duration_sec",
+                    "cli_attempts",
                 )
             },
         ),

@@ -704,6 +704,52 @@ def _stage(directory, content, mode, stack, *, max_bytes=_LIMIT):
         return temp, _version(os.fstat(fd), content)
 
 
+def _build_write_change_metadata(op, path, before_text, after_text, base_version, version, written_bytes):
+    old_lines = before_text.splitlines() if isinstance(before_text, str) else []
+    new_lines = after_text.splitlines() if isinstance(after_text, str) else []
+    old_bytes = len(before_text.encode("utf-8")) if isinstance(before_text, str) else 0
+    max_len = max(len(old_lines), len(new_lines))
+    first_changed = None
+    last_changed = None
+    changed_count = 0
+    for idx in range(max_len):
+        old_line = old_lines[idx] if idx < len(old_lines) else None
+        new_line = new_lines[idx] if idx < len(new_lines) else None
+        if old_line != new_line:
+            line_no = idx + 1
+            if first_changed is None:
+                first_changed = line_no
+            last_changed = line_no
+            changed_count += 1
+    if before_text is None:
+        if new_lines:
+            changed_lines_str = f"L1-L{len(new_lines)} (+{len(new_lines)} lines)"
+        else:
+            changed_lines_str = "0 lines (empty file)"
+    elif changed_count == 0:
+        changed_lines_str = "no line changes"
+    elif first_changed == last_changed:
+        changed_lines_str = f"L{first_changed} (1 line changed)"
+    else:
+        changed_lines_str = f"L{first_changed}-L{last_changed} ({changed_count} lines changed)"
+    if len(changed_lines_str) > 160:
+        changed_lines_str = changed_lines_str[:157] + "..."
+    summary = {
+        "op": op,
+        "path": path,
+        "baseVersion": base_version,
+        "version": version,
+        "oldLineCount": len(old_lines),
+        "newLineCount": len(new_lines),
+        "oldBytes": old_bytes,
+        "newBytes": written_bytes,
+        "firstChangedLine": first_changed,
+        "lastChangedLine": last_changed,
+        "changedLineCount": changed_count,
+    }
+    return changed_lines_str, summary
+
+
 def _write(name, args, ctx, pending, stack):
     use_posix = _use_posix_dirfd()
     root, data = ctx["root"], ctx["dataDir"]
@@ -968,6 +1014,12 @@ def _write(name, args, ctx, pending, stack):
                 "version": after,
                 **({"changedLines": changed_preview} if changed_preview else {}),
             }
+    else:
+        changed_lines_meta, change_summary_meta = _build_write_change_metadata(
+            name, path, content, actual, version, after, written_bytes
+        )
+        extra_readback["changedLines"] = changed_lines_meta
+        extra_readback["changeSummary"] = change_summary_meta
     return _ok(
         f"{name} verified",
         mutated=True,

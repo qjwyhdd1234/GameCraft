@@ -345,7 +345,31 @@ class TurnMetricsAccumulator:
             self.ttft_sec = round(float(sec), 2)
 
     def add_cli_result(self, result: dict[str, Any]) -> None:
-        """Record a terminal CLI attempt exactly once, including startup failures."""
+        """Record a terminal CLI attempt (or all retry attempts) without double-counting."""
+        attempts = result.get("cli_attempts")
+        if isinstance(attempts, list) and len(attempts) > 1:
+            ttft = result.get("ttft_sec")
+            if ttft is None:
+                for att in attempts:
+                    if isinstance(att, dict) and att.get("ttft_sec") is not None:
+                        ttft = att.get("ttft_sec")
+                        break
+            self.record_ttft(ttft)
+            for att in attempts:
+                if not isinstance(att, dict):
+                    continue
+                self.add_usage(
+                    att.get("usage"), source=result.get("usage_source") or self.provider,
+                    model=att.get("resolved_model") or result.get("resolved_model") or "",
+                    reported_model=att.get("reported_model"),
+                    effective_effort=att.get("effective_effort") or result.get("effective_effort"),
+                    responded=bool(att.get("ok")),
+                    cli_process_started=att.get("cli_process_started"),
+                    inner_llm_calls=att.get("inner_llm_calls"),
+                    attempt_id=att.get("attemptId") or att.get("attempt_id"),
+                    provider_request_id=att.get("provider_request_id"),
+                )
+            return
         self.record_ttft(result.get("ttft_sec"))
         self.add_usage(
             result.get("usage"), source=result.get("usage_source") or self.provider,
