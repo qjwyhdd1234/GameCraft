@@ -45,6 +45,9 @@ READS: frozenset[str] = frozenset(
         "mesh.capabilities",
         "mesh.inspect_glb",
         "material.inspect",
+        "effect.list",
+        "effect.inspect",
+        "effect.preview",
         "memory.query",
         "memory.continuity",
     )
@@ -70,6 +73,12 @@ _EFFECTS: dict[str, str] = {
     "mesh.generate": "create",
     "material.inspect": "read",
     "material.patch": "modify",
+    "effect.list": "read",
+    "effect.inspect": "read",
+    "effect.create": "create",
+    "effect.patch_layer": "modify",
+    "effect.timeline": "modify",
+    "effect.preview": "read",
     "task.create": "task",
     "task.resume": "task",
     "task.revise": "task",
@@ -475,6 +484,9 @@ def authorize_operation(
         "project.discard_stage",
         "mesh.generate",
         "material.patch",
+        "effect.create",
+        "effect.patch_layer",
+        "effect.timeline",
     ):
         if ctx.get("worker"):
             return _verdict(

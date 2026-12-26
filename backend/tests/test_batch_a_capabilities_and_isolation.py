@@ -90,28 +90,41 @@ class BatchACapabilitiesAndIsolationTests(unittest.TestCase):
             data_dir.mkdir(parents=True, exist_ok=True)
             cfg = ConfigStore(path=data_dir / "config.json")
             db = StudioDB(path=data_dir / "studio.db")
-            app = create_app(config_store=cfg, db=db)
-            client = TestClient(app)
+            with patch("gas.config._default_projects", return_value=[{"id": "workspace", "name": "workspace", "root": tmp, "kind": "workspace"}]):
+                app = create_app(config_store=cfg, db=db)
+                client = TestClient(app)
 
-            legacy = client.get("/api/capabilities")
-            self.assertEqual(legacy.status_code, 200)
-            legacy_data = legacy.json()
-            self.assertEqual(legacy_data.get("source"), "legacy")
-            self.assertTrue(legacy_data.get("legacy"))
+                legacy = client.get("/api/capabilities")
+                self.assertEqual(legacy.status_code, 200)
+                legacy_data = legacy.json()
+                self.assertEqual(legacy_data.get("source"), "legacy")
+                self.assertTrue(legacy_data.get("legacy"))
 
-            online = dict(studioBound=True, studioId="qa-online", studioCount=1, liveCount=1, reason="")
-            with patch("gas.agent.runtime.scene.resolve_studio_binding", return_value=online) as probe:
-                rt = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=false")
-                self.assertFalse(rt.json()["studioBound"])
-                probe.assert_not_called()
-                allowed = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=true")
-                self.assertTrue(allowed.json()["studioBound"])
-                probe.assert_awaited_once()
-            self.assertEqual(rt.status_code, 200)
-            rt_data = rt.json()
-            self.assertEqual(rt_data.get("source"), "agent_runtime")
-            self.assertFalse(rt_data.get("studioBound"))
-            self.assertIn("tools", rt_data)
+                online = dict(studioBound=True, studioId="qa-online", studioCount=1, liveCount=1, reason="")
+                with patch("gas.agent.runtime.scene.resolve_studio_binding", return_value=online) as probe:
+                    # Default workspace project MUST NOT bind Roblox Studio even when allow_studio=true.
+                    default_caps = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=true")
+                    self.assertEqual(default_caps.status_code, 200)
+                    self.assertFalse(default_caps.json()["studioBound"])
+                    self.assertEqual(default_caps.json()["engineKind"], "unsupported")
+                    probe.assert_not_called()
+
+                    # Explicit Roblox project binds Studio when allow_studio=true and skips probe when false.
+                    rbx_dir = Path(tmp) / "rbx_proj"
+                    rbx_dir.mkdir(parents=True, exist_ok=True)
+                    cfg.add_project(str(rbx_dir), "RbxTest", "roblox")
+
+                    rt = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=false")
+                    self.assertFalse(rt.json()["studioBound"])
+                    probe.assert_not_called()
+                    allowed = client.get("/api/agent/runtime/capabilities?mode=agent&allow_studio=true")
+                    self.assertTrue(allowed.json()["studioBound"])
+                    probe.assert_awaited_once()
+                self.assertEqual(rt.status_code, 200)
+                rt_data = rt.json()
+                self.assertEqual(rt_data.get("source"), "agent_runtime")
+                self.assertFalse(rt_data.get("studioBound"))
+                self.assertIn("tools", rt_data)
 
     # -- P1-02: Worker permissions invariant across prompts & explicit is_worker --
     def test_p1_02_worker_permissions_invariant_across_prompts(self) -> None:

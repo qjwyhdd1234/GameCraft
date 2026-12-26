@@ -173,6 +173,122 @@ class TestU0U1RuntimeGates(unittest.TestCase):
                 self.assertNotIn(name, rtools.READS)
                 self.assertNotIn(name, authz.READS)
 
+    def test_effect_effects_and_readonly_parity(self) -> None:
+        expected = {
+            "effect.list": "read",
+            "effect.inspect": "read",
+            "effect.preview": "read",
+            "effect.create": "create",
+            "effect.patch_layer": "modify",
+            "effect.timeline": "modify",
+        }
+        for name, eff in expected.items():
+            self.assertEqual(authz.operation_effect(name), eff)
+            self.assertEqual(contracts.infer_operation_effect(name), eff)
+            if eff == "read":
+                self.assertIn(name, rtools.READS)
+                self.assertIn(name, authz.READS)
+            else:
+                self.assertNotIn(name, rtools.READS)
+                self.assertNotIn(name, authz.READS)
+
+    def test_p0_01_http_vfx_cross_project_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            proj_a = base / "proj_a"
+            proj_b = base / "proj_b"
+            for d in (data_dir, proj_a, proj_b):
+                d.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            pid_a = cfg.add_project(str(proj_a), "A", "roblox")["activeProjectId"]
+            client = TestClient(create_app(config_store=cfg, db=StudioDB(data_dir / "studio.db")))
+
+            created = client.post(
+                "/api/workbench/vfx/create",
+                json={"name": "ProjectAOnly", "layers": [{"type": "particle", "name": "QA", "params": {"rate": 10}}]},
+            )
+            self.assertEqual(created.status_code, 200)
+            preset = created.json()["preset"]
+            vid = preset["vfxId"]
+            lid = preset["layers"][0]["layerId"]
+            self.assertEqual(preset.get("projectId"), pid_a)
+
+            # Switch active project to B
+            pid_b = cfg.add_project(str(proj_b), "B", "roblox")["activeProjectId"]
+            self.assertNotEqual(pid_a, pid_b)
+
+            # B list MUST NOT contain A's preset
+            b_list = client.get("/api/workbench/vfx")
+            self.assertEqual(b_list.status_code, 200)
+            self.assertFalse(any(p["vfxId"] == vid for p in b_list.json()["presets"]))
+
+            # B mutating or exporting A's preset by ID MUST return 403
+            b_patch = client.post(f"/api/workbench/vfx/{vid}/layer/{lid}", json={"patch": {"params": {"rate": 55}}})
+            self.assertEqual(b_patch.status_code, 403)
+            b_export = client.get(f"/api/workbench/vfx/{vid}/export")
+            self.assertEqual(b_export.status_code, 403)
+
+            # Switch back to A: rate must remain 10
+            cfg.update({"activeProjectId": pid_a})
+            a_export = client.get(f"/api/workbench/vfx/{vid}/export")
+            self.assertEqual(a_export.status_code, 200)
+            self.assertEqual(a_export.json()["preset"]["layers"][0]["params"]["rate"], 10)
+
+            # No active project -> 403
+            cfg.update({"activeProjectId": ""})
+            self.assertEqual(client.get("/api/workbench/vfx").status_code, 403)
+
+    def test_p0_02_http_material_route_version_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            proj_a = base / "proj_a"
+            data_dir.mkdir()
+            proj_a.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            pid_a = cfg.add_project(str(proj_a), "A", "roblox")["activeProjectId"]
+            with patch("gas.config.APP_DATA_DIR", data_dir):
+                app = create_app(config_store=cfg, db=StudioDB(data_dir / "studio.db"))
+                client = TestClient(app)
+
+                store = workbench_service(AssetWorkbenchManager, data_dir)
+                draft = store.create_asset_draft(
+                    project_id=pid_a,
+                    name="MatRace",
+                    dimensions=[2, 2, 2],
+                    parts=[{"name": "P0", "shape": "block", "color": "#334455", "pos": [0, 1, 0], "size": [1, 1, 1]}],
+                )
+                did = draft["draftId"]
+                v0 = draft["versionId"]
+
+                # Import draft via HTTP route if store dir differs; verify direct material route.
+                ok_res = client.post(
+                    f"/api/workbench/assets/{did}/material",
+                    json={"materialId": "primary", "baseColor": "#112233", "expectedVersionId": v0},
+                )
+                if not ok_res.json().get("ok") and "not found" in str(ok_res.json().get("error") or ""):
+                    imp = client.post(
+                        "/api/workbench/assets/import",
+                        json={"package": store.export_roundtrip_package(did)},
+                    )
+                    self.assertEqual(imp.status_code, 200)
+                    did = imp.json()["draftId"]
+                    v0 = imp.json()["draft"]["versionId"]
+                    ok_res = client.post(
+                        f"/api/workbench/assets/{did}/material",
+                        json={"materialId": "primary", "baseColor": "#112233", "expectedVersionId": v0},
+                    )
+                self.assertEqual(ok_res.status_code, 200, ok_res.text)
+                self.assertTrue(ok_res.json()["ok"], ok_res.json())
+
+                stale_res = client.post(
+                    f"/api/workbench/assets/{did}/material",
+                    json={"materialId": "primary", "baseColor": "#CCBB00", "expectedVersionId": v0},
+                )
+                self.assertEqual(stale_res.status_code, 409, stale_res.text)
+                self.assertEqual(stale_res.json()["code"], "VERSION_CONFLICT")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -186,11 +186,14 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
         "mesh.capabilities",
         "mesh.inspect_glb",
         "material.inspect",
+        "effect.list",
+        "effect.inspect",
+        "effect.preview",
     ):
         return "read"
-    if t == "mesh.generate":
+    if t in ("mesh.generate", "effect.create"):
         return "create"
-    if t == "material.patch":
+    if t in ("material.patch", "effect.patch_layer", "effect.timeline"):
         return "modify"
     if t == "memory.remember":
         return "write"

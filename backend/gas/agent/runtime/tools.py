@@ -59,6 +59,9 @@ READS = frozenset(
         "mesh.capabilities",
         "mesh.inspect_glb",
         "material.inspect",
+        "effect.list",
+        "effect.inspect",
+        "effect.preview",
         "memory.query",
         "memory.continuity",
     )
@@ -97,6 +100,12 @@ LABELS = {
     "mesh.generate": "受控沙箱生成 3D 网格草稿",
     "material.inspect": "读取草稿材质 PBR 与三渲二参数",
     "material.patch": "按版本修改草稿材质与三渲二参数",
+    "effect.list": "列出当前工程本地特效预设",
+    "effect.inspect": "读取本地特效图层、时间线与绑定",
+    "effect.create": "创建本地分层特效预设",
+    "effect.patch_layer": "局部修改本地特效单层参数",
+    "effect.timeline": "配置本地特效时间线与事件元数据",
+    "effect.preview": "离线预览本地特效粒子预算与时间线",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
@@ -203,6 +212,12 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         module_specs.append((_mesh_tools, True, ""))
     except Exception:
         pass
+    try:
+        from . import effect as _effect_tools
+
+        module_specs.append((_effect_tools, True, ""))
+    except Exception:
+        pass
 
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
@@ -228,6 +243,9 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                 "project.discard_stage",
                 "mesh.generate",
                 "material.patch",
+                "effect.create",
+                "effect.patch_layer",
+                "effect.timeline",
             ):
                 tool_enabled = False
                 tool_reason = "worker_forbidden"
@@ -244,6 +262,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                             "reason": tool_reason,
                             "schemaVersion": SCHEMA_VERSION,
                             "_handler": mod.invoke,
+                            "_module": mod,
                         }
                     )
                 continue
@@ -260,6 +279,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                             "reason": "preview_only" if ctx.get("previewOnly") is True else "read_only",
                             "schemaVersion": SCHEMA_VERSION,
                             "_handler": mod.invoke,
+                            "_module": mod,
                         }
                     )
                 continue
@@ -274,6 +294,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                     "reason": "",
                     "schemaVersion": SCHEMA_VERSION,
                     "_handler": mod.invoke,
+                    "_module": mod,
                 }
             )
 
@@ -311,8 +332,15 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     return entries
 
 
-def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in entry.items() if k != "_handler"}
+def _public_entry(entry: dict[str, Any], *, include_detailed: bool = False) -> dict[str, Any]:
+    out = {k: v for k, v in entry.items() if k not in ("_handler", "_module")}
+    if include_detailed:
+        mod = entry.get("_module")
+        ds = getattr(mod, "DETAILED_SCHEMAS", None)
+        name = str(entry.get("name") or "")
+        if isinstance(ds, dict) and name in ds:
+            out["detailedSchema"] = ds[name]
+    return out
 
 
 def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: bool = True) -> dict[str, Any]:
@@ -410,13 +438,15 @@ def compact_prompt_tools(
 
 async def describe_tools(agent, name, args, ctx):
     include_unavail = bool((args or {}).get("includeUnavailable", False))
-    all_entries = [_public_entry(e) for e in catalog(ctx, include_unavailable=True)]
+    all_raw = catalog(ctx, include_unavailable=True)
+    all_entries = [_public_entry(e) for e in all_raw]
+    detailed_by_name = {e["name"]: _public_entry(e, include_detailed=True) for e in all_raw}
     by_name = {e["name"]: e for e in all_entries}
 
     req_name = str((args or {}).get("name") or "").strip()
     req_names = (args or {}).get("names")
     if req_name:
-        hit = by_name.get(req_name)
+        hit = detailed_by_name.get(req_name)
         if not hit:
             return {
                 "ok": False,
@@ -435,8 +465,8 @@ async def describe_tools(agent, name, args, ctx):
         }
 
     if isinstance(req_names, list) and req_names:
-        selected = [by_name[str(n).strip()] for n in req_names if str(n).strip() in by_name]
-        missing = [str(n).strip() for n in req_names if str(n).strip() and str(n).strip() not in by_name]
+        selected = [detailed_by_name[str(n).strip()] for n in req_names if str(n).strip() in detailed_by_name]
+        missing = [str(n).strip() for n in req_names if str(n).strip() and str(n).strip() not in detailed_by_name]
         return {
             "ok": len(missing) == 0,
             "verified": len(missing) == 0,

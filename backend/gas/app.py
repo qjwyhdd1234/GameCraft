@@ -6425,13 +6425,90 @@ def create_app(
             )
         )
 
+    def _guard_workbench_vfx(vfx_id: str, *, allow_shared_read: bool = False) -> JSONResponse | None:
+        if not str(vfx_id or "").strip():
+            return None
+        active_pid = _active_workbench_project_id()
+        if not active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "code": "SCOPE_CHANGED",
+                    "error": "missing_active_project",
+                    "vfxId": vfx_id,
+                    "activeProjectId": "",
+                    "detail": "当前未激活工程，禁止访问或修改特效预设。",
+                },
+            )
+        checker = getattr(vfx_workbench, "check_preset_project_access", None)
+        if callable(checker):
+            try:
+                _preset, err = checker(vfx_id, active_pid, allow_shared_read=allow_shared_read)
+            except TypeError:
+                _preset, err = checker(vfx_id, active_pid)
+            if err is not None:
+                return JSONResponse(status_code=403, content=err)
+            return None
+        if hasattr(vfx_workbench, "reload_state"):
+            try:
+                vfx_workbench.reload_state()
+            except Exception:
+                pass
+        preset = vfx_workbench.get_preset(vfx_id) if hasattr(vfx_workbench, "get_preset") else None
+        if isinstance(preset, dict):
+            owner_pid = str(preset.get("projectId") or "").strip()
+            if not owner_pid:
+                if allow_shared_read and preset.get("shared") is True:
+                    return None
+                return JSONResponse(
+                    status_code=403,
+                    content={"ok": False, "code": "UNOWNED_PRESET", "error": "unowned_preset", "vfxId": vfx_id},
+                )
+            if owner_pid != active_pid:
+                return JSONResponse(
+                    status_code=403,
+                    content={"ok": False, "code": "WRONG_PROJECT", "error": "wrong_project", "vfxId": vfx_id},
+                )
+        return None
+
+    def _workbench_result_response(res: Any) -> Any:
+        if isinstance(res, dict) and res.get("ok") is False:
+            code = str(res.get("code") or "")
+            err_s = str(res.get("error") or "")
+            if code in ("WRONG_PROJECT", "UNOWNED_PRESET", "UNOWNED_DRAFT", "SCOPE_CHANGED") or err_s in ("wrong_project", "unowned_preset", "unowned_draft", "missing_active_project"):
+                return JSONResponse(status_code=403, content=res)
+            if code in ("VERSION_CONFLICT", "VFX_ID_CONFLICT", "DRAFT_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") or err_s in ("version_conflict", "vfx_id_conflict"):
+                return JSONResponse(status_code=409, content=res)
+        return res
+
     @app.get("/api/workbench/vfx")
     async def api_workbench_list_vfx():
-        return {"ok": True, "presets": vfx_workbench.list_presets()}
+        active_pid = _active_workbench_project_id()
+        if not active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "code": "SCOPE_CHANGED", "error": "missing_active_project", "presets": []},
+            )
+        try:
+            presets = vfx_workbench.list_presets(project_id=active_pid)
+        except TypeError:
+            if hasattr(vfx_workbench, "reload_state"):
+                vfx_workbench.reload_state()
+            presets = [
+                p for p in vfx_workbench.list_presets()
+                if str((p or {}).get("projectId") or "").strip() == active_pid
+            ]
+        return {"ok": True, "projectId": active_pid, "presets": presets}
 
     @app.post("/api/workbench/vfx/create")
     async def api_workbench_create_vfx(payload: dict[str, Any]):
-        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
+        active_pid = _active_workbench_project_id()
+        if not active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "code": "SCOPE_CHANGED", "error": "missing_active_project"},
+            )
         try:
             try:
                 preset = vfx_workbench.create_vfx_preset(
@@ -6453,22 +6530,52 @@ def create_app(
             code = "VFX_ID_CONFLICT" if "VFX_ID_CONFLICT" in msg else "UNVERIFIED"
             status_code = 409 if code == "VFX_ID_CONFLICT" else 400
             return JSONResponse({"ok": False, "code": code, "error": msg}, status_code=status_code)
-        if isinstance(preset, dict) and preset.get("ok") is False:
-            code = str(preset.get("code") or "")
-            status_code = 409 if code in ("VFX_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") else 400
-            return JSONResponse(preset, status_code=status_code)
+        resp = _workbench_result_response(preset)
+        if isinstance(resp, JSONResponse):
+            return resp
         return {"ok": True, "preset": preset}
 
     @app.post("/api/workbench/vfx/{vfx_id}/preview")
     async def api_workbench_preview_vfx(vfx_id: str):
-        return vfx_workbench.preview_offline(vfx_id)
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        try:
+            res = vfx_workbench.preview_offline(vfx_id, project_id=active_pid)
+        except TypeError:
+            res = vfx_workbench.preview_offline(vfx_id)
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/layer/{layer_id}")
     async def api_workbench_update_vfx_layer(vfx_id: str, layer_id: str, payload: dict[str, Any]):
-        return vfx_workbench.update_vfx_layer(vfx_id, layer_id, dict(payload.get("patch") or payload))
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        patch_data = dict(payload.get("patch") or payload)
+        expected_ver = str(payload.get("expectedVersionId") or payload.get("expectedVersion") or "").strip() or None
+        try:
+            res = vfx_workbench.update_vfx_layer(
+                vfx_id,
+                layer_id,
+                patch_data,
+                project_id=active_pid,
+                expected_version_id=expected_ver,
+            )
+        except TypeError:
+            try:
+                res = vfx_workbench.update_vfx_layer(vfx_id, layer_id, patch_data, project_id=active_pid)
+            except TypeError:
+                res = vfx_workbench.update_vfx_layer(vfx_id, layer_id, patch_data)
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/attach")
     async def api_workbench_attach_vfx(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         return await _safe_studio_call(
             vfx_workbench.attach_vfx_to_socket(
                 bridge,
@@ -6480,7 +6587,7 @@ def create_app(
                 library=map_editor.library,
                 layers=payload.get("layers"),
                 expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-                expected_project_id=str(payload.get("projectId") or ""),
+                expected_project_id=str(payload.get("projectId") or "").strip() or active_pid,
                 instance_refs=creation_flow._state.get("instanceRefs"),
             )
         )
@@ -6562,8 +6669,9 @@ def create_app(
             return denied
         if payload.get("presetId"):
             raise HTTPException(status_code=422, detail="请提交具体材质参数。")
-        return asset_workbench.update_material_profile(
-            draft_id,
+        active_pid = _active_workbench_project_id()
+        expected_ver = str(payload.get("expectedVersionId") or payload.get("baseVersion") or "").strip() or None
+        kwargs: dict[str, Any] = dict(
             material_id=str(payload.get("materialId") or "primary"),
             base_color=str(payload.get("baseColor") or ""),
             metallic=payload.get("metallic"),
@@ -6575,6 +6683,16 @@ def create_app(
             target_part=str(payload.get("targetPart") or ""),
             object_id=str(payload.get("objectId") or ""),
         )
+        try:
+            res = asset_workbench.update_material_profile(
+                draft_id,
+                project_id=active_pid,
+                expected_version_id=expected_ver,
+                **kwargs,
+            )
+        except TypeError:
+            res = asset_workbench.update_material_profile(draft_id, **kwargs)
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/assets/{draft_id}/rig")
     async def api_workbench_asset_configure_rig(draft_id: str, payload: dict[str, Any]):
@@ -6647,69 +6765,148 @@ def create_app(
 
     @app.post("/api/workbench/vfx/{vfx_id}/timeline")
     async def api_workbench_vfx_timeline(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         try:
             duration_sec = float(payload.get("durationSec", 2.0))
             fps = int(payload.get("fps", 30))
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "error": "invalid numeric field in timeline payload"}, status_code=400)
-        return vfx_workbench.configure_timeline(
-            vfx_id,
-            duration_sec=duration_sec,
-            loop=bool(payload.get("loop", True)),
-            fps=fps,
-            phases=payload.get("phases"),
-        )
+        try:
+            res = vfx_workbench.configure_timeline(
+                vfx_id,
+                duration_sec=duration_sec,
+                loop=bool(payload.get("loop", True)),
+                fps=fps,
+                phases=payload.get("phases"),
+                project_id=active_pid,
+            )
+        except TypeError:
+            res = vfx_workbench.configure_timeline(
+                vfx_id,
+                duration_sec=duration_sec,
+                loop=bool(payload.get("loop", True)),
+                fps=fps,
+                phases=payload.get("phases"),
+            )
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/timeline/cue")
     async def api_workbench_vfx_timeline_cue(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         try:
             time_sec = float(payload.get("timeSec", 0.0))
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "error": "invalid timeSec value"}, status_code=400)
-        return vfx_workbench.add_timeline_cue(
-            vfx_id,
-            time_sec=time_sec,
-            action_type=str(payload.get("actionType") or "emit"),
-            layer_id=str(payload.get("layerId") or ""),
-            params=payload.get("params"),
-            phase=str(payload.get("phase") or ""),
-            label=str(payload.get("label") or ""),
-        )
+        try:
+            res = vfx_workbench.add_timeline_cue(
+                vfx_id,
+                time_sec=time_sec,
+                action_type=str(payload.get("actionType") or "emit"),
+                layer_id=str(payload.get("layerId") or ""),
+                params=payload.get("params"),
+                phase=str(payload.get("phase") or ""),
+                label=str(payload.get("label") or ""),
+                project_id=active_pid,
+            )
+        except TypeError:
+            res = vfx_workbench.add_timeline_cue(
+                vfx_id,
+                time_sec=time_sec,
+                action_type=str(payload.get("actionType") or "emit"),
+                layer_id=str(payload.get("layerId") or ""),
+                params=payload.get("params"),
+                phase=str(payload.get("phase") or ""),
+                label=str(payload.get("label") or ""),
+            )
+        return _workbench_result_response(res)
 
     @app.get("/api/workbench/vfx/{vfx_id}/timeline/preview")
     async def api_workbench_vfx_timeline_preview(vfx_id: str, sample_count: int = 8):
-        return vfx_workbench.preview_timeline_frames(vfx_id, sample_count=sample_count)
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        try:
+            res = vfx_workbench.preview_timeline_frames(vfx_id, sample_count=sample_count, project_id=active_pid)
+        except TypeError:
+            res = vfx_workbench.preview_timeline_frames(vfx_id, sample_count=sample_count)
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/events/bind")
     async def api_workbench_vfx_bind_event(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=False)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         try:
             cooldown_sec = float(payload.get("cooldownSec", 0.0))
             pool_size = int(payload.get("poolSize", 8))
             auto_cleanup_sec = float(payload.get("autoCleanupSec", 3.0))
         except (TypeError, ValueError):
             return JSONResponse({"ok": False, "error": "invalid numeric field in event binding payload"}, status_code=400)
-        return vfx_workbench.bind_event_trigger(
-            vfx_id,
-            event_type=str(payload.get("eventType") or "OnHit"),
-            source_tag=str(payload.get("sourceTag") or ""),
-            socket_name=str(payload.get("socketName") or "Socket_VFX"),
-            cooldown_sec=cooldown_sec,
-            pool_size=pool_size,
-            auto_cleanup_sec=auto_cleanup_sec,
-            conditions=payload.get("conditions"),
-        )
+        try:
+            res = vfx_workbench.bind_event_trigger(
+                vfx_id,
+                event_type=str(payload.get("eventType") or "OnHit"),
+                source_tag=str(payload.get("sourceTag") or ""),
+                socket_name=str(payload.get("socketName") or "Socket_VFX"),
+                cooldown_sec=cooldown_sec,
+                pool_size=pool_size,
+                auto_cleanup_sec=auto_cleanup_sec,
+                conditions=payload.get("conditions"),
+                project_id=active_pid,
+            )
+        except TypeError:
+            res = vfx_workbench.bind_event_trigger(
+                vfx_id,
+                event_type=str(payload.get("eventType") or "OnHit"),
+                source_tag=str(payload.get("sourceTag") or ""),
+                socket_name=str(payload.get("socketName") or "Socket_VFX"),
+                cooldown_sec=cooldown_sec,
+                pool_size=pool_size,
+                auto_cleanup_sec=auto_cleanup_sec,
+                conditions=payload.get("conditions"),
+            )
+        return _workbench_result_response(res)
 
     @app.get("/api/workbench/vfx/{vfx_id}/events")
     async def api_workbench_vfx_list_events(vfx_id: str):
-        return vfx_workbench.list_event_bindings(vfx_id)
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        try:
+            res = vfx_workbench.list_event_bindings(vfx_id, project_id=active_pid)
+        except TypeError:
+            res = vfx_workbench.list_event_bindings(vfx_id)
+        return _workbench_result_response(res)
 
     @app.get("/api/workbench/vfx/{vfx_id}/export")
     async def api_workbench_vfx_export(vfx_id: str, include_bindings: bool = True):
-        return vfx_workbench.export_vfx_bundle(vfx_id, include_bindings=include_bindings)
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        try:
+            res = vfx_workbench.export_vfx_bundle(vfx_id, include_bindings=include_bindings, project_id=active_pid)
+        except TypeError:
+            res = vfx_workbench.export_vfx_bundle(vfx_id, include_bindings=include_bindings)
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/import")
     async def api_workbench_vfx_import(payload: dict[str, Any]):
-        active_pid = str(cfg_store.load().get("activeProjectId") or "").strip()
+        active_pid = _active_workbench_project_id()
+        if not active_pid:
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "code": "SCOPE_CHANGED", "error": "missing_active_project"},
+            )
         bundle = dict(payload.get("bundle") or payload)
         try:
             try:
@@ -6730,16 +6927,29 @@ def create_app(
             code = "VFX_ID_CONFLICT" if "VFX_ID_CONFLICT" in msg else "UNVERIFIED"
             status_code = 409 if code == "VFX_ID_CONFLICT" else 400
             return JSONResponse({"ok": False, "code": code, "error": msg}, status_code=status_code)
-        if isinstance(res, dict) and res.get("ok") is False:
-            code = str(res.get("code") or "")
-            status_code = 409 if code in ("VFX_ID_CONFLICT", "STALE_VERSION", "STAGING_CONFLICT") else 400
-            return JSONResponse(res, status_code=status_code)
-        return res
+        return _workbench_result_response(res)
 
     @app.post("/api/workbench/vfx/{vfx_id}/clone")
     async def api_workbench_vfx_clone(vfx_id: str, payload: dict[str, Any] | None = None):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         body = payload or {}
-        return vfx_workbench.clone_vfx_preset(vfx_id, new_name=str(body.get("newName") or ""), target_scene=str(body.get("targetScene") or ""))
+        try:
+            res = vfx_workbench.clone_vfx_preset(
+                vfx_id,
+                new_name=str(body.get("newName") or ""),
+                target_scene=str(body.get("targetScene") or ""),
+                project_id=active_pid,
+            )
+        except TypeError:
+            res = vfx_workbench.clone_vfx_preset(
+                vfx_id,
+                new_name=str(body.get("newName") or ""),
+                target_scene=str(body.get("targetScene") or ""),
+            )
+        return _workbench_result_response(res)
 
     def _live_flow_bridge():
         if bridge is None:
@@ -6750,19 +6960,31 @@ def create_app(
 
     @app.post("/api/workbench/vfx/{vfx_id}/batch-attach")
     async def api_workbench_vfx_batch_attach(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         return await vfx_workbench.batch_attach_vfx(
             vfx_id,
             list(payload.get("targets") or []),
             studio=_live_flow_bridge(),
             library=map_editor.library,
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or active_pid,
             instance_refs=creation_flow._state.get("instanceRefs"),
         )
 
     @app.get("/api/workbench/vfx/{vfx_id}/audit")
     async def api_workbench_vfx_audit(vfx_id: str, platform: str = "mobile"):
-        return vfx_workbench.audit_vfx_budget(vfx_id, target_platform=platform)
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
+        try:
+            res = vfx_workbench.audit_vfx_budget(vfx_id, target_platform=platform, project_id=active_pid)
+        except TypeError:
+            res = vfx_workbench.audit_vfx_budget(vfx_id, target_platform=platform)
+        return _workbench_result_response(res)
 
     @app.get("/api/workbench/flow/state")
     async def api_workbench_flow_state(flow_id: str = ""):
@@ -6887,6 +7109,10 @@ def create_app(
 
     @app.post("/api/workbench/vfx/{vfx_id}/enabled")
     async def api_workbench_vfx_set_enabled(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         return await vfx_workbench.set_vfx_enabled(
             _live_flow_bridge(),
             vfx_id=vfx_id,
@@ -6894,19 +7120,23 @@ def create_app(
             socket_name=str(payload.get("socketName") or "Socket_VFX"),
             enabled=bool(payload.get("enabled", True)),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or active_pid,
             instance_refs=creation_flow._state.get("instanceRefs"),
         )
 
     @app.post("/api/workbench/vfx/{vfx_id}/detach")
     async def api_workbench_vfx_detach(vfx_id: str, payload: dict[str, Any]):
+        denied = _guard_workbench_vfx(vfx_id, allow_shared_read=True)
+        if denied is not None:
+            return denied
+        active_pid = _active_workbench_project_id()
         return await vfx_workbench.detach_vfx_from_socket(
             _live_flow_bridge(),
             vfx_id=vfx_id,
             target_object_id=str(payload.get("targetObjectId") or ""),
             socket_name=str(payload.get("socketName") or "Socket_VFX"),
             expected_studio_id=str(payload.get("expectedStudioId") or payload.get("studioId") or ""),
-            expected_project_id=str(payload.get("projectId") or ""),
+            expected_project_id=str(payload.get("projectId") or "").strip() or active_pid,
             instance_refs=creation_flow._state.get("instanceRefs"),
         )
 
