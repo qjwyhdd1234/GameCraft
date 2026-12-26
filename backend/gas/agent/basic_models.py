@@ -85,8 +85,15 @@ def save_model(title, parts, context, *, manager=None):
     if not all(.05 < span <= 500 for span in dimensions):
         raise ValueError("部件尺寸超出草稿范围，未保存。")
     draft = manager.create_asset_draft(name=title, category=context.get("category") or "props", parts=parts, dimensions=dimensions,
-                                       color_hex=parts[0]["color"], tags=["agent_model"], uv_verified=False,
+                                       color_hex=parts[0]["color"], tags=list(context.get("tags") or ["agent_model"]), uv_verified=False,
                                        scale_xyz=context.get("scaleXYZ"), vfx_sockets=context.get("sockets"),
+                                       materials=context.get("materials"),
+                                       rig=context.get("rig"),
+                                       damage_states=context.get("damageStates"),
+                                       toon_profile=context.get("toonProfile"),
+                                       mesh_source=context.get("meshSource"),
+                                       procedural_type=str(context.get("proceduralType") or ""),
+                                       tree_recipe=context.get("treeRecipe"),
                                        project_id=context.get("projectId"),
                                        task_id=context.get("taskId"),
                                        operation_id=context.get("operationId"))

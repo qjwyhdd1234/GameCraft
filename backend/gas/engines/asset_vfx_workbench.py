@@ -1310,6 +1310,13 @@ class AssetWorkbenchManager:
         project_id: Optional[str] = None,
         task_id: Optional[str] = None,
         operation_id: Optional[str] = None,
+        materials: Optional[Dict[str, Any]] = None,
+        rig: Optional[Dict[str, Any]] = None,
+        damage_states: Optional[List[Dict[str, Any]]] = None,
+        toon_profile: Optional[Dict[str, Any]] = None,
+        mesh_source: Optional[Dict[str, Any]] = None,
+        procedural_type: str = "",
+        tree_recipe: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         preflight = self.preflight_asset(
             dimensions=dimensions,
@@ -1336,6 +1343,13 @@ class AssetWorkbenchManager:
             "vfxSockets": copy.deepcopy(vfx_sockets or []),
             "parts": parts_copy,
             "baseParts": copy.deepcopy(parts_copy),
+            "materials": copy.deepcopy(materials) if isinstance(materials, dict) else {},
+            "rig": (
+                copy.deepcopy(rig)
+                if isinstance(rig, dict)
+                else {"rigType": "None", "bones": [], "sockets": copy.deepcopy(vfx_sockets or [])}
+            ),
+            "damageStates": copy.deepcopy(damage_states) if isinstance(damage_states, list) else [],
             "scaleXYZ": [float(x) for x in scale_xyz] if isinstance(scale_xyz, (list, tuple)) and len(scale_xyz) == 3 else [1.0, 1.0, 1.0],
             "tintHex": str(tint_hex or ""),
             "loadedTarget": copy.deepcopy(loaded_target) if isinstance(loaded_target, dict) else None,
@@ -1348,6 +1362,10 @@ class AssetWorkbenchManager:
             "studioApplied": False,
             "status": "ready" if preflight["ok"] else "needs_fix",
             "createdAt": _now_iso(),
+            **({"toonProfile": copy.deepcopy(toon_profile)} if isinstance(toon_profile, dict) else {}),
+            **({"meshSource": copy.deepcopy(mesh_source)} if isinstance(mesh_source, dict) else {}),
+            **({"proceduralType": str(procedural_type)} if procedural_type else {}),
+            **({"treeRecipe": copy.deepcopy(tree_recipe)} if isinstance(tree_recipe, dict) else {}),
             **({"projectId": project_id} if project_id else {}),
             **({"taskId": task_id} if task_id else {}),
             **({"operationId": operation_id} if operation_id else {}),
@@ -1399,17 +1417,32 @@ class AssetWorkbenchManager:
             return None, {
                 "ok": False,
                 "error": "missing_active_project",
+                "code": "MISSING_ACTIVE_PROJECT",
                 "status": "missing_active_project",
                 "draftId": draft_id,
                 "draftProjectId": item_pid,
                 "activeProjectId": "",
                 "detail": "当前未激活工程，禁止读取或修改其他工程的私有草稿。",
             }
+        if not item_pid:
+            if allow_shared_read and is_shared:
+                return draft, None
+            return None, {
+                "ok": False,
+                "error": "unowned_draft",
+                "code": "UNOWNED_DRAFT",
+                "status": "unowned_draft",
+                "draftId": draft_id,
+                "draftProjectId": "",
+                "activeProjectId": req_pid,
+                "detail": "历史无归属草稿须先由用户显式认领，禁止自动读取、编辑或入场。",
+            }
         if item_pid == req_pid or (allow_shared_read and is_shared):
             return draft, None
         return None, {
             "ok": False,
             "error": "wrong_project",
+            "code": "WRONG_PROJECT",
             "status": "wrong_project",
             "draftId": draft_id,
             "draftProjectId": item_pid,
@@ -2795,6 +2828,8 @@ class AssetWorkbenchManager:
             "rig": copy.deepcopy(draft.get("rig") or {}),
             "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
             "damageStates": copy.deepcopy(draft.get("damageStates") or []),
+            "toonProfile": copy.deepcopy(draft.get("toonProfile")) if isinstance(draft.get("toonProfile"), dict) else None,
+            "meshSource": copy.deepcopy(draft.get("meshSource")) if isinstance(draft.get("meshSource"), dict) else None,
             "proceduralType": draft.get("proceduralType"),
             "treeRecipe": copy.deepcopy(draft.get("treeRecipe")),
             "lodSummary": copy.deepcopy(draft.get("lodSummary") or []),
@@ -3077,6 +3112,17 @@ class AssetWorkbenchManager:
         emissive_color: str = "",
         emissive_strength: Optional[float] = None,
         roblox_material: str = "",
+        shading: str = "",
+        bands: Optional[int] = None,
+        shadow_threshold: Optional[float] = None,
+        shadow_softness: Optional[float] = None,
+        shadow_tint: str = "",
+        rim_color: str = "",
+        rim_strength: Optional[float] = None,
+        specular_step: Optional[float] = None,
+        outline: Optional[Dict[str, Any]] = None,
+        light_direction: Optional[List[float]] = None,
+        toon_profile: Optional[Dict[str, Any]] = None,
         target_part: str = "",
         studio: Any = None,
         object_id: str = "",
@@ -3130,13 +3176,108 @@ class AssetWorkbenchManager:
                 cur["emissiveStrength"] = max(0.0, min(10.0, e_val))
             if roblox_material:
                 cur["robloxMaterial"] = str(roblox_material)
+            # Stylized toon / cel-shading & outline parameters (NPR/3渲2)
+            if isinstance(toon_profile, dict):
+                if shading == "" and toon_profile.get("shading"):
+                    shading = str(toon_profile["shading"])
+                if bands is None and toon_profile.get("bands") is not None:
+                    bands = int(toon_profile["bands"])
+                if shadow_threshold is None and toon_profile.get("shadowThreshold") is not None:
+                    shadow_threshold = float(toon_profile["shadowThreshold"])
+                if shadow_softness is None and toon_profile.get("shadowSoftness") is not None:
+                    shadow_softness = float(toon_profile["shadowSoftness"])
+                if not shadow_tint and toon_profile.get("shadowTint"):
+                    shadow_tint = str(toon_profile["shadowTint"])
+                if not rim_color and toon_profile.get("rimColor"):
+                    rim_color = str(toon_profile["rimColor"])
+                if rim_strength is None and toon_profile.get("rimStrength") is not None:
+                    rim_strength = float(toon_profile["rimStrength"])
+                if specular_step is None and toon_profile.get("specularStep") is not None:
+                    specular_step = float(toon_profile["specularStep"])
+                if outline is None and isinstance(toon_profile.get("outline"), dict):
+                    outline = toon_profile["outline"]
+                if light_direction is None and isinstance(toon_profile.get("lightDirection"), (list, tuple)):
+                    light_direction = list(toon_profile["lightDirection"])
+            if shading:
+                sh = str(shading).strip().lower()
+                if sh not in ("pbr", "toon", "cel", "stylized"):
+                    return {"ok": False, "error": f"invalid shading mode: {shading}"}
+                cur["shading"] = sh
+            if bands is not None:
+                cur["bands"] = max(2, min(8, int(bands)))
+            if shadow_threshold is not None:
+                st_val = float(shadow_threshold)
+                if not math.isfinite(st_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["shadowThreshold"] = max(0.0, min(1.0, st_val))
+            if shadow_softness is not None:
+                ss_val = float(shadow_softness)
+                if not math.isfinite(ss_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["shadowSoftness"] = max(0.0, min(1.0, ss_val))
+            if shadow_tint:
+                st_hex = str(shadow_tint).strip()
+                if not _HEX_COLOR_RE.match(st_hex):
+                    return {"ok": False, "error": f"invalid shadow_tint hex: {st_hex}"}
+                cur["shadowTint"] = st_hex
+            if rim_color:
+                rc_hex = str(rim_color).strip()
+                if not _HEX_COLOR_RE.match(rc_hex):
+                    return {"ok": False, "error": f"invalid rim_color hex: {rc_hex}"}
+                cur["rimColor"] = rc_hex
+            if rim_strength is not None:
+                rs_val = float(rim_strength)
+                if not math.isfinite(rs_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["rimStrength"] = max(0.0, min(2.0, rs_val))
+            if specular_step is not None:
+                sp_val = float(specular_step)
+                if not math.isfinite(sp_val):
+                    return {"ok": False, "error": "invalid numeric field in material profile"}
+                cur["specularStep"] = max(0.0, min(1.0, sp_val))
+            if isinstance(outline, dict):
+                out_norm: Dict[str, Any] = copy.deepcopy(cur.get("outline") or {})
+                if "enabled" in outline:
+                    out_norm["enabled"] = bool(outline["enabled"])
+                if outline.get("width") is not None:
+                    w_val = float(outline["width"])
+                    if not math.isfinite(w_val):
+                        return {"ok": False, "error": "invalid numeric field in outline.width"}
+                    out_norm["width"] = max(0.0, min(0.25, w_val))
+                if outline.get("color"):
+                    oc_hex = str(outline["color"]).strip()
+                    if not _HEX_COLOR_RE.match(oc_hex):
+                        return {"ok": False, "error": f"invalid outline.color hex: {oc_hex}"}
+                    out_norm["color"] = oc_hex
+                cur["outline"] = out_norm
+            if isinstance(light_direction, (list, tuple)) and len(light_direction) == 3:
+                ld_vals = [float(x) for x in light_direction]
+                if not all(math.isfinite(x) for x in ld_vals):
+                    return {"ok": False, "error": "invalid numeric field in lightDirection"}
+                cur["lightDirection"] = ld_vals
         except (TypeError, ValueError):
             return {"ok": False, "error": "invalid numeric field in material profile"}
         cur["updatedAt"] = _now_iso()
         with self._lock:
+            self._ensure_baseline_version_locked(draft, label="pre_material_edit")
+            prev_vid = str(draft.get("versionId") or "")
+            next_rev = max(1, int(draft.get("revision") or 1)) + 1
+            new_vid = f"mat_{next_rev}_{uuid.uuid4().hex[:6]}"
             draft["materials"][material_id] = cur
             if material_id == "primary" and base_color:
                 draft["colorHex"] = str(base_color).strip()
+            if cur.get("shading") in ("toon", "cel", "stylized"):
+                draft["toonProfile"] = {
+                    k: copy.deepcopy(cur[k])
+                    for k in ("shading", "bands", "shadowThreshold", "shadowSoftness", "shadowTint", "rimColor", "rimStrength", "specularStep", "outline", "lightDirection")
+                    if k in cur
+                }
+            draft["previousVersionId"] = prev_vid
+            draft["versionId"] = new_vid
+            draft["revision"] = next_rev
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+            draft["updatedAt"] = _now_iso()
             self._save()
         luau = build_apply_material_luau(object_id or draft_id, cur, target_part=target_part)
         live_applied = False
@@ -3169,6 +3310,9 @@ class AssetWorkbenchManager:
         out: Dict[str, Any] = {
             "ok": True,
             "draftId": draft_id,
+            "versionId": new_vid,
+            "previousVersionId": prev_vid,
+            "revision": next_rev,
             "materialId": material_id,
             "material": copy.deepcopy(cur),
             "luau": luau,
@@ -3248,9 +3392,28 @@ class AssetWorkbenchManager:
             rig["sockets"] = copy.deepcopy(sockets)
             draft["vfxSockets"] = copy.deepcopy(sockets)
         rig["updatedAt"] = _now_iso()
-        self._save()
+        with self._lock:
+            self._ensure_baseline_version_locked(draft, label="pre_rig_edit")
+            prev_vid = str(draft.get("versionId") or "")
+            next_rev = max(1, int(draft.get("revision") or 1)) + 1
+            new_vid = f"rig_{next_rev}_{uuid.uuid4().hex[:6]}"
+            draft["previousVersionId"] = prev_vid
+            draft["versionId"] = new_vid
+            draft["revision"] = next_rev
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+            draft["updatedAt"] = _now_iso()
+            self._save()
         validation = self.validate_rig_integrity(draft_id)
-        return {"ok": True, "draftId": draft_id, "rig": copy.deepcopy(rig), "validation": validation}
+        return {
+            "ok": True,
+            "draftId": draft_id,
+            "versionId": new_vid,
+            "previousVersionId": prev_vid,
+            "revision": next_rev,
+            "rig": copy.deepcopy(rig),
+            "validation": validation,
+        }
 
     def validate_rig_integrity(self, draft_id: str) -> Dict[str, Any]:
         draft = self._state.get("drafts", {}).get(draft_id)
@@ -3390,7 +3553,15 @@ class AssetWorkbenchManager:
             "draft": payload,
         }
 
-    def import_roundtrip_package(self, package: Dict[str, Any], *, overwrite_draft_id: str = "") -> Dict[str, Any]:
+    def import_roundtrip_package(
+        self,
+        package: Dict[str, Any],
+        *,
+        overwrite_draft_id: str = "",
+        overwrite: bool = False,
+        expected_version_id: str = "",
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if not isinstance(package, dict) or not isinstance(package.get("draft"), dict):
             return {"ok": False, "error": "invalid_roundtrip_package"}
         schema_ver = str(package.get("schemaVersion") or "").strip()
@@ -3416,41 +3587,154 @@ class AssetWorkbenchManager:
         stripped_scripts = stripped_pkg + stripped_draft
         if not isinstance(cleaned_draft, dict):
             return {"ok": False, "error": "invalid_roundtrip_package"}
-        target_id = str(overwrite_draft_id or cleaned_draft.get("draftId") or f"draft_{uuid.uuid4().hex[:8]}")
-        existing = self._state.get("drafts", {}).get(target_id)
-        if existing and existing.get("versionLocked"):
-            return {"ok": False, "error": "version_locked", "message": f"目标草稿 {target_id} 已锁定，拒绝覆盖导入。"}
-        if existing and self._has_overlay_entries(existing.get("manualOverlay")):
+        source_draft_id = str(cleaned_draft.get("draftId") or "").strip()
+        # Strip untrusted ownership/binding metadata from incoming packages.
+        for untrusted_key in ("owner", "loadedTarget", "bindingId", "studioId", "placeFile"):
+            cleaned_draft.pop(untrusted_key, None)
+
+        req_target_id = str(overwrite_draft_id or "").strip()
+        if overwrite:
+            target_id = req_target_id or source_draft_id
+            existing = self._state.get("drafts", {}).get(target_id)
+            if not existing:
+                return {"ok": False, "error": "draft_not_found", "code": "NOT_FOUND", "message": f"目标草稿不存在：{target_id}"}
+            if project_id is not None:
+                _, access_err = self.check_draft_project_access(target_id, project_id)
+                if access_err is not None:
+                    return access_err
+            if existing.get("versionLocked"):
+                return {"ok": False, "error": "version_locked", "code": "VERSION_LOCKED", "message": f"目标草稿 {target_id} 已锁定，拒绝覆盖导入。"}
+            if self._has_overlay_entries(existing.get("manualOverlay")):
+                return {
+                    "ok": False,
+                    "error": "unsaved_manual_changes",
+                    "code": "STAGING_CONFLICT",
+                    "message": f"目标草稿 {target_id} 存在未保存人工修改，拒绝覆盖导入。",
+                }
+            cur_vid = str(existing.get("versionId") or "").strip()
+            exp_vid = str(expected_version_id or "").strip()
+            if not exp_vid or exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "stale_draft_version",
+                    "code": "STALE_REVISION",
+                    "message": f"覆盖导入须匹配当前版本 {cur_vid}。",
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                }
+            with self._lock:
+                self._ensure_draft_meta(existing)
+                self._ensure_baseline_version_locked(existing, label="pre_import_overwrite")
+                next_rev = max(1, int(existing.get("revision") or 1)) + 1
+                ver_num = len(existing["versions"]) + 1
+                new_vid = f"imp_{ver_num}_{uuid.uuid4().hex[:6]}"
+                existing["name"] = cleaned_draft.get("name") or existing.get("name")
+                existing["parts"] = copy.deepcopy(cleaned_draft.get("parts") or [])
+                existing["baseParts"] = copy.deepcopy(existing["parts"])
+                if isinstance(cleaned_draft.get("materials"), dict):
+                    existing["materials"] = copy.deepcopy(cleaned_draft["materials"])
+                if isinstance(cleaned_draft.get("rig"), dict):
+                    existing["rig"] = copy.deepcopy(cleaned_draft["rig"])
+                if isinstance(cleaned_draft.get("vfxSockets"), list):
+                    existing["vfxSockets"] = copy.deepcopy(cleaned_draft["vfxSockets"])
+                if isinstance(cleaned_draft.get("damageStates"), list):
+                    existing["damageStates"] = copy.deepcopy(cleaned_draft["damageStates"])
+                existing["previousVersionId"] = cur_vid
+                existing["versionId"] = new_vid
+                existing["revision"] = next_rev
+                existing["source"] = "local_import"
+                existing["importedAt"] = _now_iso()
+                existing["localSaved"] = True
+                existing["previewRendered"] = False
+                existing["studioApplied"] = False
+                existing["scriptsExecuted"] = False
+                if stripped_scripts:
+                    existing["strippedScripts"] = stripped_scripts
+                existing["versions"].append({
+                    "versionId": new_vid,
+                    "versionNumber": ver_num,
+                    "revision": next_rev,
+                    "label": f"import_v{ver_num}",
+                    "note": f"从包导入新版本（来源 {source_draft_id or 'unknown'}）",
+                    "author": "local_import",
+                    "savedAt": _now_iso(),
+                    "state": self._snapshot_draft_state(existing),
+                })
+                existing["studioPlacementPreflight"] = compute_studio_placement_preflight(existing.get("parts") or [])
+                existing["updatedAt"] = _now_iso()
+                self._save()
+                draft_view = _draft_with_preflight(existing)
             return {
-                "ok": False,
-                "error": "unsaved_manual_changes",
-                "message": f"目标草稿 {target_id} 存在未保存人工修改，拒绝覆盖导入。",
+                "ok": True,
+                "draftId": target_id,
+                "versionId": new_vid,
+                "importedAsCopy": False,
+                "checksum": checksum_expected,
+                "checksumActual": checksum_actual,
+                "checksumValid": checksum_valid,
+                "scriptsExecuted": False,
+                "strippedScripts": stripped_scripts,
+                "studioPlacementPreflight": draft_view["studioPlacementPreflight"],
+                "draft": draft_view,
             }
-        cleaned_draft["draftId"] = target_id
+
+        # Default safe behavior (G23): ALWAYS create a copy; never overwrite an existing draft or history!
+        if req_target_id:
+            existing_named = self._state.get("drafts", {}).get(req_target_id)
+            if existing_named is not None:
+                if existing_named.get("versionLocked"):
+                    return {"ok": False, "error": "version_locked", "code": "VERSION_LOCKED", "message": f"目标草稿 {req_target_id} 已锁定，拒绝覆盖导入。"}
+                if self._has_overlay_entries(existing_named.get("manualOverlay")):
+                    return {
+                        "ok": False,
+                        "error": "unsaved_manual_changes",
+                        "code": "STAGING_CONFLICT",
+                        "message": f"目标草稿 {req_target_id} 存在未保存人工修改，拒绝覆盖导入。",
+                    }
+                return {
+                    "ok": False,
+                    "error": "draft_id_conflict",
+                    "code": "STAGING_CONFLICT",
+                    "message": f"目标草稿 ID '{req_target_id}' 已存在，未指定 overwrite=True 拒绝覆盖。",
+                }
+            new_draft_id = req_target_id
+        else:
+            new_draft_id = f"draft_{uuid.uuid4().hex[:8]}"
+            while new_draft_id in (self._state.get("drafts") or {}):
+                new_draft_id = f"draft_{uuid.uuid4().hex[:8]}"
+        new_ver_id = f"ver_{uuid.uuid4().hex[:8]}"
+        cleaned_draft["draftId"] = new_draft_id
+        cleaned_draft["versionId"] = new_ver_id
+        if source_draft_id:
+            cleaned_draft["importedFromDraftId"] = source_draft_id
+        if project_id:
+            cleaned_draft["projectId"] = str(project_id).strip()
+        elif not cleaned_draft.get("projectId"):
+            cleaned_draft.pop("projectId", None)
         cleaned_draft["source"] = "local_import"
         cleaned_draft["importedAt"] = _now_iso()
         cleaned_draft["localSaved"] = True
         cleaned_draft["previewRendered"] = False
         cleaned_draft["studioApplied"] = False
         cleaned_draft["scriptsExecuted"] = False
+        cleaned_draft["revision"] = 1
+        cleaned_draft["versions"] = []
+        cleaned_draft["manualOverlay"] = self._empty_manual_overlay()
+        cleaned_draft["baseParts"] = copy.deepcopy(cleaned_draft.get("parts") or [])
         if stripped_scripts:
             cleaned_draft["strippedScripts"] = stripped_scripts
-        if existing:
-            cleaned_draft["revision"] = max(
-                max(1, int(existing.get("revision") or 1)),
-                max(1, int(cleaned_draft.get("revision") or 1)),
-            ) + 1
-            cleaned_draft["previousVersionId"] = str(existing.get("versionId") or "")
-        else:
-            cleaned_draft["revision"] = max(1, int(cleaned_draft.get("revision") or 1))
         self._ensure_draft_meta(cleaned_draft)
         cleaned_draft["studioPlacementPreflight"] = compute_studio_placement_preflight(cleaned_draft.get("parts") or [])
-        self._state.setdefault("drafts", {})[target_id] = cleaned_draft
-        self._save()
+        with self._lock:
+            self._state.setdefault("drafts", {})[new_draft_id] = cleaned_draft
+            self._save()
         draft_view = _draft_with_preflight(cleaned_draft)
         return {
             "ok": True,
-            "draftId": target_id,
+            "draftId": new_draft_id,
+            "versionId": new_ver_id,
+            "importedFromDraftId": source_draft_id,
+            "importedAsCopy": True,
             "checksum": checksum_expected,
             "checksumActual": checksum_actual,
             "checksumValid": checksum_valid,
@@ -3856,8 +4140,12 @@ class VfxWorkbenchManager:
         layers: List[Dict[str, Any]],
         description: str = "",
         vfx_id: Optional[str] = None,
+        project_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        vid = vfx_id or f"vfx_{uuid.uuid4().hex[:8]}"
+        req_vid = str(vfx_id).strip() if vfx_id else ""
+        if req_vid and req_vid in (self._state.get("presets") or {}):
+            raise ValueError(f"VFX_ID_CONFLICT: preset '{req_vid}' already exists")
+        vid = req_vid or f"vfx_{uuid.uuid4().hex[:8]}"
         normalized: List[Dict[str, Any]] = []
         for idx, raw in enumerate(layers or []):
             ltype = str(raw.get("type") or "particle")
@@ -3889,9 +4177,11 @@ class VfxWorkbenchManager:
             "description": description,
             "layers": normalized,
             "createdAt": _now_iso(),
+            **({"projectId": str(project_id).strip()} if project_id and str(project_id).strip() else {}),
         }
-        self._state.setdefault("presets", {})[vid] = preset
-        self._save()
+        with self._lock:
+            self._state.setdefault("presets", {})[vid] = preset
+            self._save()
         return copy.deepcopy(preset)
 
     def preview_offline(self, vfx_id: str) -> Dict[str, Any]:
@@ -4540,19 +4830,52 @@ class VfxWorkbenchManager:
             "preset": payload,
         }
 
-    def import_vfx_bundle(self, bundle: Dict[str, Any], *, new_vfx_id: str = "", new_name: str = "") -> Dict[str, Any]:
+    def import_vfx_bundle(
+        self,
+        bundle: Dict[str, Any],
+        *,
+        new_vfx_id: str = "",
+        new_name: str = "",
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if not isinstance(bundle, dict) or not isinstance(bundle.get("preset"), dict):
             return {"ok": False, "error": "invalid_vfx_bundle"}
         incoming = copy.deepcopy(bundle["preset"])
-        vid = str(new_vfx_id or incoming.get("vfxId") or f"vfx_{uuid.uuid4().hex[:8]}")
+        source_vid = str(incoming.get("vfxId") or "").strip()
+        req_vid = str(new_vfx_id or "").strip()
+        if req_vid:
+            if req_vid in (self._state.get("presets") or {}):
+                return {
+                    "ok": False,
+                    "error": "VFX_ID_CONFLICT",
+                    "code": "VFX_ID_CONFLICT",
+                    "message": f"目标特效 ID '{req_vid}' 已存在，拒绝覆盖。",
+                }
+            vid = req_vid
+        else:
+            # Default safe behavior (G24): NEVER overwrite existing preset on import!
+            vid = f"vfx_{uuid.uuid4().hex[:8]}"
+            while vid in (self._state.get("presets") or {}):
+                vid = f"vfx_{uuid.uuid4().hex[:8]}"
         incoming["vfxId"] = vid
+        if source_vid:
+            incoming["importedFromVfxId"] = source_vid
+        if project_id and str(project_id).strip():
+            incoming["projectId"] = str(project_id).strip()
         if new_name:
             incoming["name"] = str(new_name)
         incoming["importedAt"] = _now_iso()
         self._ensure_preset_meta(incoming)
-        self._state.setdefault("presets", {})[vid] = incoming
-        self._save()
-        return {"ok": True, "vfxId": vid, "preset": copy.deepcopy(incoming)}
+        with self._lock:
+            self._state.setdefault("presets", {})[vid] = incoming
+            self._save()
+        return {
+            "ok": True,
+            "vfxId": vid,
+            "importedFromVfxId": source_vid,
+            "importedAsCopy": not bool(req_vid),
+            "preset": copy.deepcopy(incoming),
+        }
 
     def clone_vfx_preset(self, vfx_id: str, *, new_name: str = "", target_scene: str = "") -> Dict[str, Any]:
         preset = self._state.get("presets", {}).get(vfx_id)

@@ -23,15 +23,12 @@ _EDIT = (
     "{index:zero-based,name:exact original,remove:true} or full part with index:'new'"
 )
 SCHEMAS: dict[str, str] = {
-    "model.create": "{title:string,parts:Part[]} original local draft, 1..256 parts (Studio direct placement supports 1..96 parts and block|ball|cylinder|wedge|cornerwedge; cone/97+ stay saved locally and are reported in studioPlacementPreflight). Part="
-    + _PART
-    + ". For progressive frames replace parts with batches:Part[][] of additions.",
-    "model.patch": "{edits:Edit[],baseRevision?:string,draftId?:string,versionId?:string} "
+    "model.create": "{title:string,parts?:Part[],batches?:Part[][]} create local draft (1..256 parts, batches for frames). Part={name:unique,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],size:[w,h,d],color:'#RRGGBB',rot?:[rx,ry,rz],transparency?:0..1}",
+    "model.patch": "{edits?:Edit[],batches?:Edit[][],baseRevision?:string,draftId?:string,versionId?:string} "
     "edit current model or inspected draft as a new draft. Use stage.edit for linked objects. Edit="
-    + _EDIT
-    + ". May replace edits with batches:Edit[][] indexed against preceding batch.",
+    + _EDIT,
     "model.list": "{query?:string,limit?:1..50} search saved local drafts by name or id",
-    "model.inspect": "{draftId?:string,versionId?:string} read current model or saved parts in index order",
+    "model.inspect": "{draftId?:string,versionId?:string,cursor?:string} read current model or saved parts (paged) plus materials & rig metadata",
     "model.reopen": "{draftId:string,versionId:string} open saved draft (or read-only historical version snapshot without rolling back current version or manual edits)",
     "model.undo": "{undoToken:string} restore model preview at its verified revision, keep saved copies",
     "stage.read": "{editor:workbench|map|vfx|entity} inspect open preview before stage.edit",
@@ -460,16 +457,16 @@ class _Call:
     def _draft_raw(self, draft_id):
         if not isinstance(draft_id, str) or not draft_id:
             raise ValueError("缺少 draftId。")
-        draft = self.store.get_draft(draft_id)
+        active_pid = str(self.ctx.get("projectId") or "").strip()
+        if active_pid:
+            draft, access_err = self.store.check_draft_project_access(draft_id, active_pid)
+            if access_err is not None:
+                code = str(access_err.get("code") or access_err.get("error") or "WRONG_PROJECT")
+                raise ValueError(f"{code}: {access_err.get('detail') or '草稿不属于当前工程或无归属，已停止访问。'}")
+        else:
+            draft = self.store.get_draft(draft_id)
         if not draft or draft.get("status") != "ready" or not _parts(draft):
             raise ValueError("找不到可编辑的已保存草稿。")
-        draft_project = (
-            draft.get("projectId")
-            or (draft.get("meta") or {}).get("projectId")
-            or self.ctx.get("_draftProjects", {}).get(draft_id)
-        )
-        if draft_project and self.ctx.get("projectId") and draft_project != self.ctx.get("projectId"):
-            raise ValueError("草稿不属于当前工程，已停止修改。")
         return draft
 
     def draft(self, draft_id, version=None):
@@ -494,24 +491,31 @@ class _Call:
             query, limit = args.get("query", ""), args.get("limit", 20)
             if not isinstance(query, str) or type(limit) is not int or not 1 <= limit <= 50:
                 raise ValueError("query 应为字符串，limit 应为 1 到 50 的整数。")
-            matches = [
-                _draft_info(d)
-                for d in reversed(self.store.list_drafts())
-                if query.casefold() in (d["name"] + " " + d["draftId"]).casefold()
-                and d.get("status") == "ready"
-                and d.get("parts")
-            ][:limit]
+            active_pid = self.ctx.get("projectId")
+            if active_pid is None:
+                matches = []
+            else:
+                matches = [
+                    _draft_info(d)
+                    for d in reversed(self.store.list_drafts(project_id=str(active_pid)))
+                    if query.casefold() in (d["name"] + " " + d["draftId"]).casefold()
+                    and d.get("status") == "ready"
+                    and d.get("parts")
+                ][:limit]
             return _result(f"已读取 {len(matches)} 份草稿。", {"drafts": matches})
 
-        _keys(args, "draftId", "versionId")
+        _keys(args, "draftId", "versionId", "cursor")
         reopen = name == "model.reopen"
         if reopen and (not args.get("draftId") or not args.get("versionId")):
             raise ValueError("请提供 draftId 和 versionId。")
+        if reopen and "cursor" in args:
+            raise ValueError("model.reopen 不支持 cursor 参数。")
         if not args and not self.ctx.get("modelDraft"):
             return _result("已读取画布模型。", _view(await self.current("workbench")))
         source = args or self.ctx["modelDraft"]
         draft_id = source.get("draftId")
         req_version = source.get("versionId")
+        req_cursor = args.get("cursor")
         if reopen:
             if self.ctx.get("_modelStep"):
                 raise ValueError("本轮正在展示其他模型，请另起一轮打开草稿。")
@@ -569,21 +573,73 @@ class _Call:
             }
             return _result("已读取草稿，等待客户端打开。", data)
 
-        # model.inspect: read-only, exposes manual edits/version drift and supports historical version snapshots.
+        # model.inspect: read-only, exposes manual edits/version drift, metadata refs, and version-bound pagination.
         current = self._draft_raw(draft_id)
+
+        def _paginate_parts(all_parts: list, d_id: str, v_id: str, cursor_raw) -> tuple[list, int, bool, str | None]:
+            total = len(all_parts)
+            offset = 0
+            if cursor_raw is not None and str(cursor_raw).strip() != "":
+                parts_tok = str(cursor_raw).strip().split(":")
+                if len(parts_tok) != 4 or parts_tok[0] != "mp1" or not parts_tok[3].isdigit():
+                    raise ValueError(f"STALE_CURSOR: 无效游标格式 {cursor_raw}")
+                _, c_did, c_vid, c_off = parts_tok
+                if c_did != d_id or c_vid != v_id:
+                    raise ValueError("STALE_CURSOR: 草稿或版本已变化，请从首页重新读取。")
+                offset = int(c_off)
+                if offset < 0 or offset >= total:
+                    raise ValueError("STALE_CURSOR: 游标偏移越界。")
+            # Cap each page to <=45 parts and <=8500 JSON bytes so loop.summarize never truncates ProbePart names.
+            page: list = []
+            used_bytes = 0
+            for item in all_parts[offset : offset + 45]:
+                item_sz = len(encode(item)) + 2
+                if page and used_bytes + item_sz > 8500:
+                    break
+                page.append(item)
+                used_bytes += item_sz
+            next_off = offset + len(page)
+            has_more = next_off < total
+            next_cursor = f"mp1:{d_id}:{v_id}:{next_off}" if has_more else None
+            return page, total, has_more, next_cursor
+
+        def _meta_fields(obj: dict) -> dict:
+            mats = obj.get("materials") if isinstance(obj.get("materials"), dict) else {}
+            rig_obj = obj.get("rig") if isinstance(obj.get("rig"), dict) else {}
+            return {
+                "materials": mats,
+                "materialRefs": sorted(mats.keys()),
+                "rig": rig_obj,
+                "rigRef": {
+                    "rigType": rig_obj.get("rigType") or "None",
+                    "boneCount": len(rig_obj.get("bones") or []),
+                    "socketCount": len(rig_obj.get("sockets") or obj.get("vfxSockets") or []),
+                },
+                **({"toonProfile": obj["toonProfile"]} if isinstance(obj.get("toonProfile"), dict) else {}),
+                **({"meshSource": obj["meshSource"]} if isinstance(obj.get("meshSource"), dict) else {}),
+            }
+
         if req_version is not None and req_version != current["versionId"]:
             hist = self.store.get_draft_version(draft_id, req_version)
             if not hist.get("ok"):
                 raise ValueError(
                     f"草稿版本 {req_version} 不存在；当前 versionId={current['versionId']}、revision={max(1, int(current.get('revision') or 1))}。"
                 )
+            page_parts, total_parts, has_more, next_cursor = _paginate_parts(
+                hist["parts"], draft_id, hist["versionId"], req_cursor
+            )
+            hist_state = ((hist.get("version") or {}).get("state")) or {}
             data = {
                 "draftId": draft_id,
                 "versionId": hist["versionId"],
                 "name": hist["name"],
                 "status": hist["status"],
-                "partCount": len(hist["parts"]),
-                "parts": hist["parts"],
+                "partCount": total_parts,
+                "totalParts": total_parts,
+                "returnedParts": len(page_parts),
+                "hasMore": has_more,
+                "nextCursor": next_cursor,
+                "parts": page_parts,
                 "revision": hist["versionId"],
                 "draftRevision": None,
                 "currentVersionId": hist["currentVersionId"],
@@ -593,24 +649,46 @@ class _Call:
                 "previewRendered": False,
                 "studioApplied": False,
                 "studioPlacementPreflight": hist["studioPlacementPreflight"],
+                **_meta_fields(hist_state),
             }
-            return _result(f"已只读读取历史版本 {hist['versionId']}。", data)
+            res = _result(f"已只读读取历史版本 {hist['versionId']}。", data)
+            if next_cursor:
+                res["nextCursor"] = next_cursor
+                res["hasMore"] = True
+            return res
 
         known = self.ctx.setdefault("_draftVersions", {})
         prev_known = known.get(draft_id)
         version_changed = prev_known is not None and prev_known != current["versionId"]
         known[draft_id] = current["versionId"]
+        page_parts, total_parts, has_more, next_cursor = _paginate_parts(
+            current["parts"], draft_id, current["versionId"], req_cursor
+        )
         data = {
             **_draft_info(current),
-            "parts": current["parts"],
+            "partCount": total_parts,
+            "totalParts": total_parts,
+            "returnedParts": len(page_parts),
+            "hasMore": has_more,
+            "nextCursor": next_cursor,
+            "parts": page_parts,
             "revision": current["versionId"],
             "isHistoricalVersion": False,
+            **_meta_fields(current),
         }
         if version_changed:
             data["versionChanged"] = True
             data["previousKnownVersionId"] = prev_known
         msg = "已读取保存的模型（检测到版本已更新，请基于当前版本修改）。" if version_changed else "已读取保存的模型。"
-        return _result(msg, data)
+        if has_more:
+            msg += f"（共 {total_parts} 件，当前返回 {len(page_parts)} 件，请传 cursor 继续读取。）"
+        res = _result(msg, data)
+        res["totalParts"] = total_parts
+        res["returnedParts"] = len(page_parts)
+        res["hasMore"] = has_more
+        if next_cursor:
+            res["nextCursor"] = next_cursor
+        return res
 
     async def frame(self, step, title, parts, editing, base_revision):
         ctx = self.ctx
@@ -649,13 +727,19 @@ class _Call:
         ):
             raise ValueError("建模画面版本不符。")
         self.sent = False
-        if step >= 1 and parts and (not isinstance(ack, dict) or ack.get("ok") is True):
+        ack_confirmed = (
+            isinstance(ack, dict)
+            and ack.get("ok") is True
+            and all(ack.get(k) == event[k] for k in ("runId", "turnId", "step", "seq", "draftId") if k in ack)
+        )
+        if step >= 1 and parts and ack_confirmed:
+            ctx["_previewFrameAcked"] = True
             timing = ctx.setdefault("timing", {})
             if "firstPreviewAckMonotonic" not in timing:
                 timing["firstPreviewAckMonotonic"] = time.monotonic()
                 timing["firstPreviewAckCallId"] = ctx.get("callId")
                 timing["firstPreviewAckSeq"] = step
-        if step >= 1 and parts and isinstance(ack, dict) and ack.get("ok") is True and ack.get("visible") is True:
+        if step >= 1 and parts and ack_confirmed and ack.get("visible") is True:
             ctx["canvasVisible"] = True
             timing = ctx.setdefault("timing", {})
             if "firstVisibleMonotonic" not in timing:
@@ -747,6 +831,7 @@ class _Call:
         }
         after = None
         if frames:
+            ctx["_previewFrameAcked"] = False
             editing = not create and (not source or bool(step))
             base = (before or {}).get("revision", "")
             frame_revision = base or ctx.get("_frameRevision", "")
@@ -916,7 +1001,7 @@ class _Call:
                     "bindError": bind_error,
                     "recoveryAvailable": True,
                 }
-        rendered = frames or after is not None
+        rendered = bool(ctx.get("_previewFrameAcked")) or (after is not None and not frames)
         draft_info = _draft_info(saved)
         preflight = draft_info["studioPlacementPreflight"]
         data = {
