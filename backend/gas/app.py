@@ -3317,10 +3317,72 @@ def create_app(
     @app.post("/api/agent/runs/{run_id}/reconcile")
     async def reconcile_run(run_id: str, payload: dict[str, Any]):
         from .agent.runtime.transactions import reconcile
+
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "UNVERIFIED", "error": "Request body must be an object."},
+            )
+        req_pid = str(payload.get("projectId") or "").strip()
+        req_sid = str(payload.get("sessionId") or "").strip()
+        cfg = cfg_store.load()
+        active_pid = str(cfg.get("activeProjectId") or "").strip()
+        if not active_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "当前无活动工程，已拒绝对账恢复。"},
+            )
+        if not req_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "缺少 projectId，已拒绝对账恢复。"},
+            )
+        if req_pid != active_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "禁止跨工程执行对账恢复。"},
+            )
+        if not req_sid:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "UNVERIFIED", "error": "sessionId is required."},
+            )
         try:
-            return await reconcile(_require_orchestrator(),payload.get("projectId"),payload.get("sessionId"),run_id)
-        except (ValueError,RuntimeError) as exc:
-            raise HTTPException(status_code=409,detail=str(exc))
+            sess = db.get_session(req_sid)
+        except Exception:
+            sess = None
+        if not sess or str(sess.get("project_id") or "").strip() != active_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "会话不属于当前活动工程，已拒绝对账恢复。"},
+            )
+        runtime = _require_orchestrator()
+        try:
+            result = await reconcile(runtime, active_pid, req_sid, run_id)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail={"code": "SCOPE_CHANGED", "error": str(exc)})
+        if not isinstance(result, dict):
+            return {"ok": False, "runId": run_id, "projectId": active_pid, "sessionId": req_sid, "stageReconcile": {"status": "unknown", "retryable": True}}
+        stage_rec = result.get("stageReconcile")
+        if not isinstance(stage_rec, dict):
+            stage_rec = {
+                "status": str(result.get("stageStatus") or "none"),
+                "affectedFiles": list(result.get("affectedFiles") or []),
+                "conflicts": list(result.get("conflicts") or []),
+                "retryable": bool(result.get("retryable", False)),
+            }
+        return {
+            **result,
+            "projectId": active_pid,
+            "sessionId": req_sid,
+            "stageReconcile": {
+                "status": str(stage_rec.get("status") or "none"),
+                "affectedFiles": list(stage_rec.get("affectedFiles") or []),
+                "conflicts": list(stage_rec.get("conflicts") or []),
+                "retryable": bool(stage_rec.get("retryable", False)),
+                **stage_rec,
+            },
+        }
 
     @app.get("/api/agent/runtime/evidence/{evidence_id}/image")
     async def api_runtime_evidence_image(

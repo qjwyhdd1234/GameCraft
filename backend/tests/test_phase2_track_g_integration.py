@@ -658,6 +658,76 @@ class TestPhase2TrackGIntegration(unittest.TestCase):
                 self.assertTrue(off.json()["ok"])
                 self.assertFalse(off.json()["state"]["userTakenOver"])
 
+    def test_p1_01_http_reconcile_route_isolation_and_stage_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            proj_a = base / "proj_a"
+            proj_b = base / "proj_b"
+            for d in (data_dir, proj_a, proj_b):
+                d.mkdir()
+            cfg = ConfigStore(data_dir / "config.json")
+            pid_b = cfg.add_project(str(proj_b), "B", "web")["activeProjectId"]
+            pid_a = cfg.add_project(str(proj_a), "A", "web")["activeProjectId"]
+            db = StudioDB(data_dir / "studio.db")
+            sid_a = db.create_session(pid_a)["id"]
+            sid_b = db.create_session(pid_b)["id"]
+
+            app = create_app(config_store=cfg, db=db)
+            client = TestClient(app)
+
+            async def _fake_reconcile(_agent, pid, sid, rid):
+                return {
+                    "runId": rid,
+                    "operations": [{"id": "op_1", "tool": "project.commit_stage", "state": "rolled_back"}],
+                    "stageReconcile": {
+                        "status": "rolled_back",
+                        "affectedFiles": ["src/b.js"],
+                        "conflicts": [],
+                        "retryable": False,
+                    },
+                }
+
+            with (
+                patch("gas.agent.runtime.transactions.reconcile", side_effect=_fake_reconcile) as mock_rec,
+            ):
+                # 1. Cross-project reconcile MUST return 403 and NEVER call reconcile
+                r_cross = client.post("/api/agent/runs/run_b/reconcile", json={"projectId": pid_b, "sessionId": sid_b})
+                self.assertEqual(r_cross.status_code, 403)
+                mock_rec.assert_not_called()
+
+                # 2. Missing projectId MUST return 403
+                r_missing = client.post("/api/agent/runs/run_a/reconcile", json={"sessionId": sid_a})
+                self.assertEqual(r_missing.status_code, 403)
+                mock_rec.assert_not_called()
+
+                # 3. Session belonging to B while A is active MUST return 403
+                r_sess_mismatch = client.post("/api/agent/runs/run_a/reconcile", json={"projectId": pid_a, "sessionId": sid_b})
+                self.assertEqual(r_sess_mismatch.status_code, 403)
+                mock_rec.assert_not_called()
+
+                # 4. Valid active project & session forwards to transactions.reconcile and returns stageReconcile
+                r_ok = client.post("/api/agent/runs/run_a/reconcile", json={"projectId": pid_a, "sessionId": sid_a})
+                self.assertEqual(r_ok.status_code, 200)
+                body = r_ok.json()
+                self.assertEqual(body["projectId"], pid_a)
+                self.assertEqual(body["sessionId"], sid_a)
+                self.assertEqual(body["stageReconcile"]["status"], "rolled_back")
+                self.assertEqual(body["stageReconcile"]["affectedFiles"], ["src/b.js"])
+                self.assertFalse(body["stageReconcile"]["retryable"])
+                mock_rec.assert_awaited_once()
+                self.assertEqual(mock_rec.await_args.args[1:], (pid_a, sid_a, "run_a"))
+
+                # 5. Re-entrant repeat call is idempotent
+                r_ok2 = client.post("/api/agent/runs/run_a/reconcile", json={"projectId": pid_a, "sessionId": sid_a})
+                self.assertEqual(r_ok2.status_code, 200)
+                self.assertEqual(r_ok2.json()["stageReconcile"]["status"], "rolled_back")
+
+                # 6. No active project -> 403
+                cfg.update({"activeProjectId": ""})
+                r_no_active = client.post("/api/agent/runs/run_a/reconcile", json={"projectId": pid_a, "sessionId": sid_a})
+                self.assertEqual(r_no_active.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
