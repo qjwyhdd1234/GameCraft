@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -895,6 +896,363 @@ def _tokenize_skill_query(text: str) -> list[str]:
     return tokens
 
 
+# ---------------------------------------------------------------------------
+# Phase 2 Track F: Read-only Skill metadata index & domain concept retrieval
+# Used ONLY when skills.search / list_skills_catalog is explicitly invoked.
+# Never used for automatic host-side intent routing or forced injection.
+# ---------------------------------------------------------------------------
+
+_SKILL_METADATA_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+_SKILL_STOP_TOKENS: frozenset[str] = frozenset(
+    {
+        # Common conversational / question filler bigrams
+        "怎么", "如何", "什么", "为什么", "怎样", "哪儿", "哪里", "哪个", "哪些",
+        "一下", "一点", "一些", "一个", "一起", "一致", "一样", "一直", "一般",
+        "可以", "可能", "应该", "需要", "想要", "希望", "帮忙", "帮我", "给我",
+        "还是", "或者", "如果", "虽然", "但是", "然后", "时候", "时间", "现在",
+        "这个", "那个", "这样", "那样", "这里", "那里", "这些", "那些", "自己",
+        "我们", "你们", "他们", "今天", "明天", "昨天", "早上", "晚上", "中午",
+        "你好", "您好", "谢谢", "感谢", "哈哈", "呵呵", "好的", "可以吗", "行不行",
+        "觉得", "感觉", "好像", "似乎", "有点", "比较", "非常", "特别", "挺好",
+        "处理", "安排", "解决", "搞定", "弄一下", "做个", "做成", "来做", "做出",
+        "很多", "太多", "太少", "没有", "不要", "不是", "不能", "不会", "不行",
+        "已经", "正在", "刚刚", "偶尔", "经常", "总是", "每次", "同时", "突然",
+        "出来", "进去", "过来", "过去", "起来", "下来", "回来", "上去", "下去",
+        "东西", "事情", "问题", "方法", "办法", "方式", "效果", "地方", "部分",
+        "开始", "结束", "完成", "继续", "直接", "完全", "基本", "通常", "尽量",
+        "自然", "清楚",
+        # English stop words
+        "the", "and", "for", "with", "that", "this", "from", "have", "what",
+        "how", "why", "can", "you", "your", "are", "was", "were", "will", "not",
+        "but", "get", "make", "need", "want", "like", "just", "very", "too",
+        "hello", "thanks", "please", "today", "tomorrow", "weather",
+    }
+)
+
+# Short, domain-authentic concept synonyms (NOT user sentences) per skill ID.
+# Weights are IDF-adjusted across the 51-skill catalog so rare concepts rank higher.
+_SKILL_CONCEPT_TERMS: dict[str, tuple[str, ...]] = {
+    # modeling (12)
+    "trees_foliage": (
+        "植被", "树", "树木", "乔木", "松树", "松针", "针叶", "树冠", "枝叶",
+        "叶簇", "叶片", "叶卡", "灌木", "草丛", "藤蔓", "蕨类", "苔藓", "树干",
+        "分叉", "树林", "森林", "花草", "剪影", "枝条", "花坛", "竹林", "树影",
+        "foliage", "canopy", "pine", "needle", "tree", "leaf", "bush", "grass",
+    ),
+    "rocks_terrain_props": (
+        "岩石", "石头", "巨石", "悬崖", "碎石", "石堆", "岩层", "地貌", "山石",
+        "重复感", "复制粘贴", "变体", "风化", "cliff", "boulder", "rock", "stone",
+    ),
+    "modular_architecture": (
+        "建筑", "模块化", "墙体", "屋顶", "门窗", "拱门", "立柱", "走廊", "城墙",
+        "隔断", "酒馆", "楼房", "房屋", "套件", "楼梯结构", "architecture", "modular", "wall", "roof",
+    ),
+    "scene_props_mechanisms": (
+        "道具", "机关", "宝箱", "拉杆", "开关", "铁门", "吊桥", "齿轮", "家具",
+        "摆件", "桌椅", "木箱", "灯笼", "prop", "mechanism", "lever", "chest",
+    ),
+    "weapons_gear": (
+        "武器", "刀剑", "大剑", "长剑", "盾牌", "护手", "枪械", "弓箭", "法杖",
+        "装备", "盔甲配件", "护腕", "weapon", "sword", "shield", "armor", "gear",
+    ),
+    "humanoid_characters_outfits": (
+        "人形", "角色建模", "主角模型", "服饰", "披风", "风衣", "长袍", "铠甲",
+        "战甲", "裙子", "外套", "穿搭", "分件", "character", "outfit", "cape", "coat",
+    ),
+    "creatures_monsters": (
+        "生物建模", "怪物建模", "非人", "四足", "巨龙", "飞龙", "蜘蛛", "虫族",
+        "史莱姆", "魔像", "怪兽", "异形", "解剖", "触手", "creature", "monster", "beast",
+    ),
+    "water_stylized_materials_pbr": (
+        "水体", "水面", "湖泊", "河流", "海洋", "水波", "焦散", "折射", "反射",
+        "pbr", "贴图", "粗糙度", "金属度", "法线贴图", "烘焙", "材质", "uv",
+        "water", "roughness", "metallic", "normal", "bake", "texture",
+    ),
+    "vehicles_mechs": (
+        "载具", "车辆", "汽车", "越野车", "坦克", "飞船", "机甲", "车轮", "机械",
+        "驾驶舱", "履带", "vehicle", "car", "mech", "wheel", "ship",
+    ),
+    "faces_hair_eyes": (
+        "人脸", "面部", "五官", "眼神", "瞳孔", "眼球", "毛发", "头发", "发型",
+        "双马尾", "胡须", "眉毛", "头部", "表情", "face", "hair", "eye", "head",
+    ),
+    "stylized_lowpoly_npr_voxel": (
+        "低多边形", "lowpoly", "low-poly", "体素", "voxel", "三渲二", "卡通建模",
+        "描边", "像素风", "非pbr", "风格化建模", "npr", "cel", "stylized",
+    ),
+    "destructibles_damage_states": (
+        "可破坏", "破碎", "碎裂", "断面", "碎片", "损坏状态", "断裂", "爆破",
+        "destructible", "fracture", "debris", "shatter", "damage",
+    ),
+    # level_design (9)
+    "blockout_metrics_scale": (
+        "白盒", "灰盒", "粗模", "尺标", "尺度", "门宽", "台阶高度", "比例", "网格",
+        "blockout", "greybox", "whitebox", "metrics", "scale", "grid",
+    ),
+    "spatial_flow_guiding_pacing": (
+        "动线", "引导", "视线", "构图", "迷路", "出口", "地标", "诱导", "节奏",
+        "视觉引导", "导向", "指引", "leading", "sightline", "landmark", "flow", "pacing", "guiding",
+    ),
+    "terrain_biomes_environment_storytelling": (
+        "生态群落", "群落", "雪山", "沙漠", "沼泽", "废墟", "环境叙事", "地形过渡",
+        "biome", "terrain", "storytelling", "ruins",
+    ),
+    "open_world_hubs_towns": (
+        "开放世界", "主城", "枢纽", "小镇", "广场", "商业街", "安全区", "大世界",
+        "openworld", "hub", "town", "plaza",
+    ),
+    "combat_arenas_stealth_encounters": (
+        "竞技场", "掩体", "潜行", "暗杀", "遭遇战", "boss房", "交战区", "绕后",
+        "arena", "cover", "stealth", "encounter",
+    ),
+    "dungeons_interiors_verticality": (
+        "地牢", "地下城", "捷径", "回环", "单向门", "钥匙锁", "垂直", "立体",
+        "多层", "净空", "dungeon", "shortcut", "verticality", "loop",
+    ),
+    "platforming_obby_puzzles": (
+        "跑酷", "跳跳乐", "obby", "平台跳跃", "连续跳", "平台间距", "跳跃距离",
+        "存档点", "检查点", "移动平台", "推箱子", "解谜", "platformer", "puzzle", "checkpoint",
+    ),
+    "pvp_multiplayer_wave_arenas": (
+        "pvp", "对战地图", "占点", "夺旗", "红蓝", "波次", "塔防地图", "对称地图",
+        "防线", "multiplayer", "wave", "ctf",
+    ),
+    "level_optimization_streaming_collision": (
+        "关卡性能", "流式加载", "streaming", "碰撞体", "空气墙", "遮挡剔除",
+        "lod", "drawcall", "大地图卡顿", "collision", "occlusion", "culling",
+    ),
+    # lighting_atmosphere (6)
+    "outdoor_daylight_sky_atmosphere": (
+        "自然光", "阳光", "天空盒", "昼夜", "日落", "黄昏", "日出", "黎明", "星空",
+        "月光", "户外光照", "大气散射", "skybox", "sunlight", "daynight", "outdoor",
+    ),
+    "interior_architectural_lighting": (
+        "室内照明", "室内光", "布光", "照明", "灯光", "壁灯", "吊灯", "台灯", "火把",
+        "光源", "补光", "太暗", "太黑", "看不清", "欠曝", "照亮", "地下室", "暖光",
+        "冷光", "漏光", "装灯", "灯效", "light", "lighting", "lamp", "lantern", "basement",
+    ),
+    "color_grading_post_processing_tonemapping": (
+        "调色", "后处理", "发灰", "泛白", "过曝", "对比度", "饱和度", "暗角",
+        "tonemapping", "lut", "bloom", "grading", "exposure", "vignette", "aces", "agx",
+    ),
+    "weather_fog_volumetrics_mood": (
+        "雾", "雾气", "雾效", "体积雾", "薄雾", "晨雾", "山谷雾", "迷雾", "大雾",
+        "云雾", "雾蒙蒙", "大气", "空气透视", "散射", "体积光", "丁达尔", "光束",
+        "耶稣光", "天气", "暴雨", "下雨", "下雪", "暴雪", "雷电", "风暴", "沙尘暴",
+        "湿润", "积水", "雨雾", "fog", "mist", "haze", "volumetric", "weather", "rain", "snow", "atmosphere",
+    ),
+    "stylized_anime_lighting_cel_rim": (
+        "二次元光照", "卡通光照", "轮廓光", "边缘光", "rimlight", "阴影色", "色阶",
+        "npr光照", "三渲二光照", "anime", "rim", "toon",
+    ),
+    "lighting_performance_shadows_optimization": (
+        "阴影闪烁", "阴影优化", "光照性能", "阴影剔除", "光源太多", "投影开销",
+        "shadow", "cascades", "bake_light",
+    ),
+    # gameplay (6)
+    "character_movement_camera_3c_feel": (
+        "3c", "操控手感", "操作手感", "移动手感", "跳跃手感", "二段跳", "土狼时间",
+        "输入缓冲", "弹簧臂", "镜头跟随", "第三人称", "第一人称", "相机", "锁敌",
+        "冲刺", "攀爬", "转身", "coyote", "buffer", "camera", "movement",
+    ),
+    "combat_state_machines_hitboxes_juice": (
+        "战斗系统", "连招", "判定盒", "hitbox", "格挡", "弹反", "硬直", "顿帧",
+        "打击感", "hitstop", "震屏", "无敌帧", "iframes", "受击", "parry", "combo",
+    ),
+    "enemy_ai_fsm_behavior_pathfinding": (
+        "寻路", "路径", "绕障", "绕墙", "避障", "卡墙", "卡住", "墙角", "导航",
+        "抖动", "来回抖", "navmesh", "pathfinding", "状态机", "fsm", "行为树",
+        "巡逻", "追击", "追人", "追我", "仇恨", "警戒", "感知", "视野", "脱战",
+        "敌人ai", "小怪ai", "ai", "enemy", "steer", "stuck", "patrol", "chase",
+    ),
+    "economy_progression_loot_configs": (
+        "经济", "物价", "数值曲线", "掉落", "掉率", "抽卡", "保底", "经验曲线",
+        "升级曲线", "配表", "配置表", "商店价格", "数值平衡", "economy", "loot", "gacha", "curve",
+    ),
+    "multiplayer_server_authority_anticheat": (
+        "防外挂", "作弊", "穿墙挂", "刷钱", "服务端权威", "权威校验", "网络同步",
+        "预测回滚", "remote", "anticheat", "authority", "replication", "exploit",
+    ),
+    "persistence_datastore_session_locking": (
+        "存档", "云存档", "回档", "丢档", "覆盖", "互相覆盖", "会话锁", "datastore",
+        "持久化", "离线保存", "迁移", "数据丢失", "save", "load", "persistence", "session", "lock",
+    ),
+    # animation_vfx (6)
+    "rigging_skinning_weights_motor6d": (
+        "绑骨", "骨骼", "蒙皮", "权重", "motor6d", "skinnedmesh", "关节拧巴",
+        "ik", "骨架", "rig", "rigging", "skinning", "weight", "armature",
+    ),
+    "locomotion_combat_animation_blending": (
+        "动画混合", "动作混合", "动作过渡", "动作衔接", "切到", "混合树", "blendtree",
+        "blend", "动画状态机", "权重混合", "交叉淡化", "淡入淡出", "步态", "走路",
+        "跑步", "奔跑", "滑步", "上半身", "挥剑动作", "僵硬", "生硬", "animationpriority",
+        "关键帧事件", "anim", "locomotion", "transition", "crossfade", "blending",
+    ),
+    "physics_ragdoll_secondary_motion": (
+        "布娃娃", "ragdoll", "次级运动", "物理惯性", "布料飘动", "头发飘动",
+        "摆动", "弹簧骨", "关节限位", "secondary", "cloth", "jiggle", "spring",
+    ),
+    "vfx_particles_flipbooks_trails_beams": (
+        "特效", "粒子", "刀光", "残影", "拖尾", "轨迹", "光束", "序列帧", "flipbook",
+        "trail", "beam", "particle", "消散", "爆炸特效", "火花", "烟雾", "vfx", "emit",
+    ),
+    "stylized_shader_vfx_materials_decals": (
+        "溶解", "能量盾", "护盾", "闪白", "受击闪白", "贴花", "地面印记", "水波印记",
+        "着色器", "shader", "dissolve", "decal", "shield", "fresnel",
+    ),
+    "vfx_animation_performance_pooling": (
+        "粒子优化", "特效优化", "对象池", "过绘", "overdraw", "特效掉帧", "粒子数量",
+        "pooling", "pool", "vfx_perf",
+    ),
+    # ui_hud (6)
+    "hud_information_architecture_clarity": (
+        "hud", "血条", "蓝条", "小地图", "技能栏", "信息架构", "层级", "界面太乱",
+        "可读性", "首屏", "healthbar", "minimap", "clarity",
+    ),
+    "responsive_multiscreen_safearea_layout": (
+        "安全区", "刘海屏", "灵动岛", "挖孔屏", "多端适配", "响应式", "屏幕适配",
+        "分辨率", "错位", "被挡住", "锚点", "平板适配", "手机适配", "safearea", "notch", "responsive", "anchor",
+    ),
+    "ui_juice_microinteractions_feedback": (
+        "微交互", "回弹", "按钮动效", "数字跳动", "数值跳动", "延迟扣血", "残影掉血",
+        "弹性", "tween", "缓动", "easing", "juice", "microinteraction",
+    ),
+    "inventory_shop_dialog_modals_ux": (
+        "背包", "商店", "弹窗", "模态", "对话框", "防穿透", "同时打开", "叠加",
+        "拖拽道具", "遮罩", "关闭按钮", "模态栈", "inventory", "shop", "modal", "dialog",
+    ),
+    "gamepad_touch_accessibility_localization": (
+        "手柄", "触屏", "触控", "键盘导航", "焦点导航", "无障碍", "色盲", "本地化",
+        "多语言", "翻译", "爆框", "gamepad", "touch", "accessibility", "localization", "i18n",
+    ),
+    "ui_rendering_performance_state_management": (
+        "ui性能", "canvasgroup", "显存", "虚拟列表", "长列表", "滑动卡顿", "ui批次",
+        "状态驱动", "virtual", "drawcall", "ui_perf",
+    ),
+    # audio (6)
+    "audio_architecture_buses_loudness_mixing": (
+        "母线", "总线", "响度", "lufs", "混音", "闪避", "ducking", "音量分组",
+        "盖过", "sidechain", "bus", "mixer", "loudness", "mixing",
+    ),
+    "combat_foley_sfx_layering_variation": (
+        "音效", "打击音效", "拟音", "foley", "随机变体", "音高随机", "sfx",
+        "单调", "听觉疲劳", "挥剑声", "命中音效", "variation", "layering",
+    ),
+    "spatial_3d_audio_attenuation_occlusion_reverb": (
+        "空间音效", "3d音效", "声场", "遮挡", "隔墙", "穿墙", "发闷", "闷一点",
+        "清晰", "低通", "衰减", "距离衰减", "混响", "回音", "回声", "脚步声", "门口",
+        "reverb", "occlusion", "attenuation", "spatial", "footstep", "lowpass",
+    ),
+    "adaptive_interactive_music_bgm_systems": (
+        "配乐", "bgm", "背景音乐", "背景音", "切歌", "进战斗", "音轨", "分茎",
+        "stem", "节拍", "动态音乐", "音乐过渡", "水平切段", "垂直分层", "music", "soundtrack", "adaptive",
+    ),
+    "ambient_soundscapes_weather_environmental_audio": (
+        "环境音", "声景", "风声", "雨声", "鸟叫", "虫鸣", "环境氛围音", "海浪声",
+        "ambience", "ambient", "soundscape",
+    ),
+    "audio_performance_voice_budget_streaming_memory": (
+        "复音", "爆音", "破音", "截断", "声音卡顿", "音频内存", "音频池", "并发上限",
+        "voice", "clipping", "polyphony", "audio_perf",
+    ),
+}
+
+_PLATFORM_DETECT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("roblox", re.compile(r"\b(?:roblox|luau|studio|meshpart|surfaceappearance|datastore|motor6d|pathfindingservice|particleemitter|canvasgroup|audioplayer)\b", re.IGNORECASE)),
+    ("blender", re.compile(r"\b(?:blender|bpy|eevee|cycles|subdiv|solidify|armature|dyntopo)\b", re.IGNORECASE)),
+    ("unity", re.compile(r"\b(?:unity|monobehaviour|navmeshagent|cinemachine|scriptableobject|mecanim)\b", re.IGNORECASE)),
+    ("unreal", re.compile(r"\b(?:unreal|ue5|niagara|nanite|lumen|blueprint)\b", re.IGNORECASE)),
+    ("godot", re.compile(r"\b(?:godot|gdscript|characterbody|tilemaplayer|animationtree)\b", re.IGNORECASE)),
+    ("web", re.compile(r"\b(?:three\.?js|webgl|phaser|pixijs|canvas|html5|browser|webgpu)\b", re.IGNORECASE)),
+)
+
+
+def _extract_skill_purpose(preamble: str) -> str:
+    """Extract a concise one-line purpose description from a skill preamble."""
+    if not preamble:
+        return ""
+    cleaned_lines: list[str] = []
+    for raw in preamble.splitlines():
+        s = re.sub(r"^>\s*", "", raw.strip()).strip()
+        if not s:
+            continue
+        s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+        s = re.sub(r"`([^`]+)`", r"\1", s)
+        cleaned_lines.append(s)
+    joined = " ".join(cleaned_lines)
+    joined = re.sub(r"^(?:适用场景|本指南面向|目标)[：:]\s*", "", joined).strip()
+    if len(joined) > 160:
+        joined = joined[:159].rstrip() + "…"
+    return joined
+
+
+def _detect_skill_platforms(raw_text: str) -> list[str]:
+    hits = [name for name, pat in _PLATFORM_DETECT_RES if pat.search(raw_text or "")]
+    if not hits:
+        return ["cross_engine"]
+    if len(hits) >= 2 and "cross_engine" not in hits:
+        hits.append("cross_engine")
+    return hits
+
+
+def _extract_skill_file_metadata(path: Path, fallback_title: str) -> dict[str, Any]:
+    """Read and cache lightweight structural metadata and content digest for a skill file."""
+    key = str(path)
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {
+            "title": fallback_title,
+            "purpose": "",
+            "sectionTitles": [],
+            "sectionCount": 0,
+            "platforms": ["cross_engine"],
+            "digest": "",
+            "requiresExternalCheck": False,
+        }
+    cached = _SKILL_METADATA_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {
+            "title": fallback_title,
+            "purpose": "",
+            "sectionTitles": [],
+            "sectionCount": 0,
+            "platforms": ["cross_engine"],
+            "digest": "",
+            "requiresExternalCheck": False,
+        }
+    parsed = parse_skill_sections(raw)
+    title = parsed["title"][2:].strip() if parsed["title"].startswith("# ") else (parsed["title"] or fallback_title)
+    non_src_secs = [s for s in parsed["sections"] if not s["is_sources"]]
+    sec_titles = [s["heading"].lstrip("#").strip() for s in non_src_secs]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    meta = {
+        "title": title,
+        "purpose": _extract_skill_purpose(parsed["preamble"]),
+        "sectionTitles": sec_titles,
+        "sectionCount": len(non_src_secs),
+        "platforms": _detect_skill_platforms(raw),
+        "digest": digest,
+        "requiresExternalCheck": ("未内置自动网格质检工具" in raw) or ("待人工核对" in raw),
+    }
+    _SKILL_METADATA_CACHE[key] = (sig, meta)
+    return meta
+
+
+def get_skill_digest(skill_id: str) -> str:
+    """Return the stable 12-char SHA-256 content digest for a skill file (or '')."""
+    path = _resolve_skill_file_path(skill_id)
+    if path is None or not path.is_file():
+        return ""
+    return str(_extract_skill_file_metadata(path, skill_id).get("digest") or "")
+
+
 def _load_skill_catalog_entries() -> list[dict[str, Any]]:
     """Build read-only metadata entries for all official Skills declared in domain_workflows."""
     try:
@@ -912,45 +1270,68 @@ def _load_skill_catalog_entries() -> list[dict[str, Any]]:
             rel_file = str(item.get("file") or "").strip()
             path = _resolve_skill_file_path(rel_file or sid)
             exists = bool(path and path.is_file())
-            title = str(item.get("label") or sid)
+            label = str(item.get("label") or sid)
             if exists and path is not None:
-                try:
-                    with path.open("r", encoding="utf-8") as fh:
-                        for line in fh:
-                            s = line.strip()
-                            if s.startswith("# "):
-                                title = s[2:].strip()
-                                break
-                except Exception:
-                    pass
+                meta = _extract_skill_file_metadata(path, label)
+            else:
+                meta = {
+                    "title": label,
+                    "purpose": "",
+                    "sectionTitles": [],
+                    "sectionCount": 0,
+                    "platforms": ["cross_engine"],
+                    "digest": "",
+                    "requiresExternalCheck": False,
+                }
             entries.append(
                 {
                     "id": sid,
                     "cluster": cluster_name,
-                    "label": str(item.get("label") or sid),
-                    "title": title,
+                    "label": label,
+                    "title": meta["title"],
+                    "purpose": meta["purpose"],
+                    "sectionTitles": list(meta["sectionTitles"]),
+                    "sectionCount": int(meta["sectionCount"]),
+                    "platforms": list(meta["platforms"]),
+                    "digest": meta["digest"],
+                    "requiresExternalCheck": bool(meta["requiresExternalCheck"]),
                     "file": rel_file,
                     "domains": list(item.get("domains") or ()),
                     "exists": exists,
                     "_pattern": item.get("pattern"),
                     "_colloquial": _COLLOQUIAL_SKILL_PATTERNS.get(sid),
+                    "_concepts": _SKILL_CONCEPT_TERMS.get(sid, ()),
                 }
             )
     return entries
 
 
-def _public_skill_entry(entry: dict[str, Any], *, score: int | None = None) -> dict[str, Any]:
+def _public_skill_entry(
+    entry: dict[str, Any],
+    *,
+    score: int | float | None = None,
+    match_basis: list[str] | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": entry["id"],
         "cluster": entry["cluster"],
         "label": entry["label"],
         "title": entry["title"],
+        "purpose": entry.get("purpose", ""),
+        "platforms": list(entry.get("platforms") or ()),
+        "sectionCount": int(entry.get("sectionCount") or 0),
+        "sectionTitles": list(entry.get("sectionTitles") or ()),
+        "digest": str(entry.get("digest") or ""),
         "file": entry["file"],
         "domains": list(entry["domains"]),
         "exists": bool(entry["exists"]),
     }
+    if entry.get("requiresExternalCheck"):
+        out["capabilities"] = {"requiresExternalGeometryCheck": True}
     if score is not None:
-        out["score"] = int(score)
+        out["score"] = int(round(score))
+    if match_basis:
+        out["matchBasis"] = list(match_basis)
     return out
 
 
@@ -965,10 +1346,13 @@ def list_skills_catalog(
         return search_skills(query, cluster=cluster, limit=limit)
     want_cluster = str(cluster or "").strip().lower()
     cap = max(1, min(200, int(limit or 51)))
-    entries = _load_skill_catalog_entries()
-    if want_cluster:
-        entries = [e for e in entries if e["cluster"].lower() == want_cluster]
-    clusters = sorted({e["cluster"] for e in _load_skill_catalog_entries()})
+    all_entries = _load_skill_catalog_entries()
+    entries = (
+        [e for e in all_entries if e["cluster"].lower() == want_cluster]
+        if want_cluster
+        else all_entries
+    )
+    clusters = sorted({e["cluster"] for e in all_entries})
     return {
         "ok": True,
         "mode": "catalog",
@@ -986,58 +1370,191 @@ def search_skills(
 ) -> dict[str, Any]:
     """Read-only semantic + lexical search across all official Skills.
 
-    Combines regex technical/colloquial patterns with ID/label/title token and
-    CJK bigram overlap so both natural utterances and near-miss skill IDs
-    return ranked discoverable candidates.
+    Runs ONLY when explicitly invoked (e.g. via `skills.search`). Scores each
+    candidate using title, concise purpose summary, section headings, platform
+    applicability, IDF-weighted domain concepts, and existing technical/colloquial
+    patterns. Filler-only or unrelated queries return empty rather than noise.
     """
     q = str(query or "").strip()
     if not q:
         return list_skills_catalog(cluster=cluster, limit=limit)
     q_low = q.lower()
-    q_tokens = _tokenize_skill_query(q)
+    raw_tokens = _tokenize_skill_query(q)
+    q_tokens = [tok for tok in raw_tokens if tok not in _SKILL_STOP_TOKENS]
     want_cluster = str(cluster or "").strip().lower()
     cap = max(1, min(51, int(limit or 8)))
 
-    scored: list[tuple[int, dict[str, Any]]] = []
-    for entry in _load_skill_catalog_entries():
-        if want_cluster and entry["cluster"].lower() != want_cluster:
-            continue
-        score = 0
-        sid_low = entry["id"].lower()
-        haystack = " ".join(
+    all_entries = _load_skill_catalog_entries()
+    total_docs = max(1, len(all_entries))
+
+    # Build document frequencies for lexical tokens and concept terms
+    doc_haystacks: dict[str, str] = {}
+    doc_purpose: dict[str, str] = {}
+    doc_sections: dict[str, str] = {}
+    token_df: dict[str, int] = {tok: 0 for tok in q_tokens}
+    concept_df: dict[str, int] = {}
+
+    for entry in all_entries:
+        sid = entry["id"]
+        sid_low = sid.lower()
+        hs = " ".join(
             [
                 sid_low.replace("_", " "),
                 entry["label"].lower(),
                 entry["title"].lower(),
-                entry["cluster"].lower(),
+                entry["cluster"].lower().replace("_", " "),
                 entry["file"].lower().replace("_", " ").replace("/", " "),
             ]
         )
+        purp = str(entry.get("purpose") or "").lower()
+        secs = " ".join(str(t) for t in entry.get("sectionTitles") or ()).lower()
+        doc_haystacks[sid] = hs
+        doc_purpose[sid] = purp
+        doc_sections[sid] = secs
+        combined = f"{hs} {purp} {secs}"
+        for tok in q_tokens:
+            if tok in combined:
+                token_df[tok] += 1
+        for c in entry.get("_concepts") or ():
+            cl = c.lower()
+            if cl not in concept_df:
+                concept_df[cl] = 0
+            concept_df[cl] += 1
+
+    # Pre-detect explicit platform words present in query
+    q_platforms = {
+        name for name, pat in _PLATFORM_DETECT_RES if pat.search(q)
+    }
+
+    scored: list[tuple[float, list[str], dict[str, Any]]] = []
+    for entry in all_entries:
+        if want_cluster and entry["cluster"].lower() != want_cluster:
+            continue
+        sid = entry["id"]
+        sid_low = sid.lower()
+        hs = doc_haystacks[sid]
+        purp = doc_purpose[sid]
+        secs = doc_sections[sid]
+        score = 0.0
+        strong_signal = False
+        basis: list[str] = []
+
         if q_low == sid_low:
-            score += 100
-        elif q_low in sid_low or sid_low in q_low:
-            score += 20
+            score += 120.0
+            strong_signal = True
+            basis.append("exact_id")
+        elif len(q_low) >= 4 and (q_low in sid_low or sid_low in q_low):
+            score += 28.0
+            strong_signal = True
+            basis.append("id")
+
         pat = entry.get("_pattern")
         if pat is not None:
-            score += len(pat.findall(q)) * 12
+            hits = pat.findall(q)
+            if hits:
+                # Cap repeat inflation from the same token while rewarding distinct terms
+                uniq_hits = {str(h).lower() if isinstance(h, str) else str(h[0]).lower() for h in hits}
+                score += min(4, len(uniq_hits)) * 16.0
+                strong_signal = True
+                basis.append("pattern")
+
         cpat = entry.get("_colloquial")
         if cpat is not None:
-            score += len(cpat.findall(q)) * 12
-        for tok in q_tokens:
-            if tok in sid_low:
-                score += 4
-            elif tok in haystack:
-                score += 3
-        if score > 0:
-            scored.append((score, entry))
+            chits = cpat.findall(q)
+            if chits:
+                uniq_chits = {str(h).lower() if isinstance(h, str) else str(h[0]).lower() for h in chits}
+                score += min(4, len(uniq_chits)) * 16.0
+                strong_signal = True
+                basis.append("colloquial")
 
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+        # Domain concept synonym matching with IDF weighting
+        concept_score = 0.0
+        matched_concepts: list[str] = []
+        for term in entry.get("_concepts") or ():
+            tl = term.lower()
+            if not tl:
+                continue
+            hit = False
+            if tl.isascii():
+                if len(tl) >= 2 and re.search(rf"(?<![a-z0-9_]){re.escape(tl)}(?![a-z0-9_])", q_low):
+                    hit = True
+            else:
+                if tl in q_low:
+                    hit = True
+            if hit:
+                # Avoid double-counting substrings of a longer already-matched concept
+                if any(tl != mc and tl in mc for mc in matched_concepts):
+                    continue
+                df = concept_df.get(tl, 1)
+                idf = math.log((total_docs + 1.0) / (df + 1.0)) + 1.0
+                len_bonus = 1.35 if len(tl) >= 3 else (1.15 if len(tl) == 2 else 0.72)
+                concept_score += 5.5 * idf * len_bonus
+                matched_concepts.append(tl)
+        if concept_score > 0:
+            # Cap extreme single-query stacks slightly for balance
+            score += min(concept_score, 68.0)
+            strong_signal = True
+            basis.append("concept")
+
+        # IDF-weighted lexical matching on ID / title / label / purpose / section titles
+        lex_score = 0.0
+        hit_purpose = False
+        hit_section = False
+        hit_title = False
+        for tok in q_tokens:
+            if len(tok) == 1:
+                continue
+            df = token_df.get(tok, 1)
+            # Suppress tokens appearing in >40% of the catalog unless reinforced
+            if df / total_docs > 0.40:
+                continue
+            idf = math.log((total_docs + 1.0) / (df + 1.0)) + 0.6
+            if tok in sid_low:
+                lex_score += 3.8 * idf
+                hit_title = True
+            elif tok in hs:
+                lex_score += 3.0 * idf
+                hit_title = True
+            elif tok in purp:
+                lex_score += 2.2 * idf
+                hit_purpose = True
+            elif tok in secs:
+                lex_score += 1.4 * idf
+                hit_section = True
+        if lex_score > 0:
+            score += lex_score
+            if hit_title and "title" not in basis:
+                basis.append("title")
+            if hit_purpose and "purpose" not in basis:
+                basis.append("purpose")
+            if hit_section and "section" not in basis:
+                basis.append("section")
+
+        # Light platform boost only when topic already matched
+        if q_platforms and score > 0:
+            ent_plats = set(entry.get("platforms") or ())
+            if q_platforms & ent_plats:
+                score += 4.0
+                basis.append("platform")
+
+        # Relevance floor: suppress weak bigram noise on unrelated chat queries
+        if score <= 0:
+            continue
+        if not strong_signal and score < 9.0:
+            continue
+
+        scored.append((score, basis, entry))
+
+    scored.sort(key=lambda item: (-item[0], item[2]["id"]))
     return {
         "ok": True,
         "mode": "search",
         "query": q,
         "total": len(scored),
-        "skills": [_public_skill_entry(e, score=s) for s, e in scored[:cap]],
+        "skills": [
+            _public_skill_entry(e, score=s, match_basis=b)
+            for s, b, e in scored[:cap]
+        ],
     }
 
 
@@ -1260,6 +1777,7 @@ def load_skill_section(
         "file": rel_name,
         "section": display_section,
         "version": version,
+        "digest": version,
         "availableSections": avail,
         "sections": avail,
         "offset": start_offset,

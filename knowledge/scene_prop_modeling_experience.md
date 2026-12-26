@@ -17,5 +17,5 @@
   - 纯装饰草丛、碎石、悬挂藤蔓、高处叶簇统一设 **`CanCollide = false`、`CanQuery = false`、`CanTouch = false`**。
 
 ## 3. 场景部件专项验收门禁
-1. 导出 `.glb/.fbx` 后必调 **`qa_check_model(path=..., deep_audit=True, ground_z=0.0)`** 完成干净进程回读（0 反转法线、0 叠面、0 开放边界、0 浮件、0 未应用缩放）；
+1. 导出 `.glb/.fbx` 后需使用当前环境可用的离线几何回读检查（如 Blender `--factory-startup` 脚本或 GLB 预检；当前主链未内置自动网格质检工具）核验 0 反转法线、0 叠面、0 开放边界、0 浮件、0 未应用缩放；缺乏对应能力时标为待人工核对/未自动验证；
 2. 导入 Studio 后必调 **`studio_isolate_render_model`** 检查四视图轮廓，再在真实地形日照下带角色尺度参照试摆核验贴地、比例与碰撞通行。
