@@ -239,6 +239,25 @@ def _linux_rename_exchange(src: Path, dst: Path) -> None:
         raise OSError(err, os.strerror(err), str(dst))
 
 
+def _dir_entry_lstat(directory, name: str):
+    """Cross-platform `lstat` supporting both POSIX dir_fd (`int`) and Windows `Path`."""
+    if _use_posix_dirfd():
+        return os.lstat(name, dir_fd=directory)
+    return os.lstat(directory / name)
+
+
+def _dir_path_verified(root: Path, rel_parts: list[str], directory) -> Path:
+    """Return a verified filesystem `Path` for `directory` (`int` dir_fd on POSIX or `Path` on Windows)."""
+    if not _use_posix_dirfd():
+        return Path(directory)
+    dir_path = root.joinpath(*rel_parts)
+    _require(not _is_reparse_or_link(dir_path), "Symlink directory not allowed")
+    fd_stat = os.fstat(directory)
+    path_stat = os.lstat(dir_path)
+    _require(os.path.samestat(fd_stat, path_stat), "Project directory changed before commit")
+    return dir_path
+
+
 def _protected_replace(src: Path, dst: Path, backup_path: Path) -> dict:
     """Atomically swap `src` into `dst` while capturing the exact replaced `dst` into `backup_path`.
 
@@ -851,11 +870,12 @@ def _write(name, args, ctx, pending, stack):
         elif updated is None:
             os.rename(filename, archive, src_dir_fd=live, dst_dir_fd=folder)
         else:
-            backup_path = live / (".gc-bak-" + secrets.token_hex(8))
+            live_path = _dir_path_verified(root, parts[:-1], live)
+            backup_path = live_path / (".gc-bak-" + secrets.token_hex(8))
             try:
                 swap_res = _protected_swap_with_verification(
-                    src=live / temp,
-                    dst=live / filename,
+                    src=live_path / temp,
+                    dst=live_path / filename,
                     backup_path=backup_path,
                     expected_before_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
                     expected_after_sha256=hashlib.sha256(updated.encode("utf-8")).hexdigest(),
@@ -1587,7 +1607,7 @@ def _revert_applied_items(
                 live_ident = None
                 if cur_ver is not None:
                     with suppress(OSError):
-                        live_ident = _file_identity(os.lstat(live_dir / parts[-1]))
+                        live_ident = _file_identity(_dir_entry_lstat(live_dir, parts[-1]))
                 if item["op"] == "create" and cur_ver is None:
                     rolled_back.append({"path": p, "restoredAction": "already_absent", "version": None})
                     continue
@@ -1612,7 +1632,7 @@ def _revert_applied_items(
                     re_ident = None
                     if re_ver is not None:
                         with suppress(OSError):
-                            re_ident = _file_identity(os.lstat(live_dir / parts[-1]))
+                            re_ident = _file_identity(_dir_entry_lstat(live_dir, parts[-1]))
                     if not _ownership_matches(item, re_content, re_ver, live_ident=re_ident):
                         conflicts.append(
                             {
@@ -1638,11 +1658,12 @@ def _revert_applied_items(
                     temp, restored_ver = _stage(live_dir, before_text, item.get("mode", 0o600), rev_stack, max_bytes=limit)
                     expected_after_sha = hashlib.sha256((cur_content or "").encode("utf-8")).hexdigest()
                     before_sha = hashlib.sha256(before_text.encode("utf-8")).hexdigest()
-                    backup_path = live_dir / (".gc-rbbak-" + secrets.token_hex(8))
+                    live_dir_path = _dir_path_verified(root, parts[:-1], live_dir)
+                    backup_path = live_dir_path / (".gc-rbbak-" + secrets.token_hex(8))
                     try:
                         swap_res = _protected_swap_with_verification(
-                            src=live_dir / temp,
-                            dst=live_dir / parts[-1],
+                            src=live_dir_path / temp,
+                            dst=live_dir_path / parts[-1],
                             backup_path=backup_path,
                             expected_before_sha256=expected_after_sha,
                             expected_after_sha256=before_sha,
@@ -2167,7 +2188,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                 before_ident = None
                 if it["op"] != "create":
                     with suppress(OSError):
-                        before_ident = _file_identity(os.lstat(live_dir / filename))
+                        before_ident = _file_identity(_dir_entry_lstat(live_dir, filename))
 
                 temp, staged_ver = _stage(live_dir, it["afterContent"], it.get("mode", 0o600), item_stack, max_bytes=limit)
 
@@ -2193,7 +2214,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                 else:
                     fin_ident = None
                     with suppress(OSError):
-                        fin_ident = _file_identity(os.lstat(live_dir / filename))
+                        fin_ident = _file_identity(_dir_entry_lstat(live_dir, filename))
                     ident_changed = bool(before_ident and fin_ident and before_ident["st_ino"] != fin_ident["st_ino"])
                     if fin_ver != it.get("beforeVersion") or fin_content != it.get("beforeContent") or ident_changed:
                         conflict_before_publish = {
@@ -2215,16 +2236,17 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         os.link(str(live_dir / temp), str(dst))
                         os.unlink(str(live_dir / temp))
                     with suppress(OSError):
-                        it["afterIdentity"] = _file_identity(os.lstat(live_dir / filename))
+                        it["afterIdentity"] = _file_identity(_dir_entry_lstat(live_dir, filename))
                 else:
-                    dst = live_dir / filename
+                    live_dir_path = _dir_path_verified(root, parts[:-1], live_dir)
+                    dst = live_dir_path / filename
                     _require(not _is_reparse_or_link(dst), "Symlink or junction rejected")
-                    backup_path = live_dir / (".gc-stgbak-" + secrets.token_hex(8))
+                    backup_path = live_dir_path / (".gc-stgbak-" + secrets.token_hex(8))
                     before_sha = hashlib.sha256((it.get("beforeContent") or "").encode("utf-8")).hexdigest()
                     after_sha = hashlib.sha256(it["afterContent"].encode("utf-8")).hexdigest()
                     try:
                         swap_res = _protected_swap_with_verification(
-                            src=live_dir / temp,
+                            src=live_dir_path / temp,
                             dst=dst,
                             backup_path=backup_path,
                             expected_before_sha256=before_sha,
