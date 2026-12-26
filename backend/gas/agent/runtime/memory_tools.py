@@ -72,6 +72,8 @@ def _get_store(ctx: dict[str, Any], *, create: bool = False) -> ProjectMemorySto
 
     if ctx.get("memoryEnabled") is False:
         return None
+    if str(ctx.get("memoryMode") or "").strip().lower() == "off":
+        return None
     if str(ctx.get("mode") or "agent").strip().lower() == "ask":
         return None
     return ProjectMemoryStore(target)
@@ -119,14 +121,15 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
     # Explicit feature-off guard: never open, query, or create DB when disabled.
-    if ctx.get("memoryEnabled") is False:
+    if ctx.get("memoryEnabled") is False or str(ctx.get("memoryMode") or "").strip().lower() == "off":
         err = make_error(
             "CAPABILITY_DENIED",
             name,
             "Project memory is disabled.",
             scope_ref=ScopeRef(projectId=pid),
-            safe_details={"reason": "feature_disabled"},
+            safe_details={"reason": "MEMORY_DISABLED"},
         )
+        err["code"] = "MEMORY_DISABLED"
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
     if name not in _READ_TOOLS and name not in _WRITE_TOOLS:

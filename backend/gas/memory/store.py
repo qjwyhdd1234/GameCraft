@@ -1442,6 +1442,7 @@ def summarize_project_continuity(
     max_chars: int = DEFAULT_FRAGMENT_MAX_CHARS,
     max_tokens: int = DEFAULT_FRAGMENT_MAX_TOKENS,
     dependency_versions: dict[str, str] | None = None,
+    authority_filter: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, budget-bounded continuity digest strictly scoped to project_id.
 
@@ -1468,8 +1469,19 @@ def summarize_project_continuity(
             epoch = int(g["memory_epoch"]) if g is not None else 0
 
         base_filters = ["pm.project_id = ?", "pm.forgotten = 0"]
+        base_params: list[Any] = [pid]
         if store._has_side_tables:
             base_filters.append("COALESCE(mm.state, 'active') NOT IN ('superseded', 'forgotten')")
+            if authority_filter:
+                auth_vals = sorted(str(a).strip().lower() for a in authority_filter if str(a).strip())
+                if auth_vals:
+                    ph = ",".join("?" for _ in auth_vals)
+                    base_filters.append(f"COALESCE(mm.authority, 'legacy') IN ({ph})")
+                    base_params.extend(auth_vals)
+        elif authority_filter:
+            # Legacy schema without memory_meta has only 'legacy' authority.
+            if "legacy" not in {str(a).strip().lower() for a in authority_filter}:
+                base_filters.append("1=0")
 
         sel = store._select_prefix()
 
@@ -1487,8 +1499,8 @@ def summarize_project_continuity(
                 + " AND ".join([*base_filters, "pm.category = 'preference'"])
                 + " ORDER BY pm.updated_at DESC, pm.memory_id DESC LIMIT ?"
             )
-            rev_rows = conn.execute(elig_sql, (pid, cur_rev, lim * 3)).fetchall()
-            pref_rows = conn.execute(pref_sql, (pid, lim * 2)).fetchall()
+            rev_rows = conn.execute(elig_sql, (*base_params, cur_rev, lim * 3)).fetchall()
+            pref_rows = conn.execute(pref_sql, (*base_params, lim * 2)).fetchall()
             seen_ids: set[str] = set()
             merged_rows: list[sqlite3.Row] = []
             for r in [*rev_rows, *pref_rows]:
@@ -1527,7 +1539,7 @@ def summarize_project_continuity(
                 )
                 + " ORDER BY pm.updated_at DESC, pm.memory_id DESC LIMIT ?"
             )
-            stale_rows = conn.execute(stale_sql, (pid, cur_rev, max(8, lim))).fetchall()
+            stale_rows = conn.execute(stale_sql, (*base_params, cur_rev, max(8, lim))).fetchall()
             stale_seen = {it["memoryId"] for it in stale_items}
             s_deps = store._fetch_dependencies_map(conn, pid, [str(r["memory_id"]) for r in stale_rows])
             for r in stale_rows:
@@ -1556,7 +1568,7 @@ def summarize_project_continuity(
                 )
                 + " ORDER BY pm.updated_at DESC, pm.memory_id DESC LIMIT ?"
             )
-            unk_rows = conn.execute(unk_sql, (pid, max(8, lim))).fetchall()
+            unk_rows = conn.execute(unk_sql, (*base_params, max(8, lim))).fetchall()
             unk_seen = {it["memoryId"] for it in unknown_items}
             for r in unk_rows:
                 mid = str(r["memory_id"])
@@ -1585,8 +1597,8 @@ def summarize_project_continuity(
                 + " AND ".join([*base_filters, "pm.category != 'preference'"])
                 + " ORDER BY pm.updated_at DESC, pm.memory_id DESC LIMIT ?"
             )
-            pref_rows = conn.execute(pref_sql, (pid, lim)).fetchall()
-            other_rows = conn.execute(other_sql, (pid, lim)).fetchall()
+            pref_rows = conn.execute(pref_sql, (*base_params, lim)).fetchall()
+            other_rows = conn.execute(other_sql, (*base_params, lim)).fetchall()
             all_ids = [str(r["memory_id"]) for r in [*pref_rows, *other_rows]]
             deps_map = store._fetch_dependencies_map(conn, pid, all_ids)
             for r in pref_rows:
@@ -1662,12 +1674,22 @@ def summarize_project_continuity(
     compact_entries: list[dict[str, Any]] = []
     truncated = False
     for it in fresh_items:
+        source_path = ""
+        for dep in it.get("dependencies") or []:
+            if isinstance(dep, dict) and str(dep.get("sourceKind") or "").lower() in ("file", "path", "script"):
+                source_path = str(dep.get("sourceRef") or "")
+                if source_path:
+                    break
+        if not source_path:
+            source_path = str(it.get("subjectRef") or "")
         entry = {
             "memoryId": it["memoryId"],
             "category": it["category"],
             "title": _compact_excerpt(it["title"], 96),
             "excerpt": _compact_excerpt(it.get("content", ""), 160),
             "sourceRevision": it.get("sourceRevision", ""),
+            "authority": it.get("authority", "legacy"),
+            "sourcePath": source_path,
             "state": "fresh",
             "stale": False,
         }
@@ -1750,6 +1772,8 @@ def project_fragment(
     db_path: str | Path | None = None,
     project_root: str | Path | None = None,
     dependency_versions: dict[str, str] | None = None,
+    authority_filter: frozenset[str] | set[str] | None = None,
+    include_nonfresh_refs: bool = True,
 ) -> dict[str, Any]:
     """Build a strictly budgeted project memory fragment for Track B prompt orchestration.
 
@@ -1819,6 +1843,7 @@ def project_fragment(
         max_chars=max(320, int(budget_chars)),
         max_tokens=max(100, int(budget_tokens)),
         dependency_versions=dependency_versions,
+        authority_filter=authority_filter,
     )
     if not digest.get("ok"):
         out = {
@@ -1874,10 +1899,11 @@ def project_fragment(
 
     # Reserve fixed refs for stale/unknown entries so the model knows what must be re-read.
     refs: list[dict[str, str]] = []
-    for mid in stale_ids[:4]:
-        refs.append({"memoryId": mid, "state": "stale"})
-    for mid in unknown_ids[:4]:
-        refs.append({"memoryId": mid, "state": "unknown"})
+    if include_nonfresh_refs:
+        for mid in stale_ids[:4]:
+            refs.append({"memoryId": mid, "state": "stale"})
+        for mid in unknown_ids[:4]:
+            refs.append({"memoryId": mid, "state": "unknown"})
 
     packed_entries: list[dict[str, Any]] = []
     omitted = 0
@@ -1894,10 +1920,14 @@ def project_fragment(
 
     for entry in fresh_entries:
         compact = {
+            "id": entry["memoryId"],
             "memoryId": entry["memoryId"],
+            "revision": entry.get("sourceRevision", ""),
             "category": entry["category"],
             "title": entry["title"],
             "excerpt": entry["excerpt"],
+            "authority": entry.get("authority", "legacy"),
+            "sourcePath": entry.get("sourcePath", ""),
             "state": entry.get("state", "fresh"),
         }
         packed_entries.append(compact)
@@ -2070,3 +2100,168 @@ def forget_project_memory(
     if w_store.read_only:
         w_store = ProjectMemoryStore(w_store.db_path)
     return w_store.forget(project_id=project_id, memory_id=memory_id, request_id=request_id)
+
+
+def strip_forgotten_from_summary(
+    summary_md: str | None,
+    forgotten_rows: list[dict[str, Any]],
+) -> tuple[str | None, int]:
+    """Remove any summary lines referencing forgotten memory IDs or un-scrubbed titles.
+
+    Preserves unrelated summary lines intact and collapses excess consecutive blank lines.
+    """
+    if summary_md is None or not summary_md:
+        return summary_md, 0
+    if not forgotten_rows:
+        return summary_md, 0
+
+    needles: list[str] = []
+    for row in forgotten_rows:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("memoryId") or row.get("memory_id") or "").strip()
+        if len(mid) >= 4:
+            needles.append(mid)
+        title = str(row.get("title") or "").strip()
+        if title and title != "[forgotten]" and len(title) >= 3:
+            needles.append(title)
+    if not needles:
+        return summary_md, 0
+
+    kept: list[str] = []
+    excluded = 0
+    prev_blank = False
+    for line in summary_md.splitlines():
+        if any(needle in line for needle in needles):
+            excluded += 1
+            continue
+        is_blank = not line.strip()
+        if is_blank and prev_blank and excluded > 0:
+            continue
+        kept.append(line)
+        prev_blank = is_blank
+
+    if excluded == 0:
+        return summary_md, 0
+    return "\n".join(kept).strip(), excluded
+
+
+def _read_forgotten_rows_readonly(
+    ro_store: ProjectMemoryStore,
+    project_id: str,
+    *,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    pid = str(project_id or "").strip()
+    if not pid:
+        return []
+    with ro_store._lock, ro_store._connect() as conn:
+        rows = conn.execute(
+            "SELECT memory_id, title FROM project_memories WHERE project_id = ? AND forgotten = 1 ORDER BY updated_at DESC LIMIT ?",
+            (pid, max(1, min(500, int(limit)))),
+        ).fetchall()
+    return [{"memoryId": str(r["memory_id"]), "title": str(r["title"] or "")} for r in rows]
+
+
+def build_auto_memory_projection(
+    ctx: dict[str, Any],
+    *,
+    session_summary: str | None = None,
+    store: ProjectMemoryStore | None = None,
+) -> dict[str, Any]:
+    """Host-level memory projection for loop.py (Phase 2.1 P1-03).
+
+    Contract:
+    - off / disabled: zero DB reads, zero DB creation, fragment=None, summary untouched.
+    - on_demand: zero auto fragment injection (fragment=None); read-only summary scrub if DB exists.
+    - auto: read-only project_fragment() strictly limited to active project, state='fresh',
+      forgotten=0, authority='confirmed', within <=2400 chars / <=800 est tokens / <=8% context;
+      plus summary scrub so forgotten decisions never resurrect through stale session summaries.
+    """
+    enabled = bool(ctx.get("memoryEnabled"))
+    raw_mode = str(ctx.get("memoryMode") or "").strip().lower()
+    if raw_mode in ("off", "on_demand", "auto"):
+        mode = raw_mode
+    else:
+        mode = "on_demand" if enabled else "off"
+
+    if not enabled or mode == "off":
+        return {
+            "enabled": False,
+            "mode": "off",
+            "fragment": None,
+            "sanitizedSummary": session_summary,
+            "excludedForgottenCount": 0,
+        }
+
+    pid = str(ctx.get("projectId") or "").strip()
+    if not pid:
+        return {
+            "enabled": True,
+            "mode": mode,
+            "fragment": None,
+            "sanitizedSummary": session_summary,
+            "excludedForgottenCount": 0,
+        }
+
+    ro_store = _resolve_store_readonly(
+        store=store if isinstance(store, ProjectMemoryStore) else (ctx.get("memoryStore") if isinstance(ctx.get("memoryStore"), ProjectMemoryStore) else None),
+        db_path=ctx.get("memoryDbPath"),
+        project_root=ctx.get("projectRoot") or ctx.get("root"),
+    )
+    if ro_store is None:
+        return {
+            "enabled": True,
+            "mode": mode,
+            "fragment": None,
+            "sanitizedSummary": session_summary,
+            "excludedForgottenCount": 0,
+        }
+
+    forgotten_rows = _read_forgotten_rows_readonly(ro_store, pid)
+    sanitized_summary, excluded_count = strip_forgotten_from_summary(session_summary, forgotten_rows)
+
+    if mode == "on_demand":
+        return {
+            "enabled": True,
+            "mode": "on_demand",
+            "fragment": None,
+            "sanitizedSummary": sanitized_summary,
+            "excludedForgottenCount": excluded_count,
+        }
+
+    # mode == "auto": budget <= min(8% of context window, 800 est tokens) and <= 2400 chars.
+    token_cap = DEFAULT_FRAGMENT_MAX_TOKENS
+    for key in ("contextBudgetTokens", "maxPromptTokens", "contextWindowTokens"):
+        raw_win = ctx.get(key)
+        if isinstance(raw_win, (int, float)) and raw_win > 0:
+            token_cap = min(DEFAULT_FRAGMENT_MAX_TOKENS, max(120, int(raw_win * 0.08)))
+            break
+
+    frag = project_fragment(
+        {
+            "projectId": pid,
+            "engineKind": ctx.get("engineKind") or "roblox",
+            "sourceRevision": str(ctx.get("sourceRevision") or ""),
+            "projectRoot": str(ctx.get("projectRoot") or ctx.get("root") or ""),
+        },
+        task_ref=ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None,
+        selected_refs=ctx.get("selectedMemoryRefs") if isinstance(ctx.get("selectedMemoryRefs"), list) else None,
+        budget_chars=DEFAULT_FRAGMENT_MAX_CHARS,
+        budget_tokens=token_cap,
+        memory_enabled=True,
+        store=ro_store,
+        dependency_versions=ctx.get("dependencyVersions") if isinstance(ctx.get("dependencyVersions"), dict) else None,
+        authority_filter=frozenset({"confirmed"}),
+        include_nonfresh_refs=False,
+    )
+    if not frag.get("entries"):
+        frag = None
+
+    return {
+        "enabled": True,
+        "mode": "auto",
+        "fragment": frag,
+        "sanitizedSummary": sanitized_summary,
+        "excludedForgottenCount": excluded_count,
+    }

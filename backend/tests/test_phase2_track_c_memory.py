@@ -21,11 +21,13 @@ from gas.memory import (
     ProjectIndex,
     ProjectMemoryStore,
     aproject_fragment,
+    build_auto_memory_projection,
     estimate_tokens,
     forget_project_memory,
     list_project_memories,
     project_fragment,
     resolve_revision,
+    strip_forgotten_from_summary,
     summarize_project_continuity,
     update_project_memory,
 )
@@ -645,6 +647,191 @@ class Phase2TrackCMemoryTests(unittest.TestCase):
         self.assertNotIn("grantToken", sanitized)
         self.assertNotIn("leaseToken", sanitized)
         self.assertTrue(sanitized["undoable"])
+
+    def test_p103_auto_memory_projection_modes_citations_and_summary_scrub(self) -> None:
+        proj = self.base / "p103_proj"
+        proj.mkdir()
+        db_file = proj / ".gamecraft" / "memory.sqlite3"
+
+        # 1) off / disabled: ZERO DB reads, ZERO DB creation, summary untouched, all 4 tools MEMORY_DISABLED
+        raw_sum = "- Keep neon palette\n- Old speed decision mem_deadbeef"
+        with mock.patch("gas.memory.store._resolve_store_readonly", side_effect=AssertionError("must not read DB when off")):
+            p_off = build_auto_memory_projection(
+                {"projectId": "p_a", "projectRoot": str(proj), "memoryEnabled": False, "memoryMode": "off"},
+                session_summary=raw_sum,
+            )
+            p_mode_off = build_auto_memory_projection(
+                {"projectId": "p_a", "projectRoot": str(proj), "memoryEnabled": True, "memoryMode": "off"},
+                session_summary=raw_sum,
+            )
+        self.assertEqual(p_off, {"enabled": False, "mode": "off", "fragment": None, "sanitizedSummary": raw_sum, "excludedForgottenCount": 0})
+        self.assertEqual(p_mode_off["mode"], "off")
+        self.assertFalse(p_mode_off["enabled"])
+        self.assertIsNone(p_mode_off["fragment"])
+        self.assertFalse(db_file.exists())
+
+        for tname in ("memory.query", "memory.continuity", "memory.remember", "memory.forget"):
+            r_dis = asyncio.run(
+                memory_tools.invoke(
+                    None,
+                    tname,
+                    {"title": "T", "content": "C", "memoryId": "m1"},
+                    {"projectId": "p_a", "projectRoot": str(proj), "memoryEnabled": True, "memoryMode": "off"},
+                )
+            )
+            self.assertFalse(r_dis["ok"])
+            self.assertEqual(r_dis["code"], "MEMORY_DISABLED")
+        self.assertFalse(db_file.exists())
+
+        # 2) on_demand with missing DB: zero creation, fragment=None
+        p_od_empty = build_auto_memory_projection(
+            {"projectId": "p_a", "projectRoot": str(proj), "memoryEnabled": True, "memoryMode": "on_demand"},
+            session_summary=raw_sum,
+        )
+        self.assertTrue(p_od_empty["enabled"])
+        self.assertEqual(p_od_empty["mode"], "on_demand")
+        self.assertIsNone(p_od_empty["fragment"])
+        self.assertFalse(db_file.exists())
+
+        # 3) Populate store: confirmed fresh + stale confirmed + 20 newer candidates + forgotten + project B
+        store = ProjectMemoryStore(db_file)
+        conf_ok = store.remember(
+            project_id="p_a",
+            category="decision",
+            title="保留双端操控",
+            content="Support keyboard and touch input.",
+            source_revision="rev_cur",
+            authority="confirmed",
+            authority_source="user_ui",
+            dependencies=[{"sourceKind": "file", "sourceRef": "src/input.js", "sourceVersion": "h1", "dependencyMode": "soft"}],
+        )
+        store.remember(
+            project_id="p_a",
+            category="decision",
+            title="过期已确认决定",
+            content="Old rev should not be auto-injected.",
+            source_revision="rev_old",
+            authority="confirmed",
+            authority_source="user_ui",
+        )
+        fg_item = store.remember(
+            project_id="p_a",
+            category="decision",
+            title="废弃移速方案",
+            content="speed=123",
+            source_revision="rev_cur",
+            authority="confirmed",
+            authority_source="user_ui",
+        )
+        store.forget(project_id="p_a", memory_id=fg_item["memoryId"])
+        # Legacy forgotten row with un-scrubbed title
+        with closing(sqlite3.connect(db_file)) as con:
+            con.execute(
+                "INSERT INTO project_memories VALUES('mem_leg_fg','p_a','web','decision','遗留废弃标题','','rev_cur','[]','[]',1,2,1)"
+            )
+            con.commit()
+        # 20 newer candidate entries must NOT crowd out confirmed entry in auto mode
+        for i in range(20):
+            store.remember(
+                project_id="p_a",
+                category="decision",
+                title=f"候选建议_{i}",
+                content=f"Unconfirmed candidate {i}",
+                source_revision="rev_cur",
+                authority="candidate",
+                authority_source="model",
+            )
+        # Project B confirmed entry must NEVER leak to Project A
+        store.remember(
+            project_id="p_b",
+            category="decision",
+            title="B工程秘密决定",
+            content="SECRET_B_ONLY",
+            source_revision="rev_cur",
+            authority="confirmed",
+            authority_source="user_ui",
+        )
+
+        sess_sum = "\n".join(
+            [
+                "- Keep neon palette",
+                f"- Old decision ref {fg_item['memoryId']}",
+                "- Legacy line: 遗留废弃标题",
+                "- Unrelated task note",
+            ]
+        )
+
+        # on_demand: fragment=None, summary STILL scrubbed of forgotten items
+        p_od = build_auto_memory_projection(
+            {"projectId": "p_a", "projectRoot": str(proj), "memoryEnabled": True, "memoryMode": "on_demand", "sourceRevision": "rev_cur"},
+            session_summary=sess_sum,
+        )
+        self.assertIsNone(p_od["fragment"])
+        self.assertEqual(p_od["excludedForgottenCount"], 2)
+        self.assertNotIn(fg_item["memoryId"], p_od["sanitizedSummary"])
+        self.assertNotIn("遗留废弃标题", p_od["sanitizedSummary"])
+        self.assertIn("Keep neon palette", p_od["sanitizedSummary"])
+        self.assertIn("Unrelated task note", p_od["sanitizedSummary"])
+
+        # auto: ONLY confirmed + fresh + non-forgotten + project p_a, with citations & budgets
+        p_auto = build_auto_memory_projection(
+            {
+                "projectId": "p_a",
+                "projectRoot": str(proj),
+                "memoryEnabled": True,
+                "memoryMode": "auto",
+                "sourceRevision": "rev_cur",
+                "contextWindowTokens": 4000,
+                "model": "model-alpha",
+            },
+            session_summary=sess_sum,
+        )
+        self.assertEqual(p_auto["mode"], "auto")
+        frag = p_auto["fragment"]
+        self.assertIsNotNone(frag)
+        self.assertEqual(len(frag["entries"]), 1)
+        e0 = frag["entries"][0]
+        self.assertEqual(e0["id"], conf_ok["memoryId"])
+        self.assertEqual(e0["revision"], "rev_cur")
+        self.assertEqual(e0["category"], "decision")
+        self.assertEqual(e0["sourcePath"], "src/input.js")
+        self.assertEqual(e0["authority"], "confirmed")
+        self.assertEqual(e0["state"], "fresh")
+        raw_frag = json.dumps(frag, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(len(raw_frag), 2400)
+        self.assertLessEqual(estimate_tokens(raw_frag), 320)  # <= 8% of 4000
+        self.assertNotIn("SECRET_B_ONLY", raw_frag)
+        self.assertNotIn("候选建议_", raw_frag)
+        self.assertNotIn("过期已确认决定", raw_frag)
+        self.assertEqual(p_auto["excludedForgottenCount"], 2)
+
+        # Switching model on same project yields identical confirmed fragment
+        p_auto_m2 = build_auto_memory_projection(
+            {
+                "projectId": "p_a",
+                "projectRoot": str(proj),
+                "memoryEnabled": True,
+                "memoryMode": "auto",
+                "sourceRevision": "rev_cur",
+                "model": "model-beta",
+            },
+            session_summary=sess_sum,
+        )
+        self.assertEqual(p_auto_m2["fragment"]["entries"][0]["id"], conf_ok["memoryId"])
+
+        # Project B sees only B's confirmed decision, zero A leakage
+        p_b = build_auto_memory_projection(
+            {"projectId": "p_b", "projectRoot": str(proj), "memoryEnabled": True, "memoryMode": "auto", "sourceRevision": "rev_cur"},
+            session_summary="B summary",
+        )
+        self.assertEqual(len(p_b["fragment"]["entries"]), 1)
+        self.assertEqual(p_b["fragment"]["entries"][0]["title"], "B工程秘密决定")
+        self.assertEqual(p_b["excludedForgottenCount"], 0)
+
+        # Direct helper check
+        cleaned, cnt = strip_forgotten_from_summary("keep\ndrop mem_xyz123\nkeep2", [{"memoryId": "mem_xyz123"}])
+        self.assertEqual(cnt, 1)
+        self.assertEqual(cleaned, "keep\nkeep2")
 
 
 if __name__ == "__main__":
