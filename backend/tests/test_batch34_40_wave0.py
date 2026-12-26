@@ -368,7 +368,7 @@ class TestBatch34To40Wave0(unittest.TestCase):
         for target in ("mini_wx", "mini_tt"):
             mexp = asyncio.run(mini.invoke(None, "mini.export", {"platform": target}, ctx))
             self.assertTrue(mexp["ok"], f"{target} export failed: {mexp}")
-            self.assertEqual(mexp["data"]["verifiedLevel"], "static")
+            self.assertEqual(mexp["data"]["verifiedLevel"], "static_export")
             self.assertEqual(mexp["data"]["simulator"], "not_run")
             self.assertEqual(mexp["data"]["device"], "not_run")
             exp_dir = Path(mexp["data"]["exportDir"])
