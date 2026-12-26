@@ -854,6 +854,124 @@ class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):
         self.assertFalse(bad_bands["ok"])
         self.assertEqual(bad_bands["code"], "INVALID_ARGUMENT")
 
+    def test_p102_multi_error_validation_qa_categories_and_candidate_patching(self) -> None:
+        # 1. Batch validation detects BOTH tubeRadius and primitives[18].size[0] issues in a single call.
+        args4_path = Path("F:/Administrator/Documents/codex/2026-12-24/new-chat-4/GC6-Review/args4.json")
+        if args4_path.is_file():
+            bad_args = json.loads(args4_path.read_text(encoding="utf-8"))
+        else:
+            bad_args = {
+                "backend": "blender",
+                "title": "SyntheticMultiErr",
+                "primitives": [
+                    {"name": f"p{i}", "type": "box", "pos": [0, i * 0.2, 0], "size": [0.1, 0.1, 0.1]}
+                    for i in range(19)
+                ],
+            }
+            bad_args["primitives"][10] = {
+                "name": "bad_torus",
+                "type": "torus",
+                "pos": [0, 0.2, 0],
+                "radius": 0.03,
+                "tubeRadius": 0.0045,
+            }
+            bad_args["primitives"][18] = {
+                "name": "thin_strip",
+                "type": "box",
+                "pos": [0, 0.4, 0],
+                "size": [0.008, 0.2, 0.007],
+            }
+
+        res1 = _run(mesh.invoke(None, "mesh.generate", bad_args, self.ctx_a))
+        self.assertFalse(res1["ok"])
+        self.assertEqual(res1["code"], "INVALID_ARGUMENT")
+        val = res1["validation"]
+        self.assertFalse(val["valid"])
+        self.assertGreaterEqual(val["issueCount"], 2)
+        fields = [it["field"] for it in val["issues"]]
+        self.assertTrue(any("tubeRadius" in f for f in fields), fields)
+        self.assertTrue(any("primitives[18].size[0]" in f for f in fields), fields)
+        # Timing payload always present.
+        for k in ("validateMs", "generateMs", "qaMs", "totalMs"):
+            self.assertIn(k, res1["timing"])
+
+        # Candidate must NOT pollute formal drafts list and must be isolated by (projectId, sessionId).
+        cand_id = res1["candidateId"]
+        self.assertTrue(cand_id)
+        self.assertTrue(res1["canPatchCandidate"])
+        self.assertEqual(self.store.list_drafts(project_id=self.ctx_a["projectId"]), [])
+        cross_proj = _run(
+            mesh.invoke(None, "mesh.generate", {"candidateId": cand_id}, self.ctx_b)
+        )
+        self.assertFalse(cross_proj["ok"])
+        self.assertEqual(cross_proj["code"], "CANDIDATE_NOT_FOUND")
+        cross_sess = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {"candidateId": cand_id},
+                {**self.ctx_a, "sessionId": "other_session"},
+            )
+        )
+        self.assertFalse(cross_sess["ok"])
+        self.assertEqual(cross_sess["code"], "CANDIDATE_NOT_FOUND")
+
+        # 2. QA failure category summary exposes diverse classes on page 1 (never 10x identical scale errors).
+        raw_errors = [f"Unapplied scale on part_{i}: scale=(1,2,1)" for i in range(14)]
+        raw_errors += [f"Coplanar overlap (z-fighting) between a_{i} and b_{i}" for i in range(16)]
+        raw_errors += [f"Floating part detected: float_{i}" for i in range(19)]
+        qa_cat = mesh._build_qa_category_summary(raw_errors, [], page=1, page_size=10)
+        self.assertEqual(qa_cat["errorCount"], 49)
+        self.assertEqual(qa_cat["categories"]["unapplied_scale"]["count"], 14)
+        self.assertEqual(qa_cat["categories"]["coplanar_overlap"]["count"], 16)
+        self.assertEqual(qa_cat["categories"]["floating_part"]["count"], 19)
+        self.assertTrue(qa_cat["hasMore"])
+        page1_classes = {mesh._classify_qa_error(e) for e in qa_cat["errors"]}
+        self.assertEqual(page1_classes, {"unapplied_scale", "coplanar_overlap", "floating_part"})
+
+        # 3. Local patch on a failed candidate succeeds, promotes to a formal draft, and cleans up the candidate.
+        seed_bad = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "backend": "blender",
+                    "title": "PatchPromoBox",
+                    "primitives": [
+                        {"name": "body", "type": "box", "pos": [0, 0.5, 0], "size": [0.005, 1.0, 1.0], "color": "#446688"},
+                    ],
+                    "runQa": False,
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertFalse(seed_bad["ok"])
+        cid = seed_bad["candidateId"]
+        self.assertEqual(self.store.list_drafts(project_id=self.ctx_a["projectId"]), [])
+
+        # Patch only body.size[0] using candidateId without resending the full recipe.
+        promoted = _run(
+            mesh.invoke(
+                None,
+                "mesh.generate",
+                {
+                    "candidateId": cid,
+                    "primitivePatches": [{"name": "body", "set": {"size": [1.0, 1.0, 1.0]}}],
+                },
+                self.ctx_a,
+            )
+        )
+        self.assertTrue(promoted["ok"], promoted)
+        self.assertTrue(promoted["localSaved"])
+        self.assertTrue(promoted["draftId"])
+        self.assertIn("generatedArtifacts", promoted["meshSource"])
+        for k in ("validateMs", "generateMs", "qaMs", "totalMs"):
+            self.assertIn(k, promoted["timing"])
+        # Candidate is cleaned up after promotion.
+        reused = _run(mesh.invoke(None, "mesh.generate", {"candidateId": cid}, self.ctx_a))
+        self.assertFalse(reused["ok"])
+        self.assertEqual(reused["code"], "CANDIDATE_NOT_FOUND")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,8 +18,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +84,12 @@ _GENERATE_ALLOWED_KEYS = frozenset(
         "previewSize",
         "runQa",
         "tags",
+        "candidateId",
+        "primitivePatches",
+        "removePrimitives",
+        "addPrimitives",
+        "qaPage",
+        "qaPageSize",
     }
 )
 _PRIMITIVE_ALLOWED_KEYS = frozenset(
@@ -327,6 +335,12 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
                     "lightElevation": {"type": "number", "min": -90.0, "max": 90.0, "unit": "deg"},
                 },
             },
+            "candidateId": {"type": "string", "required": False, "description": "Optional failed-candidate ID scoped to (projectId, sessionId) to patch and retry without rewriting the entire recipe."},
+            "primitivePatches": {"type": "array", "required": False, "description": "Patch entries [{index?:int,name?:str,set?:obj,merge?:obj}] applied to the failed candidate."},
+            "removePrimitives": {"type": "array", "required": False, "description": "Primitive names or indices to remove from the failed candidate."},
+            "addPrimitives": {"type": "array", "required": False, "description": "New primitive objects appended to the failed candidate."},
+            "qaPage": {"type": "integer", "required": False, "default": 1, "min": 1},
+            "qaPageSize": {"type": "integer", "required": False, "default": 10, "min": 1, "max": 50},
         },
         "forbiddenArgs": ["code", "script", "python", "command", "shell", "exec", "eval"],
         "errorCodes": ["FORBIDDEN_ARGUMENT", "SCOPE_CHANGED", "BACKEND_NOT_INSTALLED", "QA_OR_PREFLIGHT_FAILED"],
@@ -378,6 +392,292 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
 
 _CAP_CACHE: dict[str, Any] = {}
 _VERSION_PROBE_TIMEOUT_SEC = 10
+
+_CANDIDATE_LOCK = threading.RLock()
+_CANDIDATE_STORE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+_CANDIDATE_MAX_TOTAL = 64
+_CANDIDATE_MAX_PER_SESSION = 8
+_CANDIDATE_TTL_SEC = 3600.0
+_VALIDATION_MAX_ISSUES = 30
+_QA_CATEGORY_ORDER = (
+    "unapplied_scale",
+    "coplanar_overlap",
+    "floating_part",
+    "degenerate",
+    "other",
+)
+
+
+def _candidate_session_key(ctx: dict[str, Any]) -> tuple[str, str]:
+    pid = str(ctx.get("projectId") or "").strip()
+    sid = str(ctx.get("sessionId") or ctx.get("turnId") or ctx.get("runId") or "default").strip()
+    return pid, sid
+
+
+def _prune_candidates_locked(now_ts: float) -> None:
+    expired = [k for k, v in _CANDIDATE_STORE.items() if now_ts - float(v.get("createdAtMono") or 0.0) > _CANDIDATE_TTL_SEC]
+    for k in expired:
+        _CANDIDATE_STORE.pop(k, None)
+    while len(_CANDIDATE_STORE) > _CANDIDATE_MAX_TOTAL:
+        _CANDIDATE_STORE.popitem(last=False)
+
+
+def _save_failed_candidate(
+    ctx: dict[str, Any],
+    *,
+    recipe_args: dict[str, Any],
+    stage: str,
+    validation: dict[str, Any] | None = None,
+    qa_summary: dict[str, Any] | None = None,
+    existing_candidate_id: str = "",
+) -> str:
+    pid, sid = _candidate_session_key(ctx)
+    if not pid:
+        return ""
+    now_ts = time.monotonic()
+    cid = str(existing_candidate_id or "").strip() or f"mcand_{uuid.uuid4().hex[:10]}"
+    record = {
+        "candidateId": cid,
+        "projectId": pid,
+        "sessionId": sid,
+        "stage": stage,
+        "recipe": copy.deepcopy(recipe_args),
+        "validation": copy.deepcopy(validation),
+        "qa": copy.deepcopy(qa_summary),
+        "createdAt": _now_iso(),
+        "createdAtMono": now_ts,
+    }
+    with _CANDIDATE_LOCK:
+        _prune_candidates_locked(now_ts)
+        key = (pid, sid, cid)
+        if key in _CANDIDATE_STORE:
+            _CANDIDATE_STORE.move_to_end(key)
+        _CANDIDATE_STORE[key] = record
+        # Enforce per-(projectId, sessionId) LRU cap.
+        session_keys = [k for k in _CANDIDATE_STORE if k[0] == pid and k[1] == sid]
+        while len(session_keys) > _CANDIDATE_MAX_PER_SESSION:
+            old_k = session_keys.pop(0)
+            _CANDIDATE_STORE.pop(old_k, None)
+    return cid
+
+
+def _load_failed_candidate(ctx: dict[str, Any], candidate_id: str) -> dict[str, Any] | None:
+    pid, sid = _candidate_session_key(ctx)
+    cid = str(candidate_id or "").strip()
+    if not pid or not cid:
+        return None
+    now_ts = time.monotonic()
+    with _CANDIDATE_LOCK:
+        _prune_candidates_locked(now_ts)
+        key = (pid, sid, cid)
+        rec = _CANDIDATE_STORE.get(key)
+        if rec is None:
+            return None
+        _CANDIDATE_STORE.move_to_end(key)
+        return copy.deepcopy(rec)
+
+
+def _delete_failed_candidate(ctx: dict[str, Any], candidate_id: str) -> None:
+    pid, sid = _candidate_session_key(ctx)
+    cid = str(candidate_id or "").strip()
+    if not pid or not cid:
+        return
+    with _CANDIDATE_LOCK:
+        _CANDIDATE_STORE.pop((pid, sid, cid), None)
+
+
+def _apply_candidate_patches(
+    base_recipe: dict[str, Any],
+    args: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Merge partial patches onto a failed candidate recipe; returns (merged_args, patch_issues)."""
+    merged = copy.deepcopy(base_recipe)
+    issues: list[dict[str, Any]] = []
+    for key in ("backend", "title", "category", "previewSize", "runQa", "tags", "toonProfile", "operations"):
+        if key in args and args[key] is not None:
+            merged[key] = copy.deepcopy(args[key])
+    if "name" in args and args["name"] is not None and "title" not in args:
+        merged["title"] = copy.deepcopy(args["name"])
+    if "primitives" in args and args["primitives"] is not None:
+        merged["primitives"] = copy.deepcopy(args["primitives"])
+        return merged, issues
+
+    prims = merged.get("primitives")
+    if not isinstance(prims, list):
+        prims = []
+    else:
+        prims = copy.deepcopy(prims)
+
+    def _find_idx(entry: Any) -> int | None:
+        if isinstance(entry, int) and not isinstance(entry, bool):
+            return entry if 0 <= entry < len(prims) else None
+        if isinstance(entry, str):
+            target_s = entry.strip()
+            for i, p in enumerate(prims):
+                if isinstance(p, dict) and str(p.get("name") or "").strip() == target_s:
+                    return i
+        return None
+
+    patches = args.get("primitivePatches")
+    if patches is not None:
+        if not isinstance(patches, list):
+            issues.append({
+                "partIndex": None,
+                "partName": "",
+                "field": "primitivePatches",
+                "actual": type(patches).__name__,
+                "message": "primitivePatches must be an array",
+            })
+        else:
+            for pi, patch in enumerate(patches):
+                if not isinstance(patch, dict):
+                    issues.append({
+                        "partIndex": None,
+                        "partName": "",
+                        "field": f"primitivePatches[{pi}]",
+                        "actual": type(patch).__name__,
+                        "message": f"primitivePatches[{pi}] must be an object",
+                    })
+                    continue
+                target_idx: int | None = None
+                if "index" in patch and patch["index"] is not None:
+                    raw_idx = patch["index"]
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 0 <= raw_idx < len(prims):
+                        target_idx = raw_idx
+                elif patch.get("name"):
+                    target_idx = _find_idx(str(patch["name"]))
+                if target_idx is None:
+                    issues.append({
+                        "partIndex": patch.get("index"),
+                        "partName": str(patch.get("name") or ""),
+                        "field": f"primitivePatches[{pi}]",
+                        "actual": patch.get("index") if "index" in patch else patch.get("name"),
+                        "message": f"primitivePatches[{pi}] target not found in candidate primitives",
+                    })
+                    continue
+                if not isinstance(prims[target_idx], dict):
+                    prims[target_idx] = {}
+                target_obj = prims[target_idx]
+                updates = patch.get("set") if isinstance(patch.get("set"), dict) else None
+                merges = patch.get("merge") if isinstance(patch.get("merge"), dict) else None
+                if updates is None and merges is None:
+                    inline_updates = {k: v for k, v in patch.items() if k not in ("index", "name")}
+                    target_obj.update(copy.deepcopy(inline_updates))
+                else:
+                    if updates:
+                        target_obj.update(copy.deepcopy(updates))
+                    if merges:
+                        target_obj.update(copy.deepcopy(merges))
+
+    removals = args.get("removePrimitives")
+    if removals is not None:
+        if not isinstance(removals, list):
+            issues.append({
+                "partIndex": None,
+                "partName": "",
+                "field": "removePrimitives",
+                "actual": type(removals).__name__,
+                "message": "removePrimitives must be an array",
+            })
+        else:
+            drop_indices: set[int] = set()
+            for ri, rem in enumerate(removals):
+                idx_hit = _find_idx(rem)
+                if idx_hit is None:
+                    issues.append({
+                        "partIndex": rem if isinstance(rem, int) else None,
+                        "partName": rem if isinstance(rem, str) else "",
+                        "field": f"removePrimitives[{ri}]",
+                        "actual": rem,
+                        "message": f"removePrimitives[{ri}] target not found",
+                    })
+                else:
+                    drop_indices.add(idx_hit)
+            if drop_indices:
+                prims = [p for i, p in enumerate(prims) if i not in drop_indices]
+
+    additions = args.get("addPrimitives")
+    if additions is not None:
+        if not isinstance(additions, list):
+            issues.append({
+                "partIndex": None,
+                "partName": "",
+                "field": "addPrimitives",
+                "actual": type(additions).__name__,
+                "message": "addPrimitives must be an array",
+            })
+        else:
+            prims.extend(copy.deepcopy(additions))
+
+    merged["primitives"] = prims
+    return merged, issues
+
+
+def _classify_qa_error(msg: str) -> str:
+    low = str(msg or "").lower()
+    if "unapplied scale" in low or "non-uniform scale" in low or "scale=" in low or "缩放" in low:
+        return "unapplied_scale"
+    if "z-fighting" in low or "coplanar" in low or "共面" in low:
+        return "coplanar_overlap"
+    if "floating" in low or "detached" in low or "悬空" in low or "分离" in low:
+        return "floating_part"
+    if "degenerate" in low or "zero-area" in low or "zero area" in low or "退化" in low:
+        return "degenerate"
+    return "other"
+
+
+def _build_qa_category_summary(
+    raw_errors: list[Any],
+    raw_warnings: list[Any],
+    *,
+    page: int = 1,
+    page_size: int = 10,
+) -> dict[str, Any]:
+    errs = [str(x)[:260] for x in (raw_errors or [])]
+    warns = [str(x)[:260] for x in (raw_warnings or [])]
+    grouped: dict[str, list[str]] = {}
+    for msg in errs:
+        cat = _classify_qa_error(msg)
+        grouped.setdefault(cat, []).append(msg)
+    categories: dict[str, dict[str, Any]] = {}
+    for cat in _QA_CATEGORY_ORDER:
+        items = grouped.get(cat)
+        if items:
+            categories[cat] = {
+                "count": len(items),
+                "representatives": items[:3],
+            }
+    for cat, items in grouped.items():
+        if cat not in categories:
+            categories[cat] = {
+                "count": len(items),
+                "representatives": items[:3],
+            }
+    # Round-robin across categories so page 1 always exposes diverse error classes (not 10x identical scale errors).
+    diverse: list[str] = []
+    max_len = max((len(v) for v in grouped.values()), default=0)
+    ordered_cats = [c for c in _QA_CATEGORY_ORDER if c in grouped] + [c for c in grouped if c not in _QA_CATEGORY_ORDER]
+    for idx in range(max_len):
+        for cat in ordered_cats:
+            bucket = grouped[cat]
+            if idx < len(bucket):
+                diverse.append(bucket[idx])
+    p_size = max(1, min(50, int(page_size)))
+    p_num = max(1, int(page))
+    start = (p_num - 1) * p_size
+    page_items = diverse[start : start + p_size]
+    total_pages = (len(diverse) + p_size - 1) // p_size if diverse else 1
+    return {
+        "errorCount": len(errs),
+        "warningCount": len(warns),
+        "categories": categories,
+        "errors": page_items,
+        "warnings": warns[:10],
+        "page": p_num,
+        "pageSize": p_size,
+        "totalPages": total_pages,
+        "hasMore": start + len(page_items) < len(diverse),
+    }
 
 
 def _now_iso() -> str:
@@ -924,50 +1224,155 @@ def _normalize_toon_profile(raw: Any) -> dict[str, Any]:
     return out
 
 
-def _normalize_primitives(raw: Any, backend: str) -> list[dict[str, Any]]:
+def _normalize_primitives_collect(
+    raw: Any,
+    backend: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate all primitives in one pass and collect structured per-field issues."""
+    issues: list[dict[str, Any]] = []
     if not isinstance(raw, list) or not raw:
-        raise ValueError("primitives must be a non-empty array")
+        issues.append({
+            "partIndex": None,
+            "partName": "",
+            "field": "primitives",
+            "actual": None if not isinstance(raw, list) else 0,
+            "minimum": 1,
+            "message": "primitives must be a non-empty array",
+        })
+        return [], issues
     if len(raw) > 64:
-        raise ValueError("primitives count exceeds limit (64)")
+        issues.append({
+            "partIndex": None,
+            "partName": "",
+            "field": "primitives",
+            "actual": len(raw),
+            "maximum": 64,
+            "message": "primitives count exceeds limit (64)",
+        })
+        return [], issues
+
     allowed_shapes = _BLENDER_PRIMITIVES if backend == "blender" else _SCULTA_PRIMITIVES
     seen_names: set[str] = set()
     normalized: list[dict[str, Any]] = []
+
+    def _add_issue(
+        idx: int,
+        pname: str,
+        field: str,
+        actual: Any,
+        message: str,
+        *,
+        minimum: float | None = None,
+        maximum: float | None = None,
+    ) -> None:
+        item: dict[str, Any] = {
+            "partIndex": idx,
+            "partName": pname,
+            "field": field,
+            "actual": actual,
+            "message": message,
+        }
+        if minimum is not None:
+            item["minimum"] = minimum
+        if maximum is not None:
+            item["maximum"] = maximum
+        issues.append(item)
+
+    def _check_float(
+        idx: int,
+        pname: str,
+        field_name: str,
+        val: Any,
+        lo: float,
+        hi: float,
+        default: float,
+    ) -> float:
+        full_field = f"primitives[{idx}].{field_name}"
+        try:
+            return _finite_float(val, full_field, lo, hi)
+        except ValueError as exc:
+            _add_issue(idx, pname, full_field, val, str(exc), minimum=lo, maximum=hi)
+            return default
+
+    def _check_vec3(
+        idx: int,
+        pname: str,
+        field_name: str,
+        val: Any,
+        lo: float,
+        hi: float,
+        default: list[float],
+        *,
+        positive: bool = False,
+    ) -> list[float]:
+        full_field = f"primitives[{idx}].{field_name}"
+        if not isinstance(val, (list, tuple)) or len(val) != 3:
+            _add_issue(idx, pname, full_field, val, f"{full_field} must be a 3-element numeric array")
+            return list(default)
+        out = list(default)
+        for comp in range(3):
+            comp_val = val[comp]
+            comp_field = f"{full_field}[{comp}]"
+            try:
+                num = _finite_float(comp_val, comp_field, lo, hi)
+                if positive and num <= 0.0:
+                    _add_issue(idx, pname, comp_field, comp_val, f"{comp_field} must be > 0", minimum=lo, maximum=hi)
+                else:
+                    out[comp] = round(num, 5)
+            except ValueError as exc:
+                _add_issue(idx, pname, comp_field, comp_val, str(exc), minimum=lo, maximum=hi)
+        return out
+
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
-            raise ValueError(f"primitives[{idx}] must be an object")
+            _add_issue(idx, "", f"primitives[{idx}]", item, f"primitives[{idx}] must be an object")
+            continue
+        pname = _sanitize_ident(item.get("name"), f"part_{idx + 1}")
         bad_keys = sorted(set(item.keys()) - _PRIMITIVE_ALLOWED_KEYS)
         if bad_keys:
-            raise ValueError(f"Unsupported primitive keys in primitives[{idx}]: {bad_keys}")
+            _add_issue(
+                idx,
+                pname,
+                f"primitives[{idx}]",
+                bad_keys,
+                f"Unsupported primitive keys in primitives[{idx}]: {bad_keys}",
+            )
         shape = str(item.get("type") or item.get("shape") or "box").strip().lower()
         if shape not in allowed_shapes:
-            raise ValueError(
-                f"Unsupported primitive '{shape}' for backend '{backend}'. Allowed: {sorted(allowed_shapes)}"
+            _add_issue(
+                idx,
+                pname,
+                f"primitives[{idx}].type",
+                shape,
+                f"Unsupported primitive '{shape}' for backend '{backend}'. Allowed: {sorted(allowed_shapes)}",
             )
-        name = _sanitize_ident(item.get("name"), f"part_{idx + 1}")
-        if name in seen_names:
-            name = f"{name}_{idx + 1}"
-        seen_names.add(name)
+        if pname in seen_names:
+            pname = f"{pname}_{idx + 1}"
+        seen_names.add(pname)
 
-        pos = _vec3(item.get("pos", [0.0, 0.5, 0.0]), f"primitives[{idx}].pos", lo=-200.0, hi=200.0)
-        rot = _vec3(item.get("rot", [0.0, 0.0, 0.0]), f"primitives[{idx}].rot", lo=-62.84, hi=62.84)
-        size = _vec3(
-            item.get("size", [1.0, 1.0, 1.0]),
-            f"primitives[{idx}].size",
-            lo=0.01,
-            hi=200.0,
-            positive=True,
-        )
-        color = _hex_color(item.get("color", "#c8a97e"), f"primitives[{idx}].color")
+        pos = _check_vec3(idx, pname, "pos", item.get("pos", [0.0, 0.5, 0.0]), -200.0, 200.0, [0.0, 0.5, 0.0])
+        rot = _check_vec3(idx, pname, "rot", item.get("rot", [0.0, 0.0, 0.0]), -62.84, 62.84, [0.0, 0.0, 0.0])
+        size = _check_vec3(idx, pname, "size", item.get("size", [1.0, 1.0, 1.0]), 0.01, 200.0, [1.0, 1.0, 1.0], positive=True)
+
+        raw_color = item.get("color", "#c8a97e")
+        try:
+            color = _hex_color(raw_color, f"primitives[{idx}].color")
+        except ValueError as exc:
+            _add_issue(idx, pname, f"primitives[{idx}].color", raw_color, str(exc))
+            color = "#c8a97e"
         mat_name = _sanitize_ident(item.get("material"), "primary")
-        metallic = _finite_float(item.get("metallic", 0.0), f"primitives[{idx}].metallic", 0.0, 1.0)
-        roughness = _finite_float(item.get("roughness", 0.5), f"primitives[{idx}].roughness", 0.0, 1.0)
-        emissive_color = _hex_color(item.get("emissiveColor", "#000000"), f"primitives[{idx}].emissiveColor")
-        emissive_strength = _finite_float(
-            item.get("emissiveStrength", 0.0), f"primitives[{idx}].emissiveStrength", 0.0, 10.0
-        )
+        metallic = _check_float(idx, pname, "metallic", item.get("metallic", 0.0), 0.0, 1.0, 0.0)
+        roughness = _check_float(idx, pname, "roughness", item.get("roughness", 0.5), 0.0, 1.0, 0.5)
+        raw_em_col = item.get("emissiveColor", "#000000")
+        try:
+            emissive_color = _hex_color(raw_em_col, f"primitives[{idx}].emissiveColor")
+        except ValueError as exc:
+            _add_issue(idx, pname, f"primitives[{idx}].emissiveColor", raw_em_col, str(exc))
+            emissive_color = "#000000"
+        emissive_strength = _check_float(idx, pname, "emissiveStrength", item.get("emissiveStrength", 0.0), 0.0, 10.0, 0.0)
 
         entry: dict[str, Any] = {
-            "name": name,
+            "name": pname,
             "type": shape,
             "pos": pos,
             "size": size,
@@ -980,28 +1385,49 @@ def _normalize_primitives(raw: Any, backend: str) -> list[dict[str, Any]]:
             "emissiveStrength": round(emissive_strength, 4),
         }
         if "radius" in item and item["radius"] is not None:
-            entry["radius"] = round(_finite_float(item["radius"], f"primitives[{idx}].radius", 0.005, 100.0), 5)
+            entry["radius"] = round(_check_float(idx, pname, "radius", item["radius"], 0.005, 100.0, 0.5), 5)
         if "radiusTop" in item and item["radiusTop"] is not None:
-            entry["radiusTop"] = round(_finite_float(item["radiusTop"], f"primitives[{idx}].radiusTop", 0.0, 100.0), 5)
+            entry["radiusTop"] = round(_check_float(idx, pname, "radiusTop", item["radiusTop"], 0.0, 100.0, 0.5), 5)
         if "radiusBottom" in item and item["radiusBottom"] is not None:
-            entry["radiusBottom"] = round(
-                _finite_float(item["radiusBottom"], f"primitives[{idx}].radiusBottom", 0.005, 100.0), 5
-            )
+            entry["radiusBottom"] = round(_check_float(idx, pname, "radiusBottom", item["radiusBottom"], 0.005, 100.0, 0.5), 5)
         if "tubeRadius" in item and item["tubeRadius"] is not None:
-            entry["tubeRadius"] = round(
-                _finite_float(item["tubeRadius"], f"primitives[{idx}].tubeRadius", 0.005, 50.0), 5
-            )
+            entry["tubeRadius"] = round(_check_float(idx, pname, "tubeRadius", item["tubeRadius"], 0.005, 50.0, 0.1), 5)
         if "height" in item and item["height"] is not None:
-            entry["height"] = round(_finite_float(item["height"], f"primitives[{idx}].height", 0.01, 200.0), 5)
+            entry["height"] = round(_check_float(idx, pname, "height", item["height"], 0.01, 200.0, 1.0), 5)
         if "segments" in item and item["segments"] is not None:
             raw_seg = item["segments"]
             if isinstance(raw_seg, bool) or not isinstance(raw_seg, (int, float)):
-                raise ValueError(f"primitives[{idx}].segments must be an integer 6..64")
-            segs = int(raw_seg)
-            if segs < 6 or segs > 64:
-                raise ValueError(f"primitives[{idx}].segments must be between 6 and 64")
-            entry["segments"] = segs
+                _add_issue(
+                    idx,
+                    pname,
+                    f"primitives[{idx}].segments",
+                    raw_seg,
+                    f"primitives[{idx}].segments must be an integer 6..64",
+                    minimum=6,
+                    maximum=64,
+                )
+            else:
+                segs = int(raw_seg)
+                if segs < 6 or segs > 64:
+                    _add_issue(
+                        idx,
+                        pname,
+                        f"primitives[{idx}].segments",
+                        raw_seg,
+                        f"primitives[{idx}].segments must be between 6 and 64",
+                        minimum=6,
+                        maximum=64,
+                    )
+                else:
+                    entry["segments"] = segs
         normalized.append(entry)
+    return normalized, issues
+
+
+def _normalize_primitives(raw: Any, backend: str) -> list[dict[str, Any]]:
+    normalized, issues = _normalize_primitives_collect(raw, backend)
+    if issues:
+        raise ValueError(issues[0]["message"])
     return normalized
 
 
@@ -1687,6 +2113,7 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
 
 
 async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    t_total_start = time.perf_counter()
     unknown = sorted(set(args.keys()) - _GENERATE_ALLOWED_KEYS)
     if unknown:
         return _err(
@@ -1700,30 +2127,117 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     if scope_err is not None or project_root is None:
         return scope_err or _err("SCOPE_CHANGED", "缺少工程作用域。")
 
-    backend = str(args.get("backend") or "").strip().lower()
+    req_candidate_id = str(args.get("candidateId") or "").strip()
+    effective_args: dict[str, Any] = copy.deepcopy(args)
+    patch_issues: list[dict[str, Any]] = []
+    if req_candidate_id:
+        cand = _load_failed_candidate(ctx, req_candidate_id)
+        if cand is None:
+            return _err(
+                "CANDIDATE_NOT_FOUND",
+                f"未找到当前会话工程内的失败候选配方：{req_candidate_id}（可能已过期、已转正或属于其他工程/会话）。",
+                stage="mesh.generate",
+                data={"candidateId": req_candidate_id, "draftId": "", "localSaved": False},
+            )
+        effective_args, patch_issues = _apply_candidate_patches(cand["recipe"], args)
+
+    backend = str(effective_args.get("backend") or "").strip().lower()
     if backend not in ("sculta", "blender"):
         return _err("INVALID_ARGUMENT", "backend 必须是 'sculta' 或 'blender'。", stage="mesh.generate")
 
-    title = str(args.get("title") or args.get("name") or "").strip()
+    title = str(effective_args.get("title") or effective_args.get("name") or "").strip()
     if not title:
         return _err("INVALID_ARGUMENT", "缺少资产名称 title。", stage="mesh.generate")
     title = title[:80]
 
-    category = str(args.get("category") or "props").strip()[:40] or "props"
-    run_qa = bool(args.get("runQa", True))
+    category = str(effective_args.get("category") or "props").strip()[:40] or "props"
+    run_qa = bool(effective_args.get("runQa", True))
     try:
-        preview_size = int(args.get("previewSize", 512))
+        preview_size = int(effective_args.get("previewSize", 512))
     except (TypeError, ValueError):
         return _err("INVALID_ARGUMENT", "previewSize 必须是整数。", stage="mesh.generate")
     preview_size = max(128, min(1024, preview_size))
 
     try:
-        primitives = _normalize_primitives(args.get("primitives"), backend)
-        valid_names = {p["name"] for p in primitives}
-        operations = _normalize_operations(args.get("operations"), backend, valid_names)
-        toon_profile = _normalize_toon_profile(args["toonProfile"]) if args.get("toonProfile") is not None else None
-    except ValueError as exc:
-        return _err("INVALID_ARGUMENT", str(exc), stage="mesh.generate")
+        qa_page = max(1, int(args.get("qaPage", 1)))
+        qa_page_size = max(1, min(50, int(args.get("qaPageSize", 10))))
+    except (TypeError, ValueError):
+        qa_page, qa_page_size = 1, 10
+
+    t_val_start = time.perf_counter()
+    primitives, val_issues = _normalize_primitives_collect(effective_args.get("primitives"), backend)
+    all_issues = list(patch_issues) + list(val_issues)
+    valid_names = {p["name"] for p in primitives}
+    operations: list[dict[str, Any]] = []
+    toon_profile: dict[str, Any] | None = None
+    if effective_args.get("operations") is not None:
+        try:
+            operations = _normalize_operations(effective_args.get("operations"), backend, valid_names)
+        except ValueError as exc:
+            all_issues.append({
+                "partIndex": None,
+                "partName": "",
+                "field": "operations",
+                "actual": None,
+                "message": str(exc),
+            })
+    if effective_args.get("toonProfile") is not None:
+        try:
+            toon_profile = _normalize_toon_profile(effective_args["toonProfile"])
+        except ValueError as exc:
+            all_issues.append({
+                "partIndex": None,
+                "partName": "",
+                "field": "toonProfile",
+                "actual": None,
+                "message": str(exc),
+            })
+    validate_ms = round((time.perf_counter() - t_val_start) * 1000.0, 2)
+
+    if all_issues:
+        shown = all_issues[:_VALIDATION_MAX_ISSUES]
+        validation_report: dict[str, Any] = {
+            "valid": False,
+            "issueCount": len(all_issues),
+            "shownCount": len(shown),
+            "issues": shown,
+            "truncated": len(all_issues) > len(shown),
+        }
+        cand_id = _save_failed_candidate(
+            ctx,
+            recipe_args=effective_args,
+            stage="validation",
+            validation=validation_report,
+            existing_candidate_id=req_candidate_id,
+        )
+        total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+        timing = {"validateMs": validate_ms, "generateMs": 0.0, "qaMs": 0.0, "totalMs": total_ms}
+        preview_msgs = "; ".join(it["message"] for it in shown[:3])
+        extra_note = f"（共 {len(all_issues)} 项错误，已列出前 {len(shown)} 项）" if len(all_issues) > len(shown) else f"（共 {len(all_issues)} 项错误）"
+        summary = f"参数校验未通过 {extra_note}：{preview_msgs}"
+        fail_data = {
+            "backend": backend,
+            "draftId": "",
+            "localSaved": False,
+            "candidateId": cand_id,
+            "canPatchCandidate": bool(cand_id),
+            "validation": validation_report,
+            "timing": timing,
+        }
+        return _err(
+            "INVALID_ARGUMENT",
+            summary,
+            stage="mesh.generate",
+            data=fail_data,
+            extra={
+                "draftId": "",
+                "localSaved": False,
+                "candidateId": cand_id,
+                "canPatchCandidate": bool(cand_id),
+                "validation": validation_report,
+                "timing": timing,
+            },
+        )
 
     try:
         store = _store(ctx)
@@ -1739,6 +2253,8 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     tmp_dir = tmp_root / f"mesh_{job_id}"
     job_dir = assets_root / f"mesh_{job_id}"
     published = False
+    generate_ms = 0.0
+    qa_ms = 0.0
     try:
         root_res = project_root.resolve()
         if root_res not in tmp_dir.resolve().parents or root_res not in job_dir.resolve().parents:
@@ -1781,6 +2297,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         tmp_recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Generate server-authored safe script
+        t_gen_start = time.perf_counter()
         try:
             if backend == "sculta":
                 source_text = _build_sculta_script(primitives, operations)
@@ -1830,6 +2347,8 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
             )
 
+        generate_ms = round((time.perf_counter() - t_gen_start) * 1000.0, 2)
+
         # P1-01: Mandatory post-compute boundary re-check before QA publish or draft creation
         boundary_err = _check_commit_boundary(ctx, "mesh.generate")
         if boundary_err is not None:
@@ -1872,6 +2391,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         qa_passed: bool | None = None
         qa_summary: dict[str, Any] | None = None
         if run_qa and preflight_passed:
+            t_qa_start = time.perf_counter()
             qa_res = await asyncio.to_thread(
                 run_blender_mesh_qa,
                 tmp_dir,
@@ -1879,17 +2399,21 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 profile="game",
                 timeout=90,
             )
+            qa_ms = round((time.perf_counter() - t_qa_start) * 1000.0, 2)
             if qa_res.get("available"):
                 qa_executed = bool(qa_res.get("ok"))
                 qa_passed = bool(qa_res.get("passed")) if qa_executed else False
                 rep = qa_res.get("report") if isinstance(qa_res.get("report"), dict) else {}
+                cat_info = _build_qa_category_summary(
+                    list(rep.get("errors") or []) if rep else [],
+                    list(rep.get("warnings") or []) if rep else [],
+                    page=qa_page,
+                    page_size=qa_page_size,
+                )
                 qa_summary = {
                     "executed": qa_executed,
                     "passed": qa_passed,
-                    "errorCount": len(rep.get("errors") or []) if rep else None,
-                    "warningCount": len(rep.get("warnings") or []) if rep else None,
-                    "errors": [str(x)[:200] for x in (rep.get("errors") or [])[:10]] if rep else [],
-                    "warnings": [str(x)[:200] for x in (rep.get("warnings") or [])[:10]] if rep else [],
+                    **cat_info,
                     "error": qa_res.get("error") if not qa_executed else "",
                 }
             else:
@@ -1902,12 +2426,28 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         # P1-02: QA / preflight failure MUST NOT persist any draft or publish files!
         overall_ok = preflight_passed and (qa_passed is not False)
         if not overall_ok:
+            cand_id = _save_failed_candidate(
+                ctx,
+                recipe_args=effective_args,
+                stage="qa",
+                qa_summary=qa_summary,
+                existing_candidate_id=req_candidate_id,
+            )
+            total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+            timing = {
+                "validateMs": validate_ms,
+                "generateMs": generate_ms,
+                "qaMs": qa_ms,
+                "totalMs": total_ms,
+            }
             fail_receipt: dict[str, Any] = {
                 "ok": False,
                 "draftId": "",
                 "versionId": "",
                 "backend": backend,
                 "jobId": job_id,
+                "candidateId": cand_id,
+                "canPatchCandidate": bool(cand_id),
                 "glbPath": "",
                 "editableSourcePath": "",
                 "recipePath": "",
@@ -1920,13 +2460,19 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "qaExecuted": qa_executed,
                 "qaPassed": qa_passed,
                 "qa": qa_summary,
+                "timing": timing,
                 "localSaved": False,
                 "previewRendered": False,
                 "studioApplied": False,
                 "targetCompatibility": "not_tested",
             }
+            cat_brief = ""
+            if isinstance(qa_summary, dict) and isinstance(qa_summary.get("categories"), dict) and qa_summary["categories"]:
+                cat_brief = "（" + ", ".join(
+                    f"{k}:{v['count']}" for k, v in qa_summary["categories"].items()
+                ) + "）"
             fail_summary = (
-                f"{backend} 网格预检或 QA 未通过（{triangles} 三角面，"
+                f"{backend} 网格预检或 QA 未通过{cat_brief}（{triangles} 三角面，"
                 f"预检{'通过' if preflight_passed else '未通过'}，"
                 f"QA {'通过' if qa_passed is True else ('未通过' if qa_passed is False else '未执行')}），"
                 f"未保存正式草稿，临时产物已清理。"
@@ -1959,7 +2505,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         materials = _build_materials_map(primitives, toon_profile)
         dims = _compute_bounds_dims(primitives)
         primary_color = primitives[0]["color"]
-        tags_raw = args.get("tags")
+        tags_raw = effective_args.get("tags")
         tags = [str(t)[:32] for t in tags_raw[:12] if isinstance(t, str) and t.strip()] if isinstance(tags_raw, list) else []
         if backend not in tags:
             tags.append(backend)
@@ -2055,6 +2601,16 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "generatedArtifacts": generated_artifacts,
             }
         )
+        if req_candidate_id:
+            _delete_failed_candidate(ctx, req_candidate_id)
+
+        total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+        timing = {
+            "validateMs": validate_ms,
+            "generateMs": generate_ms,
+            "qaMs": qa_ms,
+            "totalMs": total_ms,
+        }
         receipt: dict[str, Any] = {
             "ok": True,
             "draftId": draft_id,
@@ -2073,6 +2629,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "qaExecuted": qa_executed,
             "qaPassed": qa_passed,
             "qa": qa_summary,
+            "timing": timing,
             "meshSource": mesh_source,
             "toonProfile": toon_profile,
             "localSaved": True,
