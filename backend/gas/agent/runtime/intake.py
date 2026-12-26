@@ -3,7 +3,14 @@
 from pathlib import Path
 
 from . import authz
-from .contracts import uid
+from .contracts import digest, uid
+from .g0_contracts import (
+    ScopeRef,
+    make_root_identity,
+    normalize_engine_kind,
+    observe_scope_epoch,
+    resolve_engine_feature_flags,
+)
 from .providers import Provider
 
 _MAX_IMAGES = 4
@@ -122,13 +129,18 @@ def resolve(agent, req):
     if not root.is_dir():
         raise ValueError("工程目录已失效，请重新选择工程。")
 
+    project_snapshot = dict(project)
+    project_binding_digest = digest(project_snapshot)
+
     def current():
         live = agent.db.get_session(sid)
+        live_project = agent.config_store.get_project(project["id"])
         return bool(
             live
             and live["project_id"] == project["id"]
             and root.is_dir()
-            and agent.config_store.get_project(project["id"]) == project
+            and live_project == project_snapshot
+            and digest(live_project or {}) == project_binding_digest
             and (
                 worker
                 or (
@@ -178,18 +190,27 @@ def resolve(agent, req):
     if approval_id and journal and hasattr(journal, "get_approval"):
         approval = journal.get_approval(approval_id)
 
-    engine_kind = str(
+    engine_kind = normalize_engine_kind(
         project.get("engineKind")
         or project.get("engine_kind")
         or project.get("kind")
         or "roblox"
-    ).strip().lower()
-    if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
-        engine_kind = "roblox"
-    web_enabled = bool(cfg.get("webEnabled") or engine_kind == "web")
-    mini_enabled = bool(cfg.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
-    mini_export_enabled = bool(cfg.get("miniExportEnabled") or engine_kind in ("mini_wx", "mini_tt"))
-    memory_enabled = bool(cfg.get("memoryEnabled"))
+    )
+    flags = resolve_engine_feature_flags(engine_kind, cfg)
+    web_enabled = flags["webEnabled"]
+    mini_enabled = flags["miniEnabled"]
+    mini_export_enabled = flags["miniExportEnabled"]
+    memory_enabled = flags["memoryEnabled"]
+    root_identity = make_root_identity(root)
+    scope_tracker = getattr(agent, "scope_epoch_tracker", None)
+    scope_epoch, binding_rev = observe_scope_epoch(
+        project_id=project["id"],
+        engine_kind=engine_kind,
+        root_identity=root_identity,
+        session_id=sid,
+        project_binding=project_snapshot,
+        tracker=scope_tracker,
+    )
     source_revision = ""
     if engine_kind in ("web", "mini_wx", "mini_tt") and root and root.is_dir():
         try:
@@ -198,14 +219,28 @@ def resolve(agent, req):
             source_revision = _compute_source_revision(root)
         except Exception:
             source_revision = ""
+    scope_ref = ScopeRef(
+        projectId=project["id"],
+        engineKind=engine_kind,
+        target=engine_kind,
+        sessionId=sid,
+        sourceRevision=source_revision,
+        scopeEpoch=scope_epoch,
+        rootIdentity=root_identity,
+        bindingRev=binding_rev,
+    )
 
     ctx = dict(
         sessionId=sid,
         projectId=project["id"],
         root=root,
         projectRoot=str(root),
+        rootIdentity=root_identity,
         engineKind=engine_kind,
         sourceRevision=source_revision,
+        scopeEpoch=scope_epoch,
+        bindingRev=binding_rev,
+        scopeRef=scope_ref.to_dict(),
         webEnabled=web_enabled,
         miniEnabled=mini_enabled,
         miniExportEnabled=mini_export_enabled,
@@ -214,7 +249,7 @@ def resolve(agent, req):
         mode=req.get("mode", "agent"),
         previewOnly=bool(req.get("preview_only")),
         origin=req.get("origin") or ("worker" if worker else "chat"),
-        allowStudio=req.get("allow_studio", True),
+        allowStudio=bool(req.get("allow_studio", True)) if engine_kind == "roblox" else False,
         worker=worker,
         control=getattr(agent, "control_plane", None),
         selection=picks,

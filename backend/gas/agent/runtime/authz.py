@@ -24,6 +24,7 @@ READS: frozenset[str] = frozenset(
         "project.read_many",
         "project.search",
         "project.check",
+        "project.stage_info",
         "evidence.read",
         "evidence.compare",
         "skills.search",
@@ -38,7 +39,9 @@ READS: frozenset[str] = frozenset(
         "web.inspect",
         "web.status",
         "web.logs",
+        "web.observe_frame",
         "mini.check_portable",
+        "mini.inspect_target",
         "memory.query",
         "memory.continuity",
     )
@@ -79,10 +82,30 @@ _EFFECTS: dict[str, str] = {
     "web.initialize": "create",
     "web.build": "build",
     "web.preview": "run",
+    "web.input": "run",
+    "web.observe_frame": "read",
     "web.verify": "verify",
     "web.export": "export",
+    "mini.export": "export",
+    "mini.inspect_target": "read",
     "memory.remember": "write",
     "memory.forget": "delete",
+    "project.stage": "write",
+    "project.stage_begin": "write",
+    "project.stage_patch": "write",
+    "project.stage_write": "write",
+    "project.stage_commit": "modify",
+    "project.stage_apply": "modify",
+    "project.commit_stage": "modify",
+    "project.stage_abort": "undo",
+    "project.stage_discard": "undo",
+    "project.stage_rollback": "undo",
+    "project.discard_stage": "delete",
+    "project.stage_read": "read",
+    "project.stage_inspect": "read",
+    "project.stage_status": "read",
+    "project.stage_diff": "read",
+    "project.stage_info": "read",
 }
 
 
@@ -285,6 +308,25 @@ def authorize_operation(
     """Authorize one typed tool call without inspecting any natural language text."""
     target = operation_target(tool, args)
     effect = operation_effect(tool)
+    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
+    if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+        engine_kind = "roblox"
+    if engine_kind == "roblox" and tool.startswith(("web.", "mini.")):
+        return _verdict(
+            False,
+            reason="当前工程引擎（roblox）不支持 Web 或小游戏工具。",
+            code="engine_mismatch",
+            target=target,
+            effect=effect,
+        )
+    if engine_kind in ("web", "mini_wx", "mini_tt") and tool.startswith(("scene.", "script.", "playtest.", "vfx.", "entity.")):
+        return _verdict(
+            False,
+            reason=f"当前工程引擎（{engine_kind}）不支持 Roblox Studio 工具。",
+            code="engine_mismatch",
+            target=target,
+            effect=effect,
+        )
     if tool in READS:
         return _verdict(True, target=target, effect=effect)
 
@@ -301,6 +343,23 @@ def authorize_operation(
     if is_read_only(ctx):
         reason = "当前为预览模式，禁止写入。" if ctx.get("previewOnly") is True else "当前为只读模式，禁止写入。"
         return _verdict(False, reason=reason, code="read_only", target=target, effect=effect)
+
+    if tool == "mini.export" and engine_kind == "web" and ctx.get("miniExportEnabled") is False:
+        return _verdict(
+            False,
+            reason="当前 Web 工程未开启小游戏导出开关。",
+            code="feature_disabled",
+            target=target,
+            effect=effect,
+        )
+    if tool in ("memory.remember", "memory.forget") and ctx.get("memoryEnabled") is False:
+        return _verdict(
+            False,
+            reason="当前未开启项目长期记忆。",
+            code="feature_disabled",
+            target=target,
+            effect=effect,
+        )
 
     locked = _locked_keys(ctx)
     if locked:
@@ -354,6 +413,14 @@ def authorize_operation(
                     )
 
     if tool.startswith("project."):
+        if ctx.get("worker") and tool in ("project.stage", "project.commit_stage", "project.discard_stage"):
+            return _verdict(
+                False,
+                reason="后台工作任务无权执行多文件暂存或提交。",
+                code="worker_forbidden",
+                target=target,
+                effect=effect,
+            )
         if tool in ("project.create", "project.patch", "project.replace_file") and isinstance(args, dict) and "path" in args:
             if not _is_path_within_root(args.get("path"), ctx.get("root")):
                 return _verdict(
@@ -381,11 +448,18 @@ def authorize_operation(
                     target=target,
                     effect=effect,
                 )
-    elif tool.startswith(("model.", "stage.", "task.")) or tool == "operation.undo":
+    elif tool.startswith(("model.", "stage.", "task.", "web.", "mini.")) or tool in (
+        "operation.undo",
+        "memory.remember",
+        "memory.forget",
+        "project.stage",
+        "project.commit_stage",
+        "project.discard_stage",
+    ):
         if ctx.get("worker"):
             return _verdict(
                 False,
-                reason="后台工作任务无权修改编辑器预览、任务状态或执行撤销。",
+                reason="后台工作任务无权修改编辑器预览、任务状态、暂存、记忆、导出或执行撤销。",
                 code="worker_forbidden",
                 target=target,
                 effect=effect,

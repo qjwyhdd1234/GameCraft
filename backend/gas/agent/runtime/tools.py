@@ -18,6 +18,7 @@ from . import (
     vfx_entities,
     web as web_tools,
 )
+from .g0_contracts import normalize_engine_kind, resolve_engine_feature_flags
 
 SCHEMA_VERSION = "1.0"
 
@@ -37,6 +38,7 @@ READS = frozenset(
         "project.read_many",
         "project.search",
         "project.check",
+        "project.stage_info",
         "evidence.read",
         "evidence.compare",
         "skills.search",
@@ -51,7 +53,9 @@ READS = frozenset(
         "web.inspect",
         "web.status",
         "web.logs",
+        "web.observe_frame",
         "mini.check_portable",
+        "mini.inspect_target",
         "memory.query",
         "memory.continuity",
     )
@@ -81,6 +85,10 @@ LABELS = {
     "project.create": "创建并校验文件",
     "project.patch": "应用并校验文件差异",
     "project.replace_file": "按版本整文件替换并校验",
+    "project.stage": "隔离暂存多文件修改",
+    "project.stage_info": "检查暂存摘要与冲突状态",
+    "project.commit_stage": "校验并提交多文件暂存",
+    "project.discard_stage": "丢弃未提交暂存",
     "skills.search": "搜索经验知识",
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
@@ -116,11 +124,13 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
 
     is_worker = bool(ctx.get("worker"))
     ro = authz.is_read_only(ctx)
-    engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower()
+    engine_kind = normalize_engine_kind(ctx.get("engineKind") or "roblox")
     is_roblox_engine = engine_kind == "roblox"
-    web_enabled = bool(ctx.get("webEnabled") or engine_kind == "web")
-    mini_enabled = bool(ctx.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
-    memory_enabled = bool(ctx.get("memoryEnabled"))
+    flags = resolve_engine_feature_flags(engine_kind, ctx)
+    web_enabled = flags["webEnabled"]
+    mini_enabled = flags["miniEnabled"]
+    mini_export_enabled = flags["miniExportEnabled"]
+    memory_enabled = flags["memoryEnabled"]
 
     has_studio_playtest = bool(is_roblox_engine and ctx.get("allowStudio") and ctx.get("studioId"))
     has_studio_edit = bool(
@@ -173,12 +183,15 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             bool(web_enabled and (not is_worker or ro)),
             "engine_mismatch" if not web_enabled else ("worker_forbidden" if (is_worker and not ro) else ""),
         ),
-        (mini_tools, bool(mini_enabled), "" if mini_enabled else "engine_mismatch"),
+        (
+            mini_tools,
+            bool(mini_enabled and (not is_worker or ro)),
+            "engine_mismatch" if not mini_enabled else ("worker_forbidden" if (is_worker and not ro) else ""),
+        ),
         (memory_tools, bool(memory_enabled), "" if memory_enabled else "feature_disabled"),
     ]
 
     entries: list[dict[str, Any]] = []
-    mini_export_enabled = bool(engine_kind in ("mini_wx", "mini_tt") or ctx.get("miniExportEnabled") is True)
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
             if mod is project and project._web_project(ctx) and name == "project.read":
@@ -194,6 +207,15 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
             if name in ("script.inspect", "script.sync", "script.undo"):
                 tool_enabled = has_studio_edit
                 tool_reason = edit_reason
+            elif is_worker and name in (
+                "memory.remember",
+                "memory.forget",
+                "project.stage",
+                "project.commit_stage",
+                "project.discard_stage",
+            ):
+                tool_enabled = False
+                tool_reason = "worker_forbidden"
             if not tool_enabled:
                 if include_unavailable:
                     entries.append(
@@ -294,11 +316,13 @@ def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: b
         "source": "agent_runtime",
         "schemaVersion": SCHEMA_VERSION,
         "mode": str(ctx.get("mode") or "agent"),
+        "engineKind": normalize_engine_kind(ctx.get("engineKind") or "roblox"),
+        "scopeEpoch": int(ctx.get("scopeEpoch") or 0),
         "readOnly": authz.is_read_only(ctx),
         "previewOnly": bool(ctx.get("previewOnly") is True),
         "worker": bool(ctx.get("worker")),
-        "allowStudio": bool(ctx.get("allowStudio", True)),
-        "studioBound": bool(ctx.get("allowStudio") and ctx.get("studioId")),
+        "allowStudio": bool(ctx.get("allowStudio", True)) if normalize_engine_kind(ctx.get("engineKind") or "roblox") == "roblox" else False,
+        "studioBound": bool(normalize_engine_kind(ctx.get("engineKind") or "roblox") == "roblox" and ctx.get("allowStudio") and ctx.get("studioId")),
         "availableCount": len(available),
         "unavailableCount": len(unavailable),
         "groups": groups,
@@ -313,19 +337,59 @@ def registry(ctx: dict[str, Any]) -> dict[str, tuple[str, Any]]:
     }
 
 
-def compact_prompt_tools(reg: dict[str, tuple[str, Any]], *, max_desc_chars: int = 260) -> dict[str, str]:
-    """Return compact 1-line tool schemas for per-step LLM prompts (full schemas stay in tools.describe)."""
+def _balanced_arg_block_end(text: str) -> int:
+    """Return index of closing '}' matching a leading '{', respecting quotes and escapes."""
+    if not text.startswith("{"):
+        return -1
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def compact_prompt_tools(
+    reg: dict[str, tuple[str, Any]],
+    *,
+    max_desc_chars: int = 260,
+    max_prose_chars: int = 32,
+) -> dict[str, str]:
+    """Return compact 1-line tool schemas for per-step LLM prompts (full schemas stay in tools.describe).
+
+    Never truncates inside a balanced {...} argument block so required parameters stay intact.
+    """
     out: dict[str, str] = {}
     for name, (desc, _handler) in reg.items():
         text = " ".join(str(desc or "").split())
-        if len(text) > max_desc_chars:
-            # Keep the argument block "{...}" intact when truncating prose
-            cut = text.find("}")
-            if 0 < cut < max_desc_chars - 12:
-                text = text[:max_desc_chars - 1].rstrip(" ,;.") + "…"
-            else:
-                text = text[:max_desc_chars - 1] + "…"
-        out[name] = text
+        end = _balanced_arg_block_end(text)
+        if end >= 0:
+            arg_block = text[: end + 1]
+            prose = text[end + 1 :].strip()
+            allowed_prose = min(max_prose_chars, max(0, max_desc_chars - len(arg_block) - 1)) if max_desc_chars < 260 else max_prose_chars
+            if len(prose) > allowed_prose:
+                prose = (prose[: allowed_prose - 1].rstrip(" ,;.") + "…") if allowed_prose > 1 else ""
+            out[name] = f"{arg_block} {prose}".strip() if prose else arg_block
+        elif len(text) > max_desc_chars:
+            out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
+        else:
+            out[name] = text
     return out
 
 
@@ -400,8 +464,9 @@ async def knowledge(agent, name, args, ctx):
             err = str(data.get("error") or "Skill 搜索失败")
             return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
         summary = f"已搜索到 {data.get('total', 0)} 条相关知识"
-        if include == "first" and isinstance(data.get("results"), list) and data["results"]:
-            top_id = str((data["results"][0] or {}).get("id") or "").strip()
+        skill_hits = data.get("results") if isinstance(data.get("results"), list) else data.get("skills")
+        if include == "first" and isinstance(skill_hits, list) and skill_hits:
+            top_id = str((skill_hits[0] or {}).get("id") or "").strip()
             if top_id:
                 raw_max = raw_args.get("maxChars")
                 try:

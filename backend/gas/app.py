@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 import uuid
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1428,8 +1428,19 @@ def create_app(
         new_active_pid = str(updated.get("activeProjectId") or "").strip()
         if prev_active_pid and prev_active_pid != new_active_pid:
             try:
+                from .agent.runtime.g0_contracts import make_root_identity, normalize_engine_kind, observe_scope_epoch
                 from .agent.runtime.web import emit_web_preview_event, get_preview_manager
 
+                new_proj = cfg_store.get_project(new_active_pid) if new_active_pid else None
+                if isinstance(new_proj, dict):
+                    observe_scope_epoch(
+                        project_id=new_active_pid,
+                        engine_kind=normalize_engine_kind(
+                            new_proj.get("engineKind") or new_proj.get("engine_kind") or new_proj.get("kind") or "roblox"
+                        ),
+                        root_identity=make_root_identity(new_proj.get("root")),
+                        project_binding=new_proj,
+                    )
                 get_preview_manager().invalidate_project(project_id=prev_active_pid, stop_running=True)
                 emit_web_preview_event(prev_active_pid, "project_switched")
             except Exception:
@@ -1452,13 +1463,329 @@ def create_app(
         new_active_pid = str(updated.get("activeProjectId") or "").strip()
         if prev_active_pid and prev_active_pid != new_active_pid:
             try:
+                from .agent.runtime.g0_contracts import make_root_identity, normalize_engine_kind, observe_scope_epoch
                 from .agent.runtime.web import emit_web_preview_event, get_preview_manager
 
+                new_proj = cfg_store.get_project(new_active_pid) if new_active_pid else None
+                if isinstance(new_proj, dict):
+                    observe_scope_epoch(
+                        project_id=new_active_pid,
+                        engine_kind=normalize_engine_kind(
+                            new_proj.get("engineKind") or new_proj.get("engine_kind") or new_proj.get("kind") or "roblox"
+                        ),
+                        root_identity=make_root_identity(new_proj.get("root")),
+                        project_binding=new_proj,
+                    )
                 get_preview_manager().invalidate_project(project_id=prev_active_pid, stop_running=True)
                 emit_web_preview_event(prev_active_pid, "project_switched")
             except Exception:
                 pass
         return cfg_store.mask_for_ui(updated)
+
+    def _resolve_active_memory_scope(project_id: str) -> tuple[dict[str, str], Path, Path, dict[str, Any]]:
+        cfg = cfg_store.load()
+        active_pid = str(cfg.get("activeProjectId") or "").strip()
+        if not active_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "当前无活动工程，已拒绝访问项目记忆。"},
+            )
+        proj = cfg_store.get_project(project_id)
+        if proj is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "TARGET_UNAVAILABLE", "error": f"Project not found: {project_id}"},
+            )
+        proj_id = str(proj.get("id") or "").strip()
+        if proj_id != active_pid:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "SCOPE_CHANGED", "error": "禁止跨工程读取或修改非活动工程的记忆。"},
+            )
+        root = Path(str(proj.get("root") or "")).resolve()
+        db_path = root / ".gamecraft" / "memory.sqlite3"
+        return proj, root, db_path, cfg
+
+    def _memory_rev_token(item: dict[str, Any]) -> str:
+        rev = item.get("rev")
+        if rev is None:
+            rev = item.get("revision")
+        if rev is not None and str(rev).strip():
+            return str(rev).strip()
+        return "1"
+
+    def _memory_current_rev(proj: dict[str, str], root: Path) -> str:
+        try:
+            from .memory.index import resolve_revision
+
+            res = resolve_revision({**proj, "projectRoot": str(root)})
+            return str(res.get("revision") or "")
+        except Exception:
+            return ""
+
+    def _decorate_memory_item(item: dict[str, Any]) -> dict[str, Any]:
+        raw_state = str(item.get("state") or item.get("status") or "").strip().lower()
+        if item.get("forgotten") or raw_state == "forgotten":
+            status = "forgotten"
+        elif item.get("superseded") or raw_state == "superseded":
+            status = "superseded"
+        elif item.get("conflict") or raw_state == "conflict":
+            status = "conflict"
+        elif raw_state in ("fresh", "stale", "unknown", "superseded", "conflict", "forgotten"):
+            status = raw_state
+        elif item.get("stale"):
+            status = "stale"
+        else:
+            status = "unknown"
+        rev_tok = _memory_rev_token(item)
+        return {
+            **item,
+            "rev": int(rev_tok) if rev_tok.isdigit() else item.get("rev", 1),
+            "revision": rev_tok,
+            "state": status,
+            "status": status,
+            "origin": str(item.get("origin") or "project"),
+            "authority": str(item.get("authority") or "candidate"),
+            "lastValidatedAt": float(item.get("lastValidatedAt") or item.get("updatedAt") or 0),
+        }
+
+    def _lookup_memory_row_owner(db_path: Path, memory_id: str) -> tuple[str | None, dict[str, Any] | None]:
+        from .memory import ProjectMemoryStore
+
+        ro = ProjectMemoryStore.open_readonly(db_path)
+        if ro is None:
+            return None, None
+        with ro._connect() as conn:
+            row = conn.execute(
+                "SELECT pm.*, COALESCE(mm.rev, 1) AS _rev, COALESCE(mm.state, '') AS _state, "
+                "COALESCE(mm.origin, 'project') AS _origin, COALESCE(mm.authority, 'candidate') AS _authority "
+                "FROM project_memories pm LEFT JOIN memory_meta mm "
+                "ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id "
+                "WHERE pm.memory_id = ?",
+                (memory_id,),
+            ).fetchone()
+            if row is None:
+                return None, None
+            item = {
+                "memoryId": str(row["memory_id"]),
+                "projectId": str(row["project_id"]),
+                "engineKind": str(row["engine_kind"]),
+                "category": str(row["category"]),
+                "title": str(row["title"]),
+                "content": str(row["content"]),
+                "sourceRevision": str(row["source_revision"] or ""),
+                "tags": json.loads(row["tags_json"] or "[]"),
+                "evidenceRefs": json.loads(row["evidence_json"] or "[]"),
+                "createdAt": float(row["created_at"]),
+                "updatedAt": float(row["updated_at"]),
+                "forgotten": bool(row["forgotten"]),
+                "rev": int(row["_rev"] or 1),
+                "state": str(row["_state"] or ""),
+                "origin": str(row["_origin"] or "project"),
+                "authority": str(row["_authority"] or "candidate"),
+            }
+            return str(row["project_id"]), item
+
+    @app.get("/api/projects/{project_id}/memory")
+    async def api_list_project_memory(
+        project_id: str,
+        category: str = "",
+        search: str = "",
+        state: str = "",
+        cursor: str = "",
+        limit: int = 50,
+        include_forgotten: bool = False,
+        includeForgotten: bool = False,
+    ):
+        proj, root, db_path, cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        enabled = bool(cfg.get("memoryEnabled"))
+        lim = max(1, min(100, int(limit or 50)))
+        from .memory.store import list_project_memories
+
+        cur_rev = await asyncio.to_thread(_memory_current_rev, proj, root) if db_path.is_file() else ""
+        want_forgotten = bool(include_forgotten or includeForgotten or state.strip().lower() == "forgotten")
+        state_filter = "" if state.strip().lower() in ("", "all") else state.strip().lower()
+        res = await asyncio.to_thread(
+            list_project_memories,
+            pid,
+            cursor=cursor,
+            state=state_filter,
+            limit=lim,
+            category=category,
+            search=search,
+            current_revision=cur_rev,
+            include_forgotten=want_forgotten,
+            project_root=root,
+        )
+        if not res.get("ok"):
+            status_code = int(res.get("httpStatus") or 400)
+            raise HTTPException(status_code=status_code, detail=res)
+        decorated = [_decorate_memory_item(it) for it in (res.get("items") or [])]
+        db_exists = bool(res.get("dbExists"))
+        return {
+            "ok": True,
+            "projectId": pid,
+            "enabled": enabled,
+            "exists": db_exists,
+            "dbExists": db_exists,
+            "scope": "project",
+            "memoryEpoch": int(res.get("memoryEpoch") or 0),
+            "currentRevision": cur_rev,
+            "searchMode": str(res.get("searchMode") or ""),
+            "count": len(decorated),
+            "total": len(decorated),
+            "items": decorated,
+            "nextCursor": str(res.get("nextCursor") or ""),
+            "hasMore": bool(res.get("hasMore")),
+        }
+
+    @app.patch("/api/projects/{project_id}/memory/{memory_id}")
+    async def api_patch_project_memory(
+        project_id: str,
+        memory_id: str,
+        body: dict[str, Any] = Body(default={}),
+    ):
+        proj, root, db_path, _cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        if not db_path.is_file():
+            raise HTTPException(status_code=404, detail={"code": "TARGET_UNAVAILABLE", "error": "Memory not found"})
+        owner_pid, existing = await asyncio.to_thread(_lookup_memory_row_owner, db_path, memory_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail={"code": "TARGET_UNAVAILABLE", "error": "Memory not found"})
+        if owner_pid != pid:
+            raise HTTPException(status_code=403, detail={"code": "SCOPE_CHANGED", "error": "Memory belongs to another project"})
+        cur_item = _decorate_memory_item(existing)
+        if cur_item["forgotten"]:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "STAGING_CONFLICT", "error": "Memory has already been forgotten", "current": cur_item},
+            )
+        expected_raw = body.get("expectedRevision")
+        if expected_raw is not None:
+            if str(expected_raw).strip() != cur_item["revision"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "STALE_REVISION",
+                        "error": "Memory revision conflict; please reload before saving.",
+                        "expectedRevision": str(expected_raw),
+                        "currentRevision": cur_item["revision"],
+                        "current": cur_item,
+                    },
+                )
+            try:
+                expected_int = int(str(expected_raw).strip())
+            except ValueError:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "STALE_REVISION",
+                        "error": "Invalid expectedRevision; please reload before saving.",
+                        "expectedRevision": str(expected_raw),
+                        "currentRevision": cur_item["revision"],
+                        "current": cur_item,
+                    },
+                )
+        else:
+            expected_int = int(cur_item["rev"])
+        patch_fields: dict[str, Any] = {}
+        if "title" in body:
+            patch_fields["title"] = str(body["title"]).strip()
+            if not patch_fields["title"]:
+                raise HTTPException(status_code=400, detail={"code": "UNVERIFIED", "error": "Title cannot be empty."})
+        if "content" in body:
+            patch_fields["content"] = str(body["content"]).strip()
+            if not patch_fields["content"]:
+                raise HTTPException(status_code=400, detail={"code": "UNVERIFIED", "error": "Content cannot be empty."})
+        if "category" in body:
+            patch_fields["category"] = str(body["category"]).strip().lower()
+        if isinstance(body.get("tags"), list):
+            patch_fields["tags"] = [str(t).strip() for t in body["tags"] if str(t).strip()]
+        if not patch_fields:
+            patch_fields["title"] = cur_item["title"]
+        from .memory.store import update_project_memory
+
+        cur_rev = await asyncio.to_thread(_memory_current_rev, proj, root)
+        res = await asyncio.to_thread(
+            update_project_memory,
+            pid,
+            memory_id,
+            patch_fields,
+            expected_int,
+            request_id=str(body.get("requestId") or ""),
+            authority_source="user_ui",
+            current_revision=cur_rev,
+            project_root=root,
+        )
+        if not res.get("ok"):
+            status_code = int(res.get("httpStatus") or (409 if res.get("code") in ("STALE_REVISION", "STAGING_CONFLICT") else 400))
+            raise HTTPException(status_code=status_code, detail=res)
+        _owner2, updated = await asyncio.to_thread(_lookup_memory_row_owner, db_path, memory_id)
+        item_out = _decorate_memory_item(updated) if updated else {**cur_item, **patch_fields, "revision": _memory_rev_token(res)}
+        return {"ok": True, "projectId": pid, "memoryId": memory_id, "item": item_out, "memoryEpoch": int(res.get("memoryEpoch") or 0)}
+
+    @app.post("/api/projects/{project_id}/memory/{memory_id}/forget")
+    async def api_forget_project_memory(
+        project_id: str,
+        memory_id: str,
+        body: dict[str, Any] = Body(default={}),
+    ):
+        proj, root, db_path, _cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        if not db_path.is_file():
+            raise HTTPException(status_code=404, detail={"code": "TARGET_UNAVAILABLE", "error": "Memory not found"})
+        owner_pid, existing = await asyncio.to_thread(_lookup_memory_row_owner, db_path, memory_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail={"code": "TARGET_UNAVAILABLE", "error": "Memory not found"})
+        if owner_pid != pid:
+            raise HTTPException(status_code=403, detail={"code": "SCOPE_CHANGED", "error": "Memory belongs to another project"})
+        cur_item = _decorate_memory_item(existing)
+        expected_rev = body.get("expectedRevision") if isinstance(body, dict) else None
+        if expected_rev is not None and str(expected_rev).strip() != cur_item["revision"]:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "STALE_REVISION",
+                    "error": "Memory revision conflict; please reload before forgetting.",
+                    "expectedRevision": str(expected_rev),
+                    "currentRevision": cur_item["revision"],
+                    "current": cur_item,
+                },
+            )
+        from .memory.store import forget_project_memory
+
+        res = await asyncio.to_thread(
+            forget_project_memory,
+            pid,
+            memory_id,
+            request_id=str((body or {}).get("requestId") or ""),
+            project_root=root,
+        )
+        if not res.get("ok"):
+            status_code = int(res.get("httpStatus") or 400)
+            raise HTTPException(status_code=status_code, detail=res)
+        return {
+            "ok": True,
+            "projectId": pid,
+            "memoryId": memory_id,
+            "forgotten": True,
+            "logicalForget": True,
+            "sourceUntouched": True,
+            "memoryEpoch": int(res.get("memoryEpoch") or 0),
+        }
+
+    @app.post("/api/projects/{project_id}/memory/rebuild-index")
+    async def api_rebuild_project_memory_index(project_id: str):
+        proj, root, _db_path, _cfg = _resolve_active_memory_scope(project_id)
+        pid = str(proj.get("id") or "")
+        from .memory.index import ProjectIndex
+
+        idx_path = root / ".gamecraft" / "index.sqlite3"
+        res = await asyncio.to_thread(lambda: ProjectIndex(idx_path).rebuild(pid, root))
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res)
+        return {"ok": True, "projectId": pid, **res}
 
     @app.get("/api/skills/catalog")
     async def api_skills_catalog(cluster: str = "", query: str = "", limit: int = 51):
@@ -1520,23 +1847,23 @@ def create_app(
         allow_studio: bool = True,
         project_id: str | None = None,
     ):
+        from .agent.runtime.g0_contracts import current_scope_epoch, normalize_engine_kind, resolve_engine_feature_flags
         from .agent.runtime.scene import resolve_studio_binding
         from .agent.runtime.tools import runtime_capabilities_snapshot
 
         cfg = cfg_store.load()
         proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
-        engine_kind = str(
+        engine_kind = normalize_engine_kind(
             (proj or {}).get("engineKind")
             or (proj or {}).get("engine_kind")
             or (proj or {}).get("kind")
             or "roblox"
-        ).strip().lower()
-        if engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
-            engine_kind = "roblox"
-        web_enabled = bool(cfg.get("webEnabled") or engine_kind == "web")
-        mini_enabled = bool(cfg.get("miniEnabled") or engine_kind in ("mini_wx", "mini_tt"))
-        mini_export_enabled = bool(cfg.get("miniExportEnabled") or engine_kind in ("mini_wx", "mini_tt"))
-        memory_enabled = bool(cfg.get("memoryEnabled"))
+        )
+        flags = resolve_engine_feature_flags(engine_kind, cfg)
+        web_enabled = flags["webEnabled"]
+        mini_enabled = flags["miniEnabled"]
+        mini_export_enabled = flags["miniExportEnabled"]
+        memory_enabled = flags["memoryEnabled"]
         binding = {
             "studioBound": False,
             "studioId": "",
@@ -1563,6 +1890,7 @@ def create_app(
             "projectId": str((proj or {}).get("id") or ""),
             "projectRoot": str((proj or {}).get("root") or ""),
             "engineKind": engine_kind,
+            "scopeEpoch": current_scope_epoch(),
             "webEnabled": web_enabled,
             "miniEnabled": mini_enabled,
             "miniExportEnabled": mini_export_enabled,
@@ -7132,7 +7460,7 @@ def create_app(
     # ═══════════════════════════════════════════════════════════════
     # Wave 1.4: Web Game Desktop Preview, Takeover, Build & Export API
     # ═══════════════════════════════════════════════════════════════
-    from fastapi import Body
+    # -- Web preview / build / export endpoints --
     from .agent.runtime.web import (
         emit_web_preview_event as _emit_web_preview_event,
         get_preview_manager as _get_web_preview_mgr,
@@ -7160,6 +7488,66 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Project root not found: {root}")
         return proj, root
 
+    def _safe_exports_dir(root: Path) -> Path | None:
+        raw_exports = root / "exports"
+        try:
+            if not raw_exports.exists() or raw_exports.is_symlink() or not raw_exports.is_dir():
+                return None
+            root_boundary = root.resolve()
+            resolved = raw_exports.resolve()
+            if not resolved.is_relative_to(root_boundary):
+                return None
+            return resolved
+        except (OSError, RuntimeError):
+            return None
+
+    def _safe_export_zip(raw_zip: str, exports_dir: Path | None) -> Path | None:
+        if not raw_zip or exports_dir is None:
+            return None
+        try:
+            cand = Path(raw_zip)
+            if cand.is_symlink():
+                return None
+            if cand.parent != exports_dir and cand.parent.is_symlink():
+                return None
+            resolved = cand.resolve()
+            boundary = exports_dir.resolve()
+            if resolved.is_file() and boundary in resolved.parents:
+                return resolved
+        except (OSError, RuntimeError):
+            return None
+        return None
+
+    def _recent_web_exports(exports_dir: Path | None, *, root_boundary: Path | None = None) -> list[str]:
+        if exports_dir is None:
+            return []
+        entries: list[tuple[int, str]] = []
+        try:
+            if not exports_dir.is_dir() or exports_dir.is_symlink():
+                return []
+            boundary = exports_dir.resolve()
+            if root_boundary is not None and not boundary.is_relative_to(root_boundary.resolve()):
+                return []
+        except (OSError, RuntimeError):
+            return []
+        for pat in ("*.zip", "*/*.zip"):
+            try:
+                it = list(exports_dir.glob(pat))
+            except (OSError, RuntimeError):
+                continue
+            for f in it:
+                try:
+                    if f.is_symlink():
+                        continue
+                    if f.parent != exports_dir and f.parent.is_symlink():
+                        continue
+                    if f.is_file() and f.resolve().is_relative_to(boundary):
+                        entries.append((f.stat().st_mtime_ns, str(f)))
+                except (OSError, RuntimeError):
+                    continue
+        entries.sort(reverse=True)
+        return [path for _, path in entries[:10]]
+
     def _compose_web_state(proj: Any, root: Path) -> dict[str, Any]:
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
@@ -7169,18 +7557,12 @@ def create_app(
         running_rev = str(st.get("sourceRevision") or "")
         stale = bool(st.get("running") and cur_rev and running_rev and cur_rev != running_rev)
         builds_dir = root / ".gamecraft" / "builds"
-        exports_dir = root / "exports"
+        safe_exports_dir = _safe_exports_dir(root)
         builds = sorted([d.name for d in builds_dir.iterdir() if d.is_dir()], reverse=True)[:10] if builds_dir.is_dir() else []
-        export_files: list[Path] = []
-        if exports_dir.is_dir():
-            for pat in ("*.zip", "*/*.zip"):
-                for f in exports_dir.glob(pat):
-                    if f.is_file() and not f.is_symlink():
-                        export_files.append(f)
-        export_files.sort(key=lambda p: (p.stat().st_mtime_ns if p.exists() else 0, str(p)), reverse=True)
-        exports = [str(f) for f in export_files[:10]]
+        exports = _recent_web_exports(safe_exports_dir, root_boundary=root)
         latest_art = str(st.get("latestArtifactId") or (builds[0] if builds else ""))
-        last_export = str(st.get("lastExportZipPath") or (exports[0] if exports else ""))
+        mem_export = _safe_export_zip(str(st.get("lastExportZipPath") or "").strip(), safe_exports_dir)
+        last_export = str(mem_export) if mem_export is not None else (exports[0] if exports else "")
         return {
             **st,
             "projectName": _pget(proj, "name"),
@@ -7358,21 +7740,21 @@ def create_app(
     async def api_web_export_open_dir(body: dict[str, Any] = Body(default={})):
         proj, root = _resolve_web_project(body.get("projectId"))
         pid = _pget(proj, "id")
-        exports_dir = (root / "exports").resolve()
-        target = exports_dir if exports_dir.is_dir() else root
-        raw_zip = str(body.get("exportZipPath") or "").strip()
-        if not raw_zip:
+        safe_exports_dir = _safe_exports_dir(root)
+        target = safe_exports_dir if safe_exports_dir is not None else root.resolve()
+        explicit_zip = str(body.get("exportZipPath") or "").strip()
+        if explicit_zip:
+            chosen = _safe_export_zip(explicit_zip, safe_exports_dir)
+            if chosen is not None:
+                target = chosen.parent
+        else:
             st = _get_web_preview_mgr().status(project_id=pid)
-            raw_zip = str(st.get("lastExportZipPath") or "").strip()
-        if raw_zip and exports_dir.is_dir():
-            try:
-                cand_zip = Path(raw_zip)
-                if not cand_zip.is_symlink():
-                    resolved_zip = cand_zip.resolve()
-                    if resolved_zip.is_file() and exports_dir in resolved_zip.parents:
-                        target = resolved_zip.parent
-            except OSError:
-                pass
+            chosen = _safe_export_zip(str(st.get("lastExportZipPath") or "").strip(), safe_exports_dir)
+            if chosen is None:
+                recent = _recent_web_exports(safe_exports_dir, root_boundary=root)
+                chosen = _safe_export_zip(recent[0], safe_exports_dir) if recent else None
+            if chosen is not None:
+                target = chosen.parent
         try:
             if sys.platform == "darwin":
                 subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

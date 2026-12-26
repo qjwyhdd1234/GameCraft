@@ -170,8 +170,33 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
         return "verify"
     if t == "web.initialize":
         return "create"
-    if t == "web.preview":
+    if t in ("web.preview", "web.input"):
         return "run"
+    if t in (
+        "web.observe_frame",
+        "mini.check_portable",
+        "mini.inspect_target",
+        "memory.query",
+        "memory.continuity",
+        "project.stage_read",
+        "project.stage_inspect",
+        "project.stage_status",
+        "project.stage_diff",
+        "project.stage_info",
+    ):
+        return "read"
+    if t == "memory.remember":
+        return "write"
+    if t == "memory.forget":
+        return "delete"
+    if t in ("project.stage", "project.stage_begin", "project.stage_patch", "project.stage_write"):
+        return "write"
+    if t in ("project.stage_commit", "project.stage_apply", "project.commit_stage"):
+        return "modify"
+    if t == "project.discard_stage":
+        return "delete"
+    if t in ("project.stage_abort", "project.stage_discard", "project.stage_rollback"):
+        return "undo"
     if t.endswith((".create", ".attach")):
         return "create"
     if t.endswith((".patch", ".edit", ".refine", ".sync", ".apply", ".replace_file")):

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
+import json
+import threading
 from typing import Any
 
 ERROR_CODES: frozenset[str] = frozenset(
@@ -30,7 +33,7 @@ ERROR_CODES: frozenset[str] = frozenset(
 
 VALID_ENGINE_KINDS: frozenset[str] = frozenset({"roblox", "web", "mini_wx", "mini_tt"})
 VALID_VERIFIED_LEVELS: frozenset[str] = frozenset(
-    {"none", "static", "render_verified", "interaction_verified", "browser", "simulator", "device", "studio"}
+    {"none", "static", "static_export", "render_verified", "interaction_verified", "browser", "simulator", "device", "studio"}
 )
 
 
@@ -42,9 +45,124 @@ class ScopeRef:
     sessionId: str = ""
     sourceRevision: str = ""
     scopeEpoch: int = 0
+    rootIdentity: str = ""
+    bindingRev: int = 0
+    controlEpoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def normalize_engine_kind(engine_kind: Any) -> str:
+    ek = str(engine_kind or "roblox").strip().lower()
+    return ek if ek in VALID_ENGINE_KINDS else "roblox"
+
+
+def resolve_engine_feature_flags(engine_kind: Any, cfg: dict[str, Any] | None = None) -> dict[str, bool]:
+    """Single source of truth for per-engine feature flags.
+
+    Prevents global web/mini switches from leaking write/check tools into Roblox projects.
+    """
+    ek = normalize_engine_kind(engine_kind)
+    raw = cfg if isinstance(cfg, dict) else {}
+    is_web = ek == "web"
+    is_mini = ek in ("mini_wx", "mini_tt")
+    web_enabled = is_web or (is_mini and bool(raw.get("webEnabled")))
+    mini_enabled = is_mini or (is_web and bool(raw.get("miniEnabled")))
+    mini_export_enabled = is_mini or (is_web and mini_enabled and bool(raw.get("miniExportEnabled") is True))
+    memory_enabled = bool(raw.get("memoryEnabled"))
+    return {
+        "webEnabled": web_enabled,
+        "miniEnabled": mini_enabled,
+        "miniExportEnabled": mini_export_enabled,
+        "memoryEnabled": memory_enabled,
+    }
+
+
+def make_root_identity(root: Any) -> str:
+    """Opaque normalized identity for a project root without exposing absolute paths."""
+    raw = str(root or "").strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/").rstrip("/").lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _binding_digest(project: dict[str, Any] | None) -> str:
+    if not isinstance(project, dict):
+        return ""
+    payload = json.dumps(project, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+class ScopeEpochTracker:
+    """Monotonic scope epoch tracker.
+
+    Switching A -> B -> A or changing a project's config binding strictly increments scopeEpoch.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._epoch = 0
+        self._last_key: tuple[str, str, str, str, str] | None = None
+        self._binding_revs: dict[str, int] = {}
+        self._last_binding: dict[str, str] = {}
+
+    def observe(
+        self,
+        *,
+        project_id: str,
+        engine_kind: str = "roblox",
+        root_identity: str = "",
+        session_id: str = "",
+        binding_digest: str = "",
+    ) -> tuple[int, int]:
+        pid = str(project_id or "").strip()
+        ek = normalize_engine_kind(engine_kind)
+        rid = str(root_identity or "").strip()
+        sid = str(session_id or "").strip()
+        bdeg = str(binding_digest or "").strip()
+        key = (pid, ek, rid, sid, bdeg)
+        with self._lock:
+            prev_binding = self._last_binding.get(pid)
+            if prev_binding is None or prev_binding != bdeg:
+                self._binding_revs[pid] = self._binding_revs.get(pid, 0) + 1
+                self._last_binding[pid] = bdeg
+            if self._last_key != key:
+                self._epoch += 1
+                self._last_key = key
+            return self._epoch, self._binding_revs.get(pid, 1)
+
+    def current_epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+
+_DEFAULT_SCOPE_TRACKER = ScopeEpochTracker()
+
+
+def observe_scope_epoch(
+    *,
+    project_id: str,
+    engine_kind: str = "roblox",
+    root_identity: str = "",
+    session_id: str = "",
+    project_binding: dict[str, Any] | None = None,
+    tracker: ScopeEpochTracker | None = None,
+) -> tuple[int, int]:
+    t = tracker if tracker is not None else _DEFAULT_SCOPE_TRACKER
+    return t.observe(
+        project_id=project_id,
+        engine_kind=engine_kind,
+        root_identity=root_identity,
+        session_id=session_id,
+        binding_digest=_binding_digest(project_binding),
+    )
+
+
+def current_scope_epoch(tracker: ScopeEpochTracker | None = None) -> int:
+    t = tracker if tracker is not None else _DEFAULT_SCOPE_TRACKER
+    return t.current_epoch()
 
 
 def make_receipt(

@@ -241,6 +241,47 @@ class TestWave1431ExportProtection(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Path(open_resp["path"]).resolve(), published_dir.resolve())
             self.assertEqual(Path(opened_targets[-1]).resolve(), published_dir.resolve())
 
+            # The desktop sends only projectId, including after a cold start.
+            import os
+            from gas.engines.web.preview import WebPreviewManager
+
+            with (
+                patch("gas.agent.runtime.web._PREVIEW_MGR", WebPreviewManager()),
+                patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
+                patch("gas.app.os.startfile", side_effect=lambda target: opened_targets.append(str(target)), create=True),
+            ):
+                state = client.get("/api/web/state", params={"projectId": pid}).json()
+                self.assertEqual(Path(state["lastExportZipPath"]).resolve(), published_zip.resolve())
+                cold = client.post("/api/web/export/open-dir", json={"projectId": pid}).json()
+                self.assertTrue(cold["ok"])
+                self.assertEqual(Path(cold["path"]).resolve(), published_dir.resolve())
+                self.assertEqual(Path(opened_targets[-1]).resolve(), published_dir.resolve())
+
+                # A newer independent ZIP wins. Removing it restores the preceding folder.
+                with tempfile.TemporaryDirectory(dir=root / "exports") as newer:
+                    other = Path(newer) / "more.zip"
+                    other.write_bytes(published_zip.read_bytes())
+                    future = published_zip.stat().st_mtime + 60
+                    os.utime(other, (future, future))
+                    latest = client.post("/api/web/export/open-dir", json={"projectId": pid}).json()
+                    self.assertEqual(Path(latest["path"]).resolve(), other.resolve().parent)
+                remaining = client.post("/api/web/export/open-dir", json={"projectId": pid}).json()
+                self.assertEqual(Path(remaining["path"]).resolve(), published_dir.resolve())
+
+            # In-memory lastExportZipPath pointing to a deleted ZIP falls back to latest valid ZIP on disk.
+            ghost_mgr = WebPreviewManager()
+            ghost_zip = root / "exports" / "deleted_dir" / "gone.zip"
+            ghost_mgr.record_export(project_id=pid, zip_path=str(ghost_zip))
+            with (
+                patch("gas.agent.runtime.web._PREVIEW_MGR", ghost_mgr),
+                patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
+                patch("gas.app.os.startfile", side_effect=lambda target: opened_targets.append(str(target)), create=True),
+            ):
+                ghost_state = client.get("/api/web/state", params={"projectId": pid}).json()
+                self.assertEqual(Path(ghost_state["lastExportZipPath"]).resolve(), published_zip.resolve())
+                ghost_open = client.post("/api/web/export/open-dir", json={"projectId": pid}).json()
+                self.assertEqual(Path(ghost_open["path"]).resolve(), published_dir.resolve())
+
             # Path traversal attempt in open-dir body MUST be ignored (stays within exports_dir).
             with (
                 patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
@@ -339,6 +380,112 @@ class TestWave1431ExportProtection(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(r_dup_pin["status"], "completed")
         self.assertIn("禁止重复提交", str(r_dup_pin.get("error") or r_dup_pin.get("reply") or ""))
         self.assertEqual(len(list(exports_dir.glob(f"*{aid}.zip"))), 1)
+
+    def test_a02_equal_timestamps_symlink_escape_empty_dir_and_same_name_isolation(self) -> None:
+        import os
+        from gas.engines.web.preview import WebPreviewManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            data_dir = base / "data"
+            outside = base / "outside"
+            proj_a = base / "site_a" / "Game"
+            proj_b = base / "site_b" / "Game"
+            for d in (data_dir, outside, proj_a, proj_b):
+                d.mkdir(parents=True, exist_ok=True)
+            initialize_web_project(proj_a, project_id="p_a")
+            initialize_web_project(proj_b, project_id="p_b")
+            (proj_a / "exports").mkdir(parents=True, exist_ok=True)
+            (proj_b / "exports").mkdir(parents=True, exist_ok=True)
+
+            app = create_app(
+                config_store=ConfigStore(data_dir / "config.json"),
+                db=StudioDB(data_dir / "db.sqlite"),
+            )
+            client = TestClient(app)
+            # Same project name "Game", distinct roots & IDs.
+            pid_a = client.post("/api/projects", json={"root": str(proj_a), "name": "Game", "kind": "web"}).json()["activeProjectId"]
+            pid_b = client.post("/api/projects", json={"root": str(proj_b), "name": "Game", "kind": "web"}).json()["activeProjectId"]
+            self.assertNotEqual(pid_a, pid_b)
+
+            opened_targets: list[str] = []
+            fresh_mgr = WebPreviewManager()
+            with (
+                patch("gas.agent.runtime.web._PREVIEW_MGR", fresh_mgr),
+                patch("gas.app.subprocess.Popen", side_effect=lambda cmd, **_kw: opened_targets.append(cmd[-1])),
+                patch("gas.app.os.startfile", side_effect=lambda target: opened_targets.append(str(target)), create=True),
+            ):
+                # 1. Empty exports dir falls back safely to exports_dir and empty lastExportZipPath.
+                st_empty = client.get("/api/web/state", params={"projectId": pid_a}).json()
+                self.assertEqual(st_empty["lastExportZipPath"], "")
+                open_empty = client.post("/api/web/export/open-dir", json={"projectId": pid_a}).json()
+                self.assertTrue(open_empty["ok"])
+                self.assertEqual(Path(open_empty["path"]).resolve(), (proj_a / "exports").resolve())
+
+                # 2. Equal timestamps produce deterministic identical result between state and open-dir.
+                dir_1 = proj_a / "exports" / "run_1"
+                dir_2 = proj_a / "exports" / "run_2"
+                dir_1.mkdir()
+                dir_2.mkdir()
+                z1 = dir_1 / "a.zip"
+                z2 = dir_2 / "b.zip"
+                z1.write_bytes(b"zip1")
+                z2.write_bytes(b"zip2")
+                same_ns = 1_700_000_000_000_000_000
+                os.utime(z1, ns=(same_ns, same_ns))
+                os.utime(z2, ns=(same_ns, same_ns))
+
+                st_tie = client.get("/api/web/state", params={"projectId": pid_a}).json()
+                open_tie = client.post("/api/web/export/open-dir", json={"projectId": pid_a}).json()
+                expected_tie = Path(max(str(z1), str(z2)))
+                self.assertEqual(Path(st_tie["lastExportZipPath"]).resolve(), expected_tie.resolve())
+                self.assertEqual(Path(open_tie["path"]).resolve(), expected_tie.resolve().parent)
+
+                # 3. Same-name project B MUST NOT see project A's exports.
+                st_b = client.get("/api/web/state", params={"projectId": pid_b}).json()
+                self.assertEqual(st_b["lastExportZipPath"], "")
+                open_b = client.post("/api/web/export/open-dir", json={"projectId": pid_b}).json()
+                self.assertEqual(Path(open_b["path"]).resolve(), (proj_b / "exports").resolve())
+
+                # 4. Out-of-bounds symlink ZIP inside exports/ (newer mtime) MUST be rejected.
+                outside_zip = outside / "escape.zip"
+                outside_zip.write_bytes(b"secret")
+                future_ns = same_ns + 60_000_000_000
+                os.utime(outside_zip, ns=(future_ns, future_ns))
+                link_zip = proj_a / "exports" / "link_escape.zip"
+                symlink_created = False
+                try:
+                    os.symlink(outside_zip, link_zip)
+                    symlink_created = True
+                except OSError:
+                    # Windows without Developer Mode / symlink privilege: verify explicit outside path & fake symlink check.
+                    pass
+                if symlink_created:
+                    st_sym = client.get("/api/web/state", params={"projectId": pid_a}).json()
+                    self.assertNotIn("link_escape.zip", st_sym["lastExportZipPath"])
+                    self.assertNotIn("escape.zip", st_sym["lastExportZipPath"])
+                    open_sym = client.post("/api/web/export/open-dir", json={"projectId": pid_a}).json()
+                    self.assertEqual(Path(open_sym["path"]).resolve(), expected_tie.resolve().parent)
+                    exp_sym = client.post(
+                        "/api/web/export/open-dir",
+                        json={"projectId": pid_a, "exportZipPath": str(link_zip)},
+                    ).json()
+                    self.assertEqual(Path(exp_sym["path"]).resolve(), (proj_a / "exports").resolve())
+                else:
+                    # Even without OS symlink privilege, simulate Path.is_symlink returning True for escape candidate.
+                    real_is_symlink = Path.is_symlink
+                    with patch.object(Path, "is_symlink", autospec=True, side_effect=lambda self: self.name == "run_2" or real_is_symlink(self)):
+                        st_sym = client.get("/api/web/state", params={"projectId": pid_a}).json()
+                        self.assertEqual(Path(st_sym["lastExportZipPath"]).resolve(), z1.resolve())
+                        open_sym = client.post("/api/web/export/open-dir", json={"projectId": pid_a}).json()
+                        self.assertEqual(Path(open_sym["path"]).resolve(), dir_1.resolve())
+
+                # Explicit out-of-bounds zip path is always ignored.
+                exp_out = client.post(
+                    "/api/web/export/open-dir",
+                    json={"projectId": pid_a, "exportZipPath": str(outside_zip)},
+                ).json()
+                self.assertEqual(Path(exp_out["path"]).resolve(), (proj_a / "exports").resolve())
 
 
 if __name__ == "__main__":
