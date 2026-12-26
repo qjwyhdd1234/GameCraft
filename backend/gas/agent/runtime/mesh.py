@@ -1966,6 +1966,9 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         if toon_profile and toon_profile.get("shading") == "toon" and "toon" not in tags:
             tags.append("toon")
 
+        # P0-A: snapshot exact generated file manifest (relPath, sha256, size) BEFORE creating draft/undo token
+        generated_artifacts = _snapshot_generated_artifacts(job_dir, project_root)
+
         draft_id = ""
         try:
             draft_base = store.create_asset_draft(
@@ -1993,6 +1996,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "qaExecuted": qa_executed,
                 "qaPassed": qa_passed,
                 "geometryStale": False,
+                "generatedArtifacts": generated_artifacts,
                 "generatedAt": _now_iso(),
             }
             draft = _persist_draft_mesh_meta(
@@ -2004,9 +2008,20 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             )
             version_id = str(draft.get("versionId") or draft_base["versionId"])
         except Exception as exc:
-            # Roll back published asset directory if draft persistence failed
+            # Roll back published asset directory ONLY for the files this failed call just moved in
             if published and job_dir.is_dir():
-                shutil.rmtree(job_dir, ignore_errors=True)
+                for art in generated_artifacts:
+                    try:
+                        fpath = _resolve_safe_project_path(project_root, art["relPath"])
+                        if fpath.is_file():
+                            fpath.unlink(missing_ok=True)
+                    except (PermissionError, OSError):
+                        pass
+                try:
+                    if not any(job_dir.iterdir()):
+                        job_dir.rmdir()
+                except OSError:
+                    pass
             return _err(
                 "DRAFT_PERSIST_FAILED",
                 f"草稿落盘失败，已回滚本次发布产物：{exc}",
@@ -2037,6 +2052,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 "projectId": pid,
                 "expectedVersionId": version_id,
                 "assetDir": rel_dir,
+                "generatedArtifacts": generated_artifacts,
             }
         )
         receipt: dict[str, Any] = {
@@ -2416,6 +2432,183 @@ def _handle_material_patch(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
     )
 
 
+def _snapshot_generated_artifacts(job_dir: Path, project_root: Path) -> list[dict[str, Any]]:
+    """Record exact file manifest (relPath, sha256, size) for every file created by this job."""
+    root_res = project_root.resolve()
+    job_res = job_dir.resolve()
+    if root_res not in job_res.parents:
+        raise PermissionError(f"Generated artifact directory escapes project root: {job_dir}")
+    entries: list[dict[str, Any]] = []
+    for item in sorted(job_res.rglob("*"), key=lambda p: p.as_posix()):
+        if item.is_symlink():
+            raise PermissionError(f"Unexpected symlink inside generated artifact directory: {item.name}")
+        if not item.is_file():
+            continue
+        raw = item.read_bytes()
+        entries.append(
+            {
+                "relPath": item.relative_to(root_res).as_posix(),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size": len(raw),
+            }
+        )
+    return entries
+
+
+def _check_artifact_manifest_for_undo(
+    *,
+    project_root: Path,
+    asset_dir_rel: str,
+    manifest: Any,
+    draft_id: str,
+    store: AssetWorkbenchManager,
+) -> tuple[list[Path] | None, Path | None, dict[str, Any] | None]:
+    """Verify exact artifact ownership, integrity, zero extra files, and zero shared refs before undo deletion."""
+    if not isinstance(manifest, list) or not manifest:
+        return None, None, _err(
+            "MISSING_ARTIFACT_MANIFEST",
+            f"草稿 {draft_id} 缺少生成产物清单（旧记录），已保守拒绝删除磁盘文件与目录。",
+            stage="mesh.undo",
+            data={"draftId": draft_id, "assetDir": asset_dir_rel, "preservedFiles": []},
+        )
+    try:
+        target_dir = _resolve_safe_project_path(project_root, asset_dir_rel)
+    except PermissionError as exc:
+        return None, None, _err(
+            "PATH_OUT_OF_SCOPE",
+            str(exc),
+            stage="mesh.undo",
+            data={"draftId": draft_id, "assetDir": asset_dir_rel},
+        )
+    root_res = project_root.resolve()
+    assets_base = (root_res / ".gamecraft" / "assets").resolve()
+    if assets_base not in target_dir.parents:
+        return None, None, _err(
+            "PATH_OUT_OF_SCOPE",
+            f"撤销目标目录不在 .gamecraft/assets/ 内，已拒绝删除：{asset_dir_rel}",
+            stage="mesh.undo",
+            data={"draftId": draft_id, "assetDir": asset_dir_rel},
+        )
+
+    expected_map: dict[str, dict[str, Any]] = {}
+    for entry in manifest:
+        if not isinstance(entry, dict):
+            return None, None, _err(
+                "MISSING_ARTIFACT_MANIFEST",
+                f"草稿 {draft_id} 产物清单条目损坏，已保守拒绝删除磁盘文件。",
+                stage="mesh.undo",
+                data={"draftId": draft_id, "assetDir": asset_dir_rel},
+            )
+        rel = str(entry.get("relPath") or "").strip().replace("\\", "/")
+        sha = str(entry.get("sha256") or "").strip().lower()
+        sz = entry.get("size")
+        if not rel or not sha or isinstance(sz, bool) or not isinstance(sz, int) or sz < 0:
+            return None, None, _err(
+                "MISSING_ARTIFACT_MANIFEST",
+                f"草稿 {draft_id} 产物清单字段不完整，已保守拒绝删除磁盘文件。",
+                stage="mesh.undo",
+                data={"draftId": draft_id, "assetDir": asset_dir_rel},
+            )
+        expected_map[rel] = {"sha256": sha, "size": sz}
+
+    # Check if any other draft references this directory or any file in the manifest
+    shared_refs: list[str] = []
+    norm_dir = target_dir.relative_to(root_res).as_posix().rstrip("/") + "/"
+    all_drafts = store._state.get("drafts") or {}
+    for other_id, other in all_drafts.items():
+        if other_id == draft_id or not isinstance(other, dict):
+            continue
+        ms = other.get("meshSource") if isinstance(other.get("meshSource"), dict) else {}
+        for ref_key in ("glbPath", "recipePath", "editableSourcePath", "previewImagePath", "supersededGlbPath"):
+            rv = str(ms.get(ref_key) or "").strip().replace("\\", "/")
+            if rv and (rv in expected_map or rv.startswith(norm_dir)):
+                shared_refs.append(other_id)
+                break
+        if other_id not in shared_refs:
+            for item in ms.get("generatedArtifacts") or []:
+                if isinstance(item, dict):
+                    rv = str(item.get("relPath") or "").strip().replace("\\", "/")
+                    if rv in expected_map or rv.startswith(norm_dir):
+                        shared_refs.append(other_id)
+                        break
+    if shared_refs:
+        return None, None, _err(
+            "SHARED_ARTIFACT_REFERENCED",
+            f"生成产物正被其他草稿引用（{', '.join(sorted(set(shared_refs))[:5])}），已保留全部文件与目录。",
+            stage="mesh.undo",
+            data={
+                "draftId": draft_id,
+                "assetDir": asset_dir_rel,
+                "sharedDraftIds": sorted(set(shared_refs)),
+                "preservedFiles": sorted(expected_map.keys()),
+            },
+        )
+
+    # Scan actual disk tree inside target_dir (never recursively delete unknown/modified files!)
+    if not target_dir.exists():
+        # Directory already gone; allow safe draft removal with empty delete list
+        return [], target_dir, None
+
+    actual_files: dict[str, Path] = {}
+    extra_files: list[str] = []
+    for disk_item in sorted(target_dir.rglob("*"), key=lambda p: p.as_posix()):
+        if disk_item.is_symlink():
+            extra_files.append(disk_item.relative_to(root_res).as_posix())
+            continue
+        if disk_item.is_file():
+            rel = disk_item.relative_to(root_res).as_posix()
+            actual_files[rel] = disk_item
+            if rel not in expected_map:
+                extra_files.append(rel)
+
+    if extra_files:
+        return None, None, _err(
+            "EXTRA_USER_FILES_PRESENT",
+            f"产物目录中存在非本次生成的新增文件（{', '.join(extra_files[:6])}），已拒绝删除并完整保留目录与草稿。",
+            stage="mesh.undo",
+            data={
+                "draftId": draft_id,
+                "assetDir": asset_dir_rel,
+                "extraFiles": extra_files,
+                "preservedFiles": sorted(actual_files.keys()),
+            },
+        )
+
+    modified_files: list[str] = []
+    files_to_delete: list[Path] = []
+    for rel, exp in expected_map.items():
+        disk_path = actual_files.get(rel)
+        if disk_path is None:
+            # Verify path resolves inside target_dir
+            modified_files.append(f"{rel} (missing)")
+            continue
+        try:
+            raw = disk_path.read_bytes()
+        except OSError:
+            modified_files.append(f"{rel} (unreadable)")
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if len(raw) != exp["size"] or actual_sha != exp["sha256"]:
+            modified_files.append(rel)
+            continue
+        files_to_delete.append(disk_path)
+
+    if modified_files:
+        return None, None, _err(
+            "MANUAL_ARTIFACT_MODIFIED",
+            f"检测到生成产物已被人工修改或缺失（{', '.join(modified_files[:6])}），已拒绝删除并完整保留所有文件与草稿。",
+            stage="mesh.undo",
+            data={
+                "draftId": draft_id,
+                "assetDir": asset_dir_rel,
+                "modifiedFiles": modified_files,
+                "preservedFiles": sorted(actual_files.keys()),
+            },
+        )
+
+    return files_to_delete, target_dir, None
+
+
 def _handle_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     """Internal host-only undo handler invoked by transactions.undo_in_lock (never exposed to LLM)."""
     boundary_err = _check_commit_boundary(ctx, "mesh.undo")
@@ -2444,6 +2637,45 @@ def _handle_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     kind = tok["kind"]
     if kind == "mesh_generate":
         expected_vid = str(tok.get("expectedVersionId") or "").strip()
+        asset_dir_rel = str(tok.get("assetDir") or "").strip()
+        draft, denied = _check_draft_access(store, draft_id, pid)
+        if denied is not None or draft is None:
+            return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
+        if str(draft.get("versionId") or "") != expected_vid:
+            return _err(
+                "VERSION_CONFLICT",
+                f"草稿 {draft_id} 已被后续修改（当前 {draft.get('versionId')}，期望 {expected_vid}），已保留现场。",
+                stage="mesh.undo",
+            )
+        # Prefer token manifest; fall back to draft meshSource manifest only if identical
+        manifest = tok.get("generatedArtifacts")
+        if not manifest:
+            ms = draft.get("meshSource") if isinstance(draft.get("meshSource"), dict) else {}
+            manifest = ms.get("generatedArtifacts")
+
+        # P0-A: Strictly forbid unconditional shutil.rmtree! Verify exact disk tree BEFORE mutating draft or disk.
+        files_to_delete: list[Path] = []
+        target_dir: Path | None = None
+        if asset_dir_rel:
+            if project_root is None:
+                return _err(
+                    "SCOPE_CHANGED",
+                    "缺少工程根目录，无法校验生成产物完整性，已保守拒绝撤销删除。",
+                    stage="mesh.undo",
+                    data={"draftId": draft_id, "assetDir": asset_dir_rel},
+                )
+            checked_files, checked_dir, art_err = _check_artifact_manifest_for_undo(
+                project_root=project_root,
+                asset_dir_rel=asset_dir_rel,
+                manifest=manifest,
+                draft_id=draft_id,
+                store=store,
+            )
+            if art_err is not None:
+                return art_err
+            files_to_delete = checked_files or []
+            target_dir = checked_dir
+
         if hasattr(store, "archive_or_delete_draft"):
             res = store.archive_or_delete_draft(
                 draft_id,
@@ -2458,31 +2690,59 @@ def _handle_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                     data=dict(res),
                 )
         else:
-            draft, denied = _check_draft_access(store, draft_id, pid)
-            if denied is not None or draft is None:
-                return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
-            if str(draft.get("versionId") or "") != expected_vid:
-                return _err(
-                    "VERSION_CONFLICT",
-                    f"草稿 {draft_id} 已被后续修改（当前 {draft.get('versionId')}，期望 {expected_vid}），已保留现场。",
-                    stage="mesh.undo",
-                )
             with store._lock:
                 store._state.get("drafts", {}).pop(draft_id, None)
                 store._save()
-        # Safely remove generated asset dir if strictly inside project_root/.gamecraft/assets/
-        asset_dir_rel = str(tok.get("assetDir") or "").strip()
-        if project_root is not None and asset_dir_rel:
+
+        # Delete ONLY exact verified manifest files, then remove subdirectories/job dir ONLY if strictly empty.
+        deleted_files: list[str] = []
+        delete_errors: list[str] = []
+        root_res = project_root.resolve() if project_root is not None else None
+        for fpath in files_to_delete:
             try:
-                target_dir = _resolve_safe_project_path(project_root, asset_dir_rel)
-                assets_base = (project_root / ".gamecraft" / "assets").resolve()
-                if assets_base in target_dir.parents and target_dir.is_dir():
-                    shutil.rmtree(target_dir, ignore_errors=True)
-            except (PermissionError, OSError):
+                if fpath.is_file():
+                    fpath.unlink()
+                    if root_res is not None:
+                        deleted_files.append(fpath.relative_to(root_res).as_posix())
+                    else:
+                        deleted_files.append(fpath.name)
+            except OSError as exc:
+                delete_errors.append(f"{fpath.name}: {exc}")
+
+        if target_dir is not None and target_dir.is_dir():
+            # Clean empty nested dirs bottom-up, never rmtree
+            for subdir in sorted(
+                (p for p in target_dir.rglob("*") if p.is_dir()),
+                key=lambda p: len(p.parts),
+                reverse=True,
+            ):
+                try:
+                    if not any(subdir.iterdir()):
+                        subdir.rmdir()
+                except OSError:
+                    pass
+            try:
+                if not any(target_dir.iterdir()):
+                    target_dir.rmdir()
+            except OSError:
                 pass
+
+        if delete_errors:
+            return _err(
+                "ARTIFACT_CLEANUP_PARTIAL",
+                f"草稿 {draft_id} 已撤回，但部分产物文件清理失败：{', '.join(delete_errors[:4])}",
+                stage="mesh.undo",
+                data={
+                    "draftId": draft_id,
+                    "deletedFiles": deleted_files,
+                    "deleteErrors": delete_errors,
+                    "undoneKind": "mesh_generate",
+                },
+                extra={"mutated": True, "verified": False, "status": "partial"},
+            )
         return _ok(
-            f"已撤回网格生成草稿 {draft_id} 并清理对应生成产物。",
-            {"draftId": draft_id, "undoneKind": "mesh_generate"},
+            f"已撤回网格生成草稿 {draft_id} 并安全清理 {len(deleted_files)} 个未修改生成产物。",
+            {"draftId": draft_id, "deletedFiles": deleted_files, "undoneKind": "mesh_generate"},
             mutated=True,
             verified=True,
             status="verified",

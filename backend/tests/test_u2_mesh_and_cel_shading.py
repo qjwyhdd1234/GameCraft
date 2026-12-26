@@ -524,6 +524,98 @@ class TestMeshCapabilitiesAndRealBackends(unittest.TestCase):
         store.reload_state()
         self.assertIsNotNone(store.get_draft(gen2["draftId"]))
 
+    def test_undo_preserves_manual_source_edits_extra_files_and_legacy_records(self):
+        caps = _run(mesh.invoke(None, "mesh.capabilities", {}, {}))
+        if "sculta" not in caps["supportedBackends"]:
+            self.skipTest("Sculta CLI not installed")
+
+        store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+
+        def _make(title: str) -> dict:
+            g = _run(
+                mesh.invoke(
+                    None,
+                    "mesh.generate",
+                    {
+                        "backend": "sculta",
+                        "title": title,
+                        "previewSize": 256,
+                        "runQa": False,
+                        "primitives": [{"name": "c", "type": "box", "pos": [0, 0.5, 0], "size": [1, 1, 1]}],
+                    },
+                    self.ctx_a,
+                )
+            )
+            self.assertTrue(g["ok"], g)
+            self.assertTrue(g["meshSource"]["generatedArtifacts"])
+            return g
+
+        # Case 1: Human edits source.sculta -> undo MUST refuse and keep file intact
+        g1 = _make("ManualSource")
+        src1 = self.proj_a / g1["editableSourcePath"]
+        orig_bytes = src1.read_bytes()
+        src1.write_bytes(orig_bytes + b"\n# QA manual edit\n")
+        u1 = _run(mesh.invoke(None, "mesh.undo", {"undoToken": g1["undoToken"]}, self.ctx_a))
+        self.assertFalse(u1["ok"])
+        self.assertEqual(u1["code"], "MANUAL_ARTIFACT_MODIFIED")
+        self.assertTrue(src1.is_file())
+        self.assertIn(b"# QA manual edit", src1.read_bytes())
+        self.assertIsNotNone(store.get_draft(g1["draftId"]))
+
+        # Case 2: Human adds sidecar file -> undo MUST refuse and keep sidecar + draft intact
+        g2 = _make("ExtraSidecar")
+        job_dir2 = (self.proj_a / g2["glbPath"]).parent
+        sidecar = job_dir2 / "manual-adjustment.txt"
+        sidecar.write_text("user edits", encoding="utf-8")
+        u2 = _run(mesh.invoke(None, "mesh.undo", {"undoToken": g2["undoToken"]}, self.ctx_a))
+        self.assertFalse(u2["ok"])
+        self.assertEqual(u2["code"], "EXTRA_USER_FILES_PRESENT")
+        self.assertTrue(sidecar.is_file())
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), "user edits")
+        self.assertIsNotNone(store.get_draft(g2["draftId"]))
+
+        # Case 3: Legacy token missing generatedArtifacts manifest -> conservative refusal
+        g3 = _make("MissingManifest")
+        tok_payload = mesh._decode_undo_token(g3["undoToken"])
+        tok_payload.pop("generatedArtifacts", None)
+        legacy_tok = mesh._encode_undo_token(tok_payload)
+        with store._lock:
+            store._state["drafts"][g3["draftId"]]["meshSource"].pop("generatedArtifacts", None)
+            store._save()
+        u3 = _run(mesh.invoke(None, "mesh.undo", {"undoToken": legacy_tok}, self.ctx_a))
+        self.assertFalse(u3["ok"])
+        self.assertEqual(u3["code"], "MISSING_ARTIFACT_MANIFEST")
+        self.assertTrue((self.proj_a / g3["glbPath"]).is_file())
+        self.assertIsNotNone(store.get_draft(g3["draftId"]))
+
+        # Case 4: Shared artifact referenced by another draft -> refuse deletion
+        g4 = _make("SharedRef")
+        sibling = store.create_asset_draft(
+            name="SiblingRef",
+            dimensions=[1, 1, 1],
+            parts=[{"name": "p", "shape": "block", "pos": [0, 0.5, 0], "size": [1, 1, 1], "color": "#334455"}],
+            project_id="proj_a",
+        )
+        with store._lock:
+            store._state["drafts"][sibling["draftId"]]["meshSource"] = {"supersededGlbPath": g4["glbPath"]}
+            store._save()
+        u4 = _run(mesh.invoke(None, "mesh.undo", {"undoToken": g4["undoToken"]}, self.ctx_a))
+        self.assertFalse(u4["ok"])
+        self.assertEqual(u4["code"], "SHARED_ARTIFACT_REFERENCED")
+        self.assertTrue((self.proj_a / g4["glbPath"]).is_file())
+
+        # Case 5: Clean undo after fresh store reload (simulated restart) succeeds cleanly
+        g5 = _make("RestartClean")
+        glb5 = self.proj_a / g5["glbPath"]
+        fresh_store = AssetWorkbenchManager(self.data_dir)
+        self.assertIsNotNone(fresh_store.get_draft(g5["draftId"]))
+        u5 = _run(mesh.invoke(None, "mesh.undo", {"undoToken": g5["undoToken"]}, self.ctx_a))
+        self.assertTrue(u5["ok"], u5)
+        self.assertFalse(glb5.exists())
+        self.assertFalse(glb5.parent.exists())
+        fresh_store.reload_state()
+        self.assertIsNone(fresh_store.get_draft(g5["draftId"]))
+
 
 class TestMeshSecurityAndMaterialLifecycle(unittest.TestCase):
     def setUp(self):
