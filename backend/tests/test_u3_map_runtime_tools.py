@@ -531,6 +531,110 @@ class TestMapRuntimeTools(unittest.TestCase):
         self.assertEqual(rt_steep["validTerrainHits"], 9)
         self.assertEqual(rt_steep["buildableRatio"], 0.0)
 
+    def test_gc7_studio_bridge_attr_json_encode_and_numeric_key_arrays(self) -> None:
+        # Verify Luau sources wrap ALL return branches with HttpService:JSONEncode
+        self.assertIn("HttpService:JSONEncode", map_tools._INSPECT_REGION_LUAU)
+        self.assertIn("HttpService:JSONEncode", map_tools._EXTRACT_OBJECT_LUAU)
+        self.assertIn("return reply(", map_tools._EXTRACT_OBJECT_LUAU)
+        self.assertNotIn("return {ok =", map_tools._EXTRACT_OBJECT_LUAU)
+        self.assertNotIn("return {ok =", map_tools._INSPECT_REGION_LUAU)
+
+        # (a) agent.studio_bridge ONLY (no ctx["bridge"], no agent.bridge)
+        class _AgentWithStudioBridge:
+            def __init__(self, b: object) -> None:
+                self.studio_bridge = b
+
+        def _keyed(v):
+            if isinstance(v, list):
+                return {str(i + 1): _keyed(v[i]) for i in reversed(range(len(v)))}
+            return v
+
+        bridge_num = _FakeStudioBridge(
+            mode="Edit",
+            object_reply={
+                "ok": True,
+                "name": "QA",
+                "debugId": "a",
+                "fullName": "Workspace.QA",
+                "dimensions": _keyed([1, 1, 1]),
+                "pivot": _keyed([3, 4, 5]),
+                "pivotRotation": _keyed([0, 90, 0]),
+                "totalParts": 1,
+                "extractedParts": 1,
+                "parts": _keyed(
+                    [
+                        {
+                            "name": "P0",
+                            "debugId": "p0",
+                            "className": "Part",
+                            "shape": "block",
+                            "pos": _keyed([0, 1, 2]),
+                            "size": _keyed([1, 1, 1]),
+                            "rot": _keyed([0, 0, 0]),
+                            "color": "#334455",
+                            "material": "Plastic",
+                            "transparency": 0.0,
+                            "canCollide": True,
+                        }
+                    ]
+                ),
+            },
+            region_reply={
+                "ok": True,
+                "totalCells": 9,
+                "validCells": 0,
+                "region": _keyed([-28, -16, 4, 16]),
+            },
+        )
+        agent = _AgentWithStudioBridge(bridge_num)
+        ctx = {
+            "projectId": "proj_a",
+            "engineKind": "roblox",
+            "allowStudio": True,
+            "studioId": "valid-test-id",
+            "studioMode": "Edit",
+            "dataDir": str(self.data_dir),
+            "context_ok": lambda: True,
+        }
+
+        # (b) Out-of-order numeric-key dicts restored accurately
+        r_ext = asyncio.run(map_tools.invoke(agent, "map.extract_to_workbench", {"objectId": "debug:a"}, ctx))
+        self.assertTrue(r_ext["ok"], r_ext)
+        self.assertEqual(r_ext["partCount"], 1)
+        self.assertEqual(r_ext["dimensions"], [1.0, 1.0, 1.0])
+        self.assertEqual(r_ext["sourcePivot"], [3.0, 4.0, 5.0])
+        store = workbench_service(AssetWorkbenchManager, self.data_dir)
+        saved = store.get_draft(r_ext["draftId"])
+        self.assertEqual(saved["parts"][0]["pos"], [0.0, 1.0, 2.0])
+        self.assertEqual(saved["parts"][0]["size"], [1.0, 1.0, 1.0])
+
+        r_reg = asyncio.run(map_tools.invoke(agent, "map.inspect_region", {"center": [-12, 0], "radius": 16, "samples": 3}, ctx))
+        self.assertTrue(r_reg["ok"], r_reg)
+        self.assertEqual(r_reg["region"], [-28.0, -16.0, 4.0, 16.0])
+        self.assertEqual(r_reg["terrainStatus"], "no_terrain_samples")
+
+        # (c) Gapped numeric keys and mixed keys MUST be hard-rejected
+        b_gap = _FakeStudioBridge(mode="Edit", region_reply={"ok": True, "totalCells": 9, "validCells": 0, "region": {"1": 1, "3": 3}})
+        r_gap = asyncio.run(map_tools.invoke(_AgentWithStudioBridge(b_gap), "map.inspect_region", {"center": [0, 0], "radius": 10}, ctx))
+        self.assertFalse(r_gap["ok"])
+        self.assertEqual(r_gap["code"], "INVALID_LUAU_PAYLOAD")
+
+        b_mix = _FakeStudioBridge(mode="Edit", region_reply={"ok": True, "totalCells": 9, "validCells": 0, "region": {"1": 1, "foo": 2}})
+        r_mix = asyncio.run(map_tools.invoke(_AgentWithStudioBridge(b_mix), "map.inspect_region", {"center": [0, 0], "radius": 10}, ctx))
+        self.assertFalse(r_mix["ok"])
+        self.assertEqual(r_mix["code"], "INVALID_LUAU_PAYLOAD")
+
+        # (d) JSON string reply (both @@GAS_JSON@@-wrapped and raw JSON) parsed cleanly
+        class _JsonStrBridge(_FakeStudioBridge):
+            async def execute_luau(self, script: str, *, studio_id: str = "", datamodel_type: str = "Edit", timeout: float = 20.0):
+                d = await super().execute_luau(script, studio_id=studio_id, datamodel_type=datamodel_type, timeout=timeout)
+                return "@@GAS_JSON@@" + json.dumps(d) + "@@END_GAS_JSON@@"
+
+        b_str = _JsonStrBridge(mode="Edit", region_reply={"ok": True, "totalCells": 9, "validCells": 0, "region": [-10, -10, 10, 10]})
+        r_str = asyncio.run(map_tools.invoke(_AgentWithStudioBridge(b_str), "map.inspect_region", {"center": [0, 0], "radius": 10}, ctx))
+        self.assertTrue(r_str["ok"], r_str)
+        self.assertEqual(r_str["region"], [-10.0, -10.0, 10.0, 10.0])
+
 
 if __name__ == "__main__":
     unittest.main()

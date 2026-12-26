@@ -226,6 +226,79 @@ def _check_commit_boundary(ctx: dict[str, Any], stage: str) -> dict[str, Any] | 
     return None
 
 
+def _parse_luau_reply(raw: Any) -> dict[str, Any] | None:
+    """Parse a Studio execute_luau reply from dict, JSON string, or @@GAS_JSON@@-wrapped string."""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if "@@GAS_JSON@@" in text and "@@END_GAS_JSON@@" in text:
+        start = text.rfind("@@GAS_JSON@@") + len("@@GAS_JSON@@")
+        end = text.find("@@END_GAS_JSON@@", start)
+        if end != -1:
+            text = text[start:end].strip()
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _normalize_luau_array(val: Any) -> list[Any]:
+    """Convert a Lua list or strict 1..N numeric-key dict into a Python list.
+
+    Rejects gapped numeric keys (e.g. {"1": a, "3": c}), mixed keys, or non-sequence types.
+    """
+    if isinstance(val, (list, tuple)):
+        return [_normalize_luau_value(item) for item in val]
+    if isinstance(val, dict):
+        if not val:
+            return []
+        keys = list(val.keys())
+        n = len(keys)
+        expected = {str(i) for i in range(1, n + 1)}
+        actual: set[str] = set()
+        for k in keys:
+            if not isinstance(k, str) or not k.isdigit():
+                raise ValueError(f"Non-numeric array key in Luau payload: {k!r}")
+            actual.add(k)
+        if actual != expected:
+            raise ValueError(f"Non-contiguous Luau numeric-key array: {sorted(actual)} != {sorted(expected)}")
+        return [_normalize_luau_value(val[str(i)]) for i in range(1, n + 1)]
+    raise ValueError(f"Expected list or 1..N numeric-key dict, got {type(val).__name__}")
+
+
+def _normalize_luau_value(val: Any) -> Any:
+    """Recursively normalize only contiguous 1..N numeric-key dicts inside nested values."""
+    if isinstance(val, (list, tuple)):
+        return [_normalize_luau_value(item) for item in val]
+    if isinstance(val, dict):
+        if val and all(isinstance(k, str) and k.isdigit() for k in val.keys()):
+            n = len(val)
+            if set(val.keys()) == {str(i) for i in range(1, n + 1)}:
+                return [_normalize_luau_value(val[str(i)]) for i in range(1, n + 1)]
+        return {k: _normalize_luau_value(v) for k, v in val.items()}
+    return val
+
+
+def _normalize_vector(val: Any, length: int, *, field_name: str) -> list[float]:
+    arr = _normalize_luau_array(val)
+    if len(arr) != length:
+        raise ValueError(f"{field_name} expected {length} numbers, got {len(arr)}")
+    out: list[float] = []
+    for item in arr:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"{field_name} contains non-numeric element: {item!r}")
+        fval = float(item)
+        if not math.isfinite(fval):
+            raise ValueError(f"{field_name} contains non-finite number: {item!r}")
+        out.append(fval)
+    return out
+
+
 def _require_roblox_edit_online(agent: Any, ctx: dict[str, Any], stage: str) -> tuple[Any, str, dict[str, Any] | None]:
     engine_kind = str(ctx.get("engineKind") or "").strip().lower()
     if engine_kind != "roblox":
@@ -236,7 +309,7 @@ def _require_roblox_edit_online(agent: Any, ctx: dict[str, Any], stage: str) -> 
     if studio_mode != "Edit":
         return None, "", _err("STUDIO_NOT_IN_EDIT_MODE", f"{stage} 仅支持 Edit 模式（当前：{studio_mode}）。", stage=stage)
     studio_id = str(ctx.get("studioId") or "").strip()
-    bridge = ctx.get("bridge") or getattr(agent, "bridge", None)
+    bridge = ctx.get("bridge") or getattr(agent, "studio_bridge", None) or getattr(agent, "bridge", None)
     if bridge is None or not studio_id:
         return None, "", _err("STUDIO_OFFLINE", "Roblox Studio 未连接或缺少有效的 studioId。", stage=stage)
     return bridge, studio_id, None
@@ -502,7 +575,7 @@ for ix = 0, gridN - 1 do
 end
 
 local validCount = #samples
-return {
+return "@@GAS_JSON@@" .. HttpService:JSONEncode({
     ok = true,
     request = q.request,
     region = region,
@@ -516,7 +589,7 @@ return {
     maxSlopeDeg = validCount > 0 and (math.floor(maxSlope * 100 + 0.5) / 100) or 0,
     meanSlopeDeg = validCount > 0 and (math.floor((sumSlope / validCount) * 100 + 0.5) / 100) or 0,
     samples = samples,
-}
+}) .. "@@END_GAS_JSON@@"
 """
 
 _EXTRACT_OBJECT_LUAU = r"""
@@ -597,22 +670,26 @@ elseif #mFull > 0 then matches = mFull
 elseif #mName > 0 then matches = mName
 else matches = {} end
 
+local function reply(val)
+    return "@@GAS_JSON@@" .. HttpService:JSONEncode(val) .. "@@END_GAS_JSON@@"
+end
+
 if #matches == 0 then
-    return {ok = false, request = q.request, error = "OBJECT_NOT_FOUND", message = "未找到目标对象: " .. targetId}
+    return reply({ok = false, request = q.request, error = "OBJECT_NOT_FOUND", message = "未找到目标对象: " .. targetId})
 end
 if #matches > 1 then
     local cands = {}
     for i = 1, math.min(#matches, 32) do
         table.insert(cands, candEntry(matches[i]))
     end
-    return {
+    return reply({
         ok = false,
         request = q.request,
         error = "AMBIGUOUS_TARGET",
         message = "存在 " .. tostring(#matches) .. " 个同名/同路径对象，请使用 debugId 或 GameCraftObjectId 精确指定。",
         matchCount = #matches,
         candidates = cands,
-    }
+    })
 end
 
 local target = matches[1]
@@ -626,10 +703,10 @@ else
 end
 local totalParts = #allParts
 if totalParts == 0 then
-    return {ok = false, request = q.request, error = "EMPTY_OBJECT", message = "目标对象不含可编辑 BasePart。"}
+    return reply({ok = false, request = q.request, error = "EMPTY_OBJECT", message = "目标对象不含可编辑 BasePart。"})
 end
 if totalParts > maxParts and not allowTruncate then
-    return {
+    return reply({
         ok = false,
         request = q.request,
         error = "PART_LIMIT_EXCEEDED",
@@ -637,7 +714,7 @@ if totalParts > maxParts and not allowTruncate then
         totalParts = totalParts,
         maxParts = maxParts,
         truncated = false,
-    }
+    })
 end
 
 local pivotCF, dims
@@ -767,7 +844,7 @@ local gcId = getAttrStr(target, "GameCraftObjectId") ~= "" and getAttrStr(target
 local gasId = getAttrStr(target, "GAS_ObjectId")
 local truncated = totalParts > #parts
 
-return {
+return reply({
     ok = true,
     request = q.request,
     objectId = targetId,
@@ -791,7 +868,7 @@ return {
     truncated = truncated,
     omittedCount = totalParts - #parts,
     parts = parts,
-}
+})
 """
 
 
@@ -821,12 +898,21 @@ async def _handle_inspect_region(agent: Any, args: dict[str, Any], ctx: dict[str
     script = 'local q=game:GetService("HttpService"):JSONDecode(' + encoded + ")\n" + _INSPECT_REGION_LUAU
 
     try:
-        raw = await bridge.execute_luau(script, studio_id=sid, datamodel_type="Edit", timeout=20)
+        raw_reply = await bridge.execute_luau(script, studio_id=sid, datamodel_type="Edit", timeout=20)
     except Exception as exc:
         return _err("STUDIO_ERROR", f"Studio 地形读取失败：{exc}", stage="map.inspect_region")
 
+    raw = _parse_luau_reply(raw_reply)
     if not isinstance(raw, dict) or raw.get("ok") is not True or raw.get("request") != req_hash:
         return _err("UNVERIFIED", "未收到匹配的 Studio 地形回执。", stage="map.inspect_region")
+
+    try:
+        norm_region = _normalize_vector(raw.get("region"), 4, field_name="region") if raw.get("region") is not None else list(region)
+        norm_samples = _normalize_luau_array(raw.get("samples")) if raw.get("samples") is not None else []
+        if not all(isinstance(s, dict) for s in norm_samples):
+            raise ValueError("samples must contain objects")
+    except ValueError as exc:
+        return _err("INVALID_LUAU_PAYLOAD", f"地形回执数组结构非法：{exc}", stage="map.inspect_region")
 
     valid_hits = int(raw.get("validCells") or 0)
     buildable_cells = int(raw.get("buildableCells") or 0)
@@ -849,7 +935,7 @@ async def _handle_inspect_region(agent: Any, args: dict[str, Any], ctx: dict[str
 
     data = {
         "studioId": sid,
-        "region": list(raw.get("region") or region),
+        "region": norm_region,
         "terrainStatus": terrain_status,
         "validTerrainHits": valid_hits,
         "totalCells": int(raw.get("totalCells") or 0),
@@ -861,7 +947,7 @@ async def _handle_inspect_region(agent: Any, args: dict[str, Any], ctx: dict[str
         "avgHeight": raw.get("avgHeight"),
         "maxSlopeDeg": float(raw.get("maxSlopeDeg") or 0.0),
         "meanSlopeDeg": float(raw.get("meanSlopeDeg") or 0.0),
-        "samples": list(raw.get("samples") or []),
+        "samples": norm_samples,
     }
     return _ok(summary, data, mutated=False)
 
@@ -907,18 +993,34 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
     script = 'local q=game:GetService("HttpService"):JSONDecode(' + encoded + ")\n" + _EXTRACT_OBJECT_LUAU
 
     try:
-        raw = await bridge.execute_luau(script, studio_id=sid, datamodel_type="Edit", timeout=20)
+        raw_reply = await bridge.execute_luau(script, studio_id=sid, datamodel_type="Edit", timeout=20)
     except Exception as exc:
         return _err("STUDIO_ERROR", f"读取 Studio 对象失败：{exc}", stage="map.extract_to_workbench")
 
+    raw = _parse_luau_reply(raw_reply)
     if not isinstance(raw, dict) or raw.get("request") != req_hash:
         return _err("UNVERIFIED", "未收到匹配的 Studio 对象取回回执。", stage="map.extract_to_workbench")
     if raw.get("ok") is not True:
         err_code = str(raw.get("error") or "OBJECT_NOT_FOUND")
         err_extra: dict[str, Any] = {}
         if err_code == "AMBIGUOUS_TARGET":
-            err_extra["candidates"] = list(raw.get("candidates") or [])
-            err_extra["matchCount"] = int(raw.get("matchCount") or len(err_extra["candidates"]))
+            try:
+                cands_raw = _normalize_luau_array(raw.get("candidates")) if raw.get("candidates") is not None else []
+            except ValueError as exc:
+                return _err("INVALID_LUAU_PAYLOAD", f"candidates 数组结构非法：{exc}", stage="map.extract_to_workbench")
+            cands_norm: list[dict[str, Any]] = []
+            for c in cands_raw:
+                if not isinstance(c, dict):
+                    continue
+                ce = dict(c)
+                if ce.get("pivot") is not None:
+                    try:
+                        ce["pivot"] = _normalize_vector(ce["pivot"], 3, field_name="candidate.pivot")
+                    except ValueError as exc:
+                        return _err("INVALID_LUAU_PAYLOAD", f"候选坐标非法：{exc}", stage="map.extract_to_workbench")
+                cands_norm.append(ce)
+            err_extra["candidates"] = cands_norm
+            err_extra["matchCount"] = int(raw.get("matchCount") or len(cands_norm))
         elif err_code == "PART_LIMIT_EXCEEDED":
             err_extra["totalParts"] = int(raw.get("totalParts") or 0)
             err_extra["maxParts"] = int(raw.get("maxParts") or raw_max_parts)
@@ -932,7 +1034,30 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
         err_out.update(err_extra)
         return err_out
 
-    raw_parts = [p for p in (raw.get("parts") or []) if isinstance(p, dict)]
+    try:
+        raw_parts_seq = _normalize_luau_array(raw.get("parts")) if raw.get("parts") is not None else []
+        raw_parts: list[dict[str, Any]] = []
+        for idx, p in enumerate(raw_parts_seq):
+            if not isinstance(p, dict):
+                raise ValueError(f"parts[{idx}] must be an object")
+            pd = dict(p)
+            if pd.get("pos") is not None:
+                pd["pos"] = _normalize_vector(pd["pos"], 3, field_name=f"parts[{idx}].pos")
+            if pd.get("size") is not None:
+                pd["size"] = _normalize_vector(pd["size"], 3, field_name=f"parts[{idx}].size")
+            if pd.get("rot") is not None:
+                pd["rot"] = _normalize_vector(pd["rot"], 3, field_name=f"parts[{idx}].rot")
+            raw_parts.append(pd)
+        pivot = _normalize_vector(raw.get("pivot"), 3, field_name="pivot") if raw.get("pivot") is not None else [0.0, 0.0, 0.0]
+        pivot_rot = _normalize_vector(raw.get("pivotRotation"), 3, field_name="pivotRotation") if raw.get("pivotRotation") is not None else [0.0, 0.0, 0.0]
+        dims = _normalize_vector(raw.get("dimensions"), 3, field_name="dimensions") if raw.get("dimensions") is not None else [4.0, 4.0, 4.0]
+        norm_lossy_in = _normalize_luau_array(raw.get("lossyParts")) if raw.get("lossyParts") is not None else []
+        norm_subs_in = _normalize_luau_array(raw.get("substitutions")) if raw.get("substitutions") is not None else []
+        norm_constraints_in = _normalize_luau_array(raw.get("constraints")) if raw.get("constraints") is not None else []
+        norm_locked_in = _normalize_luau_array(raw.get("lockedParts")) if raw.get("lockedParts") is not None else []
+    except ValueError as exc:
+        return _err("INVALID_LUAU_PAYLOAD", f"Studio 对象回执数组/向量结构非法：{exc}", stage="map.extract_to_workbench")
+
     if not raw_parts:
         return _err("EMPTY_OBJECT", f"对象 {object_id} 不含可编辑 BasePart。", stage="map.extract_to_workbench")
 
@@ -961,9 +1086,15 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
 
     # Normalize lossy geometry substitution report (Luau + Python defense-in-depth).
     lossy_parts: list[dict[str, Any]] = [
-        dict(lp) for lp in (raw.get("lossyParts") or []) if isinstance(lp, dict)
+        dict(lp) for lp in norm_lossy_in if isinstance(lp, dict)
     ]
     seen_lossy = {(str(lp.get("debugId") or ""), str(lp.get("name") or "")) for lp in lossy_parts}
+    for lp in norm_subs_in:
+        if isinstance(lp, dict):
+            key = (str(lp.get("debugId") or ""), str(lp.get("name") or ""))
+            if key not in seen_lossy:
+                lossy_parts.append(dict(lp))
+                seen_lossy.add(key)
     _LOSSY_CLASS_MAP = {
         "MeshPart": ("block", "mesh_part_substituted_with_box"),
         "UnionOperation": ("block", "csg_operation_substituted_with_box"),
@@ -993,17 +1124,14 @@ async def _handle_extract_to_workbench(agent: Any, args: dict[str, Any], ctx: di
     if fidelity not in ("exact", "approximate"):
         fidelity = "approximate" if lossy_parts else "exact"
 
-    constraints = [dict(c) for c in (raw.get("constraints") or []) if isinstance(c, dict)]
-    locked_parts = [dict(lp) for lp in (raw.get("lockedParts") or []) if isinstance(lp, dict)]
+    constraints = [dict(c) for c in norm_constraints_in if isinstance(c, dict)]
+    locked_parts = [dict(lp) for lp in norm_locked_in if isinstance(lp, dict)]
     if not locked_parts:
         for p in parts:
             if p.get("locked") is True:
                 locked_parts.append({"name": str(p.get("name") or ""), "debugId": str(p.get("debugId") or "")})
     target_locked = bool(raw.get("targetLocked") or locked_parts)
 
-    pivot = list(raw.get("pivot") or [0.0, 0.0, 0.0])
-    pivot_rot = list(raw.get("pivotRotation") or [0.0, 0.0, 0.0])
-    dims = list(raw.get("dimensions") or [4.0, 4.0, 4.0])
     full_name = str(raw.get("fullName") or object_id)
     debug_id = str(raw.get("debugId") or "")
     handle = str(raw.get("handle") or (f"debug:{debug_id}" if debug_id else ""))
