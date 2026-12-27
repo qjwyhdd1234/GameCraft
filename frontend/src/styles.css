@@ -2189,14 +2189,16 @@ body,
     padding: 0 6px;
   }
   .composer-bar-left > .popover-wrap:first-child .popover-trigger {
-    max-width: 195px;
+    max-width: 175px;
   }
-  .composer-bar-left > .popover-wrap:nth-child(2) .popover-trigger {
-    max-width: 90px;
+  .composer-bar-left > .popover-wrap:nth-child(2) .popover-trigger,
+  .composer-bar-left > .popover-wrap:nth-child(3) .popover-trigger {
+    max-width: 96px;
   }
 }
 @container chatpane (max-width: 460px) {
-  .composer-bar-left > .popover-wrap:nth-child(2) .popover-menu {
+  .composer-bar-left > .popover-wrap:nth-child(2) .popover-menu,
+  .composer-bar-left > .popover-wrap:nth-child(3) .popover-menu {
     left: auto;
     right: 0;
   }

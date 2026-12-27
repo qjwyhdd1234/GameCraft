@@ -3797,20 +3797,6 @@ export const ChatPane: React.FC<Props> = ({
                     </button>
                   </div>
                 )}
-                {effortSpec.supportsEffort && effortSpec.options.length > 0 && (
-                  <PopoverMenu
-                    value={displayEffort}
-                    options={effortSpec.options}
-                    onChange={onChangeEffort}
-                    direction="up"
-                    prefixIcon={<Gauge size={11} color="var(--ink-3)" />}
-                    title={
-                      effortSpec.fixedEffort
-                        ? `当前模型思考强度：${displayEffort.toUpperCase()}（切换将自动匹配同系列变体）`
-                        : "调整当前模型的推理思考强度"
-                    }
-                  />
-                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-icon sm"
@@ -3850,6 +3836,20 @@ export const ChatPane: React.FC<Props> = ({
                 onManageProviders={onManageProviders}
                 onSwitchToGeminiWeb={onSwitchToGeminiWeb}
               />
+              {effortSpec.supportsEffort && effortSpec.options.length > 0 && (
+                <PopoverMenu
+                  value={displayEffort}
+                  options={effortSpec.options}
+                  onChange={onChangeEffort}
+                  direction="up"
+                  prefixIcon={<Gauge size={11} color="var(--ink-3)" />}
+                  title={
+                    effortSpec.fixedEffort
+                      ? `当前模型思考强度：${displayEffort.toUpperCase()}（切换将自动匹配同系列变体）`
+                      : "调整当前模型的推理思考强度"
+                  }
+                />
+              )}
               <PopoverMenu
                 value={workflowDomain}
                 options={
