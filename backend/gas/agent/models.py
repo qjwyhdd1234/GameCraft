@@ -304,8 +304,187 @@ async def discover_agy_models(agy_bin: str = "", force: bool = False) -> list[di
     return models or _AGY_MODELS_CACHE[1]
 
 
+_EFFORT_ORDER: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+)
+_EFFORT_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_EFFORT_ORDER)}
+_CODEX_CLI_EFFORTS: frozenset[str] = frozenset(_EFFORT_ORDER)
+_API_CLI_ONLY_EFFORTS: frozenset[str] = frozenset(("ultra", "persistent"))
+_EFFORT_LABELS: dict[str, str] = {
+    "none": "关闭",
+    "minimal": "极低",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "超高",
+    "max": "极限",
+    "ultra": "超限",
+    "persistent": "持续",
+}
+_EFFORT_DEFAULT_DESCRIPTIONS: dict[str, str] = {
+    "none": "关闭额外思考",
+    "minimal": "极轻思考，最快响应",
+    "low": "较轻思考，快速响应",
+    "medium": "平衡速度与推理深度",
+    "high": "更深推理，适合复杂问题",
+    "xhigh": "超高深度推理",
+    "max": "最大推理深度",
+    "ultra": "最大推理并自动拆分委派",
+    "persistent": "面向长耗时任务的持续推理",
+}
+_VENDOR_PREFIX_RULES: tuple[tuple[tuple[str, ...], tuple[str, str]], ...] = (
+    (("gpt-", "o1", "o3", "o4", "codex", "chatgpt"), ("openai", "OpenAI")),
+    (("gemini", "gemma", "palm"), ("google", "Google")),
+    (("claude",), ("anthropic", "Anthropic")),
+    (("deepseek",), ("deepseek", "DeepSeek")),
+    (("qwen", "qwq"), ("qwen", "通义千问")),
+    (("grok",), ("xai", "xAI")),
+    (("llama",), ("meta", "Meta")),
+    (("mistral", "mixtral", "codestral", "pixtral"), ("mistral", "Mistral")),
+    (("glm", "chatglm"), ("zhipu", "智谱 GLM")),
+    (("kimi", "moonshot"), ("moonshot", "月之暗面 Kimi")),
+    (("minimax", "abab"), ("minimax", "MiniMax")),
+)
+_AGY_FAMILY_LABEL_SUFFIX_RE = re.compile(
+    r"\s*\((?:none|minimal|low|medium|high|xhigh|max)\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def infer_model_vendor(model_id: str, provider: str = "", protocol: str = "") -> tuple[str, str]:
+    """Classify a model into (vendor_id, vendor_label) using model slug first, then provider/protocol fallback."""
+    mid = str(model_id or "").strip().lower()
+    prov = str(provider or "").strip().lower()
+    proto = str(protocol or "").strip().lower()
+    candidates = [mid.rsplit("/", 1)[-1].strip()] if "/" in mid else [mid]
+    if "/" in mid:
+        candidates.append(mid.split("/", 1)[0].strip())
+    for cand in candidates:
+        if not cand:
+            continue
+        for prefixes, vendor in _VENDOR_PREFIX_RULES:
+            if cand.startswith(prefixes):
+                return vendor
+    if prov == "cli_codex" or prov.startswith("openai"):
+        return ("openai", "OpenAI")
+    if prov in ("gemini_api", "cli_gemini") or proto == "gemini":
+        return ("google", "Google")
+    if prov == "cli_claude" or proto == "anthropic" or "anthropic" in prov:
+        return ("anthropic", "Anthropic")
+    return ("other", "其他")
+
+
+def _build_effort_levels(
+    efforts: list[str] | tuple[str, ...],
+    descriptions: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    desc_map = descriptions or {}
+    unique = {
+        str(eff).strip().lower()
+        for eff in efforts
+        if str(eff).strip().lower() in _EFFORT_RANK
+    }
+    ordered = sorted(unique, key=lambda name: _EFFORT_RANK[name])
+    return [
+        {
+            "value": eff,
+            "label": _EFFORT_LABELS.get(eff, eff.upper()),
+            "description": desc_map.get(eff) or _EFFORT_DEFAULT_DESCRIPTIONS.get(eff, ""),
+        }
+        for eff in ordered
+    ]
+
+
+def _pick_default_effort(levels: list[dict[str, str]], preferred: str = "") -> str:
+    vals = [str(lv.get("value") or "").lower() for lv in levels if isinstance(lv, dict)]
+    if not vals:
+        return ""
+    pref = str(preferred or "").strip().lower()
+    if pref and pref in vals:
+        return pref
+    for cand in ("high", "medium", "low"):
+        if cand in vals:
+            return cand
+    return vals[-1]
+
+
 def _codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+
+
+def _codex_model_metadata_map() -> dict[str, dict[str, Any]]:
+    """Read real model display names and reasoning effort metadata from local Codex caches."""
+    meta: dict[str, dict[str, Any]] = {}
+    for name in ("models_cache.json", "cc-switch-model-catalog.json"):
+        try:
+            data = json.loads((_codex_home() / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            continue
+        for item in data["models"]:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("slug") or item.get("id") or "").strip()
+            if not slug:
+                continue
+            raw_levels = item.get("supported_reasoning_levels")
+            seen_effs: set[str] = set()
+            norm_levels: list[dict[str, str]] = []
+            if isinstance(raw_levels, list):
+                for lv in raw_levels:
+                    if isinstance(lv, dict):
+                        eff = str(lv.get("effort") or lv.get("value") or "").strip().lower()
+                        desc = str(lv.get("description") or "").strip()
+                    elif isinstance(lv, str):
+                        eff = lv.strip().lower()
+                        desc = ""
+                    else:
+                        continue
+                    if not eff or eff not in _EFFORT_RANK or eff in seen_effs:
+                        continue
+                    seen_effs.add(eff)
+                    norm_levels.append({"effort": eff, "description": desc})
+                norm_levels.sort(key=lambda row: _EFFORT_RANK[row["effort"]])
+            entry = {
+                "slug": slug,
+                "display_name": str(item.get("display_name") or slug).strip() or slug,
+                "default_reasoning_level": str(item.get("default_reasoning_level") or "").strip().lower(),
+                "supported_reasoning_levels": norm_levels,
+                "visibility": str(item.get("visibility") or "list"),
+            }
+            meta.setdefault(slug, entry)
+    return meta
+
+
+def _lookup_codex_model_metadata(
+    model_id: str,
+    meta_map: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    mid = str(model_id or "").strip()
+    if not mid or not meta_map:
+        return None
+    if mid in meta_map:
+        return meta_map[mid]
+    low = mid.lower()
+    lower_map = {k.lower(): v for k, v in meta_map.items()}
+    if low in lower_map:
+        return lower_map[low]
+    if "/" in mid:
+        leaf = mid.rsplit("/", 1)[-1].strip()
+        if leaf in meta_map:
+            return meta_map[leaf]
+        if leaf.lower() in lower_map:
+            return lower_map[leaf.lower()]
+    return None
 
 
 def codex_default_model() -> str:
@@ -317,26 +496,221 @@ def codex_default_model() -> str:
         return ""
 
 
-def discover_codex_models() -> list[dict[str, str]]:
+def discover_codex_models() -> list[dict[str, Any]]:
     # A cache can lag behind the account. Never silently replace an explicit model.
-    models = {}
+    meta_map = _codex_model_metadata_map()
+    models: dict[str, str] = {}
     default = codex_default_model()
     if default:
         models[default] = f"{default} (默认)"
-    for name in ("models_cache.json", "cc-switch-model-catalog.json"):
-        try:
-            data = json.loads((_codex_home() / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+    for slug, info in meta_map.items():
+        if info.get("visibility", "list") != "list":
             continue
-        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
-            continue
-        for item in data["models"]:
-            if not isinstance(item, dict) or item.get("visibility", "list") != "list":
+        models.setdefault(slug, str(info.get("display_name") or slug))
+    out: list[dict[str, Any]] = []
+    for slug, label in models.items():
+        info = _lookup_codex_model_metadata(slug, meta_map)
+        raw_levels = info.get("supported_reasoning_levels") if info else []
+        eff_names = [row["effort"] for row in raw_levels] if isinstance(raw_levels, list) else []
+        eff_descs = {row["effort"]: row["description"] for row in raw_levels} if isinstance(raw_levels, list) else {}
+        levels = _build_effort_levels(eff_names, eff_descs)
+        default_eff = _pick_default_effort(levels, str(info.get("default_reasoning_level") or "") if info else "")
+        out.append({
+            "id": slug,
+            "label": label,
+            "defaultEffort": default_eff,
+            "effortLevels": levels,
+        })
+    return out
+
+
+def _heuristic_effort_spec(model_id: str) -> tuple[list[str], str]:
+    mid = str(model_id or "").strip().lower()
+    leaf = mid.rsplit("/", 1)[-1].strip() if "/" in mid else mid
+    # Explicit non-reasoning families first
+    if leaf.startswith(("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-3.5")):
+        return ([], "")
+    if leaf.startswith(("gemini-2.0", "gemini-1.5")):
+        return ([], "")
+    if leaf.startswith("claude-haiku"):
+        return ([], "")
+    if leaf.startswith(("deepseek-chat", "deepseek-v3")):
+        return ([], "")
+    # Known reasoning families
+    if leaf.startswith(("o1", "o3", "o4")):
+        return (["low", "medium", "high"], "medium")
+    if leaf.startswith(("gpt-5", "gpt-6")):
+        return (["low", "medium", "high", "xhigh"], "high")
+    if leaf.startswith(("gemini-4",)):
+        return (["low", "medium", "high", "xhigh"], "high")
+    if leaf.startswith(("gemini-2.5-pro", "gemini-2.5-flash", "gemini-3")):
+        return (["low", "medium", "high"], "high")
+    if leaf.startswith(("claude-opus-4", "claude-opus-5", "claude-sonnet-4", "claude-sonnet-5")):
+        return (["low", "medium", "high"], "high")
+    if leaf.startswith(("deepseek-r1", "deepseek-reasoner")):
+        return (["low", "medium", "high"], "high")
+    if leaf.startswith(("qwq", "qwen3")):
+        return (["low", "medium", "high"], "high")
+    if leaf.startswith(("grok-3-mini", "grok-4")):
+        return (["low", "medium", "high"], "high")
+    return ([], "")
+
+
+def enrich_catalog_models(
+    provider: str,
+    models: list[dict[str, Any]],
+    *,
+    protocol: str = "",
+) -> list[dict[str, Any]]:
+    """Enrich catalog model entries with vendor metadata and accurate per-model effort capabilities."""
+    prov = str(provider or "").strip()
+    proto = str(protocol or "").strip().lower()
+    if not proto:
+        proto = {"gemini_api": "gemini", "openai_compat": "openai", "cli_codex": "cli_codex"}.get(prov, "")
+    is_cli_codex = prov == "cli_codex"
+    is_http_api = not prov.startswith("cli_")
+    codex_meta = _codex_model_metadata_map() if (is_cli_codex or is_http_api) else {}
+
+    # Pre-scan cli_agy suffix families so every variant knows its siblings.
+    agy_family_maps: dict[str, dict[str, str]] = {}
+    agy_family_labels: dict[str, str] = {}
+    if prov == "cli_agy":
+        for item in models:
+            if not isinstance(item, dict):
                 continue
-            slug = str(item.get("slug") or item.get("id") or "").strip()
-            if slug:
-                models.setdefault(slug, str(item.get("display_name") or slug))
-    return [{"id": k, "label": v} for k, v in models.items()]
+            mid = str(item.get("id") or "").strip()
+            if not mid:
+                continue
+            label = str(item.get("label") or mid).strip() or mid
+            match = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(mid)
+            if not match:
+                continue
+            fam_id = match.group(1)
+            eff = match.group(2).lower()
+            agy_family_maps.setdefault(fam_id, {})[eff] = mid
+            if fam_id not in agy_family_labels:
+                clean = _AGY_FAMILY_LABEL_SUFFIX_RE.sub("", label).strip()
+                agy_family_labels[fam_id] = clean or fam_id
+
+    out: list[dict[str, Any]] = []
+    for raw in models:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        mid = str(item.get("id") or "").strip()
+        label = str(item.get("label") or mid).strip() or mid
+        vendor, vendor_label = infer_model_vendor(mid, prov, proto)
+        item["id"] = mid
+        item["label"] = label
+        item["vendor"] = vendor
+        item["vendorLabel"] = vendor_label
+
+        if prov in ("cli_claude", "cli_gemini"):
+            # run_local_cli_turn explicitly rejects effort for these two CLIs.
+            item["supportsEffort"] = False
+            item["effortLevels"] = []
+            item["defaultEffort"] = ""
+            out.append(item)
+            continue
+
+        if prov == "cli_agy":
+            match = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(mid)
+            if match:
+                fam_id = match.group(1)
+                fixed_eff = match.group(2).lower()
+                raw_map = agy_family_maps.get(fam_id, {fixed_eff: mid})
+                ordered_effs = sorted(
+                    (e for e in raw_map.keys() if e in _EFFORT_RANK),
+                    key=lambda name: _EFFORT_RANK[name],
+                )
+                effort_model_map = {e: raw_map[e] for e in ordered_effs}
+                levels = _build_effort_levels(ordered_effs)
+                item["effortFamilyId"] = fam_id
+                item["familyLabel"] = agy_family_labels.get(fam_id, fam_id)
+                item["fixedEffort"] = fixed_eff
+                item["effortModelMap"] = effort_model_map
+                item["effortLevels"] = levels
+                item["defaultEffort"] = _pick_default_effort(levels)
+                item["supportsEffort"] = bool(levels)
+            else:
+                levels = _build_effort_levels(["low", "medium", "high"])
+                item["effortLevels"] = levels
+                item["defaultEffort"] = _pick_default_effort(levels, "high")
+                item["supportsEffort"] = True
+            out.append(item)
+            continue
+
+        # cli_codex or HTTP API providers (ccswitch:*, openai_compat, gemini_api, custom:*)
+        meta_info = _lookup_codex_model_metadata(mid, codex_meta) if (is_cli_codex or vendor == "openai") else None
+        if meta_info and isinstance(meta_info.get("supported_reasoning_levels"), list) and meta_info["supported_reasoning_levels"]:
+            raw_levels = meta_info["supported_reasoning_levels"]
+            eff_names = [row["effort"] for row in raw_levels if isinstance(row, dict) and row.get("effort")]
+            eff_descs = {
+                row["effort"]: str(row.get("description") or "")
+                for row in raw_levels
+                if isinstance(row, dict) and row.get("effort")
+            }
+            if is_http_api:
+                eff_names = [e for e in eff_names if e not in _API_CLI_ONLY_EFFORTS]
+            levels = _build_effort_levels(eff_names, eff_descs)
+            default_eff = _pick_default_effort(levels, str(meta_info.get("default_reasoning_level") or ""))
+            item["supportsEffort"] = bool(levels)
+            item["effortLevels"] = levels
+            item["defaultEffort"] = default_eff
+        else:
+            heur_effs, heur_default = _heuristic_effort_spec(mid)
+            if is_http_api:
+                heur_effs = [e for e in heur_effs if e not in _API_CLI_ONLY_EFFORTS]
+            levels = _build_effort_levels(heur_effs)
+            default_eff = _pick_default_effort(levels, heur_default)
+            item["supportsEffort"] = bool(levels)
+            item["effortLevels"] = levels
+            item["defaultEffort"] = default_eff
+        out.append(item)
+    return out
+
+
+_API_PROTOCOL_LEGAL_EFFORTS: dict[str, frozenset[str]] = {
+    "gemini": frozenset(("low", "medium", "high")),
+    "anthropic": frozenset(("low", "medium", "high", "max")),
+    "openai_responses": frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+    "openai": frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+    "openai_compat": frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+}
+
+
+def resolve_api_effort(
+    provider: str,
+    model_id: str,
+    requested_effort: str,
+    *,
+    protocol: str = "",
+) -> str:
+    """Resolve the effort string safe to send to an HTTP API adapter for (provider, model, protocol)."""
+    req = str(requested_effort or "").strip().lower()
+    if not req or req in _API_CLI_ONLY_EFFORTS or req not in _EFFORT_RANK:
+        return ""
+    enriched = enrich_catalog_models(provider, [{"id": model_id, "label": model_id}], protocol=protocol)
+    if not enriched:
+        return ""
+    info = enriched[0]
+    if not info.get("supportsEffort"):
+        return ""
+    allowed = {
+        str(lv.get("value") or "").strip().lower()
+        for lv in (info.get("effortLevels") or [])
+        if isinstance(lv, dict)
+    }
+    if req in allowed:
+        return req
+    eff_proto = str(protocol or "").strip().lower()
+    if not eff_proto:
+        eff_proto = {"gemini_api": "gemini", "openai_compat": "openai"}.get(str(provider or "").strip(), "openai")
+    legal = _API_PROTOCOL_LEGAL_EFFORTS.get(
+        eff_proto,
+        frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+    )
+    return req if req in legal else ""
 
 
 def check_codex_login(exe: str) -> None:
@@ -520,7 +894,7 @@ def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = 
             raise ValueError("Codex 模型名称无效，请重新选择。")
         args.extend(["-m", model])
     if effort:
-        if effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        if effort not in _CODEX_CLI_EFFORTS:
             raise ValueError("Codex 推理强度无效。")
         args.extend(["-c", f'model_reasoning_effort="{effort}"'])
     for img in (images or [])[:4]:

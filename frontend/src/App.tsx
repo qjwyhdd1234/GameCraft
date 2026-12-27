@@ -75,6 +75,7 @@ import { useNativeVoice } from "./hooks/useNativeVoice";
 import { useControlPlane } from "./hooks/useControlPlane";
 import { EvolutionProposalCard, type EvolutionProposalItem } from "./components/EvolutionProposalCard";
 import { StartupSplash } from "./components/StartupSplash";
+import { resolveModelEffortSpec } from "./components/VendorIcon";
 const EvolutionConsole = lazy(() => import("./components/EvolutionConsole").then((m) => ({ default: m.EvolutionConsole })));
 const VoiceOnboarding = lazy(() => import("./components/VoiceOnboarding").then((m) => ({ default: m.VoiceOnboarding })));
 import type {
@@ -445,6 +446,16 @@ export default function App() {
   } | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogGroup[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const syncedFixedEffortKeyRef = useRef<string>("");
+
+  const resolveRequestEffort = (prov: string, mdl: string, configured?: string): EffortLevel => {
+    const fallback = ((configured as EffortLevel) || "high") as EffortLevel;
+    const spec = resolveModelEffortSpec(modelCatalog, prov, mdl);
+    if (!spec.supportsEffort || spec.options.length === 0) return fallback;
+    if (spec.fixedEffort && spec.options.some((o) => o.value === spec.fixedEffort)) return spec.fixedEffort;
+    if (spec.options.some((o) => o.value === fallback)) return fallback;
+    return spec.defaultEffort || spec.options[0].value;
+  };
 
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
   const rightTabRef = useRef<RightTab>("spatial");
@@ -2932,7 +2943,7 @@ export default function App() {
         feature_build: featureBuild,
         provider: config.engine.provider,
         model: config.engine.model || "",
-        effort: config.engine.effort || "high",
+        effort: resolveRequestEffort(config.engine.provider, config.engine.model || "", config.engine.effort),
       };
       await sendChat(payload);
     };
@@ -3441,7 +3452,7 @@ export default function App() {
       workflow_domain: workflowDomain,
       provider: config?.engine.provider,
       model: config?.engine.model || "",
-      effort: config?.engine.effort || "high",
+      effort: resolveRequestEffort(config?.engine.provider || "", config?.engine.model || "", config?.engine.effort),
     };
 
     await sendChat(payload);
@@ -3552,7 +3563,7 @@ export default function App() {
           speed: workflowSpeed,
           provider: config?.engine.provider,
           model: config?.engine.model || "",
-          effort: config?.engine.effort || "high",
+          effort: resolveRequestEffort(config?.engine.provider || "", config?.engine.model || "", config?.engine.effort),
         })
       );
       return;
@@ -3714,6 +3725,23 @@ export default function App() {
     }
     refreshCatalog(false);
   };
+
+  useEffect(() => {
+    const prov = config?.engine.provider || "";
+    const mdl = config?.engine.model || "";
+    const curEff = config?.engine.effort || "";
+    if (!prov || !mdl || modelCatalog.length === 0) return;
+    const spec = resolveModelEffortSpec(modelCatalog, prov, mdl);
+    if (!spec.fixedEffort || spec.fixedEffort === curEff) return;
+    const alignKey = `${prov}::${mdl}::${spec.fixedEffort}`;
+    if (syncedFixedEffortKeyRef.current === alignKey) return;
+    syncedFixedEffortKeyRef.current = alignKey;
+    api.patchConfig({ engine: { effort: spec.fixedEffort } })
+      .then((updated) => setConfig(updated))
+      .catch(() => {
+        syncedFixedEffortKeyRef.current = "";
+      });
+  }, [modelCatalog, config?.engine.provider, config?.engine.model, config?.engine.effort]);
 
   const refreshWorkspaceAfterRestore = () => {
     const pid = activeProjectIdRef.current;
@@ -4730,8 +4758,26 @@ export default function App() {
               onSteerLive={handleSteerLive}
               onRemoveQueued={(idx) => setQueuedPrompts((prev) => prev.filter((_, i) => i !== idx))}
               onSelectModel={(p, m) => {
-                handleSaveEngine({ provider: p, model: m });
-                showToast(`已切换模型：${m}`);
+                const spec = resolveModelEffortSpec(modelCatalog, p, m);
+                const curEff = (config?.engine.effort as EffortLevel) || "high";
+                let nextEffort: EffortLevel | undefined;
+                if (spec.supportsEffort && spec.options.length > 0) {
+                  if (spec.fixedEffort) {
+                    nextEffort = spec.fixedEffort;
+                  } else if (!spec.options.some((o) => o.value === curEff)) {
+                    nextEffort = spec.defaultEffort || spec.options[0].value;
+                  }
+                }
+                const patch: Partial<EngineConfig> = { provider: p, model: m };
+                if (nextEffort && nextEffort !== curEff) {
+                  patch.effort = nextEffort;
+                }
+                handleSaveEngine(patch);
+                showToast(
+                  `已切换模型：${m}${
+                    nextEffort && nextEffort !== curEff ? `（思考强度已同步为 ${nextEffort.toUpperCase()}）` : ""
+                  }`
+                );
               }}
               onRefreshCatalog={() => {
                 refreshCatalog(true);
@@ -4739,8 +4785,17 @@ export default function App() {
               }}
               onManageProviders={() => setShowSettings(true)}
               onChangeEffort={(eff) => {
-                handleSaveEngine({ effort: eff });
-                showToast(`推理强度已调整为：${eff.toUpperCase()}`);
+                const curProvider = config?.engine.provider || "cli_agy";
+                const curModel = config?.engine.model || "";
+                const spec = resolveModelEffortSpec(modelCatalog, curProvider, curModel);
+                const mappedModel = spec.effortModelMap?.[eff];
+                if (mappedModel && mappedModel !== curModel) {
+                  handleSaveEngine({ model: mappedModel, effort: eff });
+                  showToast(`思考强度已切换为 ${eff.toUpperCase()}（模型：${mappedModel}）`);
+                } else {
+                  handleSaveEngine({ effort: eff });
+                  showToast(`推理强度已调整为：${eff.toUpperCase()}`);
+                }
               }}
               onChangeMode={(m) => {
                 setAgentMode(m);
@@ -5485,6 +5540,7 @@ export default function App() {
           <SettingsModal
             key={settingsInitTab}
             config={config}
+            modelCatalog={modelCatalog}
             initialTab={settingsInitTab}
             updaterState={updaterState}
             onUpdaterStateChange={setUpdaterState}

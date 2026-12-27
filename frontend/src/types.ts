@@ -1,6 +1,15 @@
 export type AgentMode = "agent" | "plan" | "ask";
 export type WorkflowSpeed = "auto" | "fast" | "continuous";
-export type EffortLevel = "low" | "medium" | "high" | "xhigh";
+export type EffortLevel =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent";
 export type WorkflowDomainId =
   | "auto"
   | "character_outfit"
@@ -161,9 +170,24 @@ export interface KnowledgeBundle {
   localSkillNamesSample: string[];
 }
 
+export interface ModelEffortOption {
+  value: EffortLevel;
+  label: string;
+  description?: string;
+}
+
 export interface ModelCatalogItem {
   id: string;
   label: string;
+  vendor?: string;
+  vendorLabel?: string;
+  supportsEffort?: boolean;
+  effortLevels?: ModelEffortOption[];
+  defaultEffort?: EffortLevel;
+  effortFamilyId?: string;
+  familyLabel?: string;
+  fixedEffort?: EffortLevel;
+  effortModelMap?: Record<string, string>;
 }
 
 export interface ModelCatalogGroup {

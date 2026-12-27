@@ -47,6 +47,7 @@ from .agent.models import (
     check_codex_login,
     discover_codex_models,
     discover_gemini_cli_models,
+    enrich_catalog_models,
     find_agy_bin,
     find_claude_bin,
     find_codex_bin,
@@ -1994,14 +1995,15 @@ def create_app(
                 {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
                 {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)"},
             ]
+        agy_enriched = enrich_catalog_models("cli_agy", agy_models)
         groups.append(
             {
                 "provider": "cli_agy",
                 "name": "Antigravity CLI（本机登录 · 免费复用）",
                 "badge": "CLI",
                 "ready": agy_ready,
-                "supportsEffort": True,
-                "models": agy_models,
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in agy_enriched),
+                "models": agy_enriched,
             }
         )
 
@@ -2013,6 +2015,7 @@ def create_app(
         except (FileNotFoundError, RuntimeError) as exc:
             codex_ready = False
             codex_reason = str(exc)
+        codex_enriched = enrich_catalog_models("cli_codex", discover_codex_models())
         groups.append(
             {
                 "provider": "cli_codex",
@@ -2020,8 +2023,8 @@ def create_app(
                 "badge": "CLI",
                 "ready": codex_ready,
                 "reason": "" if codex_ready else codex_reason,
-                "supportsEffort": True,
-                "models": discover_codex_models(),
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in codex_enriched),
+                "models": codex_enriched,
             }
         )
 
@@ -2031,14 +2034,15 @@ def create_app(
             find_claude_bin(eng.get("claudeBin") or "")
         except FileNotFoundError:
             claude_ready = False
+        claude_enriched = enrich_catalog_models("cli_claude", discover_claude_models())
         groups.append(
             {
                 "provider": "cli_claude",
                 "name": "Claude Code CLI（本机订阅 · 支持流式续接）",
                 "badge": "CLI",
                 "ready": claude_ready,
-                "supportsEffort": False,
-                "models": discover_claude_models(),
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in claude_enriched),
+                "models": claude_enriched,
             }
         )
 
@@ -2048,14 +2052,15 @@ def create_app(
             find_gemini_cli_bin(eng.get("geminiCliBin") or "")
         except FileNotFoundError:
             gemini_cli_ready = False
+        gemini_cli_enriched = enrich_catalog_models("cli_gemini", discover_gemini_cli_models())
         groups.append(
             {
                 "provider": "cli_gemini",
                 "name": "Gemini CLI（Google 官方账号 OAuth · 共享统一对话）",
                 "badge": "CLI",
                 "ready": gemini_cli_ready,
-                "supportsEffort": False,
-                "models": discover_gemini_cli_models(),
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in gemini_cli_enriched),
+                "models": gemini_cli_enriched,
             }
         )
 
@@ -2069,14 +2074,19 @@ def create_app(
                 "openai": "CC·OPENAI",
             }
             for ccp in cc_items:
+                cc_enriched = enrich_catalog_models(
+                    ccp["providerId"],
+                    [{"id": m, "label": m} for m in (ccp.get("models") or [])],
+                    protocol=str(ccp.get("protocol") or ""),
+                )
                 groups.append(
                     {
                         "provider": ccp["providerId"],
                         "name": f"CC Switch · {ccp['name']}",
                         "badge": badge_map.get(ccp["protocol"], "CC"),
                         "ready": True,
-                        "supportsEffort": False,
-                        "models": [{"id": m, "label": m} for m in (ccp.get("models") or [])],
+                        "supportsEffort": any(bool(m.get("supportsEffort")) for m in cc_enriched),
+                        "models": cc_enriched,
                     }
                 )
 
@@ -2089,14 +2099,15 @@ def create_app(
         ]
         if g_cur and not any(m["id"] == g_cur for m in g_models):
             g_models.insert(0, {"id": g_cur, "label": g_cur})
+        g_enriched = enrich_catalog_models("gemini_api", g_models, protocol="gemini")
         groups.append(
             {
                 "provider": "gemini_api",
                 "name": f"Gemini API 直连（{len(eng.get('geminiApiKeys') or [])} Key 容灾）",
                 "badge": "API",
                 "ready": bool(eng.get("geminiApiKeys")),
-                "supportsEffort": False,
-                "models": g_models,
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in g_enriched),
+                "models": g_enriched,
             }
         )
 
@@ -2106,14 +2117,15 @@ def create_app(
         for fallback in ("gpt-4.1", "gpt-4o", "o3-mini"):
             if not any(m["id"] == fallback for m in oa_models):
                 oa_models.append({"id": fallback, "label": fallback})
+        oa_enriched = enrich_catalog_models("openai_compat", oa_models, protocol="openai")
         groups.append(
             {
                 "provider": "openai_compat",
                 "name": "OpenAI 兼容接口（默认通道）",
                 "badge": "API",
                 "ready": bool(eng.get("openaiApiKey") or ("127.0.0.1" in (eng.get("openaiBaseUrl") or ""))),
-                "supportsEffort": False,
-                "models": oa_models,
+                "supportsEffort": any(bool(m.get("supportsEffort")) for m in oa_enriched),
+                "models": oa_enriched,
             }
         )
 
@@ -2127,15 +2139,21 @@ def create_app(
             raw_ms = [str(m).strip() for m in (cp.get("models") or []) if str(m).strip()]
             if not raw_ms:
                 raw_ms = ["default"]
-            proto = str(cp.get("protocol") or "openai").upper()
+            raw_proto = str(cp.get("protocol") or "openai")
+            proto = raw_proto.upper()
+            cp_enriched = enrich_catalog_models(
+                f"custom:{cid}",
+                [{"id": m, "label": m} for m in raw_ms],
+                protocol=raw_proto,
+            )
             groups.append(
                 {
                     "provider": f"custom:{cid}",
                     "name": str(cp.get("name") or cid),
                     "badge": proto,
                     "ready": bool(cp.get("apiKey") or ("127.0.0.1" in str(cp.get("baseUrl") or "")) or ("localhost" in str(cp.get("baseUrl") or ""))),
-                    "supportsEffort": False,
-                    "models": [{"id": m, "label": m} for m in raw_ms],
+                    "supportsEffort": any(bool(m.get("supportsEffort")) for m in cp_enriched),
+                    "models": cp_enriched,
                 }
             )
 

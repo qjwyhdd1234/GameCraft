@@ -549,6 +549,7 @@ class Provider:
         )
         key = ch.get("apiKey", "") if ch else cfg.get("openaiApiKey", "")
         url = ch.get("baseUrl", "") if ch else cfg.get("openaiBaseUrl", "")
+        api_effort = m.resolve_api_effort(b.provider, b.model, b.effort, protocol=str(proto or ""))
         if proto == "gemini":
             client = m.GeminiAPIAdapter(
                 [key] if ch else cfg.get("geminiApiKeys", []),
@@ -559,6 +560,7 @@ class Provider:
                 system_prompt=system,
                 contents=[{"role": "user", "parts": m.build_gemini_user_parts(text, images)}],
                 max_429_retries=0,
+                effort=api_effort,
             )
             answer, calls, _ = m.parse_gemini_response(data)
             if calls:
@@ -569,6 +571,7 @@ class Provider:
                 system_prompt=system,
                 messages=[{"role": "user", "content": m.build_anthropic_user_content(text, images)}],
                 stream=False,
+                effort=api_effort,
             )
             blocks = data.get("content") if isinstance(data.get("content"), list) else []
             if any(isinstance(p, dict) and p.get("type") == "tool_use" for p in blocks):
@@ -581,6 +584,7 @@ class Provider:
                 input_items=[{"role": "user", "content": m.build_responses_user_content(text, images)}],
                 stream=False,
                 max_429_retries=0,
+                effort=api_effort,
             )
             answer, calls, _ = m.extract_responses_output(data)
             if calls:
@@ -593,6 +597,7 @@ class Provider:
                     {"role": "user", "content": m.build_openai_user_content(text, images)},
                 ],
                 max_429_retries=0,
+                effort=api_effort,
             )
             choices = data.get("choices") if isinstance(data.get("choices"), list) else []
             msg = (
@@ -609,6 +614,8 @@ class Provider:
         return dict(
             text=answer,
             reported_model=data.get("modelVersion") or data.get("model"),
+            effective_effort=api_effort or None,
+            requested_effort=b.effort or None,
             usage=raw_usage if isinstance(raw_usage, dict) and raw_usage else None,
             usage_source=proto,
             usage_normalized=m.normalize_provider_usage(

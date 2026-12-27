@@ -45,6 +45,7 @@ import type {
   UpdaterConfig,
   UpdaterState,
 } from "../types";
+import { getAllEffortOptions, resolveModelEffortSpec } from "./VendorIcon";
 
 type SettingsTab =
   | "models"
@@ -80,6 +81,7 @@ const SEARCH_INDEX: Array<{ tab: SettingsTab; title: string; desc: string; keywo
 
 interface Props {
   config: AppConfig;
+  modelCatalog?: ModelCatalogGroup[];
   initialTab?: LegacyInitialTab;
   updaterState?: UpdaterState | null;
   onUpdaterStateChange?: (st: UpdaterState) => void;
@@ -110,12 +112,7 @@ const PROTOCOL_OPTIONS: Array<{ value: CustomProvider["protocol"]; label: string
   { value: "gemini", label: "Gemini 原生" },
 ];
 
-const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> = [
-  { value: "low", label: "Low · 极速", sub: "快速响应，轻量修改" },
-  { value: "medium", label: "Medium · 均衡", sub: "速度与质量兼顾" },
-  { value: "high", label: "High · 深度", sub: "复杂地图与脚本首选" },
-  { value: "xhigh", label: "XHigh · 极限", sub: "最高思考预算" },
-];
+const ALL_EFFORT_OPTIONS = getAllEffortOptions();
 
 const SHORTCUTS = [
   { label: "打开全局命令与模型面板", kbd: "Ctrl + K" },
@@ -149,6 +146,7 @@ function Switch({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 
 export const SettingsModal: React.FC<Props> = ({
   config,
+  modelCatalog = [],
   initialTab = "models",
   updaterState,
   onUpdaterStateChange,
@@ -200,6 +198,17 @@ export const SettingsModal: React.FC<Props> = ({
   const [openaiModel, setOpenaiModel] = useState(config.engine.openaiModel || "gpt-4.1");
 
   const [effort, setEffort] = useState<EffortLevel>((config.engine.effort as EffortLevel) || "high");
+  const activeEffortSpec = useMemo(
+    () => resolveModelEffortSpec(modelCatalog, config.engine.provider || "", config.engine.model || ""),
+    [modelCatalog, config.engine.provider, config.engine.model]
+  );
+  const effortMenuOptions =
+    activeEffortSpec.supportsEffort && activeEffortSpec.options.length > 0
+      ? activeEffortSpec.options
+      : ALL_EFFORT_OPTIONS;
+  const displayedEffort: EffortLevel = effortMenuOptions.some((o) => o.value === effort)
+    ? effort
+    : activeEffortSpec.fixedEffort || activeEffortSpec.defaultEffort || effortMenuOptions[0]?.value || "high";
   const [autoCapture, setAutoCapture] = useState(Boolean(config.engine.autoCaptureAfterEdit));
   const [autoSaveStudio, setAutoSaveStudio] = useState(config.engine.autoSaveStudioAfterEdit !== false);
   const [autoDecompose, setAutoDecompose] = useState(Boolean(config.engine.autoDecomposeSnapshot));
@@ -1651,7 +1660,13 @@ export const SettingsModal: React.FC<Props> = ({
                         <div className="setting-row-title">默认推理思考强度</div>
                         <div className="setting-row-desc">作用于 Antigravity CLI 与 Codex CLI，也可在输入框随时临时切换</div>
                       </div>
-                      <PopoverMenu value={effort} options={EFFORT_OPTIONS} onChange={setEffort} bordered align="right" />
+                      <PopoverMenu
+                        value={displayedEffort}
+                        options={effortMenuOptions}
+                        onChange={setEffort}
+                        bordered
+                        align="right"
+                      />
                     </div>
 
                     <div className="setting-row">

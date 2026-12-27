@@ -50,6 +50,7 @@ import {
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { ModelPicker } from "./ModelPicker";
 import { PopoverMenu } from "./PopoverMenu";
+import { resolveModelEffortSpec } from "./VendorIcon";
 import type {
   AgentMode,
   AttachedPickDraft,
@@ -199,13 +200,6 @@ const MODE_OPTIONS: Array<{ value: AgentMode; label: string; sub: string }> = [
   { value: "agent", label: "Agent", sub: "可执行 Studio / 建模 / 改代码工具" },
   { value: "plan", label: "Plan", sub: "只读规划，先出方案不直接修改" },
   { value: "ask", label: "Ask", sub: "纯只读分析问答，零副作用" },
-];
-
-const EFFORT_OPTIONS: Array<{ value: EffortLevel; label: string; sub: string }> = [
-  { value: "low", label: "Low", sub: "极速响应，适合轻量微调" },
-  { value: "medium", label: "Med", sub: "速度与推理深度平衡" },
-  { value: "high", label: "High", sub: "深度思考，适合复杂地图与脚本" },
-  { value: "xhigh", label: "XHigh", sub: "极限推理强度（部分模型支持）" },
 ];
 
 const WORKFLOW_DOMAIN_OPTIONS: Array<{ value: WorkflowDomainId; label: string; sub: string }> = [
@@ -1245,10 +1239,21 @@ export const ChatPane: React.FC<Props> = ({
     return SLASH_COMMANDS.filter((c) => `${c.cmd} ${c.desc}`.toLowerCase().includes(popupQuery));
   }, [popupKind, popupQuery]);
 
-  const activeGroup = useMemo(
-    () => modelCatalog.find((g) => g.provider === provider),
-    [modelCatalog, provider]
+  const effortSpec = useMemo(
+    () => resolveModelEffortSpec(modelCatalog, provider, model),
+    [modelCatalog, provider, model]
   );
+
+  const displayEffort = useMemo<EffortLevel>(() => {
+    if (effortSpec.options.length === 0) return effort;
+    if (effortSpec.fixedEffort && effortSpec.options.some((o) => o.value === effortSpec.fixedEffort)) {
+      return effortSpec.fixedEffort;
+    }
+    if (effortSpec.options.some((o) => o.value === effort)) {
+      return effort;
+    }
+    return effortSpec.defaultEffort || effortSpec.options[0].value;
+  }, [effortSpec, effort]);
 
   const readImageFile = (file: File) => {
     if (!file.type.startsWith("image/")) return;
@@ -3792,14 +3797,18 @@ export const ChatPane: React.FC<Props> = ({
                     </button>
                   </div>
                 )}
-                {activeGroup?.supportsEffort && (
+                {effortSpec.supportsEffort && effortSpec.options.length > 0 && (
                   <PopoverMenu
-                    value={effort}
-                    options={EFFORT_OPTIONS}
+                    value={displayEffort}
+                    options={effortSpec.options}
                     onChange={onChangeEffort}
                     direction="up"
                     prefixIcon={<Gauge size={11} color="var(--ink-3)" />}
-                    title="调整推理思考强度"
+                    title={
+                      effortSpec.fixedEffort
+                        ? `当前模型思考强度：${displayEffort.toUpperCase()}（切换将自动匹配同系列变体）`
+                        : "调整当前模型的推理思考强度"
+                    }
                   />
                 )}
                 <button
@@ -3834,6 +3843,7 @@ export const ChatPane: React.FC<Props> = ({
                 groups={modelCatalog}
                 provider={provider}
                 model={model}
+                effort={displayEffort}
                 loading={loadingCatalog}
                 onSelect={onSelectModel}
                 onRefresh={onRefreshCatalog}
