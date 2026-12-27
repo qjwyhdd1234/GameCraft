@@ -314,14 +314,16 @@ class Journal:
         with closing(self.db._connect()) as conn, conn:
             yield conn
 
-    def accept(self, session, project, request, fingerprint, scope):
+    def accept(self, session, project, request, fingerprint, scope, *, active_run=None):
         rid = uid("run")
         scope["ownerPid"] = os.getpid()
         start_ts = _current_process_start_time()
         if start_ts is not None:
             scope["ownerStartTime"] = start_ts
         with self.connect() as c:
-            if c.execute(
+            # Do not admit another request while the session is busy. A retry may
+            # still need its own durable result, including an older finished run.
+            if not active_run and c.execute(
                 "INSERT OR IGNORE INTO agent_runs VALUES(?,?,?,?,?,'running',?,NULL,?)",
                 (rid, session, project, request, fingerprint, time.time(), encode(scope)),
             ).rowcount:
@@ -329,10 +331,21 @@ class Journal:
             old = c.execute(
                 "SELECT * FROM agent_runs WHERE session=? AND request=?", (session, request)
             ).fetchone()
+            if old is None:
+                raise ValueError("该会话正在执行，请使用追加指令。")
             if old["project"] != project or old["hash"] != fingerprint:
                 raise ValueError("重复请求的内容或项目已改变。")
             if not old["response"]:
-                raise ValueError(f"已有任务 {old['run']}，状态 {old['state']}，未重复提交。")
+                running = old["state"] == "running" and (not active_run or active_run == old["run"])
+                if running and not active_run:
+                    try:
+                        owner = json.loads(old["scope"])
+                        running = isinstance(owner, dict) and probe_process_liveness(
+                            owner.get("ownerPid"), expected_start=owner.get("ownerStartTime")
+                        ) == "alive"
+                    except (ValueError, TypeError, OverflowError):
+                        running = False
+                return old["run"], {"_pending_result": True, "running": running}
             return old["run"], json.loads(old["response"])
 
     def event(self, rid, kind, data):
@@ -553,6 +566,10 @@ class Journal:
             "summary": str(res.get("summary") or "")[:240],
             "updatedAt": row["updated"],
         }
+        if tool == "project.commit_stage" and isinstance(res.get("changes"), list):
+            item["committedPaths"] = [x["path"] for x in res["changes"][:8]
+                                      if isinstance(x, dict) and isinstance(x.get("path"), str)]
+            item["undoScope"] = "whole_batch"
         changed_lines = str(res.get("changedLines") or "").strip()
         if changed_lines:
             item["changedLines"] = " ".join(changed_lines.split())[:160]

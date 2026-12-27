@@ -139,6 +139,75 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         undo_tok = json.loads(ops[0]["result"])["undoToken"]
         return rid, op_id, undo_tok
 
+    async def test_http_recover_preview_confirm_replay_and_undo_after_restart(self) -> None:
+        from fastapi.testclient import TestClient
+        from gas.app import create_app, get_local_auth_token
+
+        x = "const speed = 660;\nconst jump = 420;\n"
+        rid, oid, secret = await self._seed_and_patch("game.js", x, "660", "760")
+        path = self.root_a / "game.js"
+        z = "// 人工改动\n" + x.replace("660", "760")
+        path.write_text(z)
+        hdr = {"X-GameCraft-Token": get_local_auth_token()}
+        def connect():
+            return TestClient(create_app(config_store=self.cfg, db=self.db),
+                              base_url="http://127.0.0.1", client=("127.0.0.1", 1234))
+        c = connect()
+        ids = {"sessionId": self.sid_a, "projectId": self.pid_a}
+        def post(endpoint, **fields):
+            result = c.post("/api/agent/" + endpoint, json={**ids, **fields}, headers=hdr)
+            self.assertEqual(result.status_code, 200, result.text[:250])
+            self.assertNotIn(secret, result.text)
+            return result.json()
+
+        conflict = post("undo", undoToken=rid, operationId=oid, scope="operation")
+        self.assertFalse(conflict["ok"])
+        self.assertTrue(conflict["conflictDiagnostics"]["partialRecoveryEligible"])
+        self.assertEqual(conflict["conflictDiagnostics"]["operationId"], oid)
+        self.assertEqual(c.post("/api/agent/recover", json={}).status_code, 403)
+        preview = {"operationId": oid, "mode": "preview"}
+        other = self.db.create_session(self.pid_a)["id"]
+        self.assertFalse(post("recover", **preview, sessionId=other)["ok"])
+        self.assertFalse(post("recover", **preview, undoToken=rid)["ok"])
+        plan = post("recover", **preview)
+        self.assertTrue(plan["ok"], plan)
+        self.assertIn("660", plan["diffPreview"])
+        self.assertIn("760", plan["diffPreview"])
+        apply = dict(mode="apply", operationId=oid, recoveryPlanId=plan["recoveryPlanId"])
+        self.assertFalse(post("recover", **apply)["ok"])
+        self.assertFalse(post("recover", **apply, confirmed="true")["ok"])
+        apply["confirmed"] = True
+        self.assertFalse(post("recover", **apply, sessionId=other)["ok"])
+        self.assertEqual(path.read_text(), z)
+        z += "// 预览后又编辑\n"
+        path.write_text(z)
+        self.assertFalse(post("recover", **apply)["ok"])
+        self.assertEqual(path.read_text(), z)
+        apply["recoveryPlanId"] = post("recover", **preview)["recoveryPlanId"]
+        out = post("recover", **apply)
+        self.assertTrue(out.get("ok") and out.get("verified") and out.get("mutated"), str(out)[:550])
+        self.assertEqual(path.read_text(), z.replace("760", "660"))
+        receipt = out["operationReceipt"]
+        self.assertTrue(receipt["undoable"])
+        self.assertEqual(receipt["recoverySource"]["operationId"], oid)
+        self.assertEqual(receipt["recoverySource"]["turnId"], rid)
+        self.assertEqual(receipt["recoverySource"], out["systemMessage"]["meta"]["operationReceipt"]["recoverySource"])
+        self.assertEqual(receipt["undoToken"], out["systemMessage"]["meta"]["runId"])
+        self.assertNotEqual(receipt["undoToken"], rid)
+        self.assertNotIn("systemError", out["systemMessage"]["meta"])
+        c.close()
+        c = connect()
+        self.assertFalse(post("recover", **apply)["ok"])
+        restored = post("undo", undoToken=receipt["undoToken"], scope="turn")
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(path.read_text(), z)
+        self.assertFalse(post("recover", **apply)["ok"])
+        self.assertEqual(path.read_text(), z)
+        with self.agent.journal.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_runs WHERE state='running'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_operations WHERE run NOT IN (SELECT run FROM agent_runs)").fetchone()[0], 0)
+        c.close()
+
     def test_operation_recover_in_tool_catalog(self) -> None:
         entries = rtools.catalog(
             {"engineKind": "web", "allowStudio": False, "worker": False}
@@ -229,7 +298,10 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
             allow_studio=False,
             request_id="rc01_t2",
         )
-        self.assertEqual(r2["status"], "partial")
+        self.assertEqual(r2["status"], "completed")
+        self.assertTrue(r2["operationReceipt"]["undoable"])
+        self.assertNotIn("conflictDiagnostics", r2["operationReceipt"])
+        self.assertEqual(r2["operationReceipt"]["recoveredFailureCount"], 1)
         self.assertTrue(undo_diag_seen)
 
         expected_z_prime = "// 玩家手改注释 🚀\nconst config = {\n  speed: 660,\n  jump: 500,\n};\n"

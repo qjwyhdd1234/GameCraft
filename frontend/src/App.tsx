@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  AlertTriangle,
   ChevronDown,
   Copy,
   Crosshair,
@@ -572,6 +573,7 @@ export default function App() {
   const [destroyedBySnapshot, setDestroyedBySnapshot] = useState<Record<string, DestroyFxItem[]>>({});
   const destroyFxUntilRef = useRef<number>(0);
   const pendingSnapTimerRef = useRef<number | null>(null);
+  const [toastWarning, setToastWarning] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
   const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
@@ -1608,7 +1610,8 @@ export default function App() {
     };
   }, [showUsagePopover, showBrandMenu]);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, warning = false) => {
+    setToastWarning(warning);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     if (toastExitTimerRef.current) window.clearTimeout(toastExitTimerRef.current);
     setToastExiting(false);
@@ -2144,6 +2147,10 @@ export default function App() {
         if (sessId !== activeSessionIdRef.current) return;
         if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
             || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
+        if (data.type === "request_ack") {
+          if (data.code === "REQUEST_ID_CONFLICT") showToast("请求编号已占用，未替换原任务。");
+          return;
+        }
         if (data.type === "model_frame" && data.frameId) {
           const request = currentRequest.current;
           const turnId = data.turnId || data.runId;
@@ -2382,7 +2389,7 @@ export default function App() {
           }));
         } else if (data.type === "deliverable_ready" && data.deliverable) {
           presentDelivery(data.deliverable, sessId, curPid);
-        } else if (["done", "partial", "unknown", "cancelled", "error"].includes(data.type)) {
+        } else if (["done", "partial", "unknown", "cancelled", "error"].includes(data.type) || data.status === "already_running") {
           finishChat(data, sessId, curPid);
           api.listSessions(curPid).then((r) => {
             if (cancelled) return;
@@ -2646,6 +2653,99 @@ export default function App() {
     await send();
   };
 
+  const patchBoundReceipt = (source: OperationReceipt, change: (r: OperationReceipt) => OperationReceipt) => {
+    const matches = (r?: OperationReceipt | null): r is OperationReceipt =>
+      !!r && r.operationId === source.operationId && r.turnId === source.turnId &&
+      r.projectId === source.projectId && r.sessionId === source.sessionId;
+    setMessages(prev => prev.map(m => {
+      const current = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt;
+      if (!matches(current)) return m;
+      const next = change(current);
+      const wf = m.meta?.workflow;
+      return { ...m, meta: {
+        ...m.meta, operationReceipt: next,
+        workflow: wf && { ...wf, operationReceipt: next, conflictDiagnostics: next.conflictDiagnostics,
+          undoable: next.undoable, hostSummary: next.hostSummary },
+      } };
+    }));
+    setLiveIntentResolution(prev => matches(prev?.operationReceipt)
+      ? { ...prev, operationReceipt: change(prev.operationReceipt) } : prev);
+    setVoiceIntentResolution(prev => matches(prev?.operationReceipt)
+      ? { ...prev, operationReceipt: change(prev.operationReceipt) } : prev);
+  };
+
+  const executeConflictRecovery = async (receipt: OperationReceipt, mode: "preview" | "apply" | "keep") => {
+    const diag = receipt.conflictDiagnostics;
+    if (!diag || diag.userDecision === "applied" || diag.userDecision === "keep_current") return;
+    const { sessionId, projectId } = receipt;
+    const current = () => projectId === activeProjectIdRef.current && sessionId === activeSessionIdRef.current;
+    if (!current()) return;
+    const operationId = diag.operationId;
+    const lock = "recovery:" + operationId;
+    if (pendingUndo.current.has(lock)) return;
+    if (mode === "keep") {
+      patchBoundReceipt(receipt, r => ({ ...r, hostSummary: "已保留当前版本。",
+        conflictDiagnostics: { ...diag, userDecision: "keep_current", recoveryPlanId: undefined, notice: undefined } }));
+      return;
+    }
+    if (!operationId || !diag.partialRecoveryEligible || sendingRef.current || agentMode !== "agent") {
+      showToast("请在当前任务结束后切换到 Agent 模式，再查看恢复方案。", true);
+      return;
+    }
+    if (mode === "apply" && (!diag.recoveryPlanId || !diag.proposedDiffPreview ||
+        diag.userDecision !== "preview_requested")) return;
+    pendingUndo.current.add(lock);
+    try {
+      const result = await api.recoverOperation({
+        projectId, sessionId, operationId, mode,
+        ...(mode === "apply" ? { recoveryPlanId: diag.recoveryPlanId, confirmed: true as const } : {}),
+      });
+      if (!current()) return;
+      if (mode === "preview" && result.ok && result.verified && result.mutated === false &&
+          result.sourceOperationId === operationId && result.requiresUserConfirmation &&
+          result.recoveryPlanId && result.diffPreview?.trim()) {
+        patchBoundReceipt(receipt, r => ({ ...r, conflictDiagnostics: {
+          ...diag, recoveryPlanId: result.recoveryPlanId, proposedDiffPreview: result.diffPreview,
+          preservedManualEdits: result.preservedManualEdits, userDecision: "preview_requested",
+          expiresAt: result.expiresAt, notice: undefined,
+        } }));
+        return;
+      }
+      const message = result.systemMessage;
+      if (mode === "apply" && result.ok && result.verified && result.mutated &&
+          result.compensatesOperationId === operationId && result.operationReceipt?.undoable &&
+          message?.session_id === sessionId) {
+        patchBoundReceipt(receipt, r => ({ ...r, hostSummary: "已局部恢复，保留了其他修改。",
+          conflictDiagnostics: { ...diag, userDecision: "applied", recoveryPlanId: undefined, notice: undefined } }));
+        // The durable compensation has its own receipt. Retire only the matching transient notices.
+        const replaced = (r?: OperationReceipt | null) => r?.projectId === projectId &&
+          r.sessionId === sessionId && r.turnId === receipt.turnId && r.operationId === receipt.operationId;
+        setLiveIntentResolution(prev => replaced(prev?.operationReceipt) ? null : prev);
+        setVoiceIntentResolution(prev => replaced(prev?.operationReceipt) ? null : prev);
+        setMessages(prev => prev.some(m => m.id === message.id) ? prev : [...prev, message]);
+        refreshWorkspaceAfterRestore();
+        showToast("局部恢复已完成，可在新回执中撤回");
+        return;
+      }
+      const notice = result.code === "recovery_base_version_changed" ? "预览后文件又有修改。请重新查看差异。"
+        : result.code === "recovery_plan_expired" ? "预览已过期，请重新查看差异。"
+        : result.error || "没有收到完整恢复回执，请重新核对文件。";
+      patchBoundReceipt(receipt, r => ({ ...r, conflictDiagnostics: {
+        ...diag, ...result.conflictDiagnostics, recoveryPlanId: undefined, userDecision: undefined, notice,
+      } }));
+      showToast(notice, true);
+    } catch {
+      if (current()) {
+        patchBoundReceipt(receipt, r => ({ ...r, conflictDiagnostics: {
+          ...diag, recoveryPlanId: undefined, userDecision: undefined, notice: "未收到恢复结果，请先核对文件和操作记录。",
+        } }));
+        showToast("恢复结果尚未确认，请先核对文件。", true);
+      }
+    } finally {
+      pendingUndo.current.delete(lock);
+    }
+  };
+
   const executeReceiptUndo = async (
     resolution: Partial<IntentResolution> | null | undefined,
     receiptArg?: OperationReceipt | null,
@@ -2678,6 +2778,10 @@ export default function App() {
       }
       const reqOpId = undoOpts?.operationId ? String(undoOpts.operationId).trim() : undefined;
       const reqScope: "turn" | "operation" = undoOpts?.scope ?? (reqOpId ? "operation" : "turn");
+      if (receipt.conflictDiagnostics && (!reqOpId || reqOpId === receipt.conflictDiagnostics.operationId)) {
+        showToast("请先核对发生冲突的文件，其他改动可以单独撤回。", true);
+        return;
+      }
       const lockKey = reqOpId ? `${undoToken}:${reqOpId}` : undoToken;
       if (pendingUndo.current.has(lockKey)) return;
       pendingUndo.current.add(lockKey);
@@ -2712,40 +2816,25 @@ export default function App() {
             hostSummary: result.summary || result.error || r.hostSummary,
           };
         };
+        if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current) return;
         if (result.ok !== true) {
-          if (undoneIds.size > 0) {
-            setLiveIntentResolution(prev =>
-              prev?.operationReceipt?.undoToken === undoToken
-                ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
-                : prev
-            );
-            setVoiceIntentResolution(prev =>
-              prev?.operationReceipt?.undoToken === undoToken
-                ? { ...prev, operationReceipt: patchReceiptPartial(prev.operationReceipt) }
-                : prev
-            );
-            if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
-              refreshWorkspaceAfterRestore();
-              setMessages(prev => prev.map(m => {
-                if (m.meta?.operationReceipt?.undoToken !== undoToken) return m;
-                return {
-                  ...m,
-                  meta: {
-                    ...m.meta,
-                    workflow: m.meta.workflow
-                      ? {
-                          ...m.meta.workflow,
-                          undoable: remainingCount > 0,
-                          hostSummary: result.summary || result.error || m.meta.workflow.hostSummary,
-                        }
-                      : m.meta.workflow,
-                    operationReceipt: patchReceiptPartial(m.meta.operationReceipt),
-                  },
-                };
-              }));
-            }
+          const conflict = result.conflictDiagnostics;
+          if (undoneIds.size || conflict) {
+            patchBoundReceipt(receipt, current => {
+              const r = undoneIds.size ? patchReceiptPartial(current) : current;
+              if (!conflict) return r;
+              return {
+                ...r,
+                conflictDiagnostics: conflict,
+                recoveries: r.recoveries?.map(item => item.operationId === conflict.operationId
+                  ? { ...item, undoable: false } : item),
+                hostSummary: (undoneIds.size ? `已撤回 ${undoneIds.size} 项。` : "") + "文件有新修改，已暂停撤回。",
+              };
+            });
+            if (undoneIds.size) refreshWorkspaceAfterRestore();
           }
-          showToast(result.summary || result.error || "撤回未确认，请核对现场");
+          showToast(conflict ? "文件有新修改，已保留当前版本。请查看冲突详情。" :
+            result.summary || result.error || "撤回未确认，请核对现场", true);
           return;
         }
         const isPartial = Boolean(result.partialUndo && remainingCount > 0);
@@ -2767,6 +2856,18 @@ export default function App() {
         if (sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
           refreshWorkspaceAfterRestore();
           setMessages(prev => prev.map(m => {
+            const source = receipt.recoverySource;
+            const prior = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt;
+            if (!isPartial && source && prior && prior.projectId === projectId && prior.sessionId === sessionId &&
+                prior.turnId === source.turnId && prior.conflictDiagnostics?.operationId === source.operationId) {
+              const updated = { ...prior, conflictDiagnostics: null, hostSummary: "局部恢复已撤回，文件回到恢复前的版本。",
+                recoveries: prior.recoveries?.map(item => item.operationId === source.operationId && !item.undone
+                  ? { ...item, undoable: true } : item) };
+              const wf = m.meta?.workflow;
+              return { ...m, meta: { ...m.meta, operationReceipt: updated, workflow: wf && {
+                ...wf, operationReceipt: updated, conflictDiagnostics: null, hostSummary: updated.hostSummary,
+              } } };
+            }
             if (m.meta?.operationReceipt?.undoToken !== undoToken) return m;
             if (isPartial) {
               return {
@@ -4426,6 +4527,7 @@ export default function App() {
               onUndoLatestIntent={async (receipt, opts) => {
                 await executeReceiptUndo(liveIntentResolution, receipt, opts);
               }}
+              onRecoverConflict={executeConflictRecovery}
               onConfirmPendingIntent={confirmPendingIntent}
               onUndoCheckpoint={async (cpId) => {
                 try {
@@ -5122,7 +5224,7 @@ export default function App() {
 
       {toastMsg && (
         <div className={`toast ${toastExiting ? "exiting" : ""}`}>
-          <CheckCircle2 size={14} color="var(--green)" />
+          {toastWarning ? <AlertTriangle size={14} color="var(--amber)" /> : <CheckCircle2 size={14} color="var(--green)" />}
           <span>{toastMsg}</span>
         </div>
       )}

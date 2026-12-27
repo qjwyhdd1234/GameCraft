@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import test_v01012_desktop_journey as base
-from gas.agent.runtime import loop as loop_mod, tasks
+from gas.agent.runtime import loop as loop_mod, operations, tasks
 from gas.agent.runtime.telemetry import TurnTelemetry
 from gas.agent.telemetry import (
     TurnMetricsAccumulator,
@@ -257,6 +257,55 @@ class GroupDLoopIntegrationTests(unittest.IsolatedAsyncioTestCase):
             root=self.root_a,
         )
 
+    async def test_search_version_survives_compaction_and_expires_on_patch(self) -> None:
+        def edit(p):
+            hit = p["ledger"]["searchHits"]["game.js"]
+            self.assertIn("660", hit["lines"]["1"])
+            return _call("project.patch", path="game.js", oldText="660", newText="760", baseVersion=hit["version"])
+
+        result = await self._turn("search_version", "提速", [
+            _observe("project.search", query="660"),
+            _observe("project.list"),
+            _observe("project.read_range", path="game.js"),
+            _observe("project.list"),
+            edit, _finish("已修改"),
+        ])
+        self.assertTrue(result["ok"], result.get("message"))
+        self.assertEqual(self.path.read_bytes(), b"const speed = 760;\n")
+        self.assertNotIn("searchHits", self.prompts[-1].get("ledger", {}))
+        self.assertEqual(self.prompts[1]["results"][0]["fileVersions"]["game.js"],
+                         self.prompts[4]["ledger"]["searchHits"]["game.js"]["version"])
+
+    async def test_search_evidence_expires_on_external_edit_and_cannot_authorize_stale_patch(self) -> None:
+        def manual(p):
+            self.path.write_bytes(b"const speed = 660; // hand edit\n")
+            return _observe("project.list")
+
+        def stale_edit(p):
+            self.assertNotIn("searchHits", p.get("ledger", {}))
+            self.assertNotIn("fileVersions", p["results"][0])
+            self.assertNotIn("matches", p["results"][0])
+            return _call("project.patch", path="game.js", oldText="660", newText="760",
+                         baseVersion=self.prompts[1]["results"][0]["fileVersions"]["game.js"])
+
+        await self._turn("search_stale", "提速", [
+            _observe("project.search", path="game.js", query="660"),
+            manual, stale_edit, _finish("版本已变更", "cannot_complete"),
+        ])
+        self.assertIn("game.js", self.prompts[1]["ledger"]["searchHits"])
+        self.assertEqual(self.path.read_bytes(), b"const speed = 660; // hand edit\n")
+        self.assertEqual(self.prompts[-1]["results"][-1]["tool"], "project.patch")
+        self.assertFalse(self.prompts[-1]["results"][-1]["ok"])
+
+    def test_search_matches_fold_on_mutation(self) -> None:
+        search = dict(tool="project.search", ok=True, path=".", matches=[{"path": "game.js", "preview": "660"}],
+                      fileVersions={"game.js": "old"})
+        patch_item = dict(tool="project.patch", ok=True, mutated=True, path="game.js")
+        folded = loop_mod._compact_results_list([search, patch_item])[0]
+        self.assertTrue(folded["supersededByMutation"])
+        self.assertNotIn("matches", folded)
+        self.assertNotIn("fileVersions", folded)
+
     async def test_unresolved_summary_and_post_reject_metrics_on_undo_conflict(self) -> None:
         def edit(p):
             v = p["results"][-1]["version"]
@@ -330,6 +379,127 @@ class GroupDLoopIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.old, prompt_text)
         self.assertNotIn("op_foreign_1", prompt_text)
         self.assertNotIn("run_old_1", prompt_text)
+
+    async def test_commit_stage_binds_actual_files_in_loop_ledger_and_receipt(self) -> None:
+        def stage(p):
+            v = p["results"][-1]["version"]
+            return _call("project.stage", items=[
+                {"op":"patch", "path":"game.js", "oldText":"660", "newText":"760", "baseVersion":v},
+                {"op":"create", "path":"intro.txt", "content":"// introduction", "expectedAbsent": True},
+            ])
+
+        def commit(p):
+            row = p["results"][-1]
+            info = row.get("data") or row
+            return _call("project.commit_stage", stageId=info["stageId"], manifestDigest=info["manifestDigest"])
+
+        goals = [{"id":"g1","target":"game.js","effect":"modify"},
+                 {"id":"g2","target":"intro.txt","effect":"create"}]
+        out = await self._turn("staged-binding", "调整速度并新增说明", [
+            {**_observe("project.read", path="game.js"), "goals": goals},
+            stage, commit, _finish("已核验修改"),
+        ])
+        self.assertEqual(out["status"], "completed", str(out.get("missingEvidenceDetails"))[:300])
+        self.assertEqual(out["goalCoverage"], "satisfied")
+        self.assertCountEqual(out["verifiedTargets"], ["game.js","intro.txt"])
+        self.assertTrue(out["codeWriteVerified"])
+        self.assertIn("760", self.path.read_text())
+        self.assertEqual((self.root_a / "intro.txt").read_text(), "// introduction")
+        done = self.j.list_tasks(self.old, self.pid)[0]["completedOps"]
+        self.assertEqual(done[-1]["committedPaths"], ["game.js","intro.txt"])
+        self.assertNotIn("introduction", json.dumps(done))
+
+        op = done[-1]["callId"]
+        ctx = self.ctx(self.old)
+        listed = await operations.invoke(self.agent, "operation.history", {}, ctx)
+        entry = next(x for x in listed["data"]["operations"] if x["operationId"] == op)
+        self.assertCountEqual(entry["committedPaths"], ["game.js", "intro.txt"])
+        self.assertNotIn("660", str(entry.get("committedPaths")))
+        delta_args = {"operationId": op, "path": "game.js"}
+        view = await operations.invoke(self.agent, "operation.history", delta_args, ctx)
+        self.assertTrue(view["ok"], view)
+        self.assertFalse(view["mutated"])
+        self.assertIn("-const speed = 660", view["data"]["diffPreview"])
+        self.assertIn("+const speed = 760", view["data"]["diffPreview"])
+        self.assertNotIn("introduction", str(view))
+        self.assertNotIn("undoToken", str(view))
+        for params, session in [(delta_args, self.new), (dict(delta_args, path="../game.js"), self.old),
+                                (dict(delta_args, path="intro.txt"), self.old)]:
+            rejected = await operations.invoke(self.agent, "operation.history", params, self.ctx(session))
+            self.assertFalse(rejected["ok"])
+            self.assertNotIn("660", str(rejected))
+        def selective(p):
+            info = p["results"][-1]
+            return _call("project.patch", path="game.js", baseVersion=(info.get("data") or info)["version"],
+                         oldText="760", newText="660")
+        res = await self._turn("selective", "仅恢复速度", [
+            _call("operation.recover", mode="preview", operationId=op),
+            _observe("operation.history", **delta_args), selective, _finish("已恢复速度"),
+        ])
+        self.assertEqual(res["status"], "completed", str(res.get("error")))
+        self.assertIn("660", self.path.read_text())
+        self.assertEqual((self.root_a / "intro.txt").read_text(), "// introduction")
+        self.path.write_text("const speed = 990;")
+        stale = await operations.invoke(self.agent, "operation.history", delta_args, ctx)
+        self.assertFalse(stale["ok"])
+        self.assertNotIn("660", str(stale))
+        self.assertNotIn("990", str(stale))
+
+    async def test_task_revision_preserves_history_and_rejects_invalid_batch(self) -> None:
+        goals = [{"id":"g1","target":"game.js","effect":"modify","label":"速度"}]
+        new = {"id":"g2","target":"game.js","effect":"modify","label":"新的速度"}
+        update = {"action":"replace","goalId":"g1","newGoal":new}
+        await self._turn("revision", "修订目标后等待", [
+            _call("task.create", title="调整", goals=goals),
+            _call("task.revise", updates=[update,{"action":"cancel","goalId":"missing"}]),
+            _call("task.revise", updates=[update]), _finish("等待确认", "answer"),
+        ])
+        rows = self.j.list_tasks(self.old,self.pid)[0]["goals"]
+        self.assertEqual([(g["id"],g["status"]) for g in rows],[("g1","superseded"),("g2","pending")])
+        self.assertEqual(rows[1]["label"], "新的速度")
+        self.assertEqual(rows[1]["replaces"], "g1")
+
+    async def test_task_complete_cannot_erase_unverified_goals(self) -> None:
+        goals = [{"id": "g1", "target": "missing.txt", "effect": "create"}]
+        out = await self._turn("no-write", "创建文件", [
+            _call("task.create", title="新增文件", goals=goals),
+            _call("task.complete"), _finish("已完成"),
+        ])
+        self.assertNotEqual(self.j.list_tasks(self.old, self.pid)[0]["status"], "completed")
+        self.assertEqual(out["goalCoverage"], "incomplete")
+        self.assertNotEqual(out["status"], "completed")
+        self.assertFalse((self.root_a / "missing.txt").exists())
+
+    async def test_task_complete_preserves_verified_coverage(self) -> None:
+        goals = [{"id": "g1", "target": "intro.txt", "effect": "create"}]
+        out = await self._turn("write-close", "创建文件", [
+            _call("task.create", title="新增文件", goals=goals),
+            _call("project.create", path="intro.txt", content="hi"),
+            _call("task.complete"), _finish("已完成"),
+        ])
+        self.assertEqual(out["goalCoverage"], "satisfied")
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(self.j.list_tasks(self.old, self.pid)[0]["status"], "completed")
+        self.assertEqual((self.root_a / "intro.txt").read_text(), "hi")
+
+    async def test_revised_same_path_requires_new_verification(self) -> None:
+        def edit(p):
+            return _call("project.patch", path="game.js", oldText="660", newText="760",
+                         baseVersion=p["results"][-1]["version"])
+
+        old = {"id": "g1", "target": "game.js", "effect": "modify", "label": "加速"}
+        new = dict(old, id="g2", label="恢复初速")
+        out = await self._turn("revised", "先加速再恢复", [
+            _call("task.create", title="两次调整", goals=[old]),
+            _observe("project.read", path="game.js"), edit,
+            _call("task.revise", updates=[{"action": "replace", "goalId": "g1", "newGoal": new}]),
+            _call("task.complete"), _finish("已完成"),
+        ])
+        self.assertEqual(out["goalCoverage"], "incomplete")
+        self.assertEqual(out["status"], "partial")
+        self.assertEqual(out["missingEvidenceDetails"][0]["goalId"], "g2")
+        self.assertIn("760", self.path.read_text())
+        self.assertNotEqual(self.j.list_tasks(self.old, self.pid)[0]["status"], "completed")
 
     async def test_invalid_goal_binding_returns_feedback_to_model(self) -> None:
         await self._turn(

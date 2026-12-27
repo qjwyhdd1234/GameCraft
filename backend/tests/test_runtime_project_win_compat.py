@@ -185,7 +185,12 @@ class TestRuntimeProjectWinCompat(unittest.TestCase):
                     proj_mod.invoke(None, "project.undo", {"undoToken": c2["undoToken"]}, _ctx(root, data, call_id="u3"))
                 )
                 self.assertFalse(u_conflict["ok"])
-                self.assertIn("Undo conflict", u_conflict["summary"])
+                self.assertEqual(u_conflict["status"], "conflict")
+                self.assertEqual(u_conflict["errorCode"], "UNDO_CONFLICT")
+                self.assertIs(u_conflict["mutated"], False)
+                self.assertIs(u_conflict["verified"], False)
+                self.assertTrue(u_conflict["summary"].strip())
+                self.assertEqual((root / "src/ext.lua").read_text(encoding="utf-8"), "return 999\n")
 
     def test_win_fallback_security_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:

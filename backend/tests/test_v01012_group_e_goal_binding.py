@@ -41,7 +41,7 @@ class TestGroupEGoalBindingAndRevision(unittest.TestCase):
                 if raw.get("description"):
                     self.assertEqual(norm["description"], raw["description"])
 
-    def test_validate_goal_binding_rejects_illegal_effect_and_prose_target(self) -> None:
+    def test_validate_goal_binding_rejects_illegal_effect_and_keeps_target_opaque(self) -> None:
         bad_effects = ["", "speed_up", "fix_everything", "magic"]
         for eff in bad_effects:
             with self.subTest(effect=eff):
@@ -54,7 +54,7 @@ class TestGroupEGoalBindingAndRevision(unittest.TestCase):
                 self.assertTrue(res["reason"])
                 self.assertTrue(res["hint"])
 
-        prose_targets = [
+        opaque_targets = [
             "把玩家移动速度调快一点",
             "把标题改成星河远航",
             "恢复到原值660",
@@ -64,15 +64,21 @@ class TestGroupEGoalBindingAndRevision(unittest.TestCase):
             "修改 index.html，保留后缀",
             "update src/game.js to be faster than before",
         ]
-        for tgt in prose_targets:
+        for tgt in opaque_targets:
             with self.subTest(target=tgt):
                 res = contracts.validate_goal_binding(
                     {"id": "g_prose", "target": tgt, "effect": "modify"}
                 )
-                self.assertFalse(res["valid"])
-                self.assertEqual(res["code"], "prose_in_target")
-                self.assertEqual(res["field"], "target")
-                self.assertIn("label", res["hint"])
+                self.assertTrue(res["valid"], res)
+                self.assertEqual(res["code"], "ok")
+                self.assertEqual(res["normalized"]["target"], tgt)
+
+                cov, unsat = delivery.evaluate_goals([res["normalized"]], goal_evidence=[{
+                    "tool": "project.patch", "goalId": "g_prose", "target": "src/game.js",
+                    "effect": "modify", "mutated": True, "verified": True,
+                }])
+                self.assertEqual(cov, "incomplete")
+                self.assertEqual(unsat[0]["goalId"], "g_prose")
 
         unbound = contracts.validate_goal_binding(
             {"id": "g_desc", "label": "把标题改成星河远航", "target": "", "effect": "modify"}
@@ -90,6 +96,25 @@ class TestGroupEGoalBindingAndRevision(unittest.TestCase):
         missing_id = contracts.validate_goal_binding({"target": "src/game.js", "effect": "modify"})
         self.assertFalse(missing_id["valid"])
         self.assertEqual(missing_id["code"], "missing_id")
+
+    def test_binding_checks_schema_and_exact_target_without_word_rules(self) -> None:
+        goal = {"id":"g","target":"场景/这是一个长名字，路径 with spaces.js","effect":"modify"}
+        self.assertTrue(contracts.validate_goal_binding(goal)["valid"])
+        for patch in ({"id":7}, {"goalId":"other"}, {"target":["file"]}, {"target":"./"}, {"target":"\x00"}):
+            self.assertFalse(contracts.validate_goal_binding({**goal, **patch})["valid"])
+        ev = {"goalId":"g","tool":"project.patch","mutated":True,"verified":True,
+              "effect":"patch","target":goal["target"]}
+        self.assertEqual(delivery.evaluate_goals([goal], goal_evidence=[ev])[0],"satisfied")
+        for target in ("project", "wrong.js"):
+            self.assertEqual(delivery.evaluate_goals([{**goal, "target":target}], goal_evidence=[ev])[0],"incomplete")
+
+    def test_stage_rollback_cannot_be_resurrected_by_alias_or_changed_paths(self) -> None:
+        goal = {"id":"g","target":"a.js","effect":"modify"}
+        ev = {"tool":"project.commit_stage","mutated":True,"verified":True,"status":"committed",
+              "effect":"modify","goalId":"g","target":"a.js","targetAliases":["a.js"]}
+        for detail in ({}, {"changes":[]}, {"changes":[{"path":"a.js","op":"patch","status":"rolled_back"}],
+                       "committedPaths":["a.js"],"changedPaths":["a.js"]}):
+            self.assertEqual(delivery.evaluate_goals([goal], goal_evidence=[{**ev, **detail}])[0],"incomplete")
 
     def test_revise_goals_replace_keep_cancel_add_preserves_history(self) -> None:
         initial = [

@@ -14168,7 +14168,7 @@ html.is-macos .qpt-err-badge {
   font-size: 12px;
   background: rgba(245, 158, 11, 0.12);
   border-bottom: 1px solid rgba(245, 158, 11, 0.28);
-  color: #fde68a;
+  color: var(--ink);
 }
 
 .web-export-choice-actions {
@@ -14178,3 +14178,31 @@ html.is-macos .qpt-err-badge {
 }
 
 
+
+.gc-recovery {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
+  border-radius: 10px;
+  background: var(--amber-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.gc-recovery strong, .gc-recovery-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.gc-recovery strong svg { color: var(--amber); }
+.gc-recovery code { display: block; font: 12px/1.5 var(--font-mono); }
+.gc-recovery pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  max-height: 220px;
+  white-space: pre-wrap;
+  overflow: auto;
+  font: 12px/1.5 var(--font-mono);
+}
+.gc-recovery-closed { color: var(--ink-2); overflow-wrap: anywhere; }

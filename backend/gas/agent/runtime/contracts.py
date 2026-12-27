@@ -35,9 +35,6 @@ VALID_GOAL_STATUSES: frozenset[str] = frozenset(
 INACTIVE_GOAL_STATUSES: frozenset[str] = frozenset({"superseded", "cancelled"})
 GOAL_REVISION_ACTIONS: frozenset[str] = frozenset({"replace", "keep", "cancel", "add"})
 
-_GOAL_PROSE_PUNCT_RE = re.compile(r"[\r\n。，；！？、;!?]")
-_GOAL_HANDLE_DELIM_RE = re.compile(r"[/\\.:_#@\[\]=\-+]")
-_GOAL_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}$")
 _ALLOWED_GOAL_FIELDS: frozenset[str] = frozenset(
     {
         "id",
@@ -227,6 +224,8 @@ def infer_read_query_key(
 
 def infer_operation_effect(tool: str, args: dict | None = None) -> str:
     t = str(tool or "").strip().lower()
+    if t == "operation.recover" and str((args or {}).get("mode", "")).strip().lower() == "preview":
+        return "read"
     if t == "web.build":
         return "build"
     if t in ("web.export", "mini.export"):
@@ -342,27 +341,6 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _looks_like_unbound_prose_target(raw_target: str) -> bool:
-    """Structural check separating natural-language prose from concrete paths/handles (no keyword routing)."""
-    s = str(raw_target or "").strip()
-    if not s:
-        return False
-    if _GOAL_PROSE_PUNCT_RE.search(s):
-        return True
-    if s.startswith(("#", ".", "[")):
-        return len(s.split()) > 3
-    tokens = s.split()
-    if len(tokens) > 1:
-        has_path_sep = ("/" in s) or ("\\" in s)
-        if has_path_sep and _GOAL_FILE_EXT_RE.search(s) and len(tokens) <= 3:
-            return False
-        return True
-    has_non_ascii = any(ord(ch) > 127 for ch in s)
-    if has_non_ascii and not _GOAL_HANDLE_DELIM_RE.search(s) and len(s) >= 7:
-        return True
-    return False
-
-
 def normalize_goal(
     goal: dict,
     *,
@@ -408,10 +386,12 @@ def normalize_goal(
 
 
 def validate_goal_binding(goal: dict | None) -> dict:
-    """Validate that a goal cleanly separates natural-language intent from verifiable target/effect bindings.
+    """Validate the goal wire contract while preserving model-selected bindings.
 
     Returns {"valid": bool, "code": str, "field": str, "reason": str, "hint": str, "normalized": dict | None}.
-    Never silently coerces an illegal effect or prose target into a valid binding.
+    Target meaning is established by tool observations and verified host evidence.
+    This layer validates type, size, identity, and effect fields. It does not
+    guess whether a target is valid by inspecting its characters.
     """
     if not isinstance(goal, dict):
         return {
@@ -422,6 +402,14 @@ def validate_goal_binding(goal: dict | None) -> dict:
             "hint": "请提供包含 id/goalId、target、effect（以及可选 label/description）的目标对象。",
             "normalized": None,
         }
+
+    for key in ("id", "goalId", "target", "effect", "label", "description"):
+        if key in goal and not isinstance(goal[key], str):
+            return {"valid": False, "code": "invalid_type", "field": key,
+                    "reason": f"{key} 必须为字符串。", "hint": "请修正目标字段类型。", "normalized": None}
+    if "goalId" in goal and "id" in goal and goal["goalId"].strip() != goal["id"].strip():
+        return {"valid": False, "code": "conflicting_id", "field": "goalId",
+                "reason": "目标标识不一致。", "hint": "请只提供一个唯一目标标识。", "normalized": None}
 
     gid = str(goal.get("goalId") or goal.get("id") or "").strip()
     if not gid or len(gid) > 128:
@@ -461,7 +449,7 @@ def validate_goal_binding(goal: dict | None) -> dict:
     label = str(goal.get("label") or "").strip()
     description = str(goal.get("description") or "").strip()
     if status not in INACTIVE_GOAL_STATUSES:
-        if not raw_target:
+        if not normalize_target(raw_target) or "\0" in raw_target:
             if label or description:
                 return {
                     "valid": False,
@@ -488,16 +476,6 @@ def validate_goal_binding(goal: dict | None) -> dict:
                 "hint": "target 应为标准化文件路径或对象句柄，长句描述请放入 label/description。",
                 "normalized": None,
             }
-        if _looks_like_unbound_prose_target(raw_target):
-            return {
-                "valid": False,
-                "code": "prose_in_target",
-                "field": "target",
-                "reason": f"目标 {gid} 的 target 疑似未绑定的自然语言描述：{raw_target[:80]!r}。",
-                "hint": "请将自然语言意图放入 label/description，先用只读工具探索工程，再将具体文件路径（如 src/game.js）、选择器（如 #score）或对象句柄填入 target。",
-                "normalized": None,
-            }
-
     return {
         "valid": True,
         "code": "ok",
@@ -594,14 +572,14 @@ def revise_goals(
                 continue
             new_g = dict(check["normalized"])
             new_gid = new_g["goalId"]
-            if new_gid in index_by_id and goals[index_by_id[new_gid]].get("status") not in INACTIVE_GOAL_STATUSES:
+            if new_gid in index_by_id:
                 errors.append(
                     {
                         "index": u_idx,
                         "action": action,
                         "goalId": new_gid,
                         "code": "duplicate_goal_id",
-                        "reason": f"活跃目标 {new_gid} 已存在，不能静默覆盖。",
+                        "reason": f"目标 {new_gid} 已存在，不能静默覆盖。",
                         "hint": "如需替换请使用 action='replace'，或为新目标分配唯一 goalId。",
                     }
                 )
@@ -813,6 +791,7 @@ class Decision:
             raise ValueError("goals 格式错误")
         else:
             parsed_list = []
+            goal_ids: set[str] = set()
             for g in raw_goals:
                 if not isinstance(g, dict) or set(g) - _ALLOWED_GOAL_FIELDS:
                     raise ValueError("goals 条目格式错误")
@@ -828,6 +807,9 @@ class Decision:
                     or not effect.strip()
                 ):
                     raise ValueError("goals 条目缺少 id/target/effect")
+                if ("id" in g and "goalId" in g and g["id"] != g["goalId"]) or gid.strip() in goal_ids:
+                    raise ValueError("goals 条目标识重复或冲突")
+                goal_ids.add(gid.strip())
                 entry = {
                     "id": gid.strip(),
                     "target": normalize_target(target),

@@ -127,9 +127,9 @@ SCHEMAS: dict[str, str] = {
     "project.read": "{path} -> content, version (existing UTF-8 project text, max 32 KiB)",
     "project.read_range": "{path, startLine?:1, endLine?:200, maxChars?:16000, cursor?} -> paged lines/chars for large project files (up to 512 KiB)",
     "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
-    "project.search": "{query, path?:'dir or single relative file (default .)', glob?:'*.js', regex?:bool, caseSensitive?:bool, maxResults?:50} -> matches[{path,line,column,preview}]",
+    "project.search": "{query, path?:'dir or single relative file (default .)', glob?:'*.js', regex?:bool, caseSensitive?:bool, maxResults?:50} -> matches[{path,line,column,preview}], fileVersions[path] for up to 8 matching files",
     "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
-    "project.patch": "{path, baseVersion: read.version, oldText, newText} unique exact replacement, 32 KiB each",
+    "project.patch": "{path, baseVersion: read.version or search.fileVersions[path], oldText, newText} unique exact replacement, 32 KiB each",
     "project.replace_file": "{path, baseVersion: read.version, content} replace an existing file atomically with version guard (max 32 KiB); prefer for full-file rewrites",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
@@ -888,7 +888,7 @@ def _write(name, args, ctx, pending, stack):
                 "mutated": False,
                 "status": "conflict",
                 "errorCode": "UNDO_CONFLICT",
-                "summary": "Undo conflict; file has changed",
+                "summary": "撤回冲突：文件已被修改，当前版本保持不变。",
                 "conflictDiagnostics": diag,
             }
         updated = original["before"]
@@ -1269,12 +1269,18 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
     files_scanned = 0
     truncated = False
 
-    def _scan_content(rel_posix: str, content: str) -> None:
+    # Keep the exact identity read alongside each match. Never re-stat a newer
+    # file and associate its version with text from an older snapshot.
+    file_versions: dict[str, str] = {}
+
+    def _scan_content(rel_posix: str, content: str, version: str) -> None:
         nonlocal truncated
         for idx, line in enumerate(content.splitlines(), 1):
             m = pattern.search(line)
             if not m:
                 continue
+            if len(file_versions) < 8 and len(rel_posix) <= 256:
+                file_versions[rel_posix] = version
             matches.append(
                 {
                     "path": rel_posix,
@@ -1325,10 +1331,10 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
                     continue
                 files_scanned += 1
                 try:
-                    content, _, _ = _read(dir_handle, item.name, max_bytes=_SEARCH_MAX_FILE_BYTES)
+                    content, version, _ = _read(dir_handle, item.name, max_bytes=_SEARCH_MAX_FILE_BYTES)
                 except (_Denied, OSError, UnicodeDecodeError):
                     continue
-                _scan_content(rel_posix, content)
+                _scan_content(rel_posix, content, version)
 
     # Resolve an explicit single file or directory beneath its validated parent.
     # Never widen to adjacent files or the whole project on an invalid path.
@@ -1394,7 +1400,7 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
     if is_file and parent is not None:
         if not glob_pat or fnmatch.fnmatch(leaf, glob_pat) or fnmatch.fnmatch(rel_base, glob_pat):
             try:
-                content, _, _ = _read(parent, leaf, max_bytes=_SEARCH_MAX_FILE_BYTES)
+                content, version, _ = _read(parent, leaf, max_bytes=_SEARCH_MAX_FILE_BYTES)
             except UnicodeDecodeError:
                 raise _ProjectError(
                     "UNSUPPORTED_FILE",
@@ -1402,7 +1408,7 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
                     "Target a UTF-8 source file.",
                 )
             files_scanned = 1
-            _scan_content(rel_base, content)
+            _scan_content(rel_base, content, version)
     else:
         start_dir = _directory(stack, root, base_parts, data)
         _walk(start_dir, base_parts)
@@ -1412,6 +1418,7 @@ def _search_project(stack, root, data, args, active, text_types=_TEXT):
         query=query,
         path=rel_base,
         matches=matches,
+        fileVersions=file_versions,
         totalMatches=len(matches),
         filesScanned=files_scanned,
         truncated=truncated,
@@ -1645,6 +1652,39 @@ def _read_live_for_stage(root: Path, data: Path, path: str, limit: int) -> tuple
         except FileNotFoundError:
             return None, None, 0o600
         return _snapshot(parent, parts[-1], max_bytes=limit)
+
+
+def verified_batch_diff(ctx, token, path):
+    """Read one small text delta only while the exact committed file remains current."""
+    try:
+        root, data = ctx["root"], ctx["dataDir"]
+        scope, _ = _stage_scope(ctx)
+        _require(ctx["context_ok"]() and isinstance(path, str) and bool(path))
+        _parts(path)
+        _require(Path(path).suffix.lower() in _text_types(ctx))
+        with ExitStack() as stack:
+            folder = _directory(stack, data / ".project-ops", [], data)
+            original = _record(folder, token, scope)
+            _require(original and original.get("tool") == "project.commit_stage")
+            rows = [x for x in original["items"] if x.get("path") == path]
+            _require(len(rows) == 1 and rows[0].get("op") in ("patch", "replace"))
+            before = rows[0]["beforeContent"]
+            limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
+            _require(isinstance(before, str))
+            _validate(before, max_bytes=limit)
+            now, version, _ = _read_live_for_stage(root, data, path, limit)
+            _require(now is not None and version and version == rows[0]["afterVersion"])
+            _validate(now, max_bytes=limit)
+            # Bound the diff work and output. Never return full file snapshots or private handles.
+            _require(max(before.count("\n"), now.count("\n")) <= 5000)
+            lines = list(difflib.unified_diff(before.splitlines(), now.splitlines(), n=0, lineterm=""))
+            _require(2 < len(lines) <= 64)
+            delta = "\n".join(lines[2:])
+            _require(0 < len(delta) <= 4000 and ctx["context_ok"]())
+            _validate(delta, max_bytes=8192)
+            return {"path": path, "version": version, "diffPreview": delta}
+    except (_Denied, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None, *, live_ident: dict | None = None) -> bool:
@@ -2500,6 +2540,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         stageId=stage_id,
         manifestDigest=req_digest,
         changes=committed_changes,
+        changedPaths=[ch["path"] for ch in committed_changes],
         writtenBytes=total_written_bytes,
         undoToken=commit_token,
         conflicts=[],

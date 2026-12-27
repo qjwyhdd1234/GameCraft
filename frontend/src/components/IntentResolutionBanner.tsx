@@ -65,7 +65,9 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   const isGatedPending =
     (isConflict || isHighRisk || isPendingApproval) &&
     (!receiptStatus || receiptStatus === "awaiting_confirmation" || receiptStatus === "awaiting_approval");
-  const showUndo = Boolean(onUndo) && canUndoIntentResolution(resolution);
+  const recovery = receipt?.conflictDiagnostics;
+  // The banner is a turn-level action. Only the receipt card can select an unaffected sibling.
+  const showUndo = !recovery && Boolean(onUndo) && canUndoIntentResolution(resolution);
 
   const runtime = strategy === "runtime" || receipt?.undoKind === "runtime";
   const statusOpts = {
@@ -78,7 +80,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
     receiptStatus === "undone" ||
     receipt?.mutationStatus === "undone" ||
     receipt?.goalCoverage === "undone";
-  const uncertain = receiptStatus === "unknown" || receiptStatus === "partial";
+  const uncertain = Boolean(recovery) || receiptStatus === "unknown" || receiptStatus === "partial";
   const mutLabel = mutationStatusLabel(receipt?.mutationStatus);
   const covLabel = goalCoverageLabel(receipt?.goalCoverage);
   const verifiedTargets = Array.isArray(receipt?.verifiedTargets) ? receipt!.verifiedTargets.filter(Boolean) : [];
@@ -109,7 +111,8 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(245, 158, 11, 0.38)",
         accent: "var(--amber)",
         badgeBg: "rgba(245, 158, 11, 0.15)",
-        label: statusLabel(receiptStatus, statusOpts),
+        label: recovery ? (recovery.userDecision === "keep_current" ? "已保留当前版本"
+          : recovery.userDecision === "applied" ? "已局部恢复" : "撤回遇到冲突") : statusLabel(receiptStatus, statusOpts),
         icon: <AlertTriangle size={13} />,
       }
     : receiptStatus === "cancelled"

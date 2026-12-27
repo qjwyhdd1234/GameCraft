@@ -55,9 +55,6 @@ _WRITE_GOAL_EFFECTS = frozenset(
     {"create", "modify", "patch", "edit", "update", "write", "delete", "remove", "undo"}
 )
 _PLAYTEST_GOAL_EFFECTS = frozenset({"verify", "check", "play", "run", "trigger"})
-_COMMIT_STAGE_NON_COMMITTED_STATUSES = frozenset(
-    {"rolled_back", "failed", "conflict", "unknown", "staged", "rejected"}
-)
 
 
 def _is_stage_or_read_only_evidence(ev: dict) -> bool:
@@ -97,37 +94,23 @@ def _extract_commit_stage_paths(ev: dict) -> tuple[set[str], dict[str, str]]:
             if not isinstance(ch, dict):
                 continue
             ch_status = str(ch.get("status") or "").strip().lower()
-            if ch.get("committed") is False or ch_status in _COMMIT_STAGE_NON_COMMITTED_STATUSES:
+            if (ch.get("committed") is False or ch.get("verified") is False or ch.get("ok") is False
+                    or ch_status and ch_status not in ("committed", "verified", "completed")):
                 continue
             np = normalize_target(ch.get("path") or "")
             if np:
                 path_effects[np] = _stage_op_to_effect(ch.get("op") or "")
 
-    has_explicit_lists = isinstance(ev.get("committedPaths"), list) or isinstance(ev.get("changedPaths"), list)
-    if has_explicit_lists:
-        out: set[str] = set()
-        for key in ("committedPaths", "changedPaths"):
-            vals = ev.get(key)
-            if isinstance(vals, list):
-                for p in vals:
-                    if isinstance(p, str):
-                        np = normalize_target(p)
-                        if np:
-                            out.add(np)
-        return out, {p: eff for p, eff in path_effects.items() if p in out}
-
-    if path_effects:
-        return set(path_effects.keys()), path_effects
-
-    fallback: set[str] = set()
-    t0 = normalize_target(ev.get("target", ""))
-    if t0 and "," not in t0:
-        fallback.add(t0)
-    for alias in (ev.get("targetAliases") or ()):
-        na = normalize_target(alias)
-        if na and "," not in na:
-            fallback.add(na)
-    return fallback, {}
+    # A declared target or an alias alone does not prove a committed child.
+    # If several evidence lists exist, a rejected/absent file cannot be
+    # reintroduced by a broader list (e.g. changedPaths during rollback).
+    sets = [set(path_effects)] if isinstance(raw_changes, list) else []
+    for key in ("committedPaths", "changedPaths"):
+        vals = ev.get(key)
+        if isinstance(vals, list):
+            sets.append({normalize_target(p) for p in vals if isinstance(p, str) and normalize_target(p)})
+    paths = set.intersection(*sets) if sets else set()
+    return paths, {p: eff for p, eff in path_effects.items() if p in paths}
 
 
 def _ev_target_set(ev: dict) -> set[str]:
@@ -436,7 +419,7 @@ def evaluate_goals(
             "serverMintedId": str(w.get("serverMintedId") or ""),
             "stale": bool(w.get("stale", False)),
         }
-        for extra_k in ("status", "staged", "committedPaths", "changedPaths", "changes", "errorCode", "ok"):
+        for extra_k in ("verifiedAt", "status", "staged", "committedPaths", "changedPaths", "changes", "errorCode", "ok"):
             if extra_k in w:
                 rec[extra_k] = w[extra_k]
         records.append(rec)
@@ -467,7 +450,6 @@ def evaluate_goals(
             or str(g_meta.get("mode") or "").strip().lower() in ("engine", "live", "studio")
             or g_effect in ("play", "trigger", "run")
             or g_target.lower().startswith("engine:")
-            or "playtest" in g_target.lower()
         )
         if requires_engine and (
             ev_tool == "effect.preview"
@@ -477,6 +459,16 @@ def evaluate_goals(
             return False, "offline_preview_only"
 
         ev_gid = str(ev.get("goalId") or "").strip()
+        if g_meta.get("replaces"):
+            # A replacement on the same file cannot reuse the preceding operation.
+            if ev_gid and ev_gid == g_meta["replaces"]:
+                return False, "goal_id_mismatch"
+            if g_meta.get("revisedAt") and ev.get("verifiedAt"):
+                try:
+                    if datetime.fromisoformat(ev["verifiedAt"]) < datetime.fromisoformat(g_meta["revisedAt"]):
+                        return False, "stale"
+                except (TypeError, ValueError):
+                    return False, "unverified"
         ev_targets = _ev_target_set(ev)
         ev_eff = str(ev.get("effect") or "")
         if g_effect in _WRITE_GOAL_EFFECTS and _is_stage_or_read_only_evidence(ev):
@@ -527,6 +519,8 @@ def evaluate_goals(
         elif g_effect in _WRITE_GOAL_EFFECTS:
             if ev.get("mutated") is not True:
                 return False, "not_mutated"
+            if ev_tool.startswith("project.") and g_target not in ev_targets:
+                return False, "target_mismatch"
             if _is_abstract_target(g_target):
                 if not ((g_id and ev_gid == g_id) or g_target in ev_targets):
                     return False, "target_mismatch"
@@ -1143,7 +1137,7 @@ def finish(
                     effect=str(item.get("effect") or ""),
                     undoToken=item.get("undoToken"),
                 )
-                for extra_k in ("status", "staged", "committedPaths", "changedPaths", "changes"):
+                for extra_k in ("verifiedAt", "status", "staged", "committedPaths", "changedPaths", "changes"):
                     if extra_k in item:
                         vw[extra_k] = item[extra_k]
                 verified_writes.append(vw)
@@ -1323,6 +1317,11 @@ def finish(
         reason=summary["reason"],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
+    if changed and isinstance(ctx.get("recoverySource"), dict):
+        receipt["recoverySource"] = {k: ctx["recoverySource"][k] for k in ("operationId", "turnId", "target")}
+    conflict_diagnostics = ctx.get("conflictDiagnostics")
+    if isinstance(conflict_diagnostics, dict):
+        receipt["conflictDiagnostics"] = dict(conflict_diagnostics)
     undoable_writes = [
         w
         for w in verified_writes
@@ -1451,6 +1450,7 @@ def finish(
         hostVerification=host_verification,
         hostReceipt={"summary": host_summary, "items": host_receipts} if (host_receipts or host_summary) else None,
         pendingApproval=approval_payload,
+        **({"conflictDiagnostics": dict(conflict_diagnostics)} if isinstance(conflict_diagnostics, dict) else {}),
         **({"providerReceivedImages": provider_images} if provider_images else {}),
         **({"visualInputUnsupported": True} if ctx.get("visualInputUnsupported") else {}),
         **({"visualStatus": ctx["visualUnsupportedCode"]} if ctx.get("visualUnsupportedCode") else {}),
@@ -1579,7 +1579,7 @@ def finish(
         "runId": rid,
         "runtimeRefs": ctx.get("refs", {}),
         **({"pendingApproval": approval_payload} if approval_payload else {}),
-        **({"systemError": system_error_text} if (not is_model_authored and system_error_text) else {}),
+        **({"systemError": system_error_text} if (not is_model_authored and not ok and system_error_text) else {}),
         **artifact,
     }
     if is_model_authored:

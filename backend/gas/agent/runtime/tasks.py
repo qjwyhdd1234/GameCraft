@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .delivery import evaluate_goals
+from .contracts import INACTIVE_GOAL_STATUSES, revise_goals, validate_goal_binding
 from .journal import CONTINUABLE_TASK_STATUSES, _collect_task_foreign_ids, _scrub_task_text
 
 SCHEMAS: dict[str, str] = {
@@ -26,7 +28,8 @@ SCHEMAS: dict[str, str] = {
         "cancelled/completed tasks cannot be revived)"
     ),
     "task.revise": (
-        "{taskId?:string,goals:Goal[],replace?:bool} revise or replace goals on the active or specified task "
+        "{taskId?:string,updates:[{action:'replace',goalId:string,newGoal:Goal}|{action:'keep'|'cancel',goalId:string}|{action:'add',goal:Goal}]} "
+        "revise goals atomically, preserving history. Use a fresh id for newGoal. Alternatively {taskId?:string,goals:Goal[],replace?:bool} "
         "(replace defaults to true; each Goal.target must be an exact concrete path/id)"
     ),
     "task.pause": "{taskId?:string} pause the active or specified task without discarding progress",
@@ -437,27 +440,28 @@ def build_session_task_context(
     }
 
 
-def _normalize_goals(raw_goals: Any) -> list[dict[str, str]]:
+def _normalize_goals(raw_goals: Any) -> list[dict[str, Any]]:
     if raw_goals is None:
         return []
     if not isinstance(raw_goals, list) or len(raw_goals) > 64:
         raise ValueError("goals 必须为长度不超过 64 的数组。")
-    normalized: list[dict[str, str]] = []
+    normalized: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(raw_goals, 1):
         if not isinstance(item, dict):
             raise ValueError("goals 每项必须为对象。")
-        target = str(item.get("target") or "").strip()
-        if not target or len(target) > 512:
-            raise ValueError("goal.target 必须为非空字符串。")
-        gid = str(item.get("id") or f"g{idx}").strip()
-        if not gid or gid in seen_ids:
-            gid = f"g{idx}"
-            while gid in seen_ids:
-                gid += "_"
-        seen_ids.add(gid)
-        effect = str(item.get("effect") or "write").strip() or "write"
-        normalized.append({"id": gid, "target": target, "effect": effect})
+        goal = dict(item)
+        if "id" not in goal and "goalId" not in goal:
+            goal["id"] = f"g{idx}"
+        goal.setdefault("effect", "write")
+        checked = validate_goal_binding(goal)
+        if not checked["valid"]:
+            raise ValueError(checked["reason"] + checked["hint"])
+        row = checked["normalized"]
+        if row["id"] in seen_ids or row["status"] in INACTIVE_GOAL_STATUSES:
+            raise ValueError("目标标识重复或状态无效，请用 task.revise 的 updates 显式修订。")
+        seen_ids.add(row["id"])
+        normalized.append(row)
     return normalized
 
 
@@ -708,13 +712,46 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return _ok(f"已恢复任务 {task['id']}。", task, "resume")
 
         if name == "task.revise":
-            if set(args) - {"taskId", "goals", "replace"} or "goals" not in args:
-                raise ValueError("task.revise 需要 goals，可选 taskId 与 replace。")
-            replace = args.get("replace", True)
-            if type(replace) is not bool:
-                raise ValueError("replace 必须为布尔值。")
-            goals = _normalize_goals(args.get("goals"))
             tid = _resolve_task_id(journal, sid, pid, args, ctx)
+            original = journal.get_task(tid, session=sid, project=pid)
+            if not original or original.get("status") in ("cancelled", "completed"):
+                raise ValueError("无法修订已结束或已失效的任务。")
+            old = original.get("goals") or []
+            if "updates" in args:
+                updates = args["updates"]
+                if set(args) - {"taskId", "updates"} or not isinstance(updates, list) or not 1 <= len(updates) <= 64:
+                    raise ValueError("updates 必须是 1 至 64 项修订，不能混用 goals 或 replace。")
+                for change in updates:
+                    if not isinstance(change, dict):
+                        raise ValueError("每条修订必须为对象。")
+                    if change.get("action") in ("add", "replace"):
+                        fresh = change.get("goal" if change["action"] == "add" else "newGoal")
+                        if not isinstance(fresh, dict) or fresh.get("status", "pending") != "pending":
+                            raise ValueError("请提供有新标识的待执行目标。")
+                revision = revise_goals(old, updates)
+                if not revision["ok"]:
+                    raise ValueError(revision["errors"][0]["reason"])
+                goals, replace = revision["goals"], True
+            else:
+                if set(args) - {"taskId", "goals", "replace"} or not isinstance(args.get("goals"), list):
+                    raise ValueError("task.revise 需要 goals 或 updates。")
+                replace = args.get("replace", True)
+                if type(replace) is not bool:
+                    raise ValueError("replace 必须为布尔值。")
+                goals = _normalize_goals(args["goals"])
+                if not goals and old:
+                    raise ValueError("请通过 updates 逐项取消旧目标。")
+                by_id = {g["id"]: g for g in goals}
+                for prev in old:
+                    other = by_id.get(prev.get("id"))
+                    if other and (prev.get("status") in INACTIVE_GOAL_STATUSES or
+                                  any(prev.get(k) != other[k] for k in ("target", "effect"))):
+                        raise ValueError("不能复用旧目标标识，请用 updates.replace 并提供新标识。")
+                if replace:
+                    goals = [g if g.get("status") in INACTIVE_GOAL_STATUSES else dict(g, status="cancelled")
+                             for g in old if g.get("id") not in by_id] + goals
+            if len(goals) > 128:
+                raise ValueError("任务目标历史已达上限，请新建任务。")
             task = journal.revise_task_goals(tid, goals, replace=replace, session=sid, project=pid)
             if not task:
                 raise ValueError("任务修订失败。")
@@ -747,6 +784,21 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             if set(args) - {"taskId"}:
                 raise ValueError("task.complete 仅接受可选 taskId。")
             tid = _resolve_task_id(journal, sid, pid, args, ctx)
+            current = journal.get_task(tid, session=sid, project=pid)
+            if not current or current.get("status") not in CONTINUABLE_TASK_STATUSES:
+                raise ValueError("无法结单已结束或已失效的任务。")
+            check = ctx.get("_completionCheck") or {}
+            if check.get("taskId") != tid:
+                check = {}
+            coverage, missing = evaluate_goals(
+                current.get("goals"), project_id=pid,
+                goal_evidence=check.get("evidence"),
+                all_verified_writes=current.get("completedOps"),
+                unresolved_failures=check.get("failures"),
+            )
+            if coverage == "incomplete":
+                return _err("任务仍有未核验目标，请补充证据或显式修订目标。",
+                            extra={"code": "GOAL_UNSATISFIED", "unsatisfiedGoals": missing[:8]})
             if not journal.close_task(tid, status="completed"):
                 raise ValueError("任务结单失败。")
             task = journal.get_task(tid, session=sid, project=pid)

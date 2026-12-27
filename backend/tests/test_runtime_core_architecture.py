@@ -516,6 +516,46 @@ class CoreArchitectureAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         pid_b, sid_b = self._add_project_b()
         self.assertIsNone(fresh_agent.journal.get_active_task(sid_b, pid_b))
 
+    async def test_request_replay_during_different_turn_and_after_interruption(self) -> None:
+        params = dict(session_id=self.sid, user_text="检查项目", mode="ask",
+                      allow_studio=False, request_id="old")
+        self._script([_finish("检查完成")])
+        initial = await self.agent.run_turn(**params)
+        self.agent.running[self.sid] = "run_unrelated"
+        try:
+            previous = await self.agent.run_turn(**params)
+            self.assertEqual(previous["runId"], initial["runId"])
+            self.assertEqual(previous["status"], "answered")
+            with self.assertRaises(ValueError):
+                await self.agent.run_turn(**{**params, "request_id": "other"})
+            with self.assertRaises(ValueError):
+                await self.agent.run_turn(**{**params, "user_text": "其他内容"})
+        finally:
+            self.agent.running.clear()
+
+        with self.agent.journal.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0], 1)
+            c.execute("UPDATE agent_runs SET state='running', scope='{}', response=NULL")
+        restarted = AgentOrchestrator(self.cfg, StudioDB(self.data / "db.sqlite"), self.bridge)
+        for state in ("interrupted", "unknown"):
+            with restarted.journal.connect() as c:
+                self.assertEqual(c.execute("SELECT state FROM agent_runs").fetchone()[0], state)
+            events = []
+
+            async def collect(e):
+                events.append(e)
+            result = await restarted.run_turn(**params, emit=collect)
+            self.assertEqual(result["code"], "REQUEST_OUTCOME_UNKNOWN")
+            self.assertFalse(result["retryable"])
+            self.assertEqual(result["runId"], initial["runId"])
+            self.assertEqual(result["operationReceipt"]["mutationStatus"], "unknown")
+            self.assertEqual(events[-1]["type"], "done")
+            self.assertFalse(events[-1]["operationReceipt"]["undoable"])
+            with restarted.journal.connect() as c:
+                c.execute("UPDATE agent_runs SET state='unknown'")
+        self.assertEqual(self.ask_mock.await_count, 1)
+        self.assertEqual(list(self.root.iterdir()), [])
+
     async def test_n11_retry_clears_single_failure_and_n12_unknown_state(self) -> None:
         task = self.agent.journal.create_or_update_task(self.sid, self.pid, title="retry-task")
         self.agent.journal.record_task_progress(task["id"], failed_op={"tool": "project.create", "target": "b.txt", "effect": "create", "summary": "errB"})

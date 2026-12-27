@@ -6,7 +6,10 @@ from typing import Any
 
 SCHEMAS: dict[str, str] = {
     "operation.history": (
-        "{limit?:number, undoableOnly?:boolean} list recent verified/undoable operations in this "
+        "{limit?:number, undoableOnly?:boolean} list recent operations and committedPaths. "
+        "Alternatively {operationId,path} reads one unchanged project.commit_stage member's bounded "
+        "before-to-current diff and current version, for a selective edit without undoing the whole batch. "
+        "Only in this "
         "session and project with public operationId and turnId (never exposes internal undo tokens)."
     ),
     "operation.undo": (
@@ -284,6 +287,77 @@ async def _invoke_recover(agent: Any, args: dict[str, Any], ctx: dict[str, Any],
     }
 
 
+async def recover_from_ui(agent: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Use the original run binding and the same write transaction as the agent."""
+    from . import delivery, tools, transactions
+    from .contracts import Decision, digest, uid
+
+    mode = payload.get("mode")
+    expected = {"projectId", "sessionId", "operationId", "mode"}
+    if mode == "apply":
+        expected.update(("recoveryPlanId", "confirmed"))
+        if payload.get("confirmed") is not True:
+            return _reject("请先预览差异并明确确认。", code="confirmation_required")
+    if (mode not in ("preview", "apply") or set(payload) != expected or
+            any(not isinstance(payload[k], str) or not payload[k].strip()
+                or payload[k] != payload[k].strip() for k in expected - {"confirmed"})):
+        return _reject("恢复请求的字段无效。", code="invalid_arguments")
+
+    sid, pid, op_id = payload["sessionId"], payload["projectId"], payload["operationId"]
+    journal = agent.journal
+    source = journal.find_operation_for_undo(sid, pid, operation_id=op_id)
+    if (not source or source.get("operationId") != op_id or not source.get("undoable")
+            or source.get("tool") != "project.patch"):
+        return _reject("当前会话没有对应的可恢复补丁。", code="operation_not_found")
+    try:
+        ctx = transactions._bound(agent, pid, sid, source["turnId"])
+    except (ValueError, KeyError, RuntimeError):
+        return _reject("当前工程或会话已变化。", code="scope_mismatch")
+
+    check = ctx["context_ok"]
+    ctx["context_ok"] = lambda: check() and sid not in agent.running
+    if not ctx["context_ok"]():
+        return _reject("请等待当前任务结束，再核对文件。", code="busy")
+    args = {"mode": mode, "operationId": op_id}
+    if mode == "preview":
+        result = await invoke(agent, "operation.recover", args, ctx)
+        if not result.get("ok"):
+            return result
+        data = result["data"]
+        return {"ok": True, "verified": True, "mutated": False,
+                **{k: data[k] for k in ("sourceOperationId", "target", "recoveryPlanId",
+                                        "diffPreview", "preservedManualEdits", "revertedLineRange",
+                                        "expiresAt", "requiresUserConfirmation")}}
+
+    args["recoveryPlanId"] = payload["recoveryPlanId"]
+    scope = {"projectBinding": digest(agent.config_store.get_project(pid)), "studio": {},
+             "worker": False, "source": "user_recovery"}
+    rid, _ = journal.accept(sid, pid, uid("request"), digest(args), scope)
+    ctx.update(runId=rid, turnId=rid, operationId=uid("op"), mode="agent", worker=False)
+    try:
+        result = await transactions.execute(
+            agent, ctx, Decision(kind="call", tool="operation.recover", args=args, message=""),
+            tools.registry(ctx), 1,
+        )
+        if not (result.get("ok") and result.get("verified") and result.get("mutated")):
+            clean = _strip_tokens(result)
+            if clean.get("ok"):
+                clean = _reject("该计划已处理，没有重复修改文件。", code="already_applied")
+            journal.finish(rid, "unknown" if result.get("mutated") else "rejected", clean)
+            return clean
+        ctx["recoverySource"] = {"operationId": op_id, "turnId": source["turnId"], "target": result["target"]}
+        text = "已局部恢复 " + str(result["target"]) + "，保留了其他修改。"
+        ctx["hostReceipts"] = [dict(tool="operation.recover", callId=ctx["callId"],
+                                    target=result["target"], effect="patch", summary=text)]
+        delivered = delivery.finish(agent, ctx, "completed", text, [], {}, None,
+                                    exit_kind="finish", outcome="completed", model_authored=False)
+        return {**{k: delivered[k] for k in ("ok", "status", "mutated", "systemMessage", "operationReceipt")},
+                "verified": True, "compensatesOperationId": op_id}
+    except BaseException:
+        journal.finish(rid, "unknown", {"ok": False, "status": "unknown", "runId": rid})
+        raise
+
+
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if name not in SCHEMAS or not isinstance(args, dict):
         return _reject("未知操作管理工具或无效参数。")
@@ -296,6 +370,26 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _reject("缺少会话或工程标识。")
 
     if name == "operation.history":
+        if "operationId" in args or "path" in args:
+            if set(args) != {"operationId", "path"} or not all(
+                isinstance(x, str) and x.strip() for x in args.values()
+            ):
+                return _reject("请单独提供 operationId 和 path。", code="invalid_arguments")
+            from . import project as files
+            found = journal.find_operation_for_undo(sid, pid, operation_id=args["operationId"])
+            op_ctx = _build_project_op_ctx(agent, sid, pid, ctx)
+            if (not op_ctx or ctx.get("worker") or not found or not found.get("undoable")
+                    or found.get("tool") != "project.commit_stage" or found.get("state") != "verified"
+                    or found.get("operationId") != args["operationId"]):
+                return _reject("当前会话没有可核验的批量提交。", code="batch_unavailable")
+            token = _lookup_internal_undo_token(journal, found["turnId"], found["operationId"])
+            delta = files.verified_batch_diff(op_ctx, token, args["path"]) if token else None
+            if not delta:
+                return _reject("无法安全读取差异，文件可能已变更或不在该批次中。请核对当前文件。",
+                               code="batch_diff_unavailable")
+            return {"ok": True, "verified": True, "mutated": False, "status": "verified",
+                    "effect": "read", "target": args["path"], "data": delta,
+                    "summary": "已核实提交前（-）到当前版本（+）的差异。整批撤回会同时影响其他文件。"}
         unknown = sorted(set(args) - {"limit", "undoableOnly"})
         if unknown:
             return _reject(f"operation.history 包含不支持的参数：{', '.join(unknown)}。")

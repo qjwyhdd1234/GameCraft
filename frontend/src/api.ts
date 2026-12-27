@@ -6,6 +6,7 @@ import type {
   ChatMessage,
   CockpitAccountsResponse,
   ContentClass,
+  ConflictDiagnostics,
   CustomRule,
   DesktopAppInfo,
   DiffResponse,
@@ -219,7 +220,38 @@ export const api = {
       undone?: string[];
       undoneOperationIds?: string[];
       remainingOperationIds?: string[];
+      conflictDiagnostics?: ConflictDiagnostics;
     }>("/api/agent/undo", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  recoverOperation: (payload: {
+    projectId: string;
+    sessionId: string;
+    operationId: string;
+    mode: "preview" | "apply";
+    recoveryPlanId?: string;
+    confirmed?: true;
+  }) =>
+    req<{
+      ok: boolean;
+      status?: string;
+      code?: string;
+      summary?: string;
+      error?: string;
+      recoveryPlanId?: string;
+      verified?: boolean;
+      mutated?: boolean;
+      sourceOperationId?: string;
+      compensatesOperationId?: string;
+      systemMessage?: ChatMessage;
+      operationReceipt?: OperationReceipt;
+      expiresAt?: number;
+      requiresUserConfirmation?: boolean;
+      diffPreview?: string;
+      preservedManualEdits?: Array<Record<string, unknown>>;
+      conflictDiagnostics?: ConflictDiagnostics;
+      data?: Record<string, unknown>;
+    }>("/api/agent/recover", {
       method: "POST", body: JSON.stringify(payload),
     }),
   undoMapBatch: (batchId: string, projectId: string) =>

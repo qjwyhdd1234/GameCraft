@@ -3,6 +3,12 @@ import type { ChatMessage, IntentResolution, MessageMeta, OperationReceipt, Snap
 export interface ChatResult {
   type?: string;
   ok?: boolean;
+  status?: string;
+  code?: string;
+  retryable?: boolean;
+  runId?: string;
+  requestId?: string;
+  summary?: string;
   message?: ChatMessage | string;
   assistantMessage?: ChatMessage | null;
   systemMessage?: ChatMessage | null;
@@ -29,6 +35,7 @@ export interface StatusLabelOptions {
 
 const labels: Record<string, string> = {
   queued: "已排队",
+  already_running: "同一请求执行中",
   running: "执行中",
   waiting_user: "等待确认",
   awaiting_confirmation: "等待确认",
@@ -110,6 +117,10 @@ export function goalCoverageLabel(coverage?: string | null) {
 
 export function canUndoReceipt(receipt?: OperationReceipt | null) {
   if (!receipt || receipt.mutated !== true) return false;
+  if (receipt.conflictDiagnostics && !receipt.recoveries?.some(item =>
+    item.kind === "undo" && item.operationId && item.operationId !== receipt.conflictDiagnostics?.operationId &&
+    item.undoable !== false && !item.undone
+  )) return false;
   if (receipt.undoable === false) return false;
   if (NON_UNDOABLE_STATUSES.has(receipt.status)) return false;
   if (
@@ -150,7 +161,11 @@ export function chatResult(data: ChatResult, sessionId: string) {
     meta?.operationReceipt ??
     workflow.operationReceipt;
   const terminal = ["partial", "unknown", "cancelled"].includes(data.type || "") ? data.type : undefined;
-  workflow.status ||= terminal || (data.type === "error" || data.ok === false ? "failed" : undefined);
+  workflow.status ||= data.status || terminal || (data.type === "error" || data.ok === false ? "failed" : undefined);
+  if (data.summary && !workflow.hostSummary) workflow.hostSummary = data.summary;
+  if (data.code && !workflow.errorCode) workflow.errorCode = data.code;
+  if (data.retryable !== undefined && workflow.retryable === undefined) workflow.retryable = data.retryable;
+  if (data.runId && !workflow.runId) workflow.runId = data.runId;
   if (receipt?.mutationStatus && !workflow.mutationStatus) workflow.mutationStatus = receipt.mutationStatus;
   if (receipt?.goalCoverage && !workflow.goalCoverage) workflow.goalCoverage = receipt.goalCoverage;
   if (receipt?.conversationStatus && !workflow.conversationStatus) {
@@ -192,7 +207,8 @@ export function chatResult(data: ChatResult, sessionId: string) {
         !replyContent &&
         !msgString &&
         (Boolean(data.error || data.detail) ||
-          ["error", "unknown", "cancelled"].includes(data.type || "")))
+          ["error", "unknown", "cancelled"].includes(data.type || "") ||
+          data.status === "already_running"))
   );
   const content = isSystemMsg ? "" : assistantContent || replyContent || msgString || "";
   const systemError = isSystemMsg
@@ -202,6 +218,7 @@ export function chatResult(data: ChatResult, sessionId: string) {
           systemSource?.meta?.systemError ||
           systemSource?.content ||
           workflow.error ||
+          (data.status === "already_running" ? "" : data.summary) ||
           ""
       ).trim()
     : String(meta?.systemError || "").trim();

@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowUp,
   AtSign,
@@ -57,6 +58,7 @@ import type {
   EffortLevel,
   IntentResolution,
   OperationReceipt,
+  ConflictDiagnostics,
   LiveToolItem,
   ModelCatalogGroup,
   SearchFileItem,
@@ -147,6 +149,7 @@ interface Props {
   liveIntentResolution?: Partial<IntentResolution> | null;
   onDismissIntentResolution?: () => void;
   onUndoLatestIntent?: (receipt?: OperationReceipt, opts?: { scope?: "turn" | "operation"; operationId?: string }) => void;
+  onRecoverConflict?: (receipt: OperationReceipt, mode: "preview" | "apply" | "keep") => Promise<void> | void;
   onConfirmPendingIntent?: (
     pendingOperationId: string,
     decision: "confirm" | "preserve" | "cancel",
@@ -316,6 +319,69 @@ function fmtUsd(usd: number | null | undefined): string {
   if (usd < 1) return `$${usd.toFixed(3)}`;
   return `$${usd.toFixed(2)}`;
 }
+
+function conflictReasonLabel(reason?: string | null): string {
+  const labels: Record<string, string> = {
+    overlapping_manual_edit: "人工修改与原改动重叠",
+    ambiguous_patch_location: "无法唯一定位原改动",
+    subsequent_ai_write_conflict: "后续 AI 写入尚未解决",
+    encoding_mismatch: "文件编码或换行格式发生变化",
+    recovery_base_version_changed: "预览后文件再次发生变化",
+    recovery_plan_expired: "恢复预览已过期",
+    no_effective_change: "当前文件已经没有可安全恢复的差异",
+  };
+  return labels[String(reason || "").trim()] || "当前文件已被修改，宿主保留了现状";
+}
+
+export const ConflictRecoveryCard: React.FC<{
+  receipt: OperationReceipt;
+  diagnostics?: ConflictDiagnostics | null;
+  onRecover?: Props["onRecoverConflict"];
+  readOnly?: boolean;
+}> = ({ receipt, diagnostics: d, onRecover, readOnly }) => {
+  const [busy, setBusy] = useState(false);
+  if (!d) return null;
+  const closed = d.userDecision === "applied" || d.userDecision === "keep_current";
+  if (closed) return <div className="gc-recovery-closed" role="status">
+    {d.userDecision === "applied" ? "已局部恢复" : "已保留当前版本"} · {d.target}
+  </div>;
+  const eligible = d.partialRecoveryEligible === true && !!d.operationId && !d.overlapDetected;
+  const ready = eligible && d.userDecision === "preview_requested" && !!d.recoveryPlanId && !!d.proposedDiffPreview?.trim();
+  const act = async (action: "preview" | "apply" | "keep") => {
+    if (busy || !onRecover) return;
+    setBusy(true);
+    try { await onRecover({ ...receipt, conflictDiagnostics: d }, action); }
+    finally { setBusy(false); }
+  };
+  return (
+    <section className="gc-recovery" data-testid="conflict-recovery-card" aria-label="撤回冲突" aria-busy={busy}>
+      <strong><AlertTriangle size={15} aria-hidden />撤回遇到冲突，已保护当前文件</strong>
+      {d.target && <code>{d.target}</code>}
+      <div>{eligible ? "原改动和后续编辑在不同位置，可以只恢复原改动。"
+        : conflictReasonLabel(d.cannotRecoverReason || d.reason) + "。无法自动恢复，请核对文件。"}</div>
+      {ready && <>
+        <div>将应用以下差异，未列出的内容保持不变。</div>
+        <pre data-testid="conflict-diff">{d.proposedDiffPreview}</pre>
+        {d.preservedManualEdits?.map((e, idx) => (
+          <div key={idx}>保留第 {String(e.lineStart)}–{String(e.lineEnd)} 行的修改
+            {Array.isArray(e.preview) && e.preview.length > 0 && <code>{e.preview.join("\n")}</code>}
+          </div>
+        ))}
+      </>}
+      {d.notice && <div role="alert">{d.notice}</div>}
+      {readOnly && eligible && <div>请在任务结束后进入 Agent 模式处理冲突。</div>}
+      {onRecover && <div className="gc-recovery-actions">
+        {eligible && <button type="button" className="btn btn-primary btn-sm"
+          data-testid={ready ? "conflict-btn-apply" : "conflict-btn-preview"} disabled={busy || readOnly}
+          onClick={() => void act(ready ? "apply" : "preview")}>
+          {ready ? "确认局部恢复" : "查看恢复差异"}
+        </button>}
+        <button type="button" data-testid="conflict-btn-keep" disabled={busy} className="btn btn-ghost btn-sm"
+          onClick={() => void act("keep")}>保留当前版本</button>
+      </div>}
+    </section>
+  );
+};
 
 function providerShortLabel(provider: string): string {
   if (provider === "studio_direct") return "直达";
@@ -782,6 +848,7 @@ export const ChatPane: React.FC<Props> = ({
   liveIntentResolution = null,
   onDismissIntentResolution,
   onUndoLatestIntent,
+  onRecoverConflict,
   onConfirmPendingIntent,
   onSwitchToGeminiWeb,
   onOpenDiff,
@@ -796,6 +863,11 @@ export const ChatPane: React.FC<Props> = ({
   onToast,
 }) => {
   const [input, setInput] = useState("");
+  // Multiple activations can reach the same handler before React commits the clear.
+  const draftConsumed = useRef(false);
+  useLayoutEffect(() => {
+    draftConsumed.current = false;
+  }, [input]);
   const [copiedMsgId, setCopiedMsgId] = useState("");
   const [copiedDiagId, setCopiedDiagId] = useState("");
   const [activeAnchorKey, setActiveAnchorKey] = useState("");
@@ -1240,7 +1312,8 @@ export const ChatPane: React.FC<Props> = ({
 
   const submit = (forceQueue = false) => {
     const trimmed = input.trim();
-    if (!trimmed) return;
+    if (!trimmed || draftConsumed.current) return;
+    draftConsumed.current = true;
     const exactSlash = SLASH_COMMANDS.find((c) => c.cmd === trimmed);
     if (exactSlash) {
       selectSlash(exactSlash);
@@ -1389,6 +1462,38 @@ export const ChatPane: React.FC<Props> = ({
       }
     }
     return out;
+  }, [messages]);
+
+  // Derive the source card from the latest durable compensation, including after a reload.
+  const receiptForDisplay = useMemo(() => {
+    const key = (r: OperationReceipt, turnId: string, operationId: string) =>
+      JSON.stringify([r.projectId, r.sessionId, turnId, operationId]);
+    const byOperation = new Map<string, OperationReceipt>();
+    for (const m of messages) {
+      const r = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt;
+      const src = r?.recoverySource;
+      if (m.role === "system" && r && src?.turnId && src.operationId && r.sessionId === m.session_id)
+        byOperation.set(key(r, src.turnId, src.operationId), r);
+    }
+    return (m: ChatMessage): OperationReceipt | null => {
+      const r = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt;
+      if (!r || !r.sessionId || m.session_id !== r.sessionId || r.recoverySource) return r ?? null;
+      // A fresh conflict/preview after undoing the compensation supersedes its historical notice.
+      if (r.conflictDiagnostics && r.conflictDiagnostics.userDecision !== "applied") return r;
+      const ids = [r.conflictDiagnostics?.operationId, ...(r.recoveries ?? []).map(item => item.operationId)];
+      const matches = ids.flatMap(id => id ? [byOperation.get(key(r, r.turnId, id))] : [])
+        .filter((item): item is OperationReceipt => Boolean(item?.recoverySource));
+      const linked = matches[0];
+      if (!linked?.recoverySource) return r;
+      const source = linked.recoverySource;
+      if (r.conflictDiagnostics && source.operationId !== r.conflictDiagnostics.operationId) return r;
+      if (linked.status === "undone" || linked.mutationStatus === "undone") {
+        return { ...r, conflictDiagnostics: null, hostSummary: "局部恢复已撤回，文件回到恢复前的版本。" };
+      }
+      if (linked.status !== "committed" && linked.status !== "completed") return r;
+      return { ...r, hostSummary: "已局部恢复，保留了其他修改。",
+        conflictDiagnostics: { operationId: source.operationId, target: source.target, userDecision: "applied" } };
+    };
   }, [messages]);
 
   const prevUserByIdx = useMemo(() => {
@@ -1920,7 +2025,7 @@ export const ChatPane: React.FC<Props> = ({
               </div>
             );
           })() : m.role === "system" ? (() => {
-            const receipt = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt ?? null;
+            const receipt = receiptForDisplay(m);
             const wf = m.meta?.workflow;
             const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
             const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
@@ -1954,6 +2059,7 @@ export const ChatPane: React.FC<Props> = ({
                 ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
                 : "";
             const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
+            const conflictDiagnostics = receipt?.conflictDiagnostics === null ? null : receipt?.conflictDiagnostics ?? wf?.conflictDiagnostics ?? null;
             const sysText = (
               m.meta?.systemError ||
               (typeof wf?.error === "string" ? wf.error : "") ||
@@ -1993,19 +2099,20 @@ export const ChatPane: React.FC<Props> = ({
             const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
             const mutLabel = mutationStatusLabel(mutationStatus);
             const covLabel = goalCoverageLabel(goalCoverage);
-            const isWarn = receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound;
-            const borderColor = isUndone || receiptStatus === "cancelled"
+            const isWarn = (!!conflictDiagnostics && !["keep_current", "applied"].includes(conflictDiagnostics.userDecision || "")) || receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound;
+            const neutralNotice = isUndone || receiptStatus === "cancelled" || receiptStatus === "completed" || receiptStatus === "committed";
+            const borderColor = neutralNotice
               ? "rgba(148, 163, 184, 0.32)"
               : isWarn
               ? "rgba(245, 158, 11, 0.38)"
               : "rgba(239, 68, 68, 0.34)";
-            const bgColor = isUndone || receiptStatus === "cancelled"
+            const bgColor = neutralNotice
               ? "rgba(148, 163, 184, 0.08)"
               : isWarn
               ? "rgba(245, 158, 11, 0.09)"
               : "rgba(239, 68, 68, 0.08)";
-            const accentColor = isUndone || receiptStatus === "cancelled"
-              ? "#cbd5e1"
+            const accentColor = neutralNotice
+              ? "var(--ink-2)"
               : isWarn
               ? "var(--amber, #fbbf24)"
               : "#f87171";
@@ -2046,7 +2153,10 @@ export const ChatPane: React.FC<Props> = ({
                       border: `1px solid ${borderColor}`,
                     }}
                   >
-                    {statusLabel(receiptStatus, statusOpts)}
+                    {!isUndone && conflictDiagnostics
+                      ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
+                        : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
+                      : statusLabel(receiptStatus, statusOpts)}
                   </span>
                   {isSavedUnbound && (
                     <span
@@ -2097,8 +2207,11 @@ export const ChatPane: React.FC<Props> = ({
                     {hostSummary}
                   </div>
                 )}
-                {sysText && sysText !== hostSummary && (
-                  <div data-testid="system-message-detail" style={{ color: isUndone || receiptStatus === "cancelled" ? "var(--ink-2, #d1d5db)" : "#fca5a5", fontSize: 11.5 }}>
+                {receipt && conflictDiagnostics && (
+                  <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
+                )}
+                {sysText && sysText !== hostSummary && !(isUndone && receipt?.recoverySource) && (
+                  <div data-testid="system-message-detail" style={{ color: neutralNotice ? "var(--ink-2, #d1d5db)" : "var(--danger, #c24132)", fontSize: 11.5 }}>
                     {sysText}
                   </div>
                 )}
@@ -2154,7 +2267,7 @@ export const ChatPane: React.FC<Props> = ({
                     {canShowUndo && receipt && (
                       <>
                         {(receipt.recoveries || [])
-                          .filter((item) => item.kind === "undo" && item.operationId && item.undoable !== false && !item.undone)
+                          .filter((item) => item.kind === "undo" && item.operationId && item.operationId !== conflictDiagnostics?.operationId && item.undoable !== false && !item.undone)
                           .map((item) => (
                             <button
                               key={item.operationId}
@@ -2183,7 +2296,7 @@ export const ChatPane: React.FC<Props> = ({
                               <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
                             </button>
                           ))}
-                        <button
+                        {!conflictDiagnostics && <button
                           type="button"
                           data-testid="receipt-btn-undo"
                           onClick={() => onUndoLatestIntent?.(receipt)}
@@ -2202,7 +2315,7 @@ export const ChatPane: React.FC<Props> = ({
                           }}
                         >
                           <RotateCcw size={11} /> 一键撤回
-                        </button>
+                        </button>}
                       </>
                     )}
                     {!sending && !isUndone && receiptStatus === "failed" && prevUser && (
@@ -2389,7 +2502,7 @@ export const ChatPane: React.FC<Props> = ({
               )}
 
               {!isPureMcpSync && (() => {
-                const receipt = m.meta?.operationReceipt ?? m.meta?.workflow?.operationReceipt ?? null;
+                const receipt = receiptForDisplay(m);
                 const wf = m.meta?.workflow;
                 const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
                 const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
@@ -2424,6 +2537,7 @@ export const ChatPane: React.FC<Props> = ({
                     ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
                     : "";
                 const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
+                const conflictDiagnostics = receipt?.conflictDiagnostics === null ? null : receipt?.conflictDiagnostics ?? wf?.conflictDiagnostics ?? null;
                 const hostItems = Array.isArray(hostReceipt?.items) ? hostReceipt!.items.filter((it) => it && String(it.summary || "").trim()) : [];
                 const reasonText = (receipt?.reason || "").trim();
                 const pendingApprovalObj = receipt?.pendingApproval ?? wf?.pendingApproval ?? null;
@@ -2482,7 +2596,7 @@ export const ChatPane: React.FC<Props> = ({
                 );
                 const hasModelText = m.content.trim().length > 0;
                 const showReceiptCard = Boolean(
-                  !hasModelText ||
+                  conflictDiagnostics || !hasModelText ||
                     hostSummary ||
                     hostItems.length > 0 ||
                     showReason ||
@@ -2502,17 +2616,18 @@ export const ChatPane: React.FC<Props> = ({
                       "awaiting_confirmation",
                       "awaiting_approval",
                       "undone",
+                      "already_running",
                     ].includes(receiptStatus)
                 );
                 if (!showReceiptCard) return null;
-                const isDanger = !isUndone && (receiptStatus === "failed" || receiptStatus === "blocked" || Boolean(systemError));
-                const isWarn = !isUndone && (receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound);
+                const isDanger = !isUndone && (receiptStatus === "failed" || receiptStatus === "blocked" || Boolean(systemError)) && receiptStatus !== "already_running";
+                const isWarn = !isUndone && ((!!conflictDiagnostics && !["keep_current", "applied"].includes(conflictDiagnostics.userDecision || "")) || receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound);
                 const isWait =
                   !isUndone &&
                   (receiptStatus === "waiting_user" ||
                     receiptStatus === "awaiting_confirmation" ||
                     receiptStatus === "awaiting_approval" ||
-                    receiptStatus === "needs_clarification");
+                    receiptStatus === "needs_clarification" || receiptStatus === "already_running");
                 const borderColor = isDanger
                   ? "rgba(239, 68, 68, 0.34)"
                   : isWarn
@@ -2575,7 +2690,10 @@ export const ChatPane: React.FC<Props> = ({
                             border: `1px solid ${borderColor}`,
                           }}
                         >
-                          {statusLabel(receiptStatus, statusOpts)}
+                          {!isUndone && conflictDiagnostics
+                      ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
+                        : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
+                      : statusLabel(receiptStatus, statusOpts)}
                         </span>
                       )}
                       {isSavedUnbound && (
@@ -2627,7 +2745,10 @@ export const ChatPane: React.FC<Props> = ({
                         {hostSummary}
                       </div>
                     )}
-                    {hostItems.length > 0 && (
+                    {receipt && conflictDiagnostics && (
+                      <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
+                    )}
+                    {!isUndone && hostItems.length > 0 && (
                       <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, color: "var(--ink-2, #d1d5db)", display: "grid", gap: 2 }}>
                         {hostItems.map((it, itemIdx) => (
                           <li key={it.callId || itemIdx}>
@@ -2818,7 +2939,7 @@ export const ChatPane: React.FC<Props> = ({
                         {canShowUndo && receipt && (
                           <>
                             {(receipt.recoveries || [])
-                              .filter((item) => item.kind === "undo" && item.operationId && item.undoable !== false && !item.undone)
+                              .filter((item) => item.kind === "undo" && item.operationId && item.operationId !== conflictDiagnostics?.operationId && item.undoable !== false && !item.undone)
                               .map((item) => (
                                 <button
                                   key={item.operationId}
@@ -2847,7 +2968,7 @@ export const ChatPane: React.FC<Props> = ({
                                   <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
                                 </button>
                               ))}
-                            <button
+                            {!conflictDiagnostics && <button
                               type="button"
                               data-testid="receipt-btn-undo"
                               onClick={() => onUndoLatestIntent?.(receipt)}
@@ -2866,7 +2987,7 @@ export const ChatPane: React.FC<Props> = ({
                               }}
                             >
                               <RotateCcw size={11} /> 一键撤回
-                            </button>
+                            </button>}
                           </>
                         )}
                       </div>

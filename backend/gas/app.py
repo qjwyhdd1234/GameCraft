@@ -911,6 +911,8 @@ def create_app(
             return True
         if path == "/api/studio/execute-luau":
             return True
+        if path == "/api/agent/recover":
+            return True
         if path == "/api/control/command":
             return True
         if path == "/api/evolution" or path.startswith("/api/evolution/"):
@@ -3345,6 +3347,12 @@ def create_app(
         except (ValueError, RuntimeError) as error:
             return {"ok": False, "error": str(error)}
 
+    @app.post("/api/agent/recover")
+    async def runtime_recover(payload: dict[str, Any]):
+        from .agent.runtime.operations import recover_from_ui
+
+        return await recover_from_ui(_require_orchestrator(), payload)
+
     @app.post("/api/agent/runs/{run_id}/reconcile")
     async def reconcile_run(run_id: str, payload: dict[str, Any]):
         from .agent.runtime.transactions import reconcile
@@ -3467,6 +3475,7 @@ def create_app(
             return
         active_task: asyncio.Task[Any] | None = None
         turn_seq = 0
+        active_submission: dict[str, Any] | None = None
         model_frames: dict[str, asyncio.Future] = {}
 
         async def _stop_active() -> None:
@@ -3597,6 +3606,10 @@ def create_app(
                         "operationReceipt": submit_res.get("operationReceipt"),
                     })
                     return
+                if isinstance(submit_res, dict) and submit_res.get("code") in (
+                    "REQUEST_IN_FLIGHT", "REQUEST_OUTCOME_UNKNOWN"
+                ):
+                    return
                 # If a live steering note arrived during the tail of a turn, continue seamlessly.
                 # Stop is triggered deterministically by `type == "cancel"`, never by stop-word regex.
                 if my_seq == turn_seq and orchestrator.steer_broker.has_pending(session_id):
@@ -3676,16 +3689,31 @@ def create_app(
                             if drained:
                                 joined = "\n".join(n["text"] for n in drained)
                                 turn_seq += 1
-                                active_task = asyncio.create_task(_run({**raw, "message": joined}, turn_seq))
+                                active_submission = {**raw, "message": joined}
+                                active_task = asyncio.create_task(_run(active_submission, turn_seq))
                     continue
                 message = str(raw.get("message") or "").strip()
                 pending_op_id = str(raw.get("pending_operation_id") or raw.get("pendingOperationId") or "").strip()
                 approval_id_val = str(raw.get("approval_id") or raw.get("approvalId") or "").strip()
                 if not message and not pending_op_id and not approval_id_val:
                     continue
+                if active_task and not active_task.done() and active_submission is not None:
+                    current_id = active_submission.get("request_id") or active_submission.get("requestId")
+                    incoming_id = raw.get("request_id") or raw.get("requestId")
+                    if incoming_id and incoming_id == current_id:
+                        # Keep the original sender and pending steering notes alive.
+                        # An acknowledgement must not terminate the original stream.
+                        same = raw == active_submission
+                        await websocket.send_json({
+                            "type": "request_ack", "request_id": incoming_id,
+                            "code": "REQUEST_IN_FLIGHT" if same else "REQUEST_ID_CONFLICT",
+                            "summary": "原请求仍在执行，未重复提交。" if same else "请求编号已占用，未替换原任务。",
+                        })
+                        continue
                 orchestrator.steer_broker.clear(session_id)
                 turn_seq += 1
                 await _stop_active()
+                active_submission = raw
                 active_task = asyncio.create_task(_run(raw, turn_seq))
         except WebSocketDisconnect:
             return

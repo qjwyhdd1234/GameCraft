@@ -381,9 +381,13 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 report.pop("undoToken", None)
                 r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
             elif tool == "operation.recover":
+                # Preview still uses the normal authorization and lock, but cannot be a failed write.
+                if str(args.get("mode", "")).strip().lower() == "preview" and r.get("mutated") is False:
+                    effect = "read"
                 report.pop("undoToken", None)
                 if isinstance(internal_undo_token, str) and internal_undo_token.startswith("project_") and r.get("mutated") is True:
                     report["undoToken"] = internal_undo_token
+                    r["undoable"] = True
                 r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)

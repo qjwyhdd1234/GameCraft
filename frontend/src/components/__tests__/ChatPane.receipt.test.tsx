@@ -1,12 +1,15 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatPane } from "../ChatPane";
+import { IntentResolutionBanner } from "../IntentResolutionBanner";
 import type { ChatMessage, OperationReceipt, TurnDeliverable } from "../../types";
 
 function renderChatPane(
   messages: ChatMessage[],
   overrides?: {
+    onSend?: (input: string) => void;
+    onRecoverConflict?: React.ComponentProps<typeof ChatPane>["onRecoverConflict"];
     onUndoLatestIntent?: (
       receipt?: OperationReceipt,
       opts?: { scope?: "turn" | "operation"; operationId?: string }
@@ -59,8 +62,9 @@ function renderChatPane(
       onUploadImage={vi.fn()}
       onOpenSnapshot={vi.fn()}
       onQuickAction={vi.fn()}
-      onSend={vi.fn()}
+      onSend={overrides?.onSend ?? vi.fn()}
       onStop={vi.fn()}
+      onRecoverConflict={overrides?.onRecoverConflict}
       onUndoLatestIntent={overrides?.onUndoLatestIntent}
       onOpenSavedDraft={overrides?.onOpenSavedDraft}
       onRetryDeliverableDisplay={overrides?.onRetryDeliverableDisplay}
@@ -73,6 +77,110 @@ function renderChatPane(
 describe("ChatPane message & receipt separation", () => {
   afterEach(() => {
     cleanup();
+  });
+
+  it("consumes one draft once even when send fires twice before the next render", () => {
+    const onSend = vi.fn();
+    const { container } = renderChatPane([], { onSend });
+    const input = container.querySelector("textarea.composer-input")!;
+    const send = screen.getByRole("button", { name: "发送消息" });
+    const text = "把玩家移动速度调快到 760";
+    fireEvent.change(input, { target: { value: text } });
+    act(() => { send.click(); send.click(); });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    // An intentional second draft is valid, even if its content is identical.
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onSend.mock.calls).toEqual([[text], [text]]);
+  });
+
+  const conflictMessage = (diag: NonNullable<OperationReceipt["conflictDiagnostics"]>): ChatMessage => ({
+    id: "conflict", session_id: "sess_1", role: "assistant", content: "已提交两项修改。",
+    created_at: "2026-12-23T00:00:00Z", pick_ids: [], tool_events: [],
+    meta: { operationReceipt: {
+      operationId: "op_1", turnId: "run_1", projectId: "proj_1", sessionId: "sess_1",
+      status: "committed", mutated: true, undoable: true, undoKind: "runtime", undoToken: "run_1",
+      recoveries: ["a","b"].map(operationId => ({ kind: "undo", operationId, undoable: true })),
+      conflictDiagnostics: { operationId: "a", target: "src/game.js", ...diag },
+    } },
+  });
+
+  it("requires a preview before applying and keeps independent changes undoable", () => {
+    const act = vi.fn(), undo = vi.fn();
+    renderChatPane([conflictMessage({partialRecoveryEligible:true, recoveryPlanId:"stale"})],
+      { onRecoverConflict:act, onUndoLatestIntent:undo });
+    expect(screen.queryByTestId("conflict-btn-apply")).toBeNull();
+    expect(screen.queryByTestId("receipt-btn-undo")).toBeNull();
+    expect(screen.queryByTestId("receipt-btn-undo-op-a")).toBeNull();
+    fireEvent.click(screen.getByTestId("receipt-btn-undo-op-b"));
+    expect(undo.mock.calls[0][1]).toEqual({ scope:"operation", operationId:"b" });
+    fireEvent.click(screen.getByTestId("conflict-btn-preview"));
+    expect(act.mock.calls[0][1]).toBe("preview");
+  });
+
+  it("shows the actual diff before explicit confirmation in a system receipt", () => {
+    const act = vi.fn();
+    const msg = conflictMessage({ partialRecoveryEligible:true, userDecision:"preview_requested",
+      recoveryPlanId:"plan", proposedDiffPreview:"-760\n+660", preservedManualEdits:[{lineStart:1,lineEnd:1,preview:["// 手改"]}] });
+    renderChatPane([{...msg,role:"system"}], {onRecoverConflict:act});
+    expect(screen.getByTestId("conflict-diff").textContent).toContain("+660");
+    expect(screen.getByText("// 手改")).toBeTruthy();
+    expect(act).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("conflict-btn-apply"));
+    expect(act.mock.calls[0][1]).toBe("apply");
+  });
+
+  it("protects overlapping edits and lets the user keep the manual version", () => {
+    const act = vi.fn();
+    renderChatPane([conflictMessage({ overlapDetected:true, cannotRecoverReason:"overlapping_manual_edit" })],
+      {onRecoverConflict:act});
+    expect(screen.getByText(/人工修改与原改动重叠/)).toBeTruthy();
+    expect(screen.queryByTestId("conflict-btn-preview")).toBeNull();
+    expect(screen.queryByTestId("conflict-btn-apply")).toBeNull();
+    fireEvent.click(screen.getByTestId("conflict-btn-keep"));
+    expect(act.mock.calls[0][1]).toBe("keep");
+  });
+
+  it.each(["keep_current", "applied"] as const)("dismisses a resolved conflict (%s)", (userDecision) => {
+    renderChatPane([conflictMessage({userDecision, partialRecoveryEligible:true})], {onRecoverConflict:vi.fn()});
+    expect(screen.queryByTestId("conflict-recovery-card")).toBeNull();
+    expect(screen.queryByTestId("conflict-btn-apply")).toBeNull();
+  });
+
+  it.each(["same", "other-project", "other-session", "other-turn", "other-operation"])(
+    "displays undone compensation only on the exact source receipt (%s)", scope => {
+      const original = conflictMessage({userDecision: "applied"});
+      const linked: OperationReceipt = {
+        operationId: "recovery-op", turnId: "recovery-turn",
+        projectId: scope === "other-project" ? "p2" : "proj_1",
+        sessionId: scope === "other-session" ? "s2" : "sess_1",
+        status: "undone", undoable: false, mutated: false, mutationStatus: "undone",
+        recoverySource: {operationId: scope === "other-operation" ? "b2" : "a",
+          turnId: scope === "other-turn" ? "t2" : "run_1", target: "src/game.js"},
+      };
+      const compensation: ChatMessage = {
+        ...original, id: "compensation", role: "system", session_id: linked.sessionId,
+        content: "已局部恢复，可撤回本次恢复。", meta: {operationReceipt:linked},
+      };
+      renderChatPane([original, compensation], {onUndoLatestIntent:vi.fn()});
+      expect(screen.queryByText(/可撤回本次恢复/)).toBeNull();
+      if (scope === "same") {
+        expect(screen.getByText(/局部恢复已撤回/)).toBeTruthy();
+        expect(screen.queryByText(/已局部恢复/)).toBeNull();
+      } else {
+        expect(screen.queryByText(/局部恢复已撤回/)).toBeNull();
+        expect(screen.getAllByText(/已局部恢复/).length).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  it.each(["chat", "island"] as const)("warns without offering whole-turn undo in the %s banner", variant => {
+    const msg = conflictMessage({ partialRecoveryEligible: true });
+    render(<IntentResolutionBanner variant={variant} resolution={{operationReceipt: msg.meta!.operationReceipt}}
+      onUndo={vi.fn()} />);
+    expect(screen.getByText("撤回遇到冲突")).toBeTruthy();
+    expect(screen.queryByText("已提交")).toBeNull();
+    expect(screen.queryByRole("button", {name: /撤回/})).toBeNull();
   });
 
   it("renders model reply and system receipt card separately", () => {

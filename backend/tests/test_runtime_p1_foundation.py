@@ -1120,6 +1120,50 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                     self.assertEqual(body["status"], "answered")
                     self.assertEqual(seen[0][0], "解释“清空整个场景”的意思")
 
+                    # Duplicate sends on the same socket must not cancel or finish the real run.
+                    import asyncio
+                    import threading
+
+                    sid, ctx_ws = _open_ws()
+                    waiting, release = threading.Event(), threading.Event()
+
+                    async def delayed_answer(*args, **kwargs):
+                        waiting.set()
+                        async with asyncio.timeout(5):
+                            while not release.is_set():
+                                await asyncio.sleep(0.01)
+                        return {"text": json.dumps(_decision_finish("原请求完成。"))}
+
+                    raw = {"session_id": sid, "project_id": pid, "request_id": "ws-dup",
+                           "message": "检查项目", "mode": "ask"}
+                    with patch.object(Provider, "ask", new=AsyncMock(side_effect=delayed_answer)) as ask, ctx_ws as ws:
+                        ws.send_json(raw)
+                        self.assertTrue(waiting.wait(4))
+                        try:
+                            ws.send_json(raw)
+                            ws.send_json({**raw, "message": "另一条指令"})
+                            for expected in ("REQUEST_IN_FLIGHT", "REQUEST_ID_CONFLICT"):
+                                for _ in range(30):
+                                    ev = ws.receive_json()
+                                    self.assertNotIn(ev["type"], ("done", "error", "cancelled"))
+                                    if ev["type"] == "request_ack":
+                                        break
+                                self.assertEqual(ev["code"], expected)
+                            dup = client.post("/api/chat/turn", headers=hdr, json=raw).json()
+                            self.assertEqual(dup["status"], "already_running", dup)
+                            self.assertEqual(dup["operationReceipt"]["status"], "already_running")
+                            self.assertFalse(dup["operationReceipt"]["undoable"])
+                        finally:
+                            release.set()
+                        for _ in range(30):
+                            ev = ws.receive_json()
+                            if ev["type"] in ("done", "error", "cancelled"):
+                                break
+                        self.assertEqual(ev["type"], "done")
+                        self.assertEqual(ev["runId"], dup["runId"])
+                        self.assertEqual(ev["reply"], "原请求完成。")
+                        self.assertEqual(ask.await_count, 1)
+
                     # 1. ask mode quote preserved
                     sid, ctx_ws = _open_ws()
                     with ctx_ws as ws:

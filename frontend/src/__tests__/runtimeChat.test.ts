@@ -21,6 +21,19 @@ const runtimeBase: OperationReceipt = {
 };
 
 describe("runtimeChat", () => {
+  it("keeps an in-flight duplicate request as an execution status", () => {
+    const { message } = chatResult({
+      ok: false,
+      status: "already_running",
+      code: "REQUEST_IN_FLIGHT",
+      retryable: true,
+      runId: "run_1",
+      summary: "同一请求正在执行，未重复启动模型或写入工程。",
+    }, "sess_1");
+    expect(statusLabel(message?.meta?.workflow?.status || "")).toBe("同一请求执行中");
+    expect(message?.meta?.workflow?.errorCode).toBe("REQUEST_IN_FLIGHT");
+    expect(message?.meta?.workflow?.retryable).toBe(true);
+  });
   it("provides clear labels for waiting/approval and dimension statuses", () => {
     expect(statusLabel("awaiting_approval")).toBe("待审批");
     expect(statusLabel("awaiting_confirmation")).toBe("等待确认");

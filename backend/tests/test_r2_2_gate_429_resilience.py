@@ -32,6 +32,52 @@ class _FakeDeadStudioBridge(StudioBridge):
 
 
 class TestR22Gate429ResilienceAndStudioStatus(unittest.TestCase):
+    def test_same_request_in_flight_returns_structured_status_without_second_run(self) -> None:
+        import json
+        from gas.agent.runtime.providers import Provider
+
+        async def exercise() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "proj"
+                root.mkdir()
+                data = Path(td) / "data"
+                data.mkdir()
+                cfg = ConfigStore(data / "config.json")
+                cfg.save({
+                    "activeProjectId": "p1",
+                    "projects": [{"id": "p1", "name": "P1", "root": str(root), "kind": "web"}],
+                    "engine": {"provider": "openai_compat", "model": "gpt-test", "openaiBaseUrl": "http://127.0.0.1:1/v1", "openaiApiKey": "test"},
+                })
+                db = StudioDB(data / "studio.db")
+                session = db.create_session("p1")
+                agent = AgentOrchestrator(cfg, db, MagicMock())
+                entered = asyncio.Event()
+                release = asyncio.Event()
+
+                async def ask(_system: str, _prompt: str, images=()):
+                    entered.set()
+                    await release.wait()
+                    return {"text": json.dumps({"kind": "finish", "message": "完成", "outcome": "completed"}), "reported_model": "gpt-test"}
+
+                with patch.object(Provider, "ask", new=AsyncMock(side_effect=ask)):
+                    first = asyncio.create_task(agent.run_turn(session_id=session["id"], user_text="检查工程", mode="ask", request_id="same-request", allow_studio=False))
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+                    second = await agent.run_turn(session_id=session["id"], user_text="检查工程", mode="ask", request_id="same-request", allow_studio=False)
+                    release.set()
+                    first_result = await asyncio.wait_for(first, timeout=3)
+
+                self.assertFalse(second["ok"])
+                self.assertEqual(second["status"], "already_running")
+                self.assertEqual(second["code"], "REQUEST_IN_FLIGHT")
+                self.assertTrue(second["retryable"])
+                self.assertEqual(second["runId"], first_result["runId"])
+                self.assertEqual(second["requestId"], "same-request")
+                self.assertIn(first_result["status"], {"completed", "answered", "blocked"})
+                with agent.journal.connect() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_runs WHERE session=?", (session["id"],)).fetchone()[0], 1)
+
+        asyncio.run(exercise())
+
     def test_gate_rework_429_preserves_applied_reply_and_tool_events(self) -> None:
         import json
         from gas.agent import models as mdl

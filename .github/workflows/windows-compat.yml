@@ -1,0 +1,46 @@
+name: Windows compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install backend
+        run: python -m pip install -e ./backend
+      - name: Test backend with isolated application data
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ("gc-tests-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $env:GAMECRAFT_DATA_DIR = $dir
+          $env:GAME_AGENT_STUDIO_DATA_DIR = $dir
+          $env:DREAMCRAFT_DATA_DIR = $dir
+          $env:PYTHONPATH = "backend;backend\tests"
+          python -m unittest discover -s backend/tests -p "test_*.py"
+      - name: Install frontend
+        if: success() || failure()
+        run: npm --prefix frontend ci
+      - name: Test and build frontend
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          npm --prefix frontend run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix frontend run test:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix frontend run build

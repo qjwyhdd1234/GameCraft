@@ -772,6 +772,9 @@ export interface MessageMeta {
     verifiedTargets?: string[];
     pendingApproval?: Record<string, unknown> | null;
     operationReceipt?: OperationReceipt | null;
+    conflictDiagnostics?: ConflictDiagnostics | null;
+    errorCode?: string;
+    retryable?: boolean;
     [k: string]: any;
   };
 }
@@ -1373,6 +1376,7 @@ export interface HostReceipt {
 }
 
 export type OperationReceiptStatus =
+  | "already_running"
   | "executing"
   | "waiting_user"
   | "awaiting_confirmation"
@@ -1401,6 +1405,34 @@ export interface ReceiptRecoveryItem {
   draftId?: string;
   draftVersionId?: string;
   label?: string;
+}
+
+export interface ConflictDiagnostics {
+  scope?: string;
+  operationId?: string;
+  target?: string;
+  versionMatches?: boolean;
+  expectedAfterVersion?: string | null;
+  currentVersion?: string | null;
+  directUndoAvailable?: boolean;
+  hasHistoricalUndoRecord?: boolean;
+  trustedDiffAvailable?: boolean;
+  partialRecoveryEligible?: boolean;
+  overlapDetected?: boolean;
+  cannotRecoverReason?: string | null;
+  reason?: string;
+  needsReread?: boolean;
+  requiresUserConfirmation?: boolean;
+  proposedDiffPreview?: string;
+  preservedManualEdits?: Array<Record<string, unknown>>;
+  revertedLineRange?: { start?: number; end?: number } | null;
+  recoveryPlanId?: string;
+  expiresAt?: number;
+  suggestedNextAction?: Record<string, unknown> | null;
+  subsequentWriteConflict?: Record<string, unknown> | null;
+  userDecision?: "keep_current" | "preview_requested" | "applied";
+  notice?: string;
+  [key: string]: unknown;
 }
 
 export interface OperationReceipt {
@@ -1436,6 +1468,8 @@ export interface OperationReceipt {
   bindError?: string | null;
   recoveryAvailable?: boolean;
   recoveries?: ReceiptRecoveryItem[];
+  conflictDiagnostics?: ConflictDiagnostics | null;
+  recoverySource?: { operationId: string; turnId: string; target: string };
   mixedRecovery?: boolean;
   partialUndo?: boolean;
   remainingCount?: number;
