@@ -242,13 +242,27 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             artifact_digest=artifact_digest,
             build_seq=build_seq,
             expected_control_epoch=control_epoch,
+            force_reload=bool(args.get("forceReload", False)),
         )
         if res.get("ok"):
-            emit_web_preview_event(pid, "start", root=root)
+            emit_web_preview_event(
+                pid,
+                "deferred_reload_user_takeover" if res.get("deferredReload") else "start",
+                root=root,
+            )
+        summary = (
+            "用户正在接管预览，已保留当前可运行版本，新构建已就绪（未强制重载）。"
+            if res.get("deferredReload")
+            else (
+                f"已启动 Web 用户预览：{res.get('url', '')}"
+                if res.get("ok")
+                else str(res.get("error") or "预览启动已取消")
+            )
+        )
         return _wrap_tx(
             res,
-            mutated=bool(res.get("ok")),
-            summary=f"已启动 Web 用户预览：{res.get('url', '')}" if res.get("ok") else str(res.get("error") or "预览启动已取消"),
+            mutated=bool(res.get("ok") and not res.get("deferredReload")),
+            summary=summary,
         )
 
     if name == "web.status":

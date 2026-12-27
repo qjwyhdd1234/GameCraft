@@ -1435,6 +1435,24 @@ export interface ConflictDiagnostics {
   [key: string]: unknown;
 }
 
+export type TurnPhase =
+  | "idle"
+  | "sending"
+  | "accepted"
+  | "waiting_model"
+  | "tool_running"
+  | "rendering"
+  | "waiting_user"
+  | "stopping";
+
+export interface LiveSteerEntry {
+  id: string;
+  text: string;
+  state: "queued" | "applied";
+  queuedAtMs: number;
+  appliedAtMs?: number;
+}
+
 export interface OperationReceipt {
   operationId: string;
   turnId: string;
@@ -1449,6 +1467,8 @@ export interface OperationReceipt {
   goalCoverage?: string;
   conversationStatus?: string;
   undoable?: boolean;
+  readOnly?: boolean;
+  playtestVerified?: boolean;
   allGoalsVerified?: boolean;
   verifiedCount?: number;
   verifiedTargets?: string[];
@@ -1460,6 +1480,10 @@ export interface OperationReceipt {
   draftSaved?: boolean;
   draftId?: string | null;
   draftVersionId?: string | null;
+  contentDigest?: string | null;
+  draftVersion?: string | null;
+  renderRevision?: string | null;
+  deliveryMode?: string | null;
   modelId?: string | null;
   placement?: Record<string, unknown> | null;
   previewBound?: boolean;

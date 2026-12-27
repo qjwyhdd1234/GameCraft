@@ -208,6 +208,28 @@ def resolve(agent, req):
     mini_export_enabled = flags["miniExportEnabled"]
     memory_enabled = flags["memoryEnabled"]
     memory_mode = flags["memoryMode"]
+    raw_mem_table = cfg.get("projectMemorySettings")
+    proj_mem_slot = raw_mem_table.get(project["id"]) if isinstance(raw_mem_table, dict) else None
+    memory_explicitly_disabled = bool(
+        (
+            isinstance(proj_mem_slot, dict)
+            and (
+                proj_mem_slot.get("enabled") is False
+                or str(proj_mem_slot.get("mode") or "").strip().lower() == "off"
+            )
+        )
+        or cfg.get("memoryEnabled") is False
+        or str(cfg.get("memoryMode") or "").strip().lower() == "off"
+        or (
+            isinstance(cfg.get("memory"), dict)
+            and (
+                cfg["memory"].get("enabled") is False
+                or str(cfg["memory"].get("mode") or "").strip().lower() == "off"
+            )
+        )
+        or req.get("memory_enabled") is False
+        or req.get("memoryEnabled") is False
+    )
     root_identity = make_root_identity(root)
     scope_epoch, binding_rev = observe_scope_epoch(
         project_id=project["id"],
@@ -267,6 +289,7 @@ def resolve(agent, req):
         miniExportEnabled=mini_export_enabled,
         memoryEnabled=memory_enabled,
         memoryMode=memory_mode,
+        memoryExplicitlyDisabled=memory_explicitly_disabled,
         requestId=request,
         mode=req.get("mode", "agent"),
         previewOnly=bool(req.get("preview_only")),
@@ -290,7 +313,35 @@ def resolve(agent, req):
         ],
         mentionedFiles=list(req.get("mentioned_files") or []),
         modelContext=req.get("model_context") or {},
-        modelFrames=bool(req.get("model_frames")),
+        modelFrames=bool(req.get("modelFrames") if "modelFrames" in req else req.get("model_frames")),
+        strictFrameAck=bool(
+            req.get("strictFrameAck") if "strictFrameAck" in req else req.get("strict_frame_ack", False)
+        ),
+        steeringSeq=int(
+            req.get("steeringSeq")
+            if req.get("steeringSeq") is not None
+            else (req.get("steering_seq") or 0)
+        ),
+        **(
+            {"cancelToken": req.get("cancelToken") if req.get("cancelToken") is not None else req.get("cancel_token")}
+            if (req.get("cancelToken") is not None or req.get("cancel_token") is not None)
+            else {}
+        ),
+        **(
+            {"permissionVersion": req.get("permissionVersion")}
+            if req.get("permissionVersion") is not None
+            else {}
+        ),
+        **(
+            {"frameEpoch": req.get("frameEpoch")}
+            if req.get("frameEpoch") is not None
+            else {}
+        ),
+        **(
+            {"viewGeneration": req.get("viewGeneration")}
+            if req.get("viewGeneration") is not None
+            else {}
+        ),
         dataDir=data_dir,
         context_ok=current,
         studioId="",

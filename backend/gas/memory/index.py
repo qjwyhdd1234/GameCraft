@@ -61,6 +61,24 @@ def _is_sensitive_filename(name: str) -> bool:
     return any(pat.search(name) for pat in _CREDENTIAL_FILE_PATTERNS)
 
 
+def normalize_project_root(project_root: str | Path | None) -> str:
+    """Return a canonical normalized project root path string (empty string if unset)."""
+    if project_root is None:
+        return ""
+    raw = str(project_root).strip()
+    if not raw:
+        return ""
+    try:
+        resolved = Path(os.path.realpath(os.path.abspath(raw))).as_posix()
+    except (OSError, ValueError):
+        resolved = raw.replace("\\", "/")
+    if resolved != "/":
+        resolved = resolved.rstrip("/")
+    if os.name == "nt":
+        resolved = resolved.lower()
+    return resolved
+
+
 def _is_within_root(root: Path, candidate: Path) -> bool:
     try:
         candidate.resolve().relative_to(root.resolve())
@@ -119,6 +137,7 @@ def resolve_revision(
     root_raw = _scope_get(scope, "projectRoot", "") or _scope_get(scope, "root", "")
     explicit_rev = str(_scope_get(scope, "sourceRevision", "") or "").strip()
     failed_refs: list[str] = []
+    deleted_refs: list[str] = []
     dep_versions: dict[str, str] = {}
 
     if engine_kind in ("web", "mini_wx", "mini_tt"):
@@ -127,6 +146,7 @@ def resolve_revision(
                 "revision": explicit_rev,
                 "coverage": 1.0 if explicit_rev else 0.0,
                 "failedRefs": [] if explicit_rev else ["project_root_missing"],
+                "deletedRefs": [],
                 "verifiedAt": now,
                 "engineKind": engine_kind,
                 "authoritative": False,
@@ -138,6 +158,7 @@ def resolve_revision(
                 "revision": "",
                 "coverage": 0.0,
                 "failedRefs": ["project_root_missing"],
+                "deletedRefs": [],
                 "verifiedAt": now,
                 "engineKind": engine_kind,
                 "authoritative": False,
@@ -158,7 +179,14 @@ def resolve_revision(
                     continue
                 rel = ref.replace("\\", "/").lstrip("/")
                 target = (root / rel)
-                if not _is_within_root(root, target) or not target.is_file() or target.is_symlink():
+                if not _is_within_root(root, target) or target.is_symlink():
+                    failed_refs.append(ref)
+                    continue
+                if not target.exists():
+                    failed_refs.append(ref)
+                    deleted_refs.append(ref)
+                    continue
+                if not target.is_file():
                     failed_refs.append(ref)
                     continue
                 try:
@@ -179,6 +207,7 @@ def resolve_revision(
                 "revision": rev,
                 "coverage": coverage,
                 "failedRefs": failed_refs,
+                "deletedRefs": deleted_refs,
                 "verifiedAt": now,
                 "engineKind": engine_kind,
                 "authoritative": bool(total > 0 and not failed_refs and rev),
@@ -195,6 +224,7 @@ def resolve_revision(
                 "revision": "",
                 "coverage": 0.0,
                 "failedRefs": [f"web_asset_scan_failed:{type(exc).__name__}"],
+                "deletedRefs": [],
                 "verifiedAt": now,
                 "engineKind": engine_kind,
                 "authoritative": False,
@@ -206,6 +236,7 @@ def resolve_revision(
                 "revision": "",
                 "coverage": 0.0,
                 "failedRefs": [],
+                "deletedRefs": [],
                 "verifiedAt": now,
                 "engineKind": engine_kind,
                 "authoritative": False,
@@ -220,6 +251,8 @@ def resolve_revision(
                 data = p.read_bytes()
             except OSError:
                 failed_refs.append(rel_posix)
+                if not p.exists():
+                    deleted_refs.append(rel_posix)
                 continue
             dep_versions[rel_posix] = _sha256_prefix(data)
             h.update(rel_posix.encode("utf-8"))
@@ -233,6 +266,7 @@ def resolve_revision(
             "revision": rev,
             "coverage": coverage,
             "failedRefs": failed_refs,
+            "deletedRefs": deleted_refs,
             "verifiedAt": now,
             "engineKind": engine_kind,
             "authoritative": bool(total > 0 and not failed_refs and rev),
@@ -442,6 +476,14 @@ class ProjectIndex:
                 ON project_index_edges (project_id, from_node_id)
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS project_index_roots (
+                    project_id TEXT PRIMARY KEY,
+                    normalized_project_root TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
             conn.commit()
 
     @staticmethod
@@ -620,10 +662,21 @@ class ProjectIndex:
                 """,
                 (pid, next_epoch, coverage, int(truncated), file_count, unindexed_count, now),
             )
+            norm_root = normalize_project_root(root)
+            conn.execute(
+                """
+                INSERT INTO project_index_roots (project_id, normalized_project_root)
+                VALUES (?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    normalized_project_root = excluded.normalized_project_root
+                """,
+                (pid, norm_root),
+            )
             conn.commit()
         return {
             "ok": True,
             "projectId": pid,
+            "normalizedProjectRoot": norm_root,
             "indexEpoch": next_epoch,
             "fileCount": file_count,
             "nodeCount": len(all_nodes),
@@ -762,10 +815,12 @@ class ProjectIndex:
         query: str = "",
         node_type: str = "",
         limit: int = 50,
+        project_root: str | Path | None = None,
     ) -> dict[str, Any]:
         pid = str(project_id or "").strip()
         if not pid:
             return {"ok": False, "code": "SCOPE_CHANGED", "error": "project_id is required."}
+        norm_root = normalize_project_root(project_root)
         clauses = ["project_id = ?"]
         params: list[Any] = [pid]
         if node_type:
@@ -780,6 +835,27 @@ class ProjectIndex:
         lim = max(1, min(200, int(limit or 50)))
         params.append(lim)
         with self._lock, self._connect() as conn:
+            if norm_root:
+                root_row = conn.execute(
+                    "SELECT normalized_project_root FROM project_index_roots WHERE project_id = ?",
+                    (pid,),
+                ).fetchone()
+                stored_root = str(root_row["normalized_project_root"] or "") if root_row is not None else ""
+                if stored_root and stored_root != norm_root:
+                    return {
+                        "ok": True,
+                        "projectId": pid,
+                        "normalizedProjectRoot": norm_root,
+                        "projectSwitched": True,
+                        "invalidationReason": "project_switched",
+                        "indexEpoch": 0,
+                        "coverage": 0.0,
+                        "truncated": False,
+                        "fileCount": 0,
+                        "unindexedCount": 0,
+                        "count": 0,
+                        "items": [],
+                    }
             meta = conn.execute(
                 "SELECT index_epoch, coverage, truncated, file_count, unindexed_count FROM project_index_meta WHERE project_id = ?",
                 (pid,),
@@ -825,10 +901,12 @@ class ProjectIndex:
         from_node_id: str = "",
         relation: str = "",
         limit: int = 50,
+        project_root: str | Path | None = None,
     ) -> dict[str, Any]:
         pid = str(project_id or "").strip()
         if not pid:
             return {"ok": False, "code": "SCOPE_CHANGED", "error": "project_id is required."}
+        norm_root = normalize_project_root(project_root)
         clauses = ["project_id = ?"]
         params: list[Any] = [pid]
         if from_node_id:
@@ -844,6 +922,22 @@ class ProjectIndex:
         lim = max(1, min(200, int(limit or 50)))
         params.append(lim)
         with self._lock, self._connect() as conn:
+            if norm_root:
+                root_row = conn.execute(
+                    "SELECT normalized_project_root FROM project_index_roots WHERE project_id = ?",
+                    (pid,),
+                ).fetchone()
+                stored_root = str(root_row["normalized_project_root"] or "") if root_row is not None else ""
+                if stored_root and stored_root != norm_root:
+                    return {
+                        "ok": True,
+                        "projectId": pid,
+                        "normalizedProjectRoot": norm_root,
+                        "projectSwitched": True,
+                        "invalidationReason": "project_switched",
+                        "count": 0,
+                        "items": [],
+                    }
             rows = conn.execute(
                 "SELECT from_node_id, to_ref, relation, line_no, stale, confidence "
                 "FROM project_index_edges WHERE " + " AND ".join(clauses) + " ORDER BY from_node_id ASC, line_no ASC LIMIT ?",

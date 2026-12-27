@@ -301,6 +301,16 @@ interface VfxSceneObjects {
   anchorY: number;
 }
 
+export interface RenderFrameMeta {
+  mounted: boolean;
+  width: number;
+  height: number;
+  nonEmpty: boolean;
+  visible: boolean;
+  occluded: boolean;
+  renderedAtMs: number;
+}
+
 export const RenderStage3D: React.FC<{
   mode: "modeling" | "vfx" | "entity";
   title?: string;
@@ -308,7 +318,7 @@ export const RenderStage3D: React.FC<{
   active?: boolean;
   parts?: StagePart[];
   emptyMessage?: string;
-  onRendered?: (parts: StagePart[]) => void;
+  onRendered?: (parts: StagePart[], meta?: RenderFrameMeta) => void;
   sockets?: StageSocket[];
   selectedPartName?: string;
   onSelectPart?: (name: string) => void;
@@ -350,6 +360,8 @@ export const RenderStage3D: React.FC<{
   const transformHelperRef = useRef<THREE.Object3D | null>(null);
   const vfxObjectsRef = useRef<VfxSceneObjects>({ core: null, sparks: null, smoke: null, light: null, anchorY: 5.15 });
   const pendingFirstFrameRef = useRef<{ pending: boolean; parts: StagePart[] }>({ pending: false, parts: [] });
+  const userInteractedCameraRef = useRef<boolean>(false);
+  const draggingGizmoRef = useRef<boolean>(false);
 
   const normalizedToon = useMemo(() => normalizeToonProfile(toonProfile), [toonProfile]);
   const hasAnyToon = useMemo(() => {
@@ -631,6 +643,12 @@ export const RenderStage3D: React.FC<{
     controls.target.set(0, 3.0, 0);
     controls.update();
     ctrlRef.current = controls;
+    const onControlStart = () => {
+      userInteractedCameraRef.current = true;
+    };
+    if (typeof (controls as any).addEventListener === "function") {
+      (controls as any).addEventListener("start", onControlStart);
+    }
 
     const amb = new THREE.AmbientLight(0xffffff, 0.72);
     const key = new THREE.DirectionalLight(0xfff7ed, 1.15);
@@ -723,6 +741,9 @@ export const RenderStage3D: React.FC<{
       meshMetaRef.current.clear();
       vfxObjectsRef.current = { core: null, sparks: null, smoke: null, light: null, anchorY: 5.15 };
 
+      if (typeof (controls as any).removeEventListener === "function") {
+        (controls as any).removeEventListener("start", onControlStart);
+      }
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode) {
@@ -902,9 +923,11 @@ export const RenderStage3D: React.FC<{
     }
   }, [mode, socketsKey]);
 
-  // Keep user orbit and zoom on edits. Only reframe when loading a different asset.
+  // Keep user orbit and zoom on edits or while user is interacting/dragging (D12).
   useEffect(() => {
-    if (mode === "modeling" && fitOnLoad) fitCamera();
+    if (mode === "modeling" && fitOnLoad && !userInteractedCameraRef.current && !draggingGizmoRef.current) {
+      fitCamera();
+    }
   }, [mode, fitOnLoad]);
 
   useEffect(() => {
@@ -1033,6 +1056,8 @@ export const RenderStage3D: React.FC<{
       scene.add(helper);
       tc.addEventListener("dragging-changed", (ev: any) => {
         const dragging = Boolean(ev?.value);
+        draggingGizmoRef.current = dragging;
+        if (dragging) userInteractedCameraRef.current = true;
         if (ctrlRef.current) ctrlRef.current.enabled = !dragging;
         const activeName = selectedPartNameRef.current;
         const attachedObj = tc?.object as THREE.Mesh | undefined;
@@ -1130,7 +1155,35 @@ export const RenderStage3D: React.FC<{
       const pending = pendingFirstFrameRef.current;
       if (pending.pending && !renderer.getContext().isContextLost()) {
         pending.pending = false;
-        onRenderedRef.current?.(pending.parts);
+        const canvasEl = renderer.domElement;
+        const hostEl = hostRef.current;
+        const rect = typeof canvasEl.getBoundingClientRect === "function" ? canvasEl.getBoundingClientRect() : null;
+        const width = rect ? rect.width : 0;
+        const height = rect ? rect.height : 0;
+        const mounted = Boolean(hostEl && hostEl.contains(canvasEl));
+        const curMode = modeRef.current;
+        const nonEmpty =
+          pending.parts.length > 0 ||
+          (curMode === "vfx" && Boolean(vfxRef.current)) ||
+          (curMode === "entity" && Boolean(entityRef.current));
+        const docVisible = typeof document === "undefined" || document.visibilityState === "visible";
+        const computed =
+          hostEl && typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+            ? window.getComputedStyle(hostEl)
+            : null;
+        const occluded = Boolean(
+          computed && (computed.display === "none" || computed.visibility === "hidden" || Number(computed.opacity) === 0)
+        );
+        const visible = Boolean(mounted && activeRef.current && docVisible && !occluded && width > 0 && height > 0 && nonEmpty);
+        onRenderedRef.current?.(pending.parts, {
+          mounted,
+          width,
+          height,
+          nonEmpty,
+          visible,
+          occluded,
+          renderedAtMs: performance.now(),
+        });
       }
 
       const cb = onFrameCapturedRef.current;
@@ -1172,11 +1225,11 @@ export const RenderStage3D: React.FC<{
       <div className="gc-stage-hud-top">
         <span className="gc-stage-badge">{title || (mode === "modeling" ? "3D 建模渲染舞台" : mode === "vfx" ? "3D 特效渲染舞台" : "3D 实体试测舞台")}</span>
         <div className="gc-stage-btns">
-          <button type="button" onClick={() => setView("iso")}>透视</button>
-          <button type="button" onClick={() => setView("front")}>前视</button>
-          <button type="button" onClick={() => setView("side")}>侧视</button>
-          <button type="button" onClick={() => setView("top")}>顶视</button>
-          <button type="button" onClick={fitCamera} title="根据当前模型包围盒自动居中适配镜头">适配</button>
+          <button type="button" onClick={() => { userInteractedCameraRef.current = false; setView("iso"); }}>透视</button>
+          <button type="button" onClick={() => { userInteractedCameraRef.current = false; setView("front"); }}>前视</button>
+          <button type="button" onClick={() => { userInteractedCameraRef.current = false; setView("side"); }}>侧视</button>
+          <button type="button" onClick={() => { userInteractedCameraRef.current = false; setView("top"); }}>顶视</button>
+          <button type="button" onClick={() => { userInteractedCameraRef.current = false; fitCamera(); }} title="根据当前模型包围盒自动居中适配镜头">适配</button>
           {mode === "modeling" && (
             <>
               <button type="button" aria-pressed={gizmoMode === "translate"} onClick={() => setGizmoMode((m) => (m === "translate" ? "off" : "translate"))} title="移动操柄 (W)">移动</button>

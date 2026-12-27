@@ -179,6 +179,46 @@ class TurnTelemetry:
         self.post_reject_decisions: int = 0
         self.post_reject_tool_calls: int = 0
         self.post_reject_known_tokens: int | None = None
+        self.obs_duplicate_calls: int = 0
+        self.obs_covered_calls: int = 0
+        self.obs_batch_has_new_info: bool | None = None
+        self.obs_summary_enabled: bool = False
+        self.last_segment_metrics: dict[str, Any] | None = None
+
+    def record_observation_metrics(
+        self,
+        *,
+        duplicate_calls: int = 0,
+        covered_calls: int = 0,
+        batch_has_new_info: bool | None = None,
+        enabled: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.obs_duplicate_calls = max(0, int(duplicate_calls or 0))
+        self.obs_covered_calls = max(0, int(covered_calls or 0))
+        self.obs_batch_has_new_info = batch_has_new_info if isinstance(batch_has_new_info, bool) else None
+        self.obs_summary_enabled = bool(enabled)
+
+    def record_payload_segments(self, segments: dict[str, Any] | None) -> None:
+        """Store sanitized segment char/byte counts and stablePrefixRatio (never raw text)."""
+        if not self.enabled or not isinstance(segments, dict):
+            return
+        raw_segs = segments.get("segments")
+        safe_segs: dict[str, dict[str, int]] = {}
+        if isinstance(raw_segs, dict):
+            for name, stats in raw_segs.items():
+                if isinstance(stats, dict):
+                    safe_segs[str(name)[:32]] = {
+                        "chars": max(0, int(stats.get("chars") or 0)),
+                        "utf8Bytes": max(0, int(stats.get("utf8Bytes") or 0)),
+                    }
+        spr = segments.get("stablePrefixRatio")
+        self.last_segment_metrics = {
+            "isEstimated": True,
+            "segments": safe_segs,
+            "stablePrefixRatio": round(float(spr), 4) if isinstance(spr, (int, float)) and not isinstance(spr, bool) else None,
+        }
 
     def record_loop_metrics(
         self,
@@ -473,6 +513,11 @@ class TurnTelemetry:
             "postRejectDecisions": self.post_reject_decisions,
             "postRejectToolCalls": self.post_reject_tool_calls,
             "postRejectKnownTokens": self.post_reject_known_tokens,
+            "duplicateCalls": self.obs_duplicate_calls,
+            "coveredCalls": self.obs_covered_calls,
+            "batchHasNewInfo": self.obs_batch_has_new_info,
+            "observationSummaryEnabled": self.obs_summary_enabled,
+            "payloadSegments": self.last_segment_metrics,
             "eventsMs": events_ms,
             "cacheStats": dict(self.cache_stats),
         }

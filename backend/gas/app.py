@@ -3499,14 +3499,17 @@ def create_app(
                 if my_seq != turn_seq:
                     return
                 ev_type = ev.get("type")
-                if ev_type == "model_frame" and raw.get("model_frames") is True:
-                    frame_id = uuid.uuid4().hex
+                if ev_type == "model_frame" and (raw.get("model_frames") is True or raw.get("modelFrames") is True):
+                    frame_id = str(ev.get("frameId") or "").strip() or uuid.uuid4().hex
                     ack = model_frames[frame_id] = asyncio.get_running_loop().create_future()
                     try:
                         await websocket.send_json({**ev, "frameId": frame_id})
                         reply = await asyncio.wait_for(ack, timeout=12)
-                        if reply.get("ok") is not True:
-                            raise ValueError(reply.get("error") or "画布未确认，已停止建模。")
+                        if not isinstance(reply, dict) or reply.get("ok") is not True:
+                            raise ValueError(
+                                (reply.get("error") if isinstance(reply, dict) else None)
+                                or "画布未确认，已停止建模。"
+                            )
                     except asyncio.TimeoutError:
                         raise ValueError("画布回读超时，已停止建模。") from None
                     finally:
@@ -3575,7 +3578,7 @@ def create_app(
                     project_id=raw.get("project_id") or raw.get("projectId"),
                     request_id=raw.get("request_id") or raw.get("requestId"),
                     model_context=raw.get("model_context") if isinstance(raw.get("model_context"), dict) else None,
-                    model_frames=raw.get("model_frames") is True,
+                    model_frames=bool(raw.get("model_frames") is True or raw.get("modelFrames") is True),
                     pick_ids=list(raw.get("pick_ids") or []),
                     focused_part_paths=list(raw.get("focused_part_paths") or []),
                     mentioned_files=list(raw.get("mentioned_files") or []),
@@ -3671,9 +3674,10 @@ def create_app(
                     continue
                 rtype = raw.get("type")
                 if rtype == "model_frame_ack":
-                    ack = model_frames.get(str(raw.get("frameId")))
+                    ack_frame_id = str(raw.get("frameId") or "").strip()
+                    ack = model_frames.get(ack_frame_id)
                     if ack and not ack.done():
-                        ack.set_result(raw)
+                        ack.set_result(dict(raw))
                     continue
                 if rtype == "cancel":
                     orchestrator.steer_broker.clear(session_id)
@@ -8112,6 +8116,7 @@ def create_app(
         mgr = _get_web_preview_mgr()
         artifact_id = str(body.get("artifactId") or "").strip()
         auto_build = bool(body.get("autoBuild", True))
+        force_reload = bool(body.get("forceReload", False))
         source_rev = ""
         artifact_dig = ""
         build_seq, control_epoch = mgr.begin_start_intent(project_id=pid)
@@ -8153,6 +8158,7 @@ def create_app(
             artifact_digest=artifact_dig,
             build_seq=build_seq,
             expected_control_epoch=control_epoch,
+            force_reload=force_reload,
         )
         state = await asyncio.to_thread(_compose_web_state, proj, root)
         if not started.get("ok"):
@@ -8168,7 +8174,7 @@ def create_app(
 
     @app.post("/api/web/preview/reload")
     async def api_web_preview_reload(body: dict[str, Any] = Body(default={})):
-        return await api_web_preview_start({**body, "artifactId": "", "autoBuild": True})
+        return await api_web_preview_start({**body, "artifactId": "", "autoBuild": True, "forceReload": True})
 
     @app.post("/api/web/preview/stop")
     async def api_web_preview_stop(body: dict[str, Any] = Body(default={})):

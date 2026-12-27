@@ -1147,6 +1147,8 @@ class RuntimeP1WebSocketE2ETest(unittest.TestCase):
                                     ev = ws.receive_json()
                                     self.assertNotIn(ev["type"], ("done", "error", "cancelled"))
                                     if ev["type"] == "request_ack":
+                                        if ev.get("code") == "REQUEST_ACCEPTED" or ev.get("status") == "accepted":
+                                            continue
                                         break
                                 self.assertEqual(ev["code"], expected)
                             dup = client.post("/api/chat/turn", headers=hdr, json=raw).json()

@@ -115,6 +115,55 @@ export function goalCoverageLabel(coverage?: string | null) {
   return goalCoverageLabels[coverage] || coverage;
 }
 
+export type ReceiptTierKey =
+  | "not_executed"
+  | "read_only"
+  | "draft_saved"
+  | "preview_pending"
+  | "canvas_confirmed"
+  | "studio_written"
+  | "playtest_verified"
+  | "partial"
+  | "waiting_user";
+
+export function receiptTierInfo(
+  receipt?: OperationReceipt | null,
+  status?: string | null
+): { key: ReceiptTierKey; label: string } | null {
+  const st = String(status || receipt?.status || "").trim();
+  if (st === "undone" || receipt?.mutationStatus === "undone" || receipt?.goalCoverage === "undone") {
+    return null;
+  }
+  if (receipt?.playtestVerified === true) {
+    return { key: "playtest_verified", label: "试玩已验证" };
+  }
+  if (receipt?.placedInStudio === true) {
+    return { key: "studio_written", label: "Studio 已写入" };
+  }
+  if (receipt?.canvasVisible === true) {
+    return { key: "canvas_confirmed", label: "画面已确认" };
+  }
+  if (receipt?.draftSaved === true && receipt?.previewBound === true) {
+    return { key: "preview_pending", label: "画布待显示" };
+  }
+  if (receipt?.draftSaved === true) {
+    return { key: "draft_saved", label: "草稿已保存" };
+  }
+  if (st === "waiting_user" || st === "awaiting_confirmation" || st === "awaiting_approval" || st === "needs_clarification") {
+    return { key: "waiting_user", label: "待用户确认" };
+  }
+  if (st === "partial") {
+    return { key: "partial", label: "部分完成" };
+  }
+  if (receipt?.readOnly === true || st === "answered") {
+    return { key: "read_only", label: "只读" };
+  }
+  if (st === "no_op" || (receipt && receipt.mutated === false && receipt.mutationStatus === "none")) {
+    return { key: "not_executed", label: "未执行" };
+  }
+  return null;
+}
+
 export function canUndoReceipt(receipt?: OperationReceipt | null) {
   if (!receipt || receipt.mutated !== true) return false;
   if (receipt.conflictDiagnostics && !receipt.recoveries?.some(item =>

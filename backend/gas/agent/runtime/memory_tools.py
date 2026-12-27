@@ -15,6 +15,7 @@ from ...memory import (
     resolve_revision,
     summarize_project_continuity,
 )
+from ...memory.index import normalize_project_root
 from .g0_contracts import ScopeRef, make_error
 
 SCHEMAS: dict[str, str] = {
@@ -28,7 +29,7 @@ SCHEMAS: dict[str, str] = {
     ),
     "memory.remember": (
         "{category:string, title:string, content:string, tags?:string[], evidenceRefs?:string[], "
-        "memoryId?:string, expectedRevision?:number, dependencies?:object[]} "
+        "memoryId?:string, expectedRevision?:number, dependencies?:object[], subjectRef?:string, supersedes?:string} "
         "save a candidate memory scoped strictly to the active project"
     ),
     "memory.forget": "{memoryId:string} mark a project memory as forgotten",
@@ -120,17 +121,39 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         )
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
-    # Explicit feature-off guard: never open, query, or create DB when disabled.
+    # Explicit feature-off guard: never open, query, or create DB, and never fall back to old index/session/file notes.
     if ctx.get("memoryEnabled") is False or str(ctx.get("memoryMode") or "").strip().lower() == "off":
         err = make_error(
             "CAPABILITY_DENIED",
             name,
             "Project memory is disabled.",
             scope_ref=ScopeRef(projectId=pid),
-            safe_details={"reason": "MEMORY_DISABLED"},
+            safe_details={"reason": "MEMORY_DISABLED", "invalidationReason": "memory_disabled"},
         )
         err["code"] = "MEMORY_DISABLED"
-        return _wrap_tx(err, mutated=False, summary=err["error"])
+        err["disabled"] = True
+        err["invalidationReason"] = "memory_disabled"
+        err["inheritsApprovals"] = False
+        if name == "memory.query":
+            err.update({"count": 0, "items": [], "nextCursor": "", "hasMore": False, "budgetTruncated": False})
+        elif name == "memory.continuity":
+            err.update(
+                {
+                    "memoryCount": 0,
+                    "freshCount": 0,
+                    "staleCount": 0,
+                    "unknownCount": 0,
+                    "supersededCount": 0,
+                    "staleMemoryIds": [],
+                    "unknownMemoryIds": [],
+                    "supersededMemoryIds": [],
+                    "keyDecisions": [],
+                    "recentFixes": [],
+                    "entries": [],
+                    "budgetTruncated": False,
+                }
+            )
+        return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("disabled",))
 
     if name not in _READ_TOOLS and name not in _WRITE_TOOLS:
         err = make_error("TARGET_UNAVAILABLE", name, f"Unknown memory tool: {name}")
@@ -152,9 +175,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     cur_rev = str(ctx.get("sourceRevision") or "")
     engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower() or "roblox"
     root_raw = ctx.get("projectRoot") or ctx.get("root")
+    norm_root = normalize_project_root(root_raw)
+    prev_pid = str(ctx.get("previousProjectId") or "").strip()
+    prev_root = normalize_project_root(ctx.get("previousProjectRoot"))
+    project_switched = bool((prev_pid and prev_pid != pid) or (prev_root and norm_root and prev_root != norm_root))
 
     # Unified revision resolution (non-web engines never fall back to web asset hashing).
     dep_versions: dict[str, str] | None = None
+    deleted_refs: list[str] | None = None
     if root_raw and (ctx.get("_sourceRevisionDirty") or engine_kind in ("web", "mini_wx", "mini_tt")):
         rev_info = await asyncio.to_thread(
             resolve_revision,
@@ -175,12 +203,17 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         elif engine_kind in ("web", "mini_wx", "mini_tt"):
             cur_rev = ""
         dep_versions = dict(rev_info.get("dependencyVersions") or {}) or None
+        del_list = list(rev_info.get("deletedRefs") or [])
+        deleted_refs = del_list or None
 
     if store is None:
         if name == "memory.query":
             empty = {
                 "ok": True,
+                "disabled": False,
                 "projectId": pid,
+                "normalizedProjectRoot": norm_root,
+                "projectSwitched": project_switched,
                 "dbExists": False,
                 "memoryEpoch": 0,
                 "searchMode": "none",
@@ -189,22 +222,29 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 "nextCursor": "",
                 "hasMore": False,
                 "budgetTruncated": False,
+                "inheritsApprovals": False,
             }
             return _wrap_tx(empty, mutated=False, summary=f"工程 {pid} 尚未建立长期记忆库（0 条）。")
         if name == "memory.continuity":
             empty = {
                 "ok": True,
+                "disabled": False,
                 "projectId": pid,
+                "normalizedProjectRoot": norm_root,
+                "projectSwitched": project_switched,
                 "currentRevision": cur_rev,
                 "memoryEpoch": 0,
                 "authoritative": False,
+                "inheritsApprovals": False,
                 "dbExists": False,
                 "memoryCount": 0,
                 "freshCount": 0,
                 "staleCount": 0,
                 "unknownCount": 0,
+                "supersededCount": 0,
                 "staleMemoryIds": [],
                 "unknownMemoryIds": [],
+                "supersededMemoryIds": [],
                 "staleHint": "",
                 "unknownHint": "",
                 "keyDecisions": [],
@@ -237,9 +277,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             limit=int(args.get("limit") or 20),
             cursor=str(args.get("cursor") or ""),
             dependency_versions=dep_versions,
+            deleted_refs=deleted_refs,
+            project_root=norm_root or None,
+            memory_enabled=True,
             max_chars=DEFAULT_QUERY_MAX_CHARS,
             max_tokens=DEFAULT_QUERY_MAX_TOKENS,
         )
+        if project_switched and isinstance(res, dict):
+            res["projectSwitched"] = True
         summary = (
             f"检索到 {res.get('count', 0)} 条工程 {pid} 记忆。"
             if res.get("ok")
@@ -257,7 +302,12 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             max_chars=DEFAULT_FRAGMENT_MAX_CHARS,
             max_tokens=DEFAULT_FRAGMENT_MAX_TOKENS,
             dependency_versions=dep_versions,
+            deleted_refs=deleted_refs,
+            project_root=norm_root or None,
+            memory_enabled=True,
         )
+        if project_switched and isinstance(res, dict):
+            res["projectSwitched"] = True
         summary = (
             f"已生成工程 {pid} 续接摘要（有效决定 {len(res.get('keyDecisions') or [])} 条，"
             f"过期 {res.get('staleCount', 0)} 条，未知 {res.get('unknownCount', 0)} 条）。"
@@ -310,8 +360,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             request_id=str(args.get("requestId") or ctx.get("idempotencyKey") or ""),
             authority="candidate",
             authority_source="model",
+            subject_ref=str(args.get("subjectRef") or "").strip(),
+            supersedes=str(args.get("supersedes") or "").strip(),
             source_turn_id=str(ctx.get("runId") or ""),
             dependencies=deps,
+            project_root=norm_root or None,
         )
         return _wrap_tx(
             res,
@@ -325,6 +378,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             project_id=pid,
             memory_id=str(args.get("memoryId") or ""),
             request_id=str(args.get("requestId") or ctx.get("idempotencyKey") or ""),
+            project_root=norm_root or None,
         )
         return _wrap_tx(
             res,

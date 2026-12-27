@@ -57,6 +57,7 @@ import type {
   DecisionCardData,
   EffortLevel,
   IntentResolution,
+  LiveSteerEntry,
   OperationReceipt,
   ConflictDiagnostics,
   LiveToolItem,
@@ -66,13 +67,14 @@ import type {
   Snapshot,
   SpatialPick,
   TurnDeliverable,
+  TurnPhase,
   ToolEventItem,
   TurnMetrics,
   WorkflowDomainId,
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
-import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, statusLabel } from "../runtimeChat";
+import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, receiptTierInfo, statusLabel } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
@@ -115,7 +117,9 @@ interface Props {
   } | null;
   liveGate?: { status: string; kind: string; detail: string } | null;
   liveCritic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null;
-  liveSteers?: string[];
+  liveSteers?: Array<string | LiveSteerEntry>;
+  turnPhase?: TurnPhase;
+  turnMeta?: { lastTool?: string; lastOutcome?: string; stopping?: boolean } | null;
   queuedPrompts?: string[];
   onQueuePrompt?: (text: string) => void;
   onSteerLive?: (text: string) => void;
@@ -329,8 +333,9 @@ function conflictReasonLabel(reason?: string | null): string {
     recovery_base_version_changed: "预览后文件再次发生变化",
     recovery_plan_expired: "恢复预览已过期",
     no_effective_change: "当前文件已经没有可安全恢复的差异",
+    file_changed: "检测到你在 AI 修改后又手动编辑了该文件，为保护你的改动已拒绝直接撤回",
   };
-  return labels[String(reason || "").trim()] || "当前文件已被修改，宿主保留了现状";
+  return labels[String(reason || "").trim()] || "检测到你在 AI 修改后又手动编辑了该文件，为保护你的改动已拒绝直接撤回";
 }
 
 export const ConflictRecoveryCard: React.FC<{
@@ -357,7 +362,7 @@ export const ConflictRecoveryCard: React.FC<{
     <section className="gc-recovery" data-testid="conflict-recovery-card" aria-label="撤回冲突" aria-busy={busy}>
       <strong><AlertTriangle size={15} aria-hidden />撤回遇到冲突，已保护当前文件</strong>
       {d.target && <code>{d.target}</code>}
-      <div>{eligible ? "原改动和后续编辑在不同位置，可以只恢复原改动。"
+      <div>{eligible ? "检测到你在 AI 修改后又手动编辑了该文件（不同位置），可点击「查看恢复差异」只恢复 AI 改动并保留人工编辑。"
         : conflictReasonLabel(d.cannotRecoverReason || d.reason) + "。无法自动恢复，请核对文件。"}</div>
       {ready && <>
         <div>将应用以下差异，未列出的内容保持不变。</div>
@@ -818,6 +823,8 @@ export const ChatPane: React.FC<Props> = ({
   liveGate = null,
   liveCritic = null,
   liveSteers = [],
+  turnPhase = "idle",
+  turnMeta = null,
   queuedPrompts = [],
   onQueuePrompt,
   onSteerLive,
@@ -1337,7 +1344,7 @@ export const ChatPane: React.FC<Props> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.nativeEvent as any).isComposing) return;
+    if ((e.nativeEvent as any).isComposing || (e.nativeEvent as any).keyCode === 229) return;
 
     if (popupKind !== "none") {
       const listLen = popupKind === "slash" ? filteredSlash.length : mentionItems.length;
@@ -2099,23 +2106,10 @@ export const ChatPane: React.FC<Props> = ({
             const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
             const mutLabel = mutationStatusLabel(mutationStatus);
             const covLabel = goalCoverageLabel(goalCoverage);
+            const tier = !isUndone ? receiptTierInfo(receipt, receiptStatus) : null;
             const isWarn = (!!conflictDiagnostics && !["keep_current", "applied"].includes(conflictDiagnostics.userDecision || "")) || receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound;
             const neutralNotice = isUndone || receiptStatus === "cancelled" || receiptStatus === "completed" || receiptStatus === "committed";
-            const borderColor = neutralNotice
-              ? "rgba(148, 163, 184, 0.32)"
-              : isWarn
-              ? "rgba(245, 158, 11, 0.38)"
-              : "rgba(239, 68, 68, 0.34)";
-            const bgColor = neutralNotice
-              ? "rgba(148, 163, 184, 0.08)"
-              : isWarn
-              ? "rgba(245, 158, 11, 0.09)"
-              : "rgba(239, 68, 68, 0.08)";
-            const accentColor = neutralNotice
-              ? "var(--ink-2)"
-              : isWarn
-              ? "var(--amber, #fbbf24)"
-              : "#f87171";
+            const toneClass = neutralNotice ? "is-neutral" : isWarn ? "is-warn" : "is-danger";
             const prevUser = prevUserByIdx[idx];
             return (
               <div
@@ -2125,85 +2119,47 @@ export const ChatPane: React.FC<Props> = ({
                 }}
                 data-testid="system-message-card"
                 data-receipt-status={receiptStatus}
-                className={`msg-block system ag-system-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
-                style={{
-                  border: `1px solid ${borderColor}`,
-                  background: bgColor,
-                  borderRadius: 10,
-                  padding: "8px 10px",
-                  display: "grid",
-                  gap: 6,
-                  fontSize: 12,
-                  lineHeight: 1.45,
-                  color: "var(--ink, #e5e7eb)",
-                }}
+                className={`msg-block system ag-system-msg gc-receipt-card ${toneClass} ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-3, #9ca3af)", letterSpacing: "0.02em" }}>
+                <div className="gc-receipt-head">
+                  <span className="gc-receipt-kind">
                     系统通知
                   </span>
                   <span
                     data-testid="system-status-badge"
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: accentColor,
-                      padding: "1px 7px",
-                      borderRadius: 999,
-                      border: `1px solid ${borderColor}`,
-                    }}
+                    className={`gc-receipt-status ${toneClass}`}
                   >
                     {!isUndone && conflictDiagnostics
                       ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
                         : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
                       : statusLabel(receiptStatus, statusOpts)}
                   </span>
+                  {tier && (
+                    <span data-testid="receipt-tier-badge" data-tier={tier.key} className="gc-receipt-badge">
+                      {tier.label}
+                    </span>
+                  )}
                   {isSavedUnbound && (
                     <span
                       data-testid="receipt-saved-unbound-badge"
-                      style={{
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        color: "var(--amber, #fbbf24)",
-                        padding: "1px 7px",
-                        borderRadius: 999,
-                        border: "1px solid rgba(245, 158, 11, 0.45)",
-                      }}
+                      className="gc-receipt-badge is-warn"
                     >
                       草稿已保存，画布连接失败
                     </span>
                   )}
                   {mutLabel && (
-                    <span
-                      data-testid="receipt-mutation-badge"
-                      style={{
-                        fontSize: 10.5,
-                        padding: "1px 6px",
-                        borderRadius: 999,
-                        border: "1px solid rgba(255,255,255,0.14)",
-                        color: "var(--ink-2, #d1d5db)",
-                      }}
-                    >
+                    <span data-testid="receipt-mutation-badge" className="gc-receipt-badge">
                       {mutLabel}
                     </span>
                   )}
                   {covLabel && (
-                    <span
-                      data-testid="receipt-coverage-badge"
-                      style={{
-                        fontSize: 10.5,
-                        padding: "1px 6px",
-                        borderRadius: 999,
-                        border: "1px solid rgba(255,255,255,0.14)",
-                        color: "var(--ink-3, #9ca3af)",
-                      }}
-                    >
+                    <span data-testid="receipt-coverage-badge" className="gc-receipt-badge muted">
                       {covLabel}
                     </span>
                   )}
                 </div>
                 {hostSummary && (
-                  <div data-testid="receipt-host-summary" style={{ color: "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                  <div data-testid="receipt-host-summary" className="gc-receipt-summary">
                     {hostSummary}
                   </div>
                 )}
@@ -2211,7 +2167,7 @@ export const ChatPane: React.FC<Props> = ({
                   <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
                 )}
                 {sysText && sysText !== hostSummary && !(isUndone && receipt?.recoverySource) && (
-                  <div data-testid="system-message-detail" style={{ color: neutralNotice ? "var(--ink-2, #d1d5db)" : "var(--danger, #c24132)", fontSize: 11.5 }}>
+                  <div data-testid="system-message-detail" className={`gc-receipt-detail ${neutralNotice ? "is-neutral" : "is-danger"}`}>
                     {sysText}
                   </div>
                 )}
@@ -2628,120 +2584,63 @@ export const ChatPane: React.FC<Props> = ({
                     receiptStatus === "awaiting_confirmation" ||
                     receiptStatus === "awaiting_approval" ||
                     receiptStatus === "needs_clarification" || receiptStatus === "already_running");
-                const borderColor = isDanger
-                  ? "rgba(239, 68, 68, 0.34)"
+                const toneClass = isDanger
+                  ? "is-danger"
                   : isWarn
-                  ? "rgba(245, 158, 11, 0.38)"
+                  ? "is-warn"
                   : isWait
-                  ? "rgba(56, 189, 248, 0.34)"
+                  ? "is-wait"
                   : isUndone
-                  ? "rgba(148, 163, 184, 0.32)"
-                  : "rgba(34, 197, 94, 0.28)";
-                const bgColor = isDanger
-                  ? "rgba(239, 68, 68, 0.08)"
-                  : isWarn
-                  ? "rgba(245, 158, 11, 0.09)"
-                  : isWait
-                  ? "rgba(56, 189, 248, 0.08)"
-                  : isUndone
-                  ? "rgba(148, 163, 184, 0.08)"
-                  : "rgba(34, 197, 94, 0.06)";
-                const accentColor = isDanger
-                  ? "#f87171"
-                  : isWarn
-                  ? "var(--amber, #fbbf24)"
-                  : isWait
-                  ? "#38bdf8"
-                  : isUndone
-                  ? "#cbd5e1"
-                  : "#4ade80";
+                  ? "is-neutral"
+                  : "is-ok";
                 const mutLabel = mutationStatusLabel(mutationStatus);
                 const covLabel = goalCoverageLabel(goalCoverage);
+                const tier = !isUndone ? receiptTierInfo(receipt, receiptStatus) : null;
                 return (
                   <div
                     data-testid="message-receipt-card"
                     data-receipt-status={receiptStatus || "none"}
-                    style={{
-                      border: `1px solid ${borderColor}`,
-                      background: bgColor,
-                      borderRadius: 10,
-                      padding: "8px 10px",
-                      marginTop: hasModelText ? 8 : 0,
-                      display: "grid",
-                      gap: 6,
-                      fontSize: 12,
-                      lineHeight: 1.45,
-                      color: "var(--ink, #e5e7eb)",
-                    }}
+                    className={`gc-receipt-card ${toneClass}`}
+                    style={{ marginTop: hasModelText ? 8 : 0 }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--ink-3, #9ca3af)", letterSpacing: "0.02em" }}>
+                    <div className="gc-receipt-head">
+                      <span className="gc-receipt-kind">
                         系统回执
                       </span>
                       {receiptStatus && (
                         <span
                           data-testid="receipt-status-badge"
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 600,
-                            color: accentColor,
-                            padding: "1px 7px",
-                            borderRadius: 999,
-                            border: `1px solid ${borderColor}`,
-                          }}
+                          className={`gc-receipt-status ${toneClass}`}
                         >
                           {!isUndone && conflictDiagnostics
-                      ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
-                        : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
-                      : statusLabel(receiptStatus, statusOpts)}
+                            ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
+                              : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
+                            : statusLabel(receiptStatus, statusOpts)}
+                        </span>
+                      )}
+                      {tier && (
+                        <span data-testid="receipt-tier-badge" data-tier={tier.key} className="gc-receipt-badge">
+                          {tier.label}
                         </span>
                       )}
                       {isSavedUnbound && (
-                        <span
-                          data-testid="receipt-saved-unbound-badge"
-                          style={{
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            color: "var(--amber, #fbbf24)",
-                            padding: "1px 7px",
-                            borderRadius: 999,
-                            border: "1px solid rgba(245, 158, 11, 0.45)",
-                          }}
-                        >
+                        <span data-testid="receipt-saved-unbound-badge" className="gc-receipt-badge is-warn">
                           草稿已保存，画布连接失败
                         </span>
                       )}
                       {mutLabel && (
-                        <span
-                          data-testid="receipt-mutation-badge"
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            border: "1px solid rgba(255,255,255,0.14)",
-                            color: "var(--ink-2, #d1d5db)",
-                          }}
-                        >
+                        <span data-testid="receipt-mutation-badge" className="gc-receipt-badge">
                           {mutLabel}
                         </span>
                       )}
                       {covLabel && (
-                        <span
-                          data-testid="receipt-coverage-badge"
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 999,
-                            border: "1px solid rgba(255,255,255,0.14)",
-                            color: "var(--ink-3, #9ca3af)",
-                          }}
-                        >
+                        <span data-testid="receipt-coverage-badge" className="gc-receipt-badge muted">
                           {covLabel}
                         </span>
                       )}
                     </div>
                     {hostSummary && (
-                      <div data-testid="receipt-host-summary" style={{ color: "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                      <div data-testid="receipt-host-summary" className="gc-receipt-summary">
                         {hostSummary}
                       </div>
                     )}
@@ -2749,7 +2648,7 @@ export const ChatPane: React.FC<Props> = ({
                       <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
                     )}
                     {!isUndone && hostItems.length > 0 && (
-                      <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, color: "var(--ink-2, #d1d5db)", display: "grid", gap: 2 }}>
+                      <ul className="gc-receipt-items">
                         {hostItems.map((it, itemIdx) => (
                           <li key={it.callId || itemIdx}>
                             {it.tool ? <span className="mono" style={{ opacity: 0.8 }}>{it.tool}: </span> : null}
@@ -2759,7 +2658,7 @@ export const ChatPane: React.FC<Props> = ({
                       </ul>
                     )}
                     {showReason && (
-                      <div data-testid="receipt-reason" style={{ color: isDanger ? "#fca5a5" : "var(--ink-2, #d1d5db)", fontSize: 11.5 }}>
+                      <div data-testid="receipt-reason" className={`gc-receipt-detail ${isDanger ? "is-danger" : "is-neutral"}`}>
                         {systemError || reasonText}
                       </div>
                     )}
@@ -3349,12 +3248,19 @@ export const ChatPane: React.FC<Props> = ({
                         </span>
                       </>
                     )}
-                    {liveSteers.map((st, si) => (
-                      <React.Fragment key={si}>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item">已插话：{st.slice(0, 26)}</span>
-                      </React.Fragment>
-                    ))}
+                    {liveSteers.map((st, si) => {
+                      const entry: LiveSteerEntry = typeof st === "string"
+                        ? { id: String(si), text: st, state: "queued", queuedAtMs: 0 }
+                        : st;
+                      return (
+                        <React.Fragment key={entry.id || si}>
+                          <span className="dc-meta-sep">·</span>
+                          <span className={`dc-meta-item gc-steer-chip state-${entry.state}`} data-testid={`live-steer-${entry.state}`}>
+                            {entry.state === "applied" ? "已应用调整" : "已收到调整"}：{entry.text.slice(0, 26)}
+                          </span>
+                        </React.Fragment>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -3650,6 +3556,97 @@ export const ChatPane: React.FC<Props> = ({
             </div>
           </div>
         )}
+
+        {(sending || turnPhase !== "idle") && (() => {
+          const effectivePhase: TurnPhase =
+            turnMeta?.stopping || turnPhase === "stopping"
+              ? "stopping"
+              : turnPhase !== "idle"
+              ? turnPhase
+              : "sending";
+          const phaseLabelMap: Record<Exclude<TurnPhase, "idle">, string> = {
+            sending: "正在发送",
+            accepted: "任务已接收",
+            waiting_model: "正在等待模型",
+            tool_running: "正在执行工具",
+            rendering: "画布渲染确认中",
+            waiting_user: "等待确认",
+            stopping: "正在停止",
+          };
+          const phaseLabel = phaseLabelMap[effectivePhase];
+          const runningTool = [...liveTools].reverse().find((t) => t.status === "running");
+          const latestDoneTool = [...liveTools].reverse().find((t) => t.status === "ok" || t.status === "err");
+          const activeDetail =
+            effectivePhase === "tool_running" && runningTool
+              ? `${describeToolAction(runningTool.tool).label}${runningTool.detail ? ` · ${runningTool.detail}` : ""}`
+              : turnMeta?.lastTool && effectivePhase === "tool_running"
+              ? turnMeta.lastTool
+              : liveStatus || "";
+          const recentOutcome =
+            turnMeta?.lastOutcome ||
+            (latestDoneTool
+              ? `${describeToolAction(latestDoneTool.tool).label}${latestDoneTool.status === "err" ? "失败" : "完成"}`
+              : "");
+          const steerEntries: LiveSteerEntry[] = liveSteers.map((st, idx) =>
+            typeof st === "string"
+              ? { id: String(idx), text: st, state: "queued", queuedAtMs: 0 }
+              : st
+          );
+          return (
+            <div
+              className={`gc-progress-bar phase-${effectivePhase}`}
+              data-testid="composer-progress-bar"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="gc-progress-main">
+                <span className={`gc-progress-phase phase-${effectivePhase}`} data-testid="progress-bar-phase">
+                  <span className="gc-progress-dot" aria-hidden="true" />
+                  {phaseLabel}
+                </span>
+                {activeDetail && activeDetail !== phaseLabel && (
+                  <span className="gc-progress-detail" data-testid="progress-bar-detail" title={activeDetail}>
+                    {activeDetail}
+                  </span>
+                )}
+                {recentOutcome && (
+                  <span className="gc-progress-outcome" data-testid="progress-bar-outcome" title={recentOutcome}>
+                    最近：{recentOutcome}
+                  </span>
+                )}
+              </div>
+              <div className="gc-progress-right">
+                <span className="gc-progress-timer mono" data-testid="progress-bar-timer">
+                  <ElapsedTimer active={sending} />
+                </span>
+                <button
+                  type="button"
+                  className="gc-progress-stop"
+                  data-testid="progress-bar-stop-btn"
+                  disabled={effectivePhase === "stopping"}
+                  onClick={onStop}
+                  title="立即停止派发新操作"
+                  aria-label={effectivePhase === "stopping" ? "正在停止" : "停止任务"}
+                >
+                  <Square size={9} fill="currentColor" /> {effectivePhase === "stopping" ? "停止中" : "停止"}
+                </button>
+              </div>
+              {steerEntries.length > 0 && (
+                <div className="gc-progress-steers" data-testid="progress-bar-steers">
+                  {steerEntries.slice(-3).map((se, idx) => (
+                    <span
+                      key={se.id || idx}
+                      className={`gc-steer-pill state-${se.state}`}
+                      data-testid={`progress-steer-${se.state}`}
+                    >
+                      {se.state === "applied" ? "已应用调整" : "已收到调整"}：{se.text.slice(0, 28)}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         <div
           className={`composer-shell ${showChatDropOverlay ? "drag-over" : ""} ${sending ? "is-thinking" : ""}`}

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..agent.runtime.g0_contracts import ScopeRef, make_error
+from .index import _is_within_root, _sha256_prefix, normalize_project_root
 
 SCHEMA_VERSION = 2
 
@@ -63,6 +65,90 @@ DEFAULT_FRAGMENT_MAX_TOKENS = 800
 DEFAULT_QUERY_MAX_CHARS = 4000
 DEFAULT_QUERY_MAX_TOKENS = 1200
 
+DELETED_DEP_SENTINEL = "__DELETED__"
+
+_FORBIDDEN_OP_KEYS: frozenset[str] = frozenset(
+    {
+        "sessionId",
+        "session_id",
+        "taskId",
+        "task_id",
+        "runId",
+        "run_id",
+        "callId",
+        "call_id",
+        "undoToken",
+        "undo_token",
+        "approvalToken",
+        "approval_token",
+        "grantToken",
+        "grant_token",
+        "leaseToken",
+        "lease_token",
+        "sourceTurnId",
+        "source_turn_id",
+        "opRef",
+        "op_ref",
+        "rawSource",
+        "raw_source",
+        "fileContent",
+        "file_content",
+    }
+)
+_INLINE_OP_SECRET_RE = re.compile(
+    r"""(?i)\b(sessionId|session_id|taskId|task_id|runId|run_id|callId|call_id|"""
+    r"""undoToken|undo_token|approvalToken|approval_token|grantToken|grant_token|"""
+    r"""leaseToken|lease_token|sourceTurnId|source_turn_id|opRef|op_ref)"""
+    r"""(\s*[:=]\s*)(['"]?)([^\s'",;)}\]]+)\3"""
+)
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_FILE_DEP_KINDS: frozenset[str] = frozenset({"file", "path", "script", "asset", ""})
+
+
+def _sanitize_memory_text(text: str) -> str:
+    """Redact cross-session operation IDs, auth tokens, and raw fenced source dumps."""
+    if not text:
+        return ""
+    s = _FENCED_CODE_RE.sub("[source_omitted]", str(text))
+    s = _INLINE_OP_SECRET_RE.sub(r"\1\2[redacted]", s)
+    return s
+
+
+def _sanitize_evidence_refs(refs: Any) -> list[str]:
+    """Strip forbidden operational tokens and session/task IDs from evidence references."""
+    if not isinstance(refs, list):
+        return []
+    out: list[str] = []
+    for item in refs:
+        if isinstance(item, dict):
+            cleaned = {
+                str(k): _sanitize_memory_text(str(v))
+                for k, v in item.items()
+                if str(k) not in _FORBIDDEN_OP_KEYS
+            }
+            if cleaned:
+                out.append(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")))
+            continue
+        s = str(item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(k.lower() in low and ("=" in low or ":" in low) for k in _FORBIDDEN_OP_KEYS):
+            s = _sanitize_memory_text(s)
+        out.append(s)
+    return out
+
+
+def _effective_to_freshness(eff_state: str) -> str:
+    """Map internal effective state to compact E02 freshness enum."""
+    if eff_state == "fresh":
+        return "fresh"
+    if eff_state == "superseded":
+        return "superseded"
+    if eff_state == "forgotten":
+        return "forgotten"
+    return "stale"
+
 
 def estimate_tokens(text: str) -> int:
     """Deterministic zero-dependency conservative token estimate for mixed CJK/ASCII."""
@@ -107,8 +193,15 @@ def _decode_cursor(token: str) -> dict[str, Any] | None:
         return None
 
 
-def _query_digest(category: str, search: str, state: str, current_revision: str, include_forgotten: bool) -> str:
-    raw = f"{category}|{search}|{state}|{current_revision}|{int(include_forgotten)}"
+def _query_digest(
+    category: str,
+    search: str,
+    state: str,
+    current_revision: str,
+    include_forgotten: bool,
+    normalized_root: str = "",
+) -> str:
+    raw = f"{category}|{search}|{state}|{current_revision}|{int(include_forgotten)}|{normalized_root}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -182,6 +275,7 @@ class ProjectMemoryStore:
         self.read_only = bool(read_only)
         self._lock = threading.RLock()
         self._has_side_tables = False
+        self._has_roots_table = False
         self._fts_available = False
         self.migration_backup_path: str = ""
         self.migration_degraded: bool = False
@@ -235,6 +329,7 @@ class ProjectMemoryStore:
                 and self._table_exists(conn, "memory_events")
                 and self._table_exists(conn, "memory_generation")
             )
+            self._has_roots_table = self._table_exists(conn, "memory_roots")
             self._fts_available = self._table_exists(conn, "project_memories_fts")
 
     def _backup_before_migration(self) -> str:
@@ -378,6 +473,22 @@ class ProjectMemoryStore:
                     ON memory_dependencies (project_id, memory_id)
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS memory_roots (
+                        project_id TEXT NOT NULL,
+                        memory_id TEXT NOT NULL,
+                        normalized_project_root TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (project_id, memory_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_mr_project_root
+                    ON memory_roots (project_id, normalized_project_root)
+                    """
+                )
                 # Backfill missing generation rows for legacy projects
                 conn.execute(
                     """
@@ -407,6 +518,7 @@ class ProjectMemoryStore:
                     self.migration_degraded = True
                     raise sqlite3.DatabaseError(f"SQLite integrity check failed: {integrity[0] if integrity else 'empty'}")
                 self._has_side_tables = True
+                self._has_roots_table = True
 
     @staticmethod
     def _validate_project_id(project_id: str, stage: str) -> dict[str, Any] | None:
@@ -537,50 +649,91 @@ class ProjectMemoryStore:
         current_revision: str,
         dependencies: list[dict[str, str]],
         dependency_versions: dict[str, str] | None,
-    ) -> tuple[str, bool]:
-        """Return (effective_state, is_stale).
+        deleted_refs: set[str] | None = None,
+        project_root: str = "",
+    ) -> tuple[str, bool, str]:
+        """Return (effective_state, is_stale, invalidation_reason).
 
-        Strict rule: missing current_revision / source_revision or unverifiable hard dependency
-        always returns ('unknown', False), never ('fresh', False).
+        Strict rules:
+        - Missing current_revision / source_revision or unverifiable hard dependency
+          always returns ('unknown', False, 'revision_unknown'), never 'fresh'.
+        - Hard file dependencies deleted on disk return ('stale', True, 'file_deleted').
+        - Hard file dependencies edited on disk (hash mismatch) return ('stale', True, 'external_disk_edit').
+        - Disk and live engine remain the source of truth over stored memory.
         """
         if forgotten or meta_state == "forgotten":
-            return "forgotten", False
+            return "forgotten", False, "user_forgotten"
         if meta_state == "superseded":
-            return "superseded", False
+            return "superseded", False, "superseded_by_newer_decision"
         if meta_state == "conflict":
-            return "conflict", False
+            return "conflict", False, "conflict"
 
         hard_deps = [d for d in dependencies if d.get("dependencyMode") == "hard"]
         if hard_deps:
-            if not dependency_versions:
-                return "unknown", False
+            root_path: Path | None = None
+            if project_root:
+                cand = Path(project_root)
+                if cand.is_dir():
+                    root_path = cand.resolve()
+
+            if not dependency_versions and root_path is None and not deleted_refs:
+                return "unknown", False, "revision_unknown"
             saw_unknown = False
             for d in hard_deps:
                 ref = d.get("sourceRef", "")
+                kind = str(d.get("sourceKind") or "file").strip().lower()
                 expected_ver = d.get("sourceVersion", "")
-                if ref not in dependency_versions:
-                    saw_unknown = True
-                    continue
-                actual_ver = str(dependency_versions.get(ref) or "")
-                if not actual_ver or not expected_ver:
-                    saw_unknown = True
-                    continue
-                if actual_ver != expected_ver:
-                    return "stale", True
-            if saw_unknown:
-                return "unknown", False
 
-        # Preferences persist across code revisions unless explicitly invalidated by hard dep / user edit.
+                if deleted_refs and ref in deleted_refs:
+                    return "stale", True, "file_deleted"
+                if dependency_versions and ref in dependency_versions:
+                    actual_ver = str(dependency_versions.get(ref) or "")
+                    if actual_ver == DELETED_DEP_SENTINEL:
+                        return "stale", True, "file_deleted"
+                    if not actual_ver or not expected_ver:
+                        saw_unknown = True
+                        continue
+                    if actual_ver != expected_ver:
+                        return "stale", True, "external_disk_edit"
+                    continue
+
+                # Not in precomputed dependency_versions: verify directly on disk when project_root is known.
+                if root_path is not None and kind in _FILE_DEP_KINDS and ref:
+                    rel = ref.replace("\\", "/").lstrip("/")
+                    target = root_path / rel
+                    if target.is_symlink() or not _is_within_root(root_path, target):
+                        return "stale", True, "external_disk_edit"
+                    if not target.exists():
+                        return "stale", True, "file_deleted"
+                    if not target.is_file():
+                        return "stale", True, "external_disk_edit"
+                    if expected_ver:
+                        try:
+                            actual_ver = _sha256_prefix(target.read_bytes())
+                        except OSError:
+                            saw_unknown = True
+                            continue
+                        if actual_ver != expected_ver:
+                            return "stale", True, "external_disk_edit"
+                        continue
+                    saw_unknown = True
+                    continue
+
+                saw_unknown = True
+            if saw_unknown:
+                return "unknown", False, "revision_unknown"
+
+        # Preferences persist across code revisions unless explicitly invalidated by hard dep / supersede / forget.
         if category == "preference":
-            return "fresh", False
+            return "fresh", False, ""
 
         cur_rev = str(current_revision or "").strip()
         src_rev = str(source_revision or "").strip()
         if not cur_rev or not src_rev:
-            return "unknown", False
+            return "unknown", False, "revision_unknown"
         if src_rev != cur_rev:
-            return "stale", True
-        return "fresh", False
+            return "stale", True, "external_disk_edit"
+        return "fresh", False, ""
 
     def _row_to_item(
         self,
@@ -589,6 +742,9 @@ class ProjectMemoryStore:
         current_revision: str,
         dependencies: list[dict[str, str]],
         dependency_versions: dict[str, str] | None,
+        deleted_refs: set[str] | None = None,
+        project_root: str = "",
+        sanitize: bool = True,
     ) -> dict[str, Any]:
         keys = set(r.keys())
         meta_rev = int(r["meta_rev"]) if "meta_rev" in keys and r["meta_rev"] is not None else 1
@@ -605,7 +761,7 @@ class ProjectMemoryStore:
         forgotten = bool(r["forgotten"])
         rev = str(r["source_revision"] or "").strip()
         cat = str(r["category"])
-        eff_state, stale = self._evaluate_state(
+        eff_state, stale, invalidation_reason = self._evaluate_state(
             forgotten=forgotten,
             meta_state=meta_state,
             category=cat,
@@ -613,17 +769,32 @@ class ProjectMemoryStore:
             current_revision=current_revision,
             dependencies=dependencies,
             dependency_versions=dependency_versions,
+            deleted_refs=deleted_refs,
+            project_root=project_root,
         )
+        freshness = _effective_to_freshness(eff_state)
+        raw_title = str(r["title"])
+        raw_content = str(r["content"])
+        raw_evidence = json.loads(r["evidence_json"] or "[]")
+        title_out = _sanitize_memory_text(raw_title) if sanitize else raw_title
+        content_out = _sanitize_memory_text(raw_content) if sanitize else raw_content
+        ev_out = _sanitize_evidence_refs(raw_evidence) if sanitize else raw_evidence
         return {
             "memoryId": str(r["memory_id"]),
             "projectId": str(r["project_id"]),
             "engineKind": str(r["engine_kind"]),
             "category": cat,
-            "title": str(r["title"]),
-            "content": str(r["content"]),
+            "title": title_out,
+            "content": content_out,
+            "source": origin,
+            "scope": visibility,
+            "version": meta_rev,
             "sourceRevision": rev,
             "rev": meta_rev,
             "state": eff_state,
+            "freshness": freshness,
+            "canTreatAsFact": eff_state == "fresh",
+            "invalidationReason": invalidation_reason,
             "storedState": meta_state,
             "origin": origin,
             "authority": authority,
@@ -635,7 +806,7 @@ class ProjectMemoryStore:
             "dependencies": dependencies,
             "stale": stale,
             "tags": json.loads(r["tags_json"] or "[]"),
-            "evidenceRefs": json.loads(r["evidence_json"] or "[]"),
+            "evidenceRefs": ev_out,
             "createdAt": float(r["created_at"]),
             "updatedAt": float(r["updated_at"]),
             "forgotten": forgotten,
@@ -643,6 +814,16 @@ class ProjectMemoryStore:
 
     def _select_prefix(self) -> str:
         if self._has_side_tables:
+            root_sel = (
+                "COALESCE(mr.normalized_project_root, '') AS meta_project_root "
+                if self._has_roots_table
+                else "'' AS meta_project_root "
+            )
+            root_join = (
+                "LEFT JOIN memory_roots mr ON mr.project_id = pm.project_id AND mr.memory_id = pm.memory_id"
+                if self._has_roots_table
+                else ""
+            )
             return (
                 "SELECT pm.*, "
                 "COALESCE(mm.rev, 1) AS meta_rev, "
@@ -653,9 +834,11 @@ class ProjectMemoryStore:
                 "COALESCE(mm.subject_ref, '') AS meta_subject_ref, "
                 "COALESCE(mm.supersedes, '') AS meta_supersedes, "
                 "mm.confirmed_at AS meta_confirmed_at, "
-                "mm.last_validated_at AS meta_last_validated_at "
-                "FROM project_memories pm "
-                "LEFT JOIN memory_meta mm ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id"
+                "mm.last_validated_at AS meta_last_validated_at, "
+                + root_sel
+                + "FROM project_memories pm "
+                "LEFT JOIN memory_meta mm ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id "
+                + root_join
             )
         return "SELECT pm.* FROM project_memories pm"
 
@@ -690,6 +873,7 @@ class ProjectMemoryStore:
         dependencies: list[dict[str, Any]] | None = None,
         supersedes: str = "",
         state: str = "active",
+        project_root: str | Path | None = None,
     ) -> dict[str, Any]:
         if self.read_only:
             err = make_error("CAPABILITY_DENIED", "memory.remember", "Memory store is opened read-only.")
@@ -750,10 +934,13 @@ class ProjectMemoryStore:
             stored_state = "active"
 
         mid = str(memory_id or f"mem_{uuid.uuid4().hex[:12]}").strip()
+        norm_root = normalize_project_root(project_root)
         now = time.time()
         tags_list = [str(t).strip() for t in (tags or []) if str(t).strip()]
-        ev_list = [str(e).strip() for e in (evidence_refs or []) if str(e).strip()]
+        ev_list = _sanitize_evidence_refs(evidence_refs or [])
         deps_list = _normalize_dependencies(dependencies)
+        subject_key = str(subject_ref or "").strip()
+        supersedes_id = str(supersedes or "").strip()
         req_id = str(request_id or "").strip()
         event_id = req_id or f"ev_{uuid.uuid4().hex[:12]}"
         confirmed_at = now if resolved_auth == "confirmed" else None
@@ -767,6 +954,7 @@ class ProjectMemoryStore:
                     "ok": True,
                     "memoryId": str(idem["memory_id"]),
                     "projectId": pid,
+                    "normalizedProjectRoot": norm_root,
                     "rev": int(idem["to_rev"]),
                     "memoryEpoch": int(gen["memory_epoch"]) if gen else 0,
                     "idempotentReplay": True,
@@ -783,9 +971,27 @@ class ProjectMemoryStore:
                     "memory.remember",
                     f"Memory {mid} belongs to another project and cannot be modified from project {pid}.",
                     scope_ref=ScopeRef(projectId=pid, engineKind=engine_kind, sourceRevision=source_revision),
+                    safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
                 )
                 e["httpStatus"] = 403
                 return e
+
+            if existing is not None and norm_root and self._has_roots_table:
+                rrow = conn.execute(
+                    "SELECT normalized_project_root FROM memory_roots WHERE project_id = ? AND memory_id = ?",
+                    (pid, mid),
+                ).fetchone()
+                stored_root = str(rrow["normalized_project_root"] or "") if rrow is not None else ""
+                if stored_root and stored_root != norm_root:
+                    e = make_error(
+                        "SCOPE_CHANGED",
+                        "memory.remember",
+                        f"Memory {mid} belongs to a different project root and cannot be modified from current project.",
+                        scope_ref=ScopeRef(projectId=pid, engineKind=engine_kind, sourceRevision=source_revision),
+                        safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
+                    )
+                    e["httpStatus"] = 403
+                    return e
 
             if existing is not None and int(existing["forgotten"]) == 1:
                 e = make_error(
@@ -938,11 +1144,94 @@ class ProjectMemoryStore:
                 )
                 event_kind = "create"
 
-            if supersedes and supersedes != mid:
+            if self._has_roots_table and norm_root:
                 conn.execute(
-                    "UPDATE memory_meta SET state = 'superseded' WHERE project_id = ? AND memory_id = ? AND state != 'forgotten'",
-                    (pid, str(supersedes)),
+                    """
+                    INSERT INTO memory_roots (project_id, memory_id, normalized_project_root)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(project_id, memory_id) DO UPDATE SET
+                        normalized_project_root = excluded.normalized_project_root
+                    """,
+                    (pid, mid, norm_root),
                 )
+
+            superseded_ids: list[str] = []
+            if supersedes_id and supersedes_id != mid:
+                if norm_root and self._has_roots_table:
+                    cur_s = conn.execute(
+                        """
+                        UPDATE memory_meta
+                        SET state = 'superseded'
+                        WHERE project_id = ? AND memory_id = ? AND state != 'forgotten'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM memory_roots mr
+                              WHERE mr.project_id = memory_meta.project_id
+                                AND mr.memory_id = memory_meta.memory_id
+                                AND mr.normalized_project_root != ''
+                                AND mr.normalized_project_root != ?
+                          )
+                        """,
+                        (pid, supersedes_id, norm_root),
+                    )
+                else:
+                    cur_s = conn.execute(
+                        "UPDATE memory_meta SET state = 'superseded' WHERE project_id = ? AND memory_id = ? AND state != 'forgotten'",
+                        (pid, supersedes_id),
+                    )
+                if cur_s.rowcount:
+                    superseded_ids.append(supersedes_id)
+
+            # E03: When a new active memory declares the same subjectRef+category in the same
+            # (project_id, normalized_project_root), deterministically supersede older active rows.
+            if subject_key and stored_state == "active":
+                if norm_root and self._has_roots_table:
+                    older_rows = conn.execute(
+                        """
+                        SELECT pm.memory_id
+                        FROM project_memories pm
+                        JOIN memory_meta mm ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id
+                        LEFT JOIN memory_roots mr ON mr.project_id = pm.project_id AND mr.memory_id = pm.memory_id
+                        WHERE pm.project_id = ?
+                          AND pm.category = ?
+                          AND pm.forgotten = 0
+                          AND pm.memory_id != ?
+                          AND mm.subject_ref = ?
+                          AND mm.state = 'active'
+                          AND (mr.normalized_project_root IS NULL OR mr.normalized_project_root = '' OR mr.normalized_project_root = ?)
+                        ORDER BY pm.updated_at DESC, pm.memory_id DESC
+                        """,
+                        (pid, cat, mid, subject_key, norm_root),
+                    ).fetchall()
+                else:
+                    older_rows = conn.execute(
+                        """
+                        SELECT pm.memory_id
+                        FROM project_memories pm
+                        JOIN memory_meta mm ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id
+                        WHERE pm.project_id = ?
+                          AND pm.category = ?
+                          AND pm.forgotten = 0
+                          AND pm.memory_id != ?
+                          AND mm.subject_ref = ?
+                          AND mm.state = 'active'
+                        ORDER BY pm.updated_at DESC, pm.memory_id DESC
+                        """,
+                        (pid, cat, mid, subject_key),
+                    ).fetchall()
+                for orow in older_rows:
+                    old_mid = str(orow["memory_id"])
+                    conn.execute(
+                        "UPDATE memory_meta SET state = 'superseded' WHERE project_id = ? AND memory_id = ? AND state != 'forgotten'",
+                        (pid, old_mid),
+                    )
+                    if old_mid not in superseded_ids:
+                        superseded_ids.append(old_mid)
+                if not supersedes_id and superseded_ids:
+                    supersedes_id = superseded_ids[0]
+                    conn.execute(
+                        "UPDATE memory_meta SET supersedes = ? WHERE project_id = ? AND memory_id = ?",
+                        (supersedes_id, pid, mid),
+                    )
 
             if dependencies is not None:
                 conn.execute("DELETE FROM memory_dependencies WHERE project_id = ? AND memory_id = ?", (pid, mid))
@@ -970,15 +1259,22 @@ class ProjectMemoryStore:
             "ok": True,
             "memoryId": mid,
             "projectId": pid,
+            "normalizedProjectRoot": norm_root,
             "engineKind": str(engine_kind or "roblox"),
             "category": cat,
             "title": ttl,
+            "source": src,
+            "scope": vis,
+            "version": next_rev_num,
             "sourceRevision": str(source_revision or ""),
             "rev": next_rev_num,
             "authority": resolved_auth,
             "origin": src,
             "visibility": vis,
             "state": stored_state,
+            "freshness": "fresh" if stored_state == "active" else "stale",
+            "supersedes": supersedes_id,
+            "supersededIds": superseded_ids,
             "memoryEpoch": epoch,
             "updatedAt": now,
             "httpStatus": 200,
@@ -1037,9 +1333,30 @@ class ProjectMemoryStore:
         include_superseded: bool = False,
         eligible_only: bool = False,
         dependency_versions: dict[str, str] | None = None,
+        deleted_refs: set[str] | list[str] | None = None,
+        project_root: str | Path | None = None,
+        memory_enabled: bool = True,
         max_chars: int = DEFAULT_QUERY_MAX_CHARS,
         max_tokens: int = DEFAULT_QUERY_MAX_TOKENS,
     ) -> dict[str, Any]:
+        norm_root = normalize_project_root(project_root)
+        if not memory_enabled:
+            return {
+                "ok": True,
+                "disabled": True,
+                "invalidationReason": "memory_disabled",
+                "projectId": str(project_id or "").strip(),
+                "normalizedProjectRoot": norm_root,
+                "memoryEpoch": 0,
+                "searchMode": "disabled",
+                "count": 0,
+                "items": [],
+                "nextCursor": "",
+                "budgetTruncated": False,
+                "hasMore": False,
+                "inheritsApprovals": False,
+                "httpStatus": 200,
+            }
         err = self._validate_project_id(project_id, "memory.query")
         if err is not None:
             return err
@@ -1048,6 +1365,7 @@ class ProjectMemoryStore:
         search_f = str(search or "").strip()
         state_f = str(state or "").strip().lower()
         cur_rev = str(current_revision or "").strip()
+        del_set = {str(x) for x in deleted_refs if str(x)} if deleted_refs else None
         lim = max(1, min(100, int(limit or 20)))
 
         with self._lock, self._connect() as conn:
@@ -1057,7 +1375,7 @@ class ProjectMemoryStore:
                 else None
             )
             epoch = int(gen_row["memory_epoch"]) if gen_row is not None else 0
-            q_sig = _query_digest(cat_f, search_f, state_f, cur_rev, include_forgotten)
+            q_sig = _query_digest(cat_f, search_f, state_f, cur_rev, include_forgotten, norm_root)
 
             cursor_ts: float | None = None
             cursor_id: str | None = None
@@ -1066,6 +1384,7 @@ class ProjectMemoryStore:
                 if (
                     not cur_obj
                     or cur_obj.get("pid") != pid
+                    or str(cur_obj.get("r", "")) != norm_root
                     or cur_obj.get("q") != q_sig
                     or int(cur_obj.get("epoch", -1)) != epoch
                 ):
@@ -1084,6 +1403,9 @@ class ProjectMemoryStore:
 
             clauses = ["pm.project_id = ?"]
             params: list[Any] = [pid]
+            if norm_root and self._has_roots_table:
+                clauses.append("(mr.normalized_project_root IS NULL OR mr.normalized_project_root = '' OR mr.normalized_project_root = ?)")
+                params.append(norm_root)
             if not include_forgotten and state_f != "forgotten":
                 clauses.append("pm.forgotten = 0")
             elif state_f == "forgotten":
@@ -1133,6 +1455,8 @@ class ProjectMemoryStore:
                         current_revision=cur_rev,
                         dependencies=deps_map.get(str(r["memory_id"]), []),
                         dependency_versions=dependency_versions,
+                        deleted_refs=del_set,
+                        project_root=norm_root,
                     )
                     if state_f and state_f != "active" and item["state"] != state_f:
                         continue
@@ -1152,7 +1476,7 @@ class ProjectMemoryStore:
         candidates = matched_items[:lim]
         page_items: list[dict[str, Any]] = []
         budget_truncated = False
-        overhead = 220
+        overhead = 280
         used_chars = overhead
         used_tokens = estimate_tokens(" " * overhead)
         for it in candidates:
@@ -1173,6 +1497,7 @@ class ProjectMemoryStore:
             next_cursor = _encode_cursor(
                 {
                     "pid": pid,
+                    "r": norm_root,
                     "q": q_sig,
                     "epoch": epoch,
                     "ts": last_emitted_row[0],
@@ -1182,7 +1507,9 @@ class ProjectMemoryStore:
 
         return {
             "ok": True,
+            "disabled": False,
             "projectId": pid,
+            "normalizedProjectRoot": norm_root,
             "memoryEpoch": epoch,
             "searchMode": search_mode,
             "count": len(page_items),
@@ -1190,6 +1517,7 @@ class ProjectMemoryStore:
             "nextCursor": next_cursor,
             "budgetTruncated": budget_truncated,
             "hasMore": bool(next_cursor),
+            "inheritsApprovals": False,
             "httpStatus": 200,
         }
 
@@ -1199,6 +1527,7 @@ class ProjectMemoryStore:
         project_id: str,
         memory_id: str,
         request_id: str = "",
+        project_root: str | Path | None = None,
     ) -> dict[str, Any]:
         if self.read_only:
             err = make_error("CAPABILITY_DENIED", "memory.forget", "Memory store is opened read-only.")
@@ -1209,6 +1538,7 @@ class ProjectMemoryStore:
             return err
         pid = str(project_id).strip()
         mid = str(memory_id or "").strip()
+        norm_root = normalize_project_root(project_root)
         if not mid:
             e = make_error("UNVERIFIED", "memory.forget", "memory_id is required.", scope_ref=ScopeRef(projectId=pid))
             e["httpStatus"] = 400
@@ -1251,9 +1581,26 @@ class ProjectMemoryStore:
                     "memory.forget",
                     f"Memory {mid} belongs to another project and cannot be forgotten from {pid}.",
                     scope_ref=ScopeRef(projectId=pid),
+                    safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
                 )
                 e["httpStatus"] = 403
                 return e
+            if norm_root and self._has_roots_table:
+                rrow = conn.execute(
+                    "SELECT normalized_project_root FROM memory_roots WHERE project_id = ? AND memory_id = ?",
+                    (pid, mid),
+                ).fetchone()
+                stored_root = str(rrow["normalized_project_root"] or "") if rrow is not None else ""
+                if stored_root and stored_root != norm_root:
+                    e = make_error(
+                        "SCOPE_CHANGED",
+                        "memory.forget",
+                        f"Memory {mid} belongs to a different project root and cannot be forgotten from current project.",
+                        scope_ref=ScopeRef(projectId=pid),
+                        safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
+                    )
+                    e["httpStatus"] = 403
+                    return e
 
             meta_row = conn.execute(
                 "SELECT rev FROM memory_meta WHERE project_id = ? AND memory_id = ?",
@@ -1303,6 +1650,9 @@ class ProjectMemoryStore:
             "projectId": pid,
             "memoryId": mid,
             "forgotten": True,
+            "freshness": "forgotten",
+            "canTreatAsFact": False,
+            "invalidationReason": "user_forgotten",
             "rev": next_rev_num,
             "memoryEpoch": epoch,
             "httpStatus": 200,
@@ -1318,6 +1668,7 @@ class ProjectMemoryStore:
         request_id: str = "",
         authority_source: str = "user_ui",
         current_revision: str = "",
+        project_root: str | Path | None = None,
     ) -> dict[str, Any]:
         """CAS-protected user/host update on an existing non-forgotten memory entry."""
         if self.read_only:
@@ -1358,6 +1709,7 @@ class ProjectMemoryStore:
             return e
 
         req_id = str(request_id or "").strip()
+        norm_root = normalize_project_root(project_root)
         with self._lock, self._connect() as conn:
             idem = self._check_idempotent_event(conn, pid, req_id)
             if idem is not None:
@@ -1390,6 +1742,18 @@ class ProjectMemoryStore:
                     "memory.update",
                     f"Memory {mid} belongs to another project.",
                     scope_ref=ScopeRef(projectId=pid),
+                    safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
+                )
+                e["httpStatus"] = 403
+                return e
+            stored_root = str(row["meta_project_root"] or "") if "meta_project_root" in set(row.keys()) else ""
+            if norm_root and stored_root and stored_root != norm_root:
+                e = make_error(
+                    "SCOPE_CHANGED",
+                    "memory.update",
+                    f"Memory {mid} belongs to a different project root.",
+                    scope_ref=ScopeRef(projectId=pid),
+                    safe_details={"reason": "project_switched", "invalidationReason": "project_switched"},
                 )
                 e["httpStatus"] = 403
                 return e
@@ -1399,6 +1763,8 @@ class ProjectMemoryStore:
                 current_revision=current_revision,
                 dependencies=deps_map.get(mid, []),
                 dependency_versions=None,
+                project_root=norm_root,
+                sanitize=False,
             )
 
         if cur["forgotten"]:
@@ -1430,6 +1796,7 @@ class ProjectMemoryStore:
             subject_ref=str(patch.get("subjectRef", cur["subjectRef"])),
             dependencies=patch["dependencies"] if "dependencies" in patch else None,
             state=str(patch.get("state", cur["storedState"])),
+            project_root=norm_root or None,
         )
 
 
@@ -1442,25 +1809,62 @@ def summarize_project_continuity(
     max_chars: int = DEFAULT_FRAGMENT_MAX_CHARS,
     max_tokens: int = DEFAULT_FRAGMENT_MAX_TOKENS,
     dependency_versions: dict[str, str] | None = None,
+    deleted_refs: set[str] | list[str] | None = None,
+    project_root: str | Path | None = None,
+    memory_enabled: bool = True,
     authority_filter: frozenset[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """Build a compact, budget-bounded continuity digest strictly scoped to project_id.
+    """Build a compact, budget-bounded continuity digest strictly scoped to (project_id, normalizedProjectRoot).
 
-    CRITICAL FIX (C-05): Filter project_id, forgotten=0, non-superseded, and eligible revisions
-    in SQL BEFORE sorting and LIMIT so older stale entries never crowd out fresh decisions.
-    CRITICAL FIX (C-03): When current_revision is empty or hard dependencies are unverifiable,
-    items are marked state='unknown' (freshCount=0), never 'fresh'.
+    Rules:
+    - When memory_enabled=False: immediately returns empty with disabled=True (zero DB reads, zero fallback).
+    - Filter (project_id, normalizedProjectRoot), forgotten=0, non-superseded, and eligible revisions
+      in SQL BEFORE sorting and LIMIT so older stale entries never crowd out fresh decisions.
+    - Missing current_revision or unverifiable hard dependencies produce state='unknown' (freshness='stale',
+      canTreatAsFact=False, invalidationReason='revision_unknown'), never 'fresh'.
+    - Disk edits / file deletions mark affected entries stale with explicit invalidationReason.
+    - Cross-session operational tokens and raw fenced source blocks are stripped; inheritsApprovals=False.
     """
+    norm_root = normalize_project_root(project_root)
+    if not memory_enabled:
+        return {
+            "ok": True,
+            "disabled": True,
+            "invalidationReason": "memory_disabled",
+            "projectId": str(project_id or "").strip(),
+            "normalizedProjectRoot": norm_root,
+            "currentRevision": "",
+            "memoryEpoch": 0,
+            "authoritative": False,
+            "inheritsApprovals": False,
+            "memoryCount": 0,
+            "freshCount": 0,
+            "staleCount": 0,
+            "unknownCount": 0,
+            "supersededCount": 0,
+            "staleMemoryIds": [],
+            "unknownMemoryIds": [],
+            "supersededMemoryIds": [],
+            "staleHint": "",
+            "unknownHint": "",
+            "keyDecisions": [],
+            "recentFixes": [],
+            "entries": [],
+            "budgetTruncated": False,
+        }
     err = ProjectMemoryStore._validate_project_id(project_id, "memory.continuity")
     if err is not None:
         return err
     pid = str(project_id).strip()
     cur_rev = str(current_revision or "").strip()
+    del_set = {str(x) for x in deleted_refs if str(x)} if deleted_refs else None
     lim = max(1, min(50, int(limit or 8)))
 
     fresh_items: list[dict[str, Any]] = []
     stale_items: list[dict[str, Any]] = []
     unknown_items: list[dict[str, Any]] = []
+    superseded_ids: list[str] = []
+    superseded_count = 0
     epoch = 0
 
     with store._lock, store._connect() as conn:
@@ -1470,7 +1874,33 @@ def summarize_project_continuity(
 
         base_filters = ["pm.project_id = ?", "pm.forgotten = 0"]
         base_params: list[Any] = [pid]
+        root_clause = ""
+        if norm_root and store._has_roots_table:
+            root_clause = "(mr.normalized_project_root IS NULL OR mr.normalized_project_root = '' OR mr.normalized_project_root = ?)"
+            base_filters.append(root_clause)
+            base_params.append(norm_root)
         if store._has_side_tables:
+            # Track superseded count/IDs (bounded) separately so retired preferences never resurrect.
+            sup_filters = [*base_filters, "COALESCE(mm.state, 'active') = 'superseded'"]
+            sup_join = (
+                "LEFT JOIN memory_meta mm ON mm.project_id = pm.project_id AND mm.memory_id = pm.memory_id "
+                + (
+                    "LEFT JOIN memory_roots mr ON mr.project_id = pm.project_id AND mr.memory_id = pm.memory_id "
+                    if store._has_roots_table
+                    else ""
+                )
+            )
+            sup_rows = conn.execute(
+                "SELECT pm.memory_id FROM project_memories pm "
+                + sup_join
+                + "WHERE "
+                + " AND ".join(sup_filters)
+                + " ORDER BY pm.updated_at DESC, pm.memory_id DESC LIMIT 16",
+                tuple(base_params),
+            ).fetchall()
+            superseded_ids = [str(r["memory_id"]) for r in sup_rows]
+            superseded_count = len(superseded_ids)
+
             base_filters.append("COALESCE(mm.state, 'active') NOT IN ('superseded', 'forgotten')")
             if authority_filter:
                 auth_vals = sorted(str(a).strip().lower() for a in authority_filter if str(a).strip())
@@ -1516,6 +1946,8 @@ def summarize_project_continuity(
                     current_revision=cur_rev,
                     dependencies=deps_map.get(str(r["memory_id"]), []),
                     dependency_versions=dependency_versions,
+                    deleted_refs=del_set,
+                    project_root=norm_root,
                 )
                 if item["state"] == "fresh":
                     if len(fresh_items) < lim:
@@ -1551,6 +1983,8 @@ def summarize_project_continuity(
                     current_revision=cur_rev,
                     dependencies=s_deps.get(mid, []),
                     dependency_versions=dependency_versions,
+                    deleted_refs=del_set,
+                    project_root=norm_root,
                 )
                 if item["state"] == "stale":
                     stale_items.append(item)
@@ -1580,6 +2014,8 @@ def summarize_project_continuity(
                         current_revision=cur_rev,
                         dependencies=[],
                         dependency_versions=dependency_versions,
+                        deleted_refs=del_set,
+                        project_root=norm_root,
                     )
                 )
                 unk_seen.add(mid)
@@ -1607,6 +2043,8 @@ def summarize_project_continuity(
                     current_revision="",
                     dependencies=deps_map.get(str(r["memory_id"]), []),
                     dependency_versions=dependency_versions,
+                    deleted_refs=del_set,
+                    project_root=norm_root,
                 )
                 if item["state"] == "fresh":
                     fresh_items.append(item)
@@ -1620,6 +2058,8 @@ def summarize_project_continuity(
                     current_revision="",
                     dependencies=deps_map.get(str(r["memory_id"]), []),
                     dependency_versions=dependency_versions,
+                    deleted_refs=del_set,
+                    project_root=norm_root,
                 )
                 if item["state"] == "stale":
                     stale_items.append(item)
@@ -1639,11 +2079,15 @@ def summarize_project_continuity(
 
     char_budget = max(320, int(max_chars or DEFAULT_FRAGMENT_MAX_CHARS))
     token_budget = max(100, int(max_tokens or DEFAULT_FRAGMENT_MAX_TOKENS))
-    stale_hint = (
-        "检测到工程磁盘源码已更新，部分历史记忆已过期；请先重新读取当前文件确认最新数值，切勿凭旧记忆覆盖或回滚。"
-        if stale_items
-        else ""
-    )
+    has_deleted = any(it.get("invalidationReason") == "file_deleted" for it in stale_items)
+    if stale_items:
+        stale_hint = (
+            "检测到记忆绑定的工程文件已删除或磁盘源码已更新，部分历史记忆已过期；请先重新读取当前磁盘状态，切勿凭旧记忆覆盖或回滚。"
+            if has_deleted
+            else "检测到工程磁盘源码已更新，部分历史记忆已过期；请先重新读取当前文件确认最新数值，切勿凭旧记忆覆盖或回滚。"
+        )
+    else:
+        stale_hint = ""
     unknown_hint = (
         "部分记忆缺少当前修订或依赖校验信息，状态为 unknown，请重新核验相关文件。"
         if unknown_items and not stale_items
@@ -1652,16 +2096,20 @@ def summarize_project_continuity(
 
     result: dict[str, Any] = {
         "ok": True,
+        "disabled": False,
         "projectId": pid,
         "currentRevision": cur_rev,
         "memoryEpoch": epoch,
         "authoritative": False,
+        "inheritsApprovals": False,
         "memoryCount": len(fresh_items) + len(stale_items) + len(unknown_items),
         "freshCount": len(fresh_items),
         "staleCount": len(stale_items),
         "unknownCount": len(unknown_items),
+        "supersededCount": superseded_count,
         "staleMemoryIds": [it["memoryId"] for it in stale_items[:8]],
         "unknownMemoryIds": [it["memoryId"] for it in unknown_items[:8]],
+        "supersededMemoryIds": superseded_ids[:8],
         "staleHint": stale_hint,
         "unknownHint": unknown_hint,
         "keyDecisions": decisions,
@@ -1669,6 +2117,8 @@ def summarize_project_continuity(
         "entries": [],
         "budgetTruncated": False,
     }
+    if norm_root:
+        result["normalizedProjectRoot"] = norm_root
 
     # Pack complete entries while strictly honoring both char and token budgets on the full envelope.
     compact_entries: list[dict[str, Any]] = []
@@ -1682,17 +2132,22 @@ def summarize_project_continuity(
                     break
         if not source_path:
             source_path = str(it.get("subjectRef") or "")
-        entry = {
+        entry: dict[str, Any] = {
             "memoryId": it["memoryId"],
             "category": it["category"],
             "title": _compact_excerpt(it["title"], 96),
             "excerpt": _compact_excerpt(it.get("content", ""), 160),
+            "source": it.get("source", it.get("origin", "legacy")),
+            "scope": it.get("scope", it.get("visibility", "project")),
+            "version": int(it.get("version", it.get("rev", 1))),
             "sourceRevision": it.get("sourceRevision", ""),
             "authority": it.get("authority", "legacy"),
-            "sourcePath": source_path,
             "state": "fresh",
-            "stale": False,
+            "freshness": "fresh",
+            "canTreatAsFact": True,
         }
+        if source_path:
+            entry["sourcePath"] = source_path
         compact_entries.append(entry)
         result["entries"] = compact_entries
         serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -1713,6 +2168,9 @@ def summarize_project_continuity(
         elif result["unknownMemoryIds"]:
             result["unknownMemoryIds"].pop()
             result["budgetTruncated"] = True
+        elif result["supersededMemoryIds"]:
+            result["supersededMemoryIds"].pop()
+            result["budgetTruncated"] = True
         elif result["keyDecisions"]:
             result["keyDecisions"].pop()
             result["budgetTruncated"] = True
@@ -1724,6 +2182,9 @@ def summarize_project_continuity(
             result["budgetTruncated"] = True
         elif result["unknownHint"]:
             result["unknownHint"] = ""
+            result["budgetTruncated"] = True
+        elif result.get("normalizedProjectRoot"):
+            result["normalizedProjectRoot"] = ""
             result["budgetTruncated"] = True
         else:
             break
@@ -1772,6 +2233,7 @@ def project_fragment(
     db_path: str | Path | None = None,
     project_root: str | Path | None = None,
     dependency_versions: dict[str, str] | None = None,
+    deleted_refs: set[str] | list[str] | None = None,
     authority_filter: frozenset[str] | set[str] | None = None,
     include_nonfresh_refs: bool = True,
 ) -> dict[str, Any]:
@@ -1783,6 +2245,8 @@ def project_fragment(
     if not memory_enabled:
         out = {
             "state": "off",
+            "disabled": True,
+            "invalidationReason": "memory_disabled",
             "entries": [],
             "refs": [],
             "memoryEpoch": 0,
@@ -1843,6 +2307,9 @@ def project_fragment(
         max_chars=max(320, int(budget_chars)),
         max_tokens=max(100, int(budget_tokens)),
         dependency_versions=dependency_versions,
+        deleted_refs=deleted_refs,
+        project_root=eff_root,
+        memory_enabled=True,
         authority_filter=authority_filter,
     )
     if not digest.get("ok"):
@@ -1922,6 +2389,9 @@ def project_fragment(
         compact = {
             "id": entry["memoryId"],
             "memoryId": entry["memoryId"],
+            "source": entry.get("source", "legacy"),
+            "scope": entry.get("scope", "project"),
+            "version": int(entry.get("version", 1)),
             "revision": entry.get("sourceRevision", ""),
             "category": entry["category"],
             "title": entry["title"],
@@ -1929,6 +2399,9 @@ def project_fragment(
             "authority": entry.get("authority", "legacy"),
             "sourcePath": entry.get("sourcePath", ""),
             "state": entry.get("state", "fresh"),
+            "freshness": entry.get("freshness", "fresh"),
+            "canTreatAsFact": bool(entry.get("canTreatAsFact", True)),
+            "invalidationReason": str(entry.get("invalidationReason") or ""),
         }
         packed_entries.append(compact)
         out["entries"] = packed_entries

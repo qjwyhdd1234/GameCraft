@@ -35,7 +35,14 @@ from ...engines.blender_runner import (
 from ...engines.forma_runner import find_sculta_command, run_sculta_eval
 from ...engines.glb_preflight import _parse_glb_json, inspect_glb_preflight
 from ..creator_workbench_tools import workbench_service
+from .. import editor_tasks as tasks
 from .contracts import digest
+from .editors import (
+    build_model_frame_event,
+    resolve_delivery_mode,
+    resolve_model_frames_enabled,
+    validate_model_frame_ack,
+)
 
 SCHEMA_VERSION = "1.0"
 
@@ -858,41 +865,30 @@ def _store(ctx: dict[str, Any]) -> AssetWorkbenchManager:
 
 
 def _check_commit_boundary(ctx: dict[str, Any], stage: str) -> dict[str, Any] | None:
-    """Enforce host commit boundary and context_ok right before any mutation or publish."""
-    boundary_cb = ctx.get("_checkCommitBoundary")
-    if callable(boundary_cb):
-        abort = boundary_cb()
-        if isinstance(abort, dict) and abort.get("ok") is False:
-            code = str(abort.get("code") or abort.get("error") or "SCOPE_CHANGED").upper()
-            status = str(abort.get("status") or "stale_target")
-            msg = str(abort.get("summary") or abort.get("message") or "提交边界校验未通过，已放弃本次写入。")
-            return _err(
-                code,
-                msg,
-                stage=stage,
-                data={"code": code, "status": status},
-                extra={
-                    "status": status,
-                    "mutated": False,
-                    "verified": False,
-                    "localSaved": False,
-                    "previewRendered": False,
-                    "studioApplied": False,
-                },
-            )
-    ctx_ok = ctx.get("context_ok")
-    if callable(ctx_ok) and not ctx_ok():
+    """Enforce host commit boundary, cancelToken, steeringSeq, selection, and context_ok right before mutation."""
+    abort = tasks.check_task_guard(
+        ctx,
+        stage=stage,
+        initial_steering_seq=ctx.get("_initialSteeringSeq"),
+        initial_selection=ctx.get("_initialSelection", tasks._UNSET),
+    )
+    if abort is not None:
+        code = str(abort.get("code") or "SCOPE_CHANGED").upper()
+        status = str(abort.get("status") or "stale_target")
+        msg = str(abort.get("summary") or "提交边界校验未通过，已放弃本次写入。")
         return _err(
-            "SCOPE_CHANGED",
-            "工程、会话或指令已变化，已放弃本次写入。",
+            code,
+            msg,
             stage=stage,
-            data={"code": "SCOPE_CHANGED", "status": "rejected"},
+            data={"code": code, "status": status},
             extra={
-                "status": "rejected",
+                "status": status,
                 "mutated": False,
                 "verified": False,
                 "localSaved": False,
+                "draftSaved": False,
                 "previewRendered": False,
+                "canvasRendered": False,
                 "studioApplied": False,
             },
         )
@@ -927,45 +923,113 @@ async def _emit_model_frame_with_ack(
     parts: list[dict[str, Any]],
     toon_profile: dict[str, Any] | None,
     materials: dict[str, dict[str, Any]],
+    delivery_mode: str = "atomic_final",
 ) -> bool:
-    """Emit a compliant model_frame event; return True ONLY on an explicit matching ACK dict."""
-    if not ctx.get("model_frames"):
+    """Emit compliant step=0 init (if not yet initialized) + step=1 model_frame; return True ONLY on verified ACK.
+
+    Unified reads canonical camelCase `modelFrames` with backward-compatible `model_frames` fallback,
+    respects GAMECRAFT_OPT_REALTIME_CANVAS=0, separates contentDigest / draftVersion / renderRevision,
+    cleans up pending waiters on error/timeout, and refuses late frames after cancel/steering.
+    """
+    if not resolve_model_frames_enabled(ctx):
         return False
     emit = ctx.get("emit")
     if not callable(emit):
         return False
-    event: dict[str, Any] = {
-        "type": "model_frame",
-        "turnId": ctx.get("turnId") or ctx.get("runId") or "",
-        "runId": ctx.get("runId") or "",
-        "callId": ctx.get("callId") or "",
-        "sessionId": ctx.get("sessionId") or "",
-        "seq": 1,
-        "draftId": draft_id,
-        "revision": version_id,
-        "projectId": ctx.get("projectId") or "",
-        "step": 1,
-        "title": title,
-        "parts": copy.deepcopy(parts),
-        "materials": copy.deepcopy(materials),
-        "label": "创建模型",
-    }
-    if toon_profile is not None:
-        event["toonProfile"] = copy.deepcopy(toon_profile)
-    try:
-        ack = await emit(event)
-    except Exception:
+    if _check_commit_boundary(ctx, "mesh.model_frame") is not None:
         return False
-    if not isinstance(ack, dict) or ack.get("ok") is not True:
+
+    eff_mode = resolve_delivery_mode(delivery_mode or ctx.get("deliveryMode"), batch_count=1)
+    pending = ctx.setdefault("_pendingModelFrames", {})
+    acked_keys = ctx.setdefault("_ackedModelFrameKeys", set())
+    strict_ack = bool(ctx.get("strictFrameAck"))
+    base_render_rev = str(
+        ctx.get("_frameRevision")
+        or (ctx.get("modelContext") or {}).get("revision")
+        or ""
+    )
+
+    async def _send_and_validate(ev: dict[str, Any], expected_base: str, expected_step: int) -> tuple[bool, str, dict[str, Any]]:
+        fid = ev["frameId"]
+        pending[fid] = {"step": ev["step"], "callId": ev["callId"], "draftId": ev["draftId"]}
+        try:
+            ack = await emit(ev)
+        except Exception:
+            return False, "EMIT_ERROR_OR_TIMEOUT", {}
+        finally:
+            pending.pop(fid, None)
+        # Late frame guard: never accept ACK or revive state if cancelled/steered/scope drifted!
+        if _check_commit_boundary(ctx, "mesh.model_frame_ack") is not None:
+            return False, "LATE_FRAME_REJECTED", {}
+        return validate_model_frame_ack(
+            ev,
+            ack,
+            base_render_revision=expected_base,
+            expected_step=expected_step,
+            strict=strict_ack,
+            acked_keys=acked_keys,
+        )
+
+    init_state_map = ctx.setdefault("_meshStep0Acked", {})
+    init_key = (str(ctx.get("turnId") or ctx.get("runId") or ""), draft_id)
+    render_rev_after_step0 = base_render_rev
+    if not init_state_map.get(init_key):
+        step0_event = build_model_frame_event(
+            ctx,
+            step=0,
+            title=title,
+            parts=[],
+            editing=False,
+            base_render_revision=base_render_rev,
+            draft_id=draft_id,
+            draft_version=version_id,
+            delivery_mode=eff_mode,
+            label="创建模型",
+        )
+        ok0, reason0, info0 = await _send_and_validate(step0_event, base_render_rev, 0)
+        if not ok0:
+            ctx["_lastMeshFrameError"] = reason0
+            return False
+        render_rev_after_step0 = str(info0.get("renderRevision") or base_render_rev)
+        init_state_map[init_key] = True
+        ctx["_frameRevision"] = render_rev_after_step0
+
+    step1_event = build_model_frame_event(
+        ctx,
+        step=1,
+        title=title,
+        parts=copy.deepcopy(parts),
+        editing=False,
+        base_render_revision=render_rev_after_step0,
+        draft_id=draft_id,
+        draft_version=version_id,
+        delivery_mode=eff_mode,
+        label="创建模型",
+        materials=materials,
+        toon_profile=toon_profile,
+    )
+    ok1, reason1, info1 = await _send_and_validate(step1_event, render_rev_after_step0, 1)
+    if not ok1:
+        ctx["_lastMeshFrameError"] = reason1
         return False
-    if ack.get("draftId") is not None and str(ack.get("draftId")) != draft_id:
-        return False
-    if ack.get("revision") is not None and str(ack.get("revision")) != version_id:
-        return False
-    if ack.get("seq") is not None and ack.get("seq") != 1:
-        return False
-    if ack.get("step") is not None and ack.get("step") != 1:
-        return False
+
+    ctx["_lastMeshFrameError"] = ""
+    if info1.get("renderRevision"):
+        ctx["_frameRevision"] = info1["renderRevision"]
+    ctx["_previewFrameAcked"] = True
+    ctx["canvasRendered"] = True
+    ctx["_modelStep"] = max(int(ctx.get("_modelStep") or 0), 1)
+    ctx["lastDeliveryMode"] = eff_mode
+    timing = ctx.setdefault("timing", {})
+    if "firstPreviewAckMonotonic" not in timing:
+        timing["firstPreviewAckMonotonic"] = time.monotonic()
+        timing["firstPreviewAckCallId"] = ctx.get("callId")
+        timing["firstPreviewAckSeq"] = 1
+        timing["firstPreviewDeliveryMode"] = eff_mode
+    if info1.get("visible"):
+        ctx["canvasVisible"] = True
+        if "firstVisibleMonotonic" not in timing:
+            timing["firstVisibleMonotonic"] = time.monotonic()
     return True
 
 
@@ -2167,6 +2231,10 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
 
 async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     t_total_start = time.perf_counter()
+    if "_initialSteeringSeq" not in ctx:
+        ctx["_initialSteeringSeq"] = tasks.read_steering_seq(ctx)
+    if "_initialSelection" not in ctx and "selection" in ctx:
+        ctx["_initialSelection"] = copy.deepcopy(ctx["selection"])
     unknown = sorted(set(args.keys()) - _GENERATE_ALLOWED_KEYS)
     if unknown:
         return _err(
@@ -2682,6 +2750,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             parts=draft.get("parts") or parts,
             toon_profile=toon_profile,
             materials=materials,
+            delivery_mode="atomic_final",
         )
         if preview_rendered:
             with store._lock:
@@ -2714,6 +2783,10 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "ok": True,
             "draftId": draft_id,
             "versionId": version_id,
+            "draftVersion": version_id,
+            "contentDigest": digest(draft.get("parts") or parts),
+            "renderRevision": str(ctx.get("_frameRevision") or ""),
+            "deliveryMode": "atomic_final",
             "backend": backend,
             "jobId": job_id,
             **({"candidateId": req_candidate_id, "candidateRevision": prior_cand_rev + 1, "recoveredFromCandidateId": req_candidate_id} if req_candidate_id else {}),
@@ -2733,7 +2806,10 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "meshSource": mesh_source,
             "toonProfile": toon_profile,
             "localSaved": True,
+            "draftSaved": True,
             "previewRendered": preview_rendered,
+            "canvasRendered": preview_rendered,
+            "recoveryAvailable": True,
             "studioApplied": False,
             "targetCompatibility": "not_tested",
         }

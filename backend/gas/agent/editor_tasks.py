@@ -1,6 +1,157 @@
 import json
 import math
 import re
+import time
+
+
+class StageOutcomeUnknownError(ValueError):
+    """Raised when a mutating stage command was dispatched but ACK/read-back is ambiguous or timed out."""
+
+    def __init__(self, message: str, *, action: str = "", code: str = "OUTCOME_UNKNOWN") -> None:
+        super().__init__(message)
+        self.action = action
+        self.code = code
+        self.outcome_unknown = True
+        self.requires_reconcile = True
+
+
+_UNSET = object()
+
+
+def read_steering_seq(ctx: dict | None) -> int | None:
+    """Read current steering sequence number from ctx without inspecting natural language."""
+    if not isinstance(ctx, dict):
+        return None
+    getter = ctx.get("getSteeringSeq")
+    raw = None
+    if callable(getter):
+        try:
+            raw = getter()
+        except Exception:
+            raw = None
+    if raw is None:
+        raw = ctx.get("steeringSeq")
+    if raw is None:
+        raw = ctx.get("steering_seq")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def is_cancel_requested(ctx: dict | None) -> bool:
+    """Check explicit cancelToken / cancelled state (never inspects free-text wording)."""
+    if not isinstance(ctx, dict):
+        return False
+    if ctx.get("cancelled") is True or ctx.get("cancelRequested") is True:
+        return True
+    tok = ctx.get("cancelToken")
+    if tok is None:
+        tok = ctx.get("cancel_token")
+    if tok is None:
+        return False
+    if isinstance(tok, bool):
+        return tok
+    if callable(tok):
+        try:
+            return bool(tok())
+        except Exception:
+            return False
+    is_set = getattr(tok, "is_set", None)
+    if callable(is_set):
+        try:
+            return bool(is_set())
+        except Exception:
+            return False
+    if getattr(tok, "cancelled", False) is True:
+        return True
+    return False
+
+
+def check_task_guard(
+    ctx: dict | None,
+    stage: str = "",
+    *,
+    initial_steering_seq: int | None = None,
+    initial_selection=_UNSET,
+    initial_selected_part=_UNSET,
+) -> dict | None:
+    """Deterministic pre-dispatch / pre-commit guard for stop, steeringSeq, selection, and scope."""
+    if not isinstance(ctx, dict):
+        return None
+    if is_cancel_requested(ctx):
+        return {
+            "ok": False,
+            "code": "CANCELLED_BY_STOP",
+            "status": "cancelled",
+            "stage": stage,
+            "mutated": False,
+            "verified": False,
+            "summary": "已收到停止指令，已冻结新派发并取消未提交修改。",
+        }
+    cur_steer = read_steering_seq(ctx)
+    if initial_steering_seq is not None and cur_steer is not None and cur_steer > initial_steering_seq:
+        return {
+            "ok": False,
+            "code": "USER_STEER_PENDING",
+            "status": "stale_target",
+            "stage": stage,
+            "steeringSeq": cur_steer,
+            "initialSteeringSeq": initial_steering_seq,
+            "mutated": False,
+            "verified": False,
+            "summary": f"检测到新的用户纠偏（steeringSeq {initial_steering_seq} -> {cur_steer}），已拦截旧决策写入。",
+        }
+    if initial_selection is not _UNSET and ctx.get("selection") != initial_selection:
+        return {
+            "ok": False,
+            "code": "SELECTION_CHANGED",
+            "status": "stale_target",
+            "stage": stage,
+            "mutated": False,
+            "verified": False,
+            "summary": "当前选区已变化，已拦截针对旧选区的写入。",
+        }
+    if initial_selected_part is not _UNSET:
+        cur_part = (ctx.get("modelContext") or {}).get("selectedPartName") if isinstance(ctx.get("modelContext"), dict) else None
+        if cur_part != initial_selected_part:
+            return {
+                "ok": False,
+                "code": "SELECTION_CHANGED",
+                "status": "stale_target",
+                "stage": stage,
+                "mutated": False,
+                "verified": False,
+                "summary": "当前选中部件已变化，已拦截针对旧部件的写入。",
+            }
+    boundary_cb = ctx.get("_checkCommitBoundary")
+    if callable(boundary_cb):
+        abort = boundary_cb()
+        if isinstance(abort, dict) and abort.get("ok") is False:
+            return {
+                "ok": False,
+                "code": str(abort.get("code") or abort.get("error") or "SCOPE_CHANGED").upper(),
+                "status": str(abort.get("status") or "stale_target"),
+                "stage": stage,
+                "mutated": False,
+                "verified": False,
+                "summary": str(abort.get("summary") or abort.get("message") or "提交边界校验未通过，已放弃本次写入。"),
+            }
+    ctx_ok = ctx.get("context_ok")
+    if callable(ctx_ok) and not ctx_ok():
+        return {
+            "ok": False,
+            "code": "SCOPE_CHANGED",
+            "status": "rejected",
+            "stage": stage,
+            "mutated": False,
+            "verified": False,
+            "summary": "工程、会话或场景已变化，停止操作。",
+        }
+    return None
 
 
 def _response(text, editor="workbench"):
@@ -118,13 +269,26 @@ async def execute_forest_task(orchestrator, session, editor, bridge, *, option, 
     raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")
 
 
-async def stage_command(control, action, payload):
+async def stage_command(control, action, payload, *, pre_dispatch_check=None):
+    if callable(pre_dispatch_check):
+        abort = pre_dispatch_check()
+        if isinstance(abort, dict) and abort.get("ok") is False:
+            raise ValueError(str(abort.get("summary") or abort.get("error") or "操作已因状态变化中止。"))
     if not control:
         raise ValueError("建模编辑器未连接，未执行。")
+    mutating = action in ("agent.stage_apply", "agent.restore_build", "agent.bind_draft")
     response = await control.dispatch_command(action, payload, source="editor_agent", wait_ack=True,timeout=15 if payload.get("refineId") else 6)
     result = response.get("result") or {}
-    if response.get("ok") is not True or result.get("ok") is not True or response.get("ackTimeout"):
-        raise ValueError(result.get("error") or "未收到工作台画面回执，请检查当前预览。")
+    if response.get("ackTimeout"):
+        msg = result.get("error") or "未收到工作台画面回执，请检查当前预览。"
+        if mutating:
+            raise StageOutcomeUnknownError(msg, action=action, code="ACK_TIMEOUT")
+        raise ValueError(msg)
+    if response.get("ok") is not True or result.get("ok") is not True:
+        msg = result.get("error") or "未收到工作台画面回执，请检查当前预览。"
+        if mutating and not result and response.get("dispatched") is True:
+            raise StageOutcomeUnknownError(msg, action=action, code="OUTCOME_UNKNOWN")
+        raise ValueError(msg)
     return result
 
 

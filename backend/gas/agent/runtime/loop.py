@@ -8,8 +8,21 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import models as models_mod
 from ..telemetry import TurnMetricsAccumulator
-from . import delivery, intake, playtest, read_freshness, scene, tasks as tasks_mod, tools, transactions
+from . import (
+    context_budget,
+    delivery,
+    intake,
+    observation_summary,
+    playtest,
+    providers as providers_mod,
+    read_freshness,
+    scene,
+    tasks as tasks_mod,
+    tools,
+    transactions,
+)
 from .telemetry import TurnTelemetry
 from .contracts import (
     Decision,
@@ -656,6 +669,7 @@ _DYNAMIC_SUFFIX_KEYS = (
     "userCorrections",
     "pendingUserCorrection",
     "ledger",
+    "observationSummary",
     "preview",
     "results",
     "unresolvedSummary",
@@ -827,64 +841,17 @@ def project_prompt_budget(
 
 
 def _extract_provider_usage_fields(usage_raw: dict, source: str) -> dict[str, int | None]:
-    """Extract normalized optional token counts keeping explicit 0 distinct from unknown None."""
-    if not isinstance(usage_raw, dict) or not usage_raw:
-        return {
-            "prompt_tokens": None,
-            "completion_tokens": None,
-            "cached_tokens": None,
-            "invisible_tokens": None,
-        }
+    """Extract normalized optional token counts keeping explicit 0 distinct from unknown None.
 
-    def _first(*candidates):
-        for val in candidates:
-            if val is None or isinstance(val, bool):
-                continue
-            try:
-                return max(0, int(val))
-            except (TypeError, ValueError):
-                continue
-        return None
-
-    if source == "gemini" or "promptTokenCount" in usage_raw:
-        return {
-            "prompt_tokens": _first(usage_raw.get("promptTokenCount")),
-            "completion_tokens": _first(usage_raw.get("candidatesTokenCount")),
-            "cached_tokens": _first(usage_raw.get("cachedContentTokenCount")),
-            "invisible_tokens": _first(usage_raw.get("thoughtsTokenCount")),
-        }
-    if source == "cli_agy" and "input_tokens" in usage_raw:
-        # AGY reports uncached input separately. Match normalize_usage;
-        # never add cache reads to Codex input, which already includes them.
-        uncached = _first(usage_raw.get("input_tokens"))
-        read = _first(usage_raw.get("cache_read_tokens"))
-        write = _first(usage_raw.get("cache_write_tokens"), usage_raw.get("cache_creation_input_tokens"))
-        return {
-            "prompt_tokens": None if uncached is None else uncached + (read or 0) + (write or 0),
-            "completion_tokens": _first(usage_raw.get("output_tokens")),
-            "cached_tokens": read,
-            "invisible_tokens": _first(usage_raw.get("thinking_tokens")),
-        }
-    p_det = usage_raw.get("prompt_tokens_details") or usage_raw.get("input_tokens_details") or {}
-    c_det = usage_raw.get("completion_tokens_details") or usage_raw.get("output_tokens_details") or {}
+    Delegates directly to `models.normalize_provider_usage` so models, agent telemetry,
+    and runtime telemetry share a single non-double-counting normalization contract (B09).
+    """
+    norm = models_mod.normalize_provider_usage(usage_raw, source)
     return {
-        "prompt_tokens": _first(usage_raw.get("prompt_tokens"), usage_raw.get("input_tokens")),
-        "completion_tokens": _first(usage_raw.get("completion_tokens"), usage_raw.get("output_tokens")),
-        "cached_tokens": _first(
-            p_det.get("cached_tokens") if isinstance(p_det, dict) else None,
-            usage_raw.get("cached_tokens"),
-            usage_raw.get("cached_input_tokens"),
-            usage_raw.get("cache_read_input_tokens"),
-            usage_raw.get("cache_read_tokens"),
-        ),
-        "invisible_tokens": _first(
-            c_det.get("reasoning_tokens") if isinstance(c_det, dict) else None,
-            c_det.get("thinking_tokens") if isinstance(c_det, dict) else None,
-            usage_raw.get("thought_tokens"),
-            usage_raw.get("reasoning_tokens"),
-            usage_raw.get("reasoning_output_tokens"),
-            usage_raw.get("thinking_tokens"),
-        ),
+        "prompt_tokens": norm.get("prompt_tokens"),
+        "completion_tokens": norm.get("completion_tokens"),
+        "cached_tokens": norm.get("cached_tokens"),
+        "invisible_tokens": norm.get("invisible_tokens"),
     }
 
 
@@ -1800,7 +1767,19 @@ async def decide(client, prompt, acc, ctx, agent):
             acc.add_cli_result(info)
         else:
             acc.add_usage(None, responded=False, attempt_id=attempt)
-        fail_meta = {"attempt": attempt, "reason": type(exc).__name__}
+        fail_diag = getattr(exc, "diagnostic", None)
+        if not isinstance(fail_diag, dict):
+            fail_diag = providers_mod.classify_planning_failure(info if isinstance(info, dict) else None, str(exc))
+        fail_meta = {
+            "attempt": attempt,
+            "reason": type(exc).__name__,
+            "diagnostic": {
+                "kind": fail_diag.get("kind"),
+                "retryable": bool(fail_diag.get("retryable", False)),
+                "sandboxViolated": bool(fail_diag.get("sandboxViolated", False)),
+                "event": str(fail_diag.get("event") or ""),
+            },
+        }
         if isinstance(info, dict):
             for dk in (
                 "outer_cli_calls",
@@ -2129,6 +2108,20 @@ async def run(agent, req):
         return await send_done(replay)
     ctx["emit"] = emit
     agent.running[sid] = rid
+    # Emit one non-terminal host acceptance ACK immediately after binding requestId/runId.
+    await emit({
+        "type": "request_ack",
+        "requestId": ctx["requestId"],
+        "request_id": ctx["requestId"],
+        "runId": rid,
+        "turnId": rid,
+        "projectId": pid,
+        "sessionId": sid,
+        "status": "accepted",
+        "code": "REQUEST_ACCEPTED",
+        "terminal": False,
+        "nonTerminal": True,
+    })
     start = time.monotonic()
     accepted_at_ms = int(time.time() * 1000)
     ctx["timing"] = {}
@@ -2152,6 +2145,11 @@ async def run(agent, req):
     ctx["taskId"] = task_id
     prior_verified = list(task_ctx["priorVerified"])
     turn_goals = list(task_ctx["turnGoals"])
+    obs_ledger = observation_summary.ObservationLedger(
+        enabled=observation_summary.is_obs_summary_enabled(),
+        foreign_ids=tuple(x for x in (sid, pid, rid, task_id) if x),
+    )
+    prev_model_prompt_text: str | None = None
     valid = 0
     plan_consumed = False
     pending_approval = None
@@ -2311,9 +2309,28 @@ async def run(agent, req):
         open_f = [f for f in unresolved_failures if not f.get("superseded")]
         return bool(verified_writes and isinstance(lv, dict) and lv.get("ok") is True and not lv.get("stale") and not open_f)
 
-    def _record_read_ledger(tname: str, targs: dict, res: dict, reused: bool) -> bool:
+    def _record_read_ledger(
+        tname: str,
+        targs: dict,
+        res: dict,
+        reused: bool,
+        *,
+        step_num: int = 0,
+        record_obs: bool = True,
+        target_override: str = "",
+    ) -> bool:
         """Record read into turn ledger and return True if genuinely new information was gained."""
         nonlocal reused_observations_count, repeated_tool_calls
+        if record_obs:
+            obs_ledger.record(
+                tname,
+                targs,
+                res,
+                step=step_num,
+                scope_key=f"{pid}:{sid}",
+                reused=reused,
+                target=target_override,
+            )
         if reused:
             reused_observations_count += 1
             repeated_tool_calls += 1
@@ -2452,6 +2469,7 @@ async def run(agent, req):
                 ledger_search_hits.clear()
                 ledger_seen_meta.clear()
                 ledger_seen_obs_sigs.clear()
+                obs_ledger.invalidate_all(reason="stage_commit")
                 for bk in ("latestBuild", "latestVerify", "latestExport"):
                     if isinstance(ledger_web.get(bk), dict):
                         if bk == "latestExport" and ledger_web[bk].get("explicitArtifactRequested"):
@@ -2467,9 +2485,13 @@ async def run(agent, req):
             if nt:
                 ledger_files_read.pop(nt, None)
                 ledger_read_slice_sigs.difference_update({s for s in ledger_read_slice_sigs if s[0] == nt})
+                obs_ledger.invalidate_path(nt, reason=tname)
             if tname in ("web.initialize", "operation.undo"):
                 ledger_files_read.clear()
                 ledger_read_slice_sigs.clear()
+                obs_ledger.invalidate_all(reason=tname)
+            else:
+                obs_ledger.invalidate_volatile(reason=tname)
             ledger_search_hits.clear()
             ledger_seen_meta.clear()
             ledger_seen_obs_sigs.clear()
@@ -2487,6 +2509,7 @@ async def run(agent, req):
         elif tname in ("effect.patch_layer", "effect.timeline") and res.get("ok") is True and res.get("mutated"):
             if first_write_sec is None:
                 first_write_sec = now_rel
+            obs_ledger.invalidate_volatile(reason=tname)
             nt = normalize_target(target_path)
             r_data = res.get("data") if isinstance(res.get("data"), dict) else {}
             r_vid = normalize_target(r_data.get("vfxId") or "")
@@ -2505,6 +2528,7 @@ async def run(agent, req):
                             if not new_ver or not ge_ver or ge_ver != new_ver:
                                 ge["stale"] = True
         elif tname == "web.build" and res.get("ok"):
+            obs_ledger.invalidate_volatile(reason="web.build")
             turn_tel.mark_milestone("build")
             if first_build_sec is None:
                 first_build_sec = now_rel
@@ -2915,9 +2939,12 @@ async def run(agent, req):
             from .editors import _view
 
             base["preview"] = _view(snapshot)
-        memory = agent.db.get_session_memory(sid)
+        mem_explicitly_off = bool(ctx.get("memoryExplicitlyDisabled"))
+        memory = None if mem_explicitly_off else agent.db.get_session_memory(sid)
         raw_mem_summary = (memory.get("summary_md") or memory.get("summary") or "") if memory else ""
-        # P1-03: Host-driven memory projection (off=zero DB read, on_demand=strip forgotten only, auto=budgeted fragment).
+        # P1-03 + E01/E02: Host-driven memory projection (explicitly off=zero DB read & zero backfill;
+        # unconfigured legacy project keeps projectFragment=None without breaking session-local summary_md).
+        mem_disabled = mem_explicitly_off
         try:
             from ...memory.store import build_auto_memory_projection
 
@@ -2926,16 +2953,31 @@ async def run(agent, req):
                 session_summary=str(raw_mem_summary) if raw_mem_summary else None,
             )
             if isinstance(mem_proj, dict):
-                if "sanitizedSummary" in mem_proj:
-                    san = mem_proj.get("sanitizedSummary")
-                    raw_mem_summary = "" if san is None else str(san)
-                if mem_proj.get("mode") == "auto" and isinstance(mem_proj.get("fragment"), dict):
-                    ctx["memoryFragment"] = mem_proj["fragment"]
-                elif mem_proj.get("mode") in ("off", "on_demand"):
+                if mem_explicitly_off:
+                    mem_disabled = True
+                    raw_mem_summary = ""
                     ctx.pop("memoryFragment", None)
+                    base.pop("memory", None)
+                    base.pop("memoryFragment", None)
+                elif mem_proj.get("enabled") is False or mem_proj.get("mode") == "off":
+                    ctx.pop("memoryFragment", None)
+                    base.pop("memoryFragment", None)
+                    if "sanitizedSummary" in mem_proj:
+                        san = mem_proj.get("sanitizedSummary")
+                        raw_mem_summary = "" if san is None else str(san)
+                else:
+                    if "sanitizedSummary" in mem_proj:
+                        san = mem_proj.get("sanitizedSummary")
+                        raw_mem_summary = "" if san is None else str(san)
+                    if mem_proj.get("mode") == "auto" and isinstance(mem_proj.get("fragment"), dict):
+                        ctx["memoryFragment"] = mem_proj["fragment"]
+                    elif mem_proj.get("mode") == "on_demand":
+                        ctx.pop("memoryFragment", None)
         except Exception:
-            pass
-        if raw_mem_summary:
+            if mem_explicitly_off:
+                raw_mem_summary = ""
+                ctx.pop("memoryFragment", None)
+        if not mem_disabled and raw_mem_summary:
             base["memory"] = str(raw_mem_summary)[:1600]
         mem_fragment = ctx.get("memoryFragment")
         if (
@@ -3016,13 +3058,16 @@ async def run(agent, req):
             notes = agent.steer_broker.drain(sid)
             if notes:
                 if _is_explicit_cancel(notes):
+                    ctx["cancelRequested"] = True
                     raise asyncio.CancelledError
                 edits.extend(n["text"] for n in notes if isinstance(n, dict) and n.get("text"))
+                ctx["steeringSeq"] = int(ctx.get("steeringSeq") or 0) + len(notes)
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
                 ledger_seen_obs_sigs.clear()
                 ledger_search_hits.clear()
                 ledger_seen_meta.clear()
                 ledger_read_slice_sigs.clear()
+                obs_ledger.invalidate_on_user_steer(reason="user_steer")
                 no_new_info_streak = 0
                 agent.journal.event(rid, "steer", {"count": len(edits)})
                 await emit({"type": "steer_applied", "notes": notes})
@@ -3042,6 +3087,10 @@ async def run(agent, req):
                 }
                 user_corrections.append(corr)
                 ctx["pendingUserCorrection"] = corr
+                obs_ledger.invalidate_on_target_switch(
+                    new_target=str(cur_hl.get("id") or cur_hl.get("path") or "") if isinstance(cur_hl, dict) else None,
+                    reason="target_switch",
+                )
                 seen_hl_ver = cur_hl_ver
                 agent.journal.event(rid, "user_target_correction", corr)
                 await emit({"type": "user_target_correction", "correction": corr})
@@ -3082,7 +3131,16 @@ async def run(agent, req):
                 error_reason = reply
                 break
             registry = tools.registry(ctx)
-            base["tools"] = _safe_compact_prompt_tools(registry)
+            ctx_budget_enabled = context_budget.is_context_budget_enabled()
+            if ctx_budget_enabled:
+                compacted_tools_res = context_budget.compact_tools_equivalent(registry)
+                base["tools"] = (
+                    compacted_tools_res["tools"]
+                    if isinstance(compacted_tools_res, dict) and isinstance(compacted_tools_res.get("tools"), dict)
+                    else _safe_compact_prompt_tools(registry)
+                )
+            else:
+                base["tools"] = _safe_compact_prompt_tools(registry)
             base["readOnly"] = intake.read_only(ctx)
             if ledger_web and any(
                 e.get("tool") in ("web.build", "web.verify", "web.export") and not e.get("stale")
@@ -3096,6 +3154,12 @@ async def run(agent, req):
                     disk_issues_by_key,
                     full_zip_verify=False,
                 )
+            obs_ledger.revalidate_against_root(ctx.get("root"))
+            obs_view = obs_ledger.build_model_view()
+            if obs_view is not None:
+                base["observationSummary"] = obs_view
+            else:
+                base.pop("observationSummary", None)
             ledger_view = _build_turn_ledger(step)
             if ledger_view:
                 base["ledger"] = ledger_view
@@ -3129,6 +3193,31 @@ async def run(agent, req):
             ctx["expectedHighlightVersion"] = step_start_hl_ver
             compact_payload, prompt_breakdown = _compact_prompt_payload(base, latest_batch_size=latest_batch_size)
             delivered_count = min(len(results), max(3, latest_batch_size))
+            if ctx_budget_enabled:
+                cb_window = getattr(policy, "model_window_tokens", None)
+                cb_res = context_budget.enforce_context_budget(
+                    compact_payload,
+                    window_tokens=cb_window,
+                    system_text=SYSTEM,
+                    latest_batch_size=max(1, latest_batch_size) if latest_batch_size > 0 else 1,
+                    enabled=True,
+                )
+                compact_payload = cb_res["payload"]
+                cb_budget = cb_res["budget"]
+                seg_metrics = context_budget.measure_payload_segments(
+                    SYSTEM,
+                    compact_payload,
+                    prev_serialized=prev_model_prompt_text,
+                )
+                prompt_breakdown = {
+                    **prompt_breakdown,
+                    "segments": seg_metrics.get("segments"),
+                    "stablePrefixRatio": seg_metrics.get("stablePrefixRatio"),
+                    "isEstimated": True,
+                    "estimatedInputTokens": cb_budget.get("estimatedInputTokens"),
+                    "budgetDeficit": cb_budget.get("budgetDeficit"),
+                }
+                turn_tel.record_payload_segments(seg_metrics)
             latest_batch_size = 0
             prompt_steps += 1
             prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
@@ -3143,6 +3232,7 @@ async def run(agent, req):
             ctx["_currentPromptBreakdown"] = prompt_breakdown
             ctx["_currentDecisionStep"] = step
             model_prompt_text = serialize_model_payload(compact_payload)
+            prev_model_prompt_text = model_prompt_text
             try:
                 async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
                     raw = await decide(client, model_prompt_text, acc, ctx, agent)
@@ -3161,6 +3251,32 @@ async def run(agent, req):
             if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
                 ctx.pop("_lastVisualAttemptImages", None)
                 continue
+            if ctx_budget_enabled:
+                integrity = context_budget.validate_model_output_integrity(raw)
+                int_code = str(integrity.get("errorCode") or "")
+                if not integrity.get("ok") and int_code in (
+                    "TRUNCATED_JSON",
+                    "MISSING_CLOSING_BLOCK",
+                    "JSON_SYNTAX_ERROR",
+                    "EMPTY_OUTPUT",
+                ):
+                    ctx.pop("_lastVisualAttemptImages", None)
+                    invalid += 1
+                    cont = integrity.get("continuation") if isinstance(integrity.get("continuation"), dict) else None
+                    hint = str(integrity.get("message") or "模型输出不完整，未执行任何操作。")
+                    agent.journal.event(rid, "decision.invalid", {
+                        "step": step,
+                        "errorCode": int_code,
+                        "hint": hint,
+                        "responseChars": len(raw),
+                        "truncated": bool(integrity.get("truncated")),
+                        "validatedBatchCount": int((cont or {}).get("validatedCount") or 0),
+                    })
+                    if invalid >= 2:
+                        raise ValueError(f"模型未返回有效的工具请求或答复，已停止。{int_code} {hint}") from None
+                    latest_batch_size = delivered_count + 1
+                    results.append({"ok": False, "errorCode": int_code, "summary": hint + " 只回复一个含 kind 的完整 JSON 对象。"})
+                    continue
             try:
                 d = Decision.parse(raw)
             except (ValueError, TypeError) as exc:
@@ -3303,10 +3419,14 @@ async def run(agent, req):
             if d.kind == "observe" and d.final:
                 raise ValueError("读取不支持声明写入完成。")
             if d.kind == "observe" and d.calls:
-                bad_tools = [c["tool"] for c in d.calls if c["tool"] not in registry or c["tool"] not in tools.READS]
-                if bad_tools:
-                    err_msg = f"观察批量请求仅允许只读工具，包含不可用或写操作工具：{', '.join(bad_tools)}"
-                    results.append({"ok": False, "status": "rejected", "summary": err_msg})
+                batch_ok, bad_tools, batch_err = read_freshness.validate_observe_batch(
+                    list(d.calls),
+                    registry=registry,
+                    reads_set=tools.READS,
+                )
+                if not batch_ok:
+                    err_msg = batch_err or f"观察批量请求仅允许只读工具，包含不可用或写操作工具：{', '.join(bad_tools)}"
+                    results.append({"ok": False, "status": "rejected", "errorCode": "INVALID_OBSERVE_BATCH", "summary": err_msg})
                     if len(results) > 8:
                         results.pop(0)
                     continue
@@ -3359,6 +3479,7 @@ async def run(agent, req):
                 latest_batch_size = len(batch_out)
                 tool_total_sec += time.monotonic() - batch_tick
                 batch_any_new = False
+                obs_batch_items: list[dict] = []
                 for idx, (call_item, br, b_dur) in enumerate(batch_out):
                     b_tool = call_item["tool"]
                     b_args = call_item["args"]
@@ -3384,7 +3505,14 @@ async def run(agent, req):
                     if not br.get("ok"):
                         _mark_first_reject(step)
                         _record_blocked_action(b_tool, b_target, br, b_summary)
-                    if _record_read_ledger(b_tool, b_args, br, bool(br.get("reusedObservation"))):
+                    obs_batch_items.append({
+                        "tool": b_tool,
+                        "args": b_args,
+                        "result": br,
+                        "reused": bool(br.get("reusedObservation")),
+                        "target": b_target,
+                    })
+                    if _record_read_ledger(b_tool, b_args, br, bool(br.get("reusedObservation")), step_num=step, record_obs=False, target_override=b_target):
                         batch_any_new = True
                     b_matched_paths: set[str] = set()
                     if b_tool == "project.search" and isinstance(br.get("matches"), list):
@@ -3489,7 +3617,13 @@ async def run(agent, req):
                     results.append(dict(tool=b_tool, **summarize(br)))
                     if len(results) > max(8, len(d.calls)):
                         results.pop(0)
-                if batch_any_new:
+                obs_batch_outcome = obs_ledger.record_batch(
+                    obs_batch_items,
+                    step=step,
+                    scope_key=f"{pid}:{sid}",
+                    batch_id=str(step),
+                )
+                if batch_any_new and obs_batch_outcome.batchHasNewInfo:
                     no_new_info_streak = 0
                 else:
                     no_new_info_streak += 1
@@ -3668,7 +3802,15 @@ async def run(agent, req):
             op_qtext = str(d.args.get("query") or "").strip() if d.tool == "project.search" else ""
             op_write_intent = infer_write_intent_digest(d.tool, d.args) if op_effect != "read" else ""
             if op_effect == "read":
-                gained_new = _record_read_ledger(d.tool, d.args, r, bool(r.get("reusedObservation")))
+                gained_new = _record_read_ledger(
+                    d.tool,
+                    d.args,
+                    r,
+                    bool(r.get("reusedObservation")),
+                    step_num=step,
+                    record_obs=True,
+                    target_override=op_target,
+                )
                 if gained_new:
                     no_new_info_streak = 0
                 else:
@@ -4261,6 +4403,13 @@ async def run(agent, req):
     }
     post_reject_wait_out = round(post_reject_model_wait_ms, 2) if first_reject_at is not None else None
     post_reject_tokens_out = post_reject_known_tokens if post_reject_has_known_tokens else None
+    obs_metrics = obs_ledger.metrics()
+    turn_tel.record_observation_metrics(
+        duplicate_calls=obs_metrics.get("duplicateCalls", 0),
+        covered_calls=obs_metrics.get("coveredCalls", 0),
+        batch_has_new_info=obs_metrics.get("batchHasNewInfo"),
+        enabled=obs_ledger.enabled,
+    )
     turn_tel.record_loop_metrics(
         max_no_new_info_streak=max_no_new_info_streak,
         post_reject_model_wait_ms=post_reject_wait_out,
@@ -4286,6 +4435,9 @@ async def run(agent, req):
         "postExportWaitSec": round(max(0.0, total_turn_sec - last_export_ok_sec), 3) if last_export_ok_sec is not None else None,
         "reusedObservations": reused_observations_count,
         "repeatedToolCalls": repeated_tool_calls,
+        "duplicateCalls": obs_metrics.get("duplicateCalls", 0),
+        "coveredCalls": obs_metrics.get("coveredCalls", 0),
+        "batchHasNewInfo": obs_metrics.get("batchHasNewInfo"),
         "maxNoNewInfoStreak": max_no_new_info_streak,
         "postRejectModelWaitMs": post_reject_wait_out,
         "postRejectDecisions": post_reject_decisions,
@@ -4302,6 +4454,9 @@ async def run(agent, req):
         promptProfile=prompt_profile,
         efficiencyProfile=efficiency_profile,
         turnTelemetry=turn_tel_summary,
+        duplicateCalls=obs_metrics.get("duplicateCalls", 0),
+        coveredCalls=obs_metrics.get("coveredCalls", 0),
+        batchHasNewInfo=obs_metrics.get("batchHasNewInfo"),
         maxNoNewInfoStreak=max_no_new_info_streak,
         postRejectModelWaitMs=post_reject_wait_out,
         postRejectDecisions=post_reject_decisions,
@@ -4387,6 +4542,9 @@ async def run(agent, req):
         wf_metrics.setdefault("cacheReadStatus", metrics.get("cacheReadStatus") or "unknown")
         wf_metrics.setdefault("cacheFieldStatus", metrics.get("cacheFieldStatus") or "unknown")
         wf_metrics.setdefault("usageFieldStatus", metrics.get("usageFieldStatus") or {})
+        wf_metrics.setdefault("duplicateCalls", obs_metrics.get("duplicateCalls", 0))
+        wf_metrics.setdefault("coveredCalls", obs_metrics.get("coveredCalls", 0))
+        wf_metrics.setdefault("batchHasNewInfo", obs_metrics.get("batchHasNewInfo"))
         wf_metrics.setdefault("maxNoNewInfoStreak", max_no_new_info_streak)
         wf_metrics.setdefault("postRejectModelWaitMs", post_reject_wait_out)
         wf_metrics.setdefault("postRejectDecisions", post_reject_decisions)

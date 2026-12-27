@@ -1,7 +1,9 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
+  AlertCircle,
   AlertTriangle,
+  Info,
   ChevronDown,
   Copy,
   Crosshair,
@@ -22,6 +24,25 @@ import {
   X,
 } from "lucide-react";
 import { canUndoReceipt, chatResult, type ChatResult } from "./runtimeChat";
+import {
+  buildModelFrameAck,
+  computeCanvasVisibility,
+  formatUndoConflict,
+  validateModelFrame,
+  type ActiveBuildState,
+} from "./frameContract";
+import {
+  markFirstModelText,
+  markFirstToolResult,
+  markFirstVisibleFrame,
+  markFrameReceived,
+  markHostAck,
+  markSendingPainted,
+  markSteerApplied,
+  markSteerQueued,
+  markTurnDone,
+  markTurnStart,
+} from "./perfTrace";
 import { api, CancelableOp, getAuthHeaders, isAbortError, withWsAuthToken } from "./api";
 import type { GameCraftDragItem } from "./dragBridge";
 const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
@@ -426,6 +447,8 @@ export default function App() {
   const [loadingCatalog, setLoadingCatalog] = useState(false);
 
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
+  const rightTabRef = useRef<RightTab>("spatial");
+  rightTabRef.current = rightTab;
   const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("design");
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [projectMemoryEnabled, setProjectMemoryEnabled] = useState<boolean>(false);
@@ -439,6 +462,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maximizeWorkbench, setMaximizeWorkbench] = useState(false);
   const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
+  const rightPaneCollapsedRef = useRef<boolean>(false);
+  rightPaneCollapsedRef.current = rightPaneCollapsed;
   const [wbPhase, setWbPhase] = useState<"open" | "collapsing" | "collapsed" | "expanding">("open");
   const [wbAnimWidth, setWbAnimWidth] = useState<number>(0);
   const [wbOffscreen, setWbOffscreen] = useState(false);
@@ -574,11 +599,14 @@ export default function App() {
   const destroyFxUntilRef = useRef<number>(0);
   const pendingSnapTimerRef = useRef<number | null>(null);
   const [toastWarning, setToastWarning] = useState(false);
+  const [toastLevel, setToastLevel] = useState<"success" | "warn" | "error" | "info">("success");
   const [toastMsg, setToastMsg] = useState("");
   const [pendingEvoProposal, setPendingEvoProposal] = useState<EvolutionProposalItem | null>(null);
   const [showEvolutionConsole, setShowEvolutionConsole] = useState(false);
   const [creatorPick, setCreatorPick] = useState<{ path: string } | null>(null);
   const [creatorTab, setCreatorTab] = useState<WorkbenchTab | null>(null);
+  const creatorTabRef = useRef<WorkbenchTab | null>(null);
+  creatorTabRef.current = creatorTab;
   const [creatorSplitLive, setCreatorSplitLive] = useState(false);
   const [workbenchCmd, setWorkbenchCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const editorAgent = useRef<StageAgent | null>(null);
@@ -621,6 +649,10 @@ export default function App() {
   const splitBodyRef = useRef<HTMLDivElement | null>(null);
 
   const [sending, setSending] = useState(false);
+  const [turnPhase, setTurnPhase] = useState<"idle" | "sending" | "accepted" | "waiting_model" | "tool_running" | "rendering" | "waiting_user" | "stopping">("idle");
+  const [turnMeta, setTurnMeta] = useState<{ lastTool?: string; lastOutcome?: string; stopping?: boolean } | null>(null);
+  const stopSentForRequestRef = useRef<Set<string>>(new Set());
+  const userLeftWorkbenchRef = useRef<boolean>(false);
   const [liveStatus, setLiveStatus] = useState("");
   const [liveText, setLiveText] = useState("");
   const [liveThinking, setLiveThinking] = useState("");
@@ -642,7 +674,8 @@ export default function App() {
   const [liveGate, setLiveGate] = useState<{ status: string; kind: string; detail: string } | null>(null);
   const [modelChat, setModelChat] = useState(false);
   const [modelCanvasOnly, setModelCanvasOnly] = useState(false);
-  const liveBuild = useRef<{ turnId: string; revision: string; step: number } | null>(null);
+  const liveBuild = useRef<ActiveBuildState | null>(null);
+  const frameQueueRef = useRef<{ timer: number | null; latest: any | null }>({ timer: null, latest: null });
   useEffect(() => {
     setModelChat(!!creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab)));
     if (creatorTab !== "workbench") setModelCanvasOnly(false);
@@ -652,7 +685,7 @@ export default function App() {
   const lastDelivery = useRef<string>("");
 
   const [liveCritic, setLiveCritic] = useState<{ skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null>(null);
-  const [liveSteers, setLiveSteers] = useState<string[]>([]);
+  const [liveSteers, setLiveSteers] = useState<Array<{ id: string; text: string; state: "queued" | "applied"; queuedAtMs: number; appliedAtMs?: number }>>([]);
   const [liveIntentResolution, setLiveIntentResolution] = useState<Partial<IntentResolution> | null>(null);
   const [voiceIntentResolution, setVoiceIntentResolution] = useState<IntentResolution | null>(null);
   const [workflowRefreshTick, setWorkflowRefreshTick] = useState(0);
@@ -1086,6 +1119,11 @@ export default function App() {
       setModelCanvasOnly(false);
       setModelChat(true);
       setRightTab("canvas");
+    }
+    if (sendingRef.current && tab !== "workbench") {
+      userLeftWorkbenchRef.current = true;
+    } else if (tab === "workbench") {
+      userLeftWorkbenchRef.current = false;
     }
     setCreatorTab(tab);
   };
@@ -1610,8 +1648,15 @@ export default function App() {
     };
   }, [showUsagePopover, showBrandMenu]);
 
-  const showToast = (msg: string, warning = false) => {
-    setToastWarning(warning);
+  const showToast = (msg: string, levelOrWarn: boolean | "success" | "warn" | "error" | "info" = false) => {
+    const level: "success" | "warn" | "error" | "info" =
+      typeof levelOrWarn === "string"
+        ? levelOrWarn
+        : levelOrWarn
+        ? "warn"
+        : "success";
+    setToastLevel(level);
+    setToastWarning(level === "warn" || level === "error");
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     if (toastExitTimerRef.current) window.clearTimeout(toastExitTimerRef.current);
     setToastExiting(false);
@@ -1622,7 +1667,7 @@ export default function App() {
         setToastMsg("");
         setToastExiting(false);
       }, 240);
-    }, 2400);
+    }, level === "error" || level === "warn" ? 3600 : 2400);
   };
 
   const refreshStudio = async (force = false) => {
@@ -2042,6 +2087,14 @@ export default function App() {
     }
     sendingRef.current = false;
     setSending(false);
+    setTurnPhase("idle");
+    setTurnMeta(null);
+    userLeftWorkbenchRef.current = false;
+    if (frameQueueRef.current.timer !== null) {
+      window.clearTimeout(frameQueueRef.current.timer);
+      frameQueueRef.current.timer = null;
+    }
+    frameQueueRef.current.latest = null;
     setLiveStatus("");
     setLiveText("");
     setLiveThinking("");
@@ -2148,76 +2201,213 @@ export default function App() {
         if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
             || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
         if (data.type === "request_ack") {
-          if (data.code === "REQUEST_ID_CONFLICT") showToast("请求编号已占用，未替换原任务。");
+          const ackReqId = eventRequest || currentRequest.current || "";
+          if (data.code === "REQUEST_ID_CONFLICT") {
+            showToast("请求编号已占用，未替换原任务。", "warn");
+            return;
+          }
+          if (ackReqId) markHostAck(ackReqId);
+          setTurnPhase((prev) => (prev === "sending" ? "accepted" : prev));
+          setLiveStatus((prev) => (!prev || prev.includes("正在发送") ? "任务已接收，正在等待模型…" : prev));
           return;
         }
         if (data.type === "model_frame" && data.frameId) {
           const request = currentRequest.current;
-          const turnId = data.turnId || data.runId;
-          const current = () => !cancelled && ws.readyState === WebSocket.OPEN &&
-            request && currentRequest.current === request && (!eventRequest || request === eventRequest) &&
-            data.projectId === activeProjectIdRef.current && data.sessionId === activeSessionIdRef.current;
-          const acknowledge = (ok: boolean, error?: string) => {
-            const isVisibleFrame = Boolean(
-              ok &&
-                Number(data.step || 0) >= 1 &&
-                Array.isArray(data.parts) &&
-                data.parts.length > 0 &&
-                typeof document !== "undefined" &&
-                document.visibilityState === "visible"
-            );
-            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
-              type: "model_frame_ack", frameId: data.frameId, request_id: eventRequest || request,
-              runId: data.runId, turnId, step: data.step, seq: data.seq, draftId: data.draftId,
-              revision: ok ? liveBuild.current?.revision : undefined, ok, error,
-              visible: isVisibleFrame,
-              ackedAtMs: Date.now(),
-            }));
+          const validation = validateModelFrame(data, {
+            activeProjectId: activeProjectIdRef.current,
+            activeSessionId: activeSessionIdRef.current,
+            activeRequestId: request,
+            liveBuild: liveBuild.current,
+          });
+          const sendAck = (
+            ok: boolean,
+            opts?: {
+              error?: string;
+              renderRevision?: string;
+              visible?: boolean;
+              visibilityReason?: string;
+              turnId?: string;
+            }
+          ) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const ackPayload = buildModelFrameAck(data, {
+              requestId: eventRequest || request || "",
+              turnId: opts?.turnId || data.turnId || data.runId,
+              renderRevision: opts?.renderRevision ?? (ok ? liveBuild.current?.revision : undefined),
+              ok,
+              visible: Boolean(opts?.visible),
+              visibilityReason: opts?.visibilityReason,
+              error: opts?.error,
+            });
+            ws.send(JSON.stringify(ackPayload));
+            if (ackPayload.visible && ackPayload.requestId) {
+              markFirstVisibleFrame(ackPayload.requestId);
+            }
           };
+          if (!validation.ok) {
+            markFrameReceived(eventRequest || request || "", true);
+            sendAck(false, { error: validation.error });
+            return;
+          }
+          markFrameReceived(eventRequest || request || "", false);
+          const turnId = validation.turnId;
+          const current = () =>
+            !cancelled &&
+            ws.readyState === WebSocket.OPEN &&
+            Boolean(request) &&
+            currentRequest.current === request &&
+            (!eventRequest || request === eventRequest) &&
+            data.projectId === activeProjectIdRef.current &&
+            data.sessionId === activeSessionIdRef.current;
+
+          const computeVisFromSnap = (snap: any, stepNum: number, nonEmpty: boolean) =>
+            computeCanvasVisibility({
+              ok: true,
+              step: stepNum,
+              hasNonEmptyContent: nonEmpty,
+              editorActive:
+                creatorTabRef.current === "workbench" &&
+                rightTabRef.current === "canvas" &&
+                !rightPaneCollapsedRef.current,
+              documentVisibilityState:
+                typeof document !== "undefined" ? document.visibilityState : "hidden",
+              canvasMounted: Boolean(snap?.canvasMounted),
+              canvasWidth: Number(snap?.canvasWidth || 0),
+              canvasHeight: Number(snap?.canvasHeight || 0),
+              rendererRendered: Boolean(snap?.rendererRendered ?? snap?.ok),
+              occluded: Boolean(snap?.canvasOccluded),
+            });
+
           void (async () => {
-            if (!current() || !turnId) throw Error("工程、会话或任务已切换。");
-            if (data.step === 0) {
-              if (liveBuild.current && liveBuild.current.turnId === turnId && liveBuild.current.step > 0) throw Error("收到过期的画布帧。");
-              setCreatorTab("workbench");
-              setCreatorSplitLive(false);
-              setDrawerTab(null);
-              setRightTab("canvas");
-              setModelChat(true);
-              setMaximizeWorkbench(false);
+            if (!current()) throw Error("工程、会话或任务已切换。");
+            if (validation.mode === "init") {
+              // Respect user switching away manually during the turn (D01/D12).
+              if (!userLeftWorkbenchRef.current) {
+                setCreatorTab("workbench");
+                setCreatorSplitLive(false);
+                setDrawerTab(null);
+                setRightTab("canvas");
+                setModelChat(true);
+                setMaximizeWorkbench(false);
+              }
               const deadline = performance.now() + 5500;
               while (current() && performance.now() < deadline) {
-                const snap = await editorAgent.current?.("agent.stage_snapshot", {editor: "workbench"});
+                const snap = await editorAgent.current?.("agent.stage_snapshot", { editor: "workbench" });
                 if (snap?.ok && current() && snap.project === curPid && snap.session === sessId) {
                   if (data.baseRevision && data.baseRevision !== snap.revision) throw Error("模型已更改，请重新发送。");
                   if (!data.editing && snap.dirty) throw Error("请先保存当前模型。");
-                  liveBuild.current = { turnId, revision: snap.revision, step: 0 };
-                  acknowledge(true);
+                  liveBuild.current = {
+                    turnId,
+                    callId: data.callId || undefined,
+                    revision: snap.revision,
+                    step: 0,
+                    seq: validation.seq,
+                    draftId: data.draftId || undefined,
+                    contentDigest: data.contentDigest || undefined,
+                    draftVersion: data.draftVersion || undefined,
+                    deliveryMode: data.deliveryMode || undefined,
+                  };
+                  setTurnPhase("rendering");
+                  sendAck(true, {
+                    turnId,
+                    renderRevision: snap.revision,
+                    visible: false,
+                    visibilityReason: "init_frame_only",
+                  });
                   return;
                 }
                 if (snap && !snap.loading && !snap.ok) throw Error(snap.error);
-                await new Promise(resolve => setTimeout(resolve, 40));
+                await new Promise((resolve) => setTimeout(resolve, 40));
               }
               throw Error("建模画布未就绪，请重新打开工作台。");
             }
+
+            if (validation.mode === "direct_first") {
+              // Direct step === 1 frame (e.g. mesh.py) without preceding step === 0 init frame.
+              if (!userLeftWorkbenchRef.current) {
+                setCreatorTab("workbench");
+                setCreatorSplitLive(false);
+                setDrawerTab(null);
+                setRightTab("canvas");
+                setModelChat(true);
+                setMaximizeWorkbench(false);
+              }
+              const snap = await editorAgent.current?.("agent.stage_snapshot", { editor: "workbench" });
+              if (!snap?.ok || !current() || snap.project !== curPid || snap.session !== sessId) {
+                throw Error(snap?.error || "建模画布未就绪，请重新打开工作台。");
+              }
+              if (data.baseRevision && data.baseRevision !== snap.revision) {
+                throw Error("模型已更改，请重新发送。");
+              }
+              if (!data.editing && snap.dirty) {
+                throw Error("请先保存当前模型。");
+              }
+              liveBuild.current = {
+                turnId,
+                callId: data.callId || undefined,
+                revision: snap.revision,
+                step: 0,
+                seq: 0,
+                draftId: data.draftId || undefined,
+                contentDigest: data.contentDigest || undefined,
+                draftVersion: data.draftVersion || undefined,
+                deliveryMode: data.deliveryMode || undefined,
+              };
+            }
+
             const build = liveBuild.current;
-            if (!build || build.turnId !== turnId || data.step !== build.step + 1) throw Error("建模任务已切换。");
+            if (!build || build.turnId !== turnId) throw Error("建模任务已切换。");
+            setTurnPhase("rendering");
             const result = await editorAgent.current?.("agent.stage_apply", {
-              editor: "workbench", revision: build.revision, jobId: build.turnId,
-              parts: data.parts, editing: data.editing, beginBuild: data.step === 1,
-              buildTitle: data.title, label: data.label,
+              editor: "workbench",
+              revision: build.revision,
+              baseRevision: data.baseRevision || undefined,
+              jobId: build.turnId,
+              parts: data.parts,
+              editing: data.editing,
+              beginBuild: validation.step === 1,
+              keepCamera: Boolean(data.editing),
+              buildTitle: data.title,
+              label: data.label,
             });
-            if (!current() || liveBuild.current !== build || !result?.ok || !result.revision || result.project !== curPid || result.session !== sessId ||
-                JSON.stringify(result.parts) !== JSON.stringify(data.parts)) {
+            if (
+              !current() ||
+              liveBuild.current !== build ||
+              !result?.ok ||
+              !result.revision ||
+              result.project !== curPid ||
+              result.session !== sessId ||
+              JSON.stringify(result.parts) !== JSON.stringify(data.parts)
+            ) {
               throw Error(result?.error || "画布已更改或未确认，已停止生成。");
             }
             build.revision = result.revision;
-            build.step = data.step;
-            acknowledge(true);
-          })().catch(e => acknowledge(false, String(e.message)));
+            build.step = validation.step;
+            build.seq = validation.seq;
+            if (data.callId) build.callId = data.callId;
+            const vis = computeVisFromSnap(
+              result,
+              validation.step,
+              Array.isArray(data.parts) && data.parts.length > 0
+            );
+            setTurnMeta((prev) => ({
+              ...prev,
+              lastOutcome: `${data.label || "画布帧"} · 第 ${validation.step} 批${vis.visible ? "（画面已确认）" : "（待可见确认）"}`,
+            }));
+            sendAck(true, {
+              turnId,
+              renderRevision: result.revision,
+              visible: vis.visible,
+              visibilityReason: vis.reason,
+            });
+          })().catch((e) => sendAck(false, { turnId, error: String(e?.message || e) }));
         } else if (data.type === "intent_resolution" && data.resolution) {
           setLiveIntentResolution(data.resolution as IntentResolution);
         } else if (data.type === "status" || data.type === "progress") {
           const progress = data.text || data.message || data.summary || data.stage || data.phase;
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markHostAck(reqId);
+          setTurnPhase((prev) => (prev === "sending" || prev === "accepted" ? "waiting_model" : prev));
           if (typeof progress === "string" && progress) setLiveStatus(progress);
         } else if (data.type === "thinking") {
           if (data.delta) {
@@ -2232,6 +2422,12 @@ export default function App() {
             }
           }
         } else if (data.type === "token") {
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId && data.delta) {
+            markHostAck(reqId);
+            markFirstModelText(reqId);
+          }
+          setTurnPhase((prev) => (prev === "sending" || prev === "accepted" ? "waiting_model" : prev));
           tokenBufRef.current += data.delta || "";
           if (tokenRafRef.current === null) {
             tokenRafRef.current = window.setTimeout(() => {
@@ -2242,6 +2438,13 @@ export default function App() {
             }, 50);
           }
         } else if (data.type === "tool_start") {
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markHostAck(reqId);
+          setTurnPhase((prev) => (prev === "stopping" ? prev : "tool_running"));
+          setTurnMeta((prev) => ({
+            ...prev,
+            lastTool: data.detail ? `${data.tool} · ${data.detail}` : String(data.tool || ""),
+          }));
           setLiveTools((prev) => [
             ...prev,
             {
@@ -2253,6 +2456,13 @@ export default function App() {
             },
           ]);
         } else if (data.type === "tool_end") {
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markFirstToolResult(reqId);
+          setTurnPhase((prev) => (prev === "stopping" ? prev : "waiting_model"));
+          setTurnMeta((prev) => ({
+            ...prev,
+            lastOutcome: `${data.tool || "工具"}${data.ok ? "完成" : "失败"}`,
+          }));
           setLiveTools((prev) => {
             let realIdx = -1;
             if (data.id) {
@@ -2347,11 +2557,36 @@ export default function App() {
           setWorkflowRefreshTick((n) => n + 1);
           showToast(`已创建安全存档点：${data.checkpoint?.label || data.checkpoint?.id || ""}`);
         } else if (data.type === "steer_queued") {
-          const txt = data.note?.text || "";
-          if (txt) setLiveSteers((prev) => [...prev, txt]);
-          showToast("已发送实时插话，将在当前步骤立即注入纠偏");
+          const txt = String(data.note?.text || "").trim();
+          const noteId = String(data.note?.id || `steer_${performance.now()}`);
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markSteerQueued(reqId);
+          if (txt) {
+            setLiveSteers((prev) => [
+              ...prev,
+              { id: noteId, text: txt, state: "queued", queuedAtMs: performance.now() },
+            ]);
+          }
+          showToast("已收到调整，将在当前步骤应用");
         } else if (data.type === "steer_applied") {
-          showToast("实时插话已注入 Agent 执行流");
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markSteerApplied(reqId);
+          const appliedNotes: Array<{ id?: string; text?: string }> = Array.isArray(data.notes) ? data.notes : [];
+          const appliedIds = new Set(appliedNotes.map((n) => String(n?.id || "")).filter(Boolean));
+          const appliedTexts = new Set(appliedNotes.map((n) => String(n?.text || "").trim()).filter(Boolean));
+          setLiveSteers((prev) =>
+            prev.map((item) => {
+              if (item.state === "applied") return item;
+              if (!appliedIds.size && !appliedTexts.size) {
+                return { ...item, state: "applied", appliedAtMs: performance.now() };
+              }
+              if (appliedIds.has(item.id) || appliedTexts.has(item.text)) {
+                return { ...item, state: "applied", appliedAtMs: performance.now() };
+              }
+              return item;
+            })
+          );
+          showToast("已应用调整");
         } else if (data.type === "stage_snapshot" && data.snapshot) {
           setSnapshots((prev) => [data.snapshot, ...prev.filter((s) => s.id !== data.snapshot.id)]);
           setActiveSnapshot(data.snapshot);
@@ -2481,6 +2716,7 @@ export default function App() {
 
   const finishChat = (data: ChatResult, sessionId: string, projectId: string) => {
     if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current) return;
+    if (currentRequest.current) markTurnDone(currentRequest.current);
     const { message, receipt, deliverable } = chatResult(data, sessionId);
     const status = message?.meta?.workflow?.status;
     setLiveIntentResolution(prev => {
@@ -2524,7 +2760,7 @@ export default function App() {
     const ws = wsRef.current;
     if (ws?.readyState === WebSocket.OPEN) {
       try {
-        ws.send(JSON.stringify({ ...payload, model_frames: true }));
+        ws.send(JSON.stringify({ ...payload, modelFrames: true, model_frames: true }));
       } catch {
         finishChat({ type: "unknown", detail: "发送中断，请核对任务状态。" }, sessionId, projectId);
       }
@@ -2592,8 +2828,17 @@ export default function App() {
     const send = async () => {
       currentRequest.current = requestId;
       sendingRef.current = true;
+      userLeftWorkbenchRef.current = false;
+      markTurnStart(requestId, { sessionId, projectId });
       setSending(true);
-      setLiveStatus(needsModel ? "正在读取当前画布…" : "正在发送请求…");
+      setTurnPhase("sending");
+      setTurnMeta(null);
+      setLiveStatus(needsModel ? "正在读取当前画布…" : "正在发送…");
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => markSendingPainted(requestId));
+      } else {
+        markSendingPainted(requestId);
+      }
       setLiveIntentResolution(null);
       if (maximizeWorkbench) setMaximizeWorkbench(false);
       liveBuild.current = null;
@@ -2612,7 +2857,7 @@ export default function App() {
         showToast(modelContext?.error || "工作台尚未就绪或目标已切换，请核对后重试。");
         return;
       }
-      setLiveStatus("已发送，等待后台响应…");
+      setLiveStatus("正在等待后台接收…");
       const mc = (modelContext || {}) as Record<string, any>;
       const toStrList = (v: unknown): string[] =>
         Array.isArray(v)
@@ -2818,23 +3063,31 @@ export default function App() {
         };
         if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current) return;
         if (result.ok !== true) {
-          const conflict = result.conflictDiagnostics;
+          const formatted = formatUndoConflict({
+            code: (result as any).code,
+            error: result.error,
+            summary: result.summary,
+            conflictDiagnostics: result.conflictDiagnostics,
+            operationId: reqOpId || receipt.operationId,
+            target: receipt.verifiedTargets?.[0],
+          });
+          const conflict = formatted.isConflict ? (result.conflictDiagnostics || formatted.diagnostics) : result.conflictDiagnostics;
           if (undoneIds.size || conflict) {
             patchBoundReceipt(receipt, current => {
               const r = undoneIds.size ? patchReceiptPartial(current) : current;
               if (!conflict) return r;
               return {
                 ...r,
+                undoable: false,
                 conflictDiagnostics: conflict,
                 recoveries: r.recoveries?.map(item => item.operationId === conflict.operationId
                   ? { ...item, undoable: false } : item),
-                hostSummary: (undoneIds.size ? `已撤回 ${undoneIds.size} 项。` : "") + "文件有新修改，已暂停撤回。",
+                hostSummary: (undoneIds.size ? `已撤回 ${undoneIds.size} 项。` : "") + formatted.message,
               };
             });
             if (undoneIds.size) refreshWorkspaceAfterRestore();
           }
-          showToast(conflict ? "文件有新修改，已保留当前版本。请查看冲突详情。" :
-            result.summary || result.error || "撤回未确认，请核对现场", true);
+          showToast(formatted.isConflict ? formatted.message : (result.summary || result.error || "撤回未确认，请核对现场"), formatted.isConflict ? "error" : "warn");
           return;
         }
         const isPartial = Boolean(result.partialUndo && remainingCount > 0);
@@ -2920,8 +3173,36 @@ export default function App() {
           }));
         }
         showToast(result.summary || (isPartial ? "已撤回指定单步修改" : "已撤回本轮修改"));
-      } catch (error) {
-        showToast("撤回未确认，请核对现场。" + String(error));
+      } catch (error: any) {
+        const status = typeof error?.status === "number" ? error.status : undefined;
+        const body = error?.body && typeof error.body === "object" ? error.body : null;
+        const formatted = formatUndoConflict({
+          status,
+          code: body?.code,
+          error: body?.error || (error?.message ? String(error.message) : undefined),
+          detail: body?.detail,
+          summary: body?.summary,
+          conflictDiagnostics: body?.conflictDiagnostics || null,
+          operationId: reqOpId || receipt.operationId,
+          target: receipt.verifiedTargets?.[0],
+        });
+        if (formatted.isConflict && formatted.diagnostics && sessionId === activeSessionIdRef.current && projectId === activeProjectIdRef.current) {
+          const conflict = formatted.diagnostics;
+          patchBoundReceipt(receipt, current => ({
+            ...current,
+            undoable: false,
+            conflictDiagnostics: conflict,
+            recoveries: current.recoveries?.map(item =>
+              !conflict.operationId || item.operationId === conflict.operationId
+                ? { ...item, undoable: false }
+                : item
+            ),
+            hostSummary: formatted.message,
+          }));
+          showToast(formatted.message, "error");
+        } else {
+          showToast(formatted.message || ("撤回未确认，请核对现场。" + String(error)), "warn");
+        }
       } finally {
         pendingUndo.current.delete(lockKey);
       }
@@ -3190,6 +3471,15 @@ export default function App() {
 
   const handleStopTurn = () => {
     if (!activeSession || !sendingRef.current) return;
+    const reqKey = currentRequest.current || "__active__";
+    if (stopSentForRequestRef.current.has(reqKey)) return;
+    stopSentForRequestRef.current.add(reqKey);
+    if (stopSentForRequestRef.current.size > 40) {
+      const first = stopSentForRequestRef.current.values().next().value;
+      if (first) stopSentForRequestRef.current.delete(first);
+    }
+    setTurnPhase("stopping");
+    setTurnMeta((prev) => ({ ...prev, stopping: true }));
     if (chatHttpOpRef.current) {
       chatHttpOpRef.current.cancel();
       chatHttpOpRef.current = null;
@@ -3223,10 +3513,14 @@ export default function App() {
     }
     try {
       await api.steerSession(activeSession.id, text, requestId);
-      setLiveSteers((prev) => [...prev, text]);
-      showToast("已发送实时插话纠偏");
+      if (currentRequest.current) markSteerQueued(currentRequest.current);
+      setLiveSteers((prev) => [
+        ...prev,
+        { id: requestId, text, state: "queued", queuedAtMs: performance.now() },
+      ]);
+      showToast("已收到调整，将在当前步骤应用");
     } catch (e: any) {
-      showToast(`插话失败：${e?.message || String(e)}`);
+      showToast(`插话失败：${e?.message || String(e)}`, "error");
     }
   };
 
@@ -4298,7 +4592,7 @@ export default function App() {
                 return "请在对话中查看后台进度";
               }}
               onLive={() => { navigateWorkbench("spatial"); setCreatorLive(true); void refreshStudio(true); }}
-              onClose={() => { setCreatorTab(null); setCreatorSplitLive(false); setModelChat(false); setDraftRequest(null); }} />
+              onClose={() => { if (sendingRef.current) userLeftWorkbenchRef.current = true; setCreatorTab(null); setCreatorSplitLive(false); setModelChat(false); setDraftRequest(null); }} />
           </Suspense>
         )}
         {!maximizeWorkbench && (
@@ -4383,6 +4677,8 @@ export default function App() {
               liveGate={liveGate}
               liveCritic={liveCritic}
               liveSteers={liveSteers}
+              turnPhase={turnPhase}
+              turnMeta={turnMeta}
               queuedPrompts={queuedPrompts.map(q => q.text)}
               onQueuePrompt={dispatchTurn}
               onSteerLive={handleSteerLive}
@@ -5223,8 +5519,21 @@ export default function App() {
       )}
 
       {toastMsg && (
-        <div className={`toast ${toastExiting ? "exiting" : ""}`}>
-          {toastWarning ? <AlertTriangle size={14} color="var(--amber)" /> : <CheckCircle2 size={14} color="var(--green)" />}
+        <div
+          className={`toast is-${toastLevel} ${toastExiting ? "exiting" : ""}`}
+          role={toastLevel === "error" || toastLevel === "warn" ? "alert" : "status"}
+          data-testid="app-toast"
+          data-toast-level={toastLevel}
+        >
+          {toastLevel === "error" ? (
+            <AlertCircle size={14} color="#ef4444" />
+          ) : toastLevel === "warn" || toastWarning ? (
+            <AlertTriangle size={14} color="var(--amber)" />
+          ) : toastLevel === "info" ? (
+            <Info size={14} color="var(--accent)" />
+          ) : (
+            <CheckCircle2 size={14} color="var(--green)" />
+          )}
           <span>{toastMsg}</span>
         </div>
       )}

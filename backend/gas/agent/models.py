@@ -1625,9 +1625,116 @@ def inspect_agy_transcript_metrics(
     }
 
 
-def _parse_single_call_input_tokens(usage_obj: dict[str, Any]) -> int:
+def normalize_provider_usage(usage_raw: dict[str, Any] | None, source: str) -> dict[str, int | None]:
+    """Normalize provider usage keeping explicit 0 distinct from unknown None.
+
+    Strictly separates:
+    - `cli_codex`: `input_tokens` ALREADY includes `cached_input_tokens` (never double-count).
+    - `cli_agy`: `input_tokens` is uncached; total prompt tokens = uncached + cache_read + cache_write
+      (returns None for `prompt_tokens` if `input_tokens` is absent even when cache fields exist).
+    """
+    src = str(source or "").strip().lower()
+    if not isinstance(usage_raw, dict) or not usage_raw:
+        return {
+            "prompt_tokens": None,
+            "uncached_input_tokens": None,
+            "completion_tokens": None,
+            "cached_tokens": None,
+            "cache_write_tokens": None,
+            "invisible_tokens": None,
+            "usage_source": src or "unknown",
+            "usage_known": False,
+        }
+
+    def _opt_int(*candidates: Any) -> int | None:
+        for val in candidates:
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                if isinstance(val, str) and not val.strip():
+                    continue
+                return max(0, int(val))
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    if src == "gemini" or "promptTokenCount" in usage_raw:
+        pt = _opt_int(usage_raw.get("promptTokenCount"))
+        ct = _opt_int(usage_raw.get("candidatesTokenCount"))
+        cat = _opt_int(usage_raw.get("cachedContentTokenCount"))
+        inv = _opt_int(usage_raw.get("thoughtsTokenCount"))
+        uncached = max(0, pt - cat) if (pt is not None and cat is not None) else (pt if cat is None else None)
+        cw = None
+    elif src == "cli_agy":
+        uncached = _opt_int(usage_raw.get("input_tokens"))
+        cat = _opt_int(usage_raw.get("cache_read_tokens"))
+        cw = _opt_int(usage_raw.get("cache_write_tokens"), usage_raw.get("cache_creation_input_tokens"))
+        pt = None if uncached is None else uncached + (cat or 0) + (cw or 0)
+        ct = _opt_int(usage_raw.get("output_tokens"))
+        inv = _opt_int(usage_raw.get("thinking_tokens"))
+    elif src == "cli_codex":
+        # Codex CLI reports input_tokens inclusive of cached_input_tokens.
+        pt = _opt_int(usage_raw.get("input_tokens"))
+        raw_cat = _opt_int(usage_raw.get("cached_input_tokens"), usage_raw.get("cache_read_tokens"))
+        cat = min(pt, raw_cat) if (pt is not None and raw_cat is not None) else raw_cat
+        cw = _opt_int(usage_raw.get("cache_write_tokens"))
+        uncached = max(0, pt - (cat or 0)) if pt is not None else None
+        ct = _opt_int(usage_raw.get("output_tokens"))
+        inv = _opt_int(usage_raw.get("reasoning_output_tokens"), usage_raw.get("thinking_tokens"))
+    elif src in ("anthropic", "cli_claude"):
+        uncached = _opt_int(usage_raw.get("input_tokens"))
+        cat = _opt_int(usage_raw.get("cache_read_input_tokens"), usage_raw.get("cache_read_tokens"))
+        cw = _opt_int(usage_raw.get("cache_creation_input_tokens"), usage_raw.get("cache_write_tokens"))
+        pt = None if uncached is None else uncached + (cat or 0) + (cw or 0)
+        c_det = usage_raw.get("output_tokens_details") if isinstance(usage_raw.get("output_tokens_details"), dict) else {}
+        ct = _opt_int(usage_raw.get("output_tokens"))
+        inv = _opt_int(usage_raw.get("thinking_tokens"), c_det.get("thinking_tokens"))
+    else:
+        p_det = usage_raw.get("prompt_tokens_details") or usage_raw.get("input_tokens_details") or {}
+        c_det = usage_raw.get("completion_tokens_details") or usage_raw.get("output_tokens_details") or {}
+        pd = p_det if isinstance(p_det, dict) else {}
+        cd = c_det if isinstance(c_det, dict) else {}
+        pt = _opt_int(usage_raw.get("prompt_tokens"), usage_raw.get("input_tokens"))
+        raw_cat = _opt_int(
+            pd.get("cached_tokens"),
+            usage_raw.get("cached_tokens"),
+            usage_raw.get("cached_input_tokens"),
+            usage_raw.get("cache_read_input_tokens"),
+            usage_raw.get("cache_read_tokens"),
+        )
+        cat = min(pt, raw_cat) if (pt is not None and raw_cat is not None) else raw_cat
+        cw = _opt_int(pd.get("cache_write_tokens"), usage_raw.get("cache_write_tokens"))
+        uncached = max(0, pt - (cat or 0) - (cw or 0)) if pt is not None else None
+        ct = _opt_int(usage_raw.get("completion_tokens"), usage_raw.get("output_tokens"))
+        inv = _opt_int(
+            cd.get("reasoning_tokens"),
+            cd.get("thinking_tokens"),
+            usage_raw.get("thought_tokens"),
+            usage_raw.get("reasoning_tokens"),
+            usage_raw.get("reasoning_output_tokens"),
+            usage_raw.get("thinking_tokens"),
+        )
+
+    known = any(v is not None for v in (pt, ct, cat, cw, inv))
+    return {
+        "prompt_tokens": pt,
+        "uncached_input_tokens": uncached,
+        "completion_tokens": ct,
+        "cached_tokens": cat,
+        "cache_write_tokens": cw,
+        "invisible_tokens": inv,
+        "usage_source": src or "unknown",
+        "usage_known": known,
+    }
+
+
+def _parse_single_call_input_tokens(usage_obj: dict[str, Any], source: str = "") -> int:
     if not isinstance(usage_obj, dict):
         return 0
+    src = str(source or "").strip().lower()
+    if src in ("cli_agy", "cli_codex"):
+        norm = normalize_provider_usage(usage_obj, src)
+        return int(norm["prompt_tokens"] or 0)
     inp = usage_obj.get("input_tokens") or usage_obj.get("prompt_tokens") or usage_obj.get("promptTokenCount") or 0
     cached = (
         usage_obj.get("cache_read_input_tokens")
@@ -1674,20 +1781,48 @@ def _agy_guard_reason(ev: dict[str, Any]) -> str:
     return ""
 
 
+_CODEX_TOOL_ITEM_TYPES = frozenset({
+    "command_execution",
+    "mcp_tool_call",
+    "file_change",
+    "function_call",
+    "tool_call",
+    "web_search",
+    "subagent",
+    "local_shell_call",
+})
+
+
+def _codex_guard_reason(ev: dict[str, Any]) -> str:
+    """Distinguish confirmed Codex tool attempts from unrecognized protocol events."""
+    if any(ev.get(k) for k in ("tool_name", "tool_info", "tool_calls")):
+        return "tool"
+    event = ev.get("type")
+    if event in ("item.started", "item.updated", "item.completed", "message"):
+        item = ev.get("item")
+        if not isinstance(item, dict):
+            return "unrecognized"
+        itype = str(item.get("type") or "")
+        if itype in ("agent_message", "reasoning", "error"):
+            return ""
+        if itype in _CODEX_TOOL_ITEM_TYPES:
+            return "tool"
+        return "unrecognized"
+    if event in ("thread.started", "turn.started", "turn.completed", "turn.failed", "error"):
+        return ""
+    return "unrecognized"
+
+
 def _planner_tool_attempt(provider: str, ev: dict[str, Any]) -> bool:
     """Only allow conversation bookkeeping, reasoning and text in the planner stream."""
     if provider == "cli_agy":
         return bool(_agy_guard_reason(ev))
-    if ev.get("tool_name") or ev.get("tool_info") or ev.get("tool_calls"):
-        return True
-    event = ev.get("type")
-    if event in ("item.started", "item.updated", "item.completed", "message"):
-        return (ev.get("item") or {}).get("type") not in ("agent_message", "reasoning", "error")
-    return event not in ("thread.started", "turn.started", "turn.completed", "turn.failed", "error")
+    return bool(_codex_guard_reason(ev))
 
 
 def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
     usage = att.get("usage")
+    usage_source = str(att.get("usage_source") or "unknown")
     reported_model = att.get("reported_model")
     return {
         "attemptIndex": index,
@@ -1701,6 +1836,8 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
         "intercepted": bool(att.get("planner_tool_attempted") or att.get("planner_protocol_rejected")),
         "intercept_event": att.get("planner_tool_event") or "",
         "usage": usage if isinstance(usage, dict) else None,
+        "usage_source": usage_source,
+        "usage_normalized": normalize_provider_usage(usage if isinstance(usage, dict) else None, usage_source),
         "usage_visible": bool(usage),
         "resolved_model": att.get("resolved_model"),
         "reported_model": reported_model,
@@ -1807,6 +1944,11 @@ async def run_local_cli_turn(
             retry_attempt["_cli_timing"] = timing
             retry_summary = _summarize_cli_attempt(retry_attempt, 2)
             retry_attempt["cli_attempts"] = [first_summary, retry_summary]
+            retry_attempt["usage_source"] = retry_attempt.get("usage_source") or provider
+            retry_attempt["usage_normalized"] = normalize_provider_usage(
+                retry_attempt.get("usage") if isinstance(retry_attempt.get("usage"), dict) else None,
+                retry_attempt["usage_source"],
+            )
             retry_attempt["usage_visible"] = bool(retry_attempt.get("usage"))
             retry_attempt["reported_model_present"] = bool(retry_attempt.get("reported_model"))
             retry_attempt["total_attempts_duration_sec"] = round(
@@ -1815,6 +1957,11 @@ async def run_local_cli_turn(
             return retry_attempt
     result["_cli_timing"] = timing
     result["cli_attempts"] = [first_summary]
+    result["usage_source"] = result.get("usage_source") or provider
+    result["usage_normalized"] = normalize_provider_usage(
+        result.get("usage") if isinstance(result.get("usage"), dict) else None,
+        result["usage_source"],
+    )
     result["usage_visible"] = bool(result.get("usage"))
     result["reported_model_present"] = bool(result.get("reported_model"))
     result["total_attempts_duration_sec"] = result.get("duration_sec")
@@ -1998,7 +2145,7 @@ async def _execute_cli(
         nonlocal peak_single_input_tokens, current_context_tokens
         if not isinstance(u, dict):
             return
-        cnt = _parse_single_call_input_tokens(u)
+        cnt = _parse_single_call_input_tokens(u, provider)
         if cnt > 0:
             current_context_tokens = cnt
             if cnt > peak_single_input_tokens:
@@ -2056,6 +2203,13 @@ async def _execute_cli(
                         if isinstance(step, dict) and (step.get("error") or step.get("state") == "ERROR"):
                             raise RuntimeError(_cli_failure(provider, str(step.get("error") or step.get("summary") or "")))
                         raise RuntimeError("Antigravity 返回无法识别的规划事件，已停止并丢弃回复。请检查账号额度和 CLI 版本。")
+                elif provider == "cli_codex" and _codex_guard_reason(ev) == "unrecognized":
+                    attempt["planner_protocol_rejected"] = True
+                    attempt["planner_tool_event"] = f"{ev_kind}:unrecognized"
+                    err_hint = str(ev.get("error") or ev.get("message") or "")
+                    if err_hint:
+                        raise RuntimeError(_cli_failure(provider, err_hint))
+                    raise RuntimeError("Codex 返回无法识别的规划事件，已停止并丢弃回复。请检查账号额度和 CLI 版本。")
                 attempt["planner_tool_attempted"] = True
                 attempt["planner_tool_event"] = f"{ev_kind}:{item_kind}" if item_kind else ev_kind
                 raise RuntimeError("只读规划期间 CLI 尝试调用内部工具，已停止并丢弃回复。")
@@ -2468,6 +2622,7 @@ async def _execute_cli(
             "cli_conversation_id": found_cid,
             "tool_events": tool_events,
             "usage": usage_info or None,
+            "usage_source": provider,
             "usage_visible": bool(usage_info),
             "reported_model_present": bool(attempt.get("reported_model")),
             "process_spawn_sec": process_spawn_sec,

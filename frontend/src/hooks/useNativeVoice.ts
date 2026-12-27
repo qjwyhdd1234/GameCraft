@@ -100,7 +100,7 @@ export function useNativeVoice(opts: {
   const activeRef = useRef(false);
   const connectingRef = useRef(false);
   const sleepTimerRef = useRef<number | null>(null);
-  const startStandbyRef = useRef<() => Promise<void>>(async () => {});
+  const startStandbyRef = useRef<(opts?: { silent?: boolean }) => Promise<void>>(async () => {});
   const liveStatusRef = useRef(liveStatus);
   liveStatusRef.current = liveStatus;
   const [connecting, setConnecting] = useState(false);
@@ -726,10 +726,11 @@ export function useNativeVoice(opts: {
     await start();
   }, [start]);
 
-  const startStandby = useCallback(async () => {
+  const startStandby = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
     if (unmountedRef.current || standbyRef.current || activeRef.current || connectingRef.current || suppressedRef.current) return;
-    manualStoppedRef.current = false;
-    setError("");
+    if (!silent) manualStoppedRef.current = false;
+    if (!silent) setError("");
     const generation = ++standbyId.current;
     try {
       standbyRef.current = true; setStandby(true); setGateState("guarding");
@@ -738,7 +739,12 @@ export function useNativeVoice(opts: {
         getWakeWords: () => liveStatusRef.current?.settings?.wakeWords || DEFAULT_WAKE_WORDS,
         downsample: downsampleTo16kInt16,
         onLevel: (lvl) => { if (generation === standbyId.current) setMicLevel(lvl); },
-        onError: (message) => { if (generation === standbyId.current) setError(message); },
+        onError: (message) => {
+          if (generation !== standbyId.current) return;
+          if (!silent || !/权限|permission|denied|notallowed/i.test(message)) {
+            setError(message);
+          }
+        },
         onWake: (rem) => {
           if (generation === standbyId.current && !manualStoppedRef.current && !suppressedRef.current) void wakeNow(rem);
         },
@@ -753,7 +759,12 @@ export function useNativeVoice(opts: {
     } catch (e: any) {
       if (generation !== standbyId.current) return;
       manualStoppedRef.current = true;
-      const msg = formatMicError(e); setError(msg); onToastRef.current(`开启待机监听失败：${msg}`); stopStandbyOnly();
+      const msg = formatMicError(e);
+      if (!silent || !/权限|permission|denied|notallowed/i.test(msg)) {
+        setError(msg);
+        onToastRef.current(`开启待机监听失败：${msg}`);
+      }
+      stopStandbyOnly();
     }
   }, [stopStandbyOnly, wakeNow]);
   startStandbyRef.current = startStandby;
@@ -832,14 +843,47 @@ export function useNativeVoice(opts: {
 
   useEffect(() => {
     if (manualStoppedRef.current || !liveStatus || suppressedRef.current || active || connecting || standby) return;
+    if (autoStartedRef.current) return;
     if (liveStatus.settings?.wakeWordEnabled !== false) {
       autoStartedRef.current = true;
-      startStandbyRef.current().catch(() => {});
+      // Never trigger an unprompted microphone permission prompt on fresh startup (D10).
+      // Only auto-start standby silently if the browser reports permission is already granted.
+      const perms = typeof navigator !== "undefined" ? (navigator as any).permissions : undefined;
+      if (perms && typeof perms.query === "function") {
+        perms
+          .query({ name: "microphone" as PermissionName })
+          .then((status: PermissionStatus) => {
+            if (
+              status.state === "granted" &&
+              !unmountedRef.current &&
+              !manualStoppedRef.current &&
+              !suppressedRef.current &&
+              !activeRef.current &&
+              !connectingRef.current &&
+              !standbyRef.current
+            ) {
+              void startStandbyRef.current({ silent: true });
+            }
+          })
+          .catch(() => {
+            // Stay silent until user explicitly activates mic.
+          });
+      }
       return;
     }
-    if (autoStartedRef.current || !liveStatus.settings?.hasGeminiKey) return;
+    if (!liveStatus.settings?.hasGeminiKey) return;
     autoStartedRef.current = true;
-    start().catch(() => {});
+    const perms = typeof navigator !== "undefined" ? (navigator as any).permissions : undefined;
+    if (perms && typeof perms.query === "function") {
+      perms
+        .query({ name: "microphone" as PermissionName })
+        .then((status: PermissionStatus) => {
+          if (status.state === "granted" && !unmountedRef.current && !manualStoppedRef.current && !suppressedRef.current) {
+            void start();
+          }
+        })
+        .catch(() => {});
+    }
   }, [micReserved, liveStatus?.settings?.hasGeminiKey, liveStatus?.settings?.wakeWordEnabled, liveStatus?.yieldedToExternal, active, connecting, standby, start]);
 
   // Global Alt+Space hotkey (Push-To-Talk when in push_to_talk mode, quick toggle when inactive)

@@ -50,6 +50,57 @@ def _reject(summary: str, *, data: dict[str, Any] | None = None, code: str = "re
 _HIDDEN_KEYS = frozenset({"undoToken", "_internalUndoToken", "candidateContent", "sourceUndoToken"})
 
 
+_QUERY_SCOPE_CURRENT = "current_project_and_session"
+_HISTORY_SCOPE_NOTE = "仅反映当前工程与当前会话授权范围内的操作记录，不推断整个工程未修改，也不涉及其他会话。"
+
+
+def _inspect_current_session_history_scope(
+    journal: Any,
+    sid: str,
+    pid: str,
+    *,
+    returned_count: int,
+    limit: int,
+    undoable_only: bool,
+    fallback_undoable_count: int,
+) -> tuple[bool, int]:
+    """Compute exact (has_more, current_session_undoable_count) strictly inside (sid, pid).
+
+    Never queries or reveals existence, counts, contents, or IDs of other sessions.
+    """
+    connect = getattr(journal, "connect", None)
+    if not callable(connect):
+        return False, fallback_undoable_count
+    try:
+        from .journal import Journal
+
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT op.id, op.run, op.tool, op.state, op.result, op.sequence, "
+                "r.state AS run_state, r.updated AS updated "
+                "FROM agent_operations op "
+                "JOIN agent_runs r ON r.run = op.run "
+                "WHERE r.session=? AND r.project=?",
+                (sid, pid),
+            ).fetchall()
+    except Exception:
+        return False, fallback_undoable_count
+
+    total_matching = 0
+    total_undoable = 0
+    for row in rows:
+        pub = Journal._public_operation_row(row)
+        is_undoable = bool(pub.get("undoable"))
+        if is_undoable:
+            total_undoable += 1
+        if not undoable_only or is_undoable:
+            total_matching += 1
+    has_more = total_matching > returned_count
+    if not undoable_only and returned_count == limit and total_matching <= limit:
+        has_more = False
+    return has_more, total_undoable
+
+
 def _strip_tokens(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _strip_tokens(v) for k, v in value.items() if k not in _HIDDEN_KEYS}
@@ -388,7 +439,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 return _reject("无法安全读取差异，文件可能已变更或不在该批次中。请核对当前文件。",
                                code="batch_diff_unavailable")
             return {"ok": True, "verified": True, "mutated": False, "status": "verified",
-                    "effect": "read", "target": args["path"], "data": delta,
+                    "effect": "read", "target": args["path"], "resultState": "non_empty",
+                    "data": {**delta, "queryScope": _QUERY_SCOPE_CURRENT, "resultState": "non_empty"},
                     "summary": "已核实提交前（-）到当前版本（+）的差异。整批撤回会同时影响其他文件。"}
         unknown = sorted(set(args) - {"limit", "undoableOnly"})
         if unknown:
@@ -403,22 +455,53 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             journal.list_recent_operations(sid, pid, limit=raw_limit, undoable_only=undoable_only)
         )
         undoable_count = sum(1 for item in items if isinstance(item, dict) and item.get("undoable"))
+        has_more, current_session_undoable_count = _inspect_current_session_history_scope(
+            journal,
+            sid,
+            pid,
+            returned_count=len(items),
+            limit=raw_limit,
+            undoable_only=undoable_only,
+            fallback_undoable_count=undoable_count,
+        )
+        scope_exhausted = not has_more
+        if items:
+            result_state = "non_empty"
+            summary = (
+                f"已读取当前会话最近 {len(items)} 条操作记录"
+                f"（其中 {undoable_count} 条可撤回"
+                f"{'，还有更多记录' if has_more else ''}；仅反映当前会话授权范围，不推断整个工程未修改）。"
+            )
+        elif scope_exhausted:
+            result_state = "empty_authorized_scope"
+            summary = (
+                "在本会话的当前授权查询范围内未找到可撤回的操作记录（仅反映当前会话授权范围，不推断整个工程未修改）。"
+                if undoable_only
+                else "在本会话的当前授权查询范围内未找到符合条件的操作记录（仅反映当前会话授权范围，不推断整个工程未修改）。"
+            )
+        else:
+            result_state = "empty_page"
+            summary = "当前查询页未返回操作记录，本会话授权范围内仍有更多记录可扩大 limit 核对（仅反映当前会话授权范围，不推断整个工程未修改）。"
         return {
             "ok": True,
             "verified": True,
             "mutated": False,
             "status": "verified",
             "effect": "read",
+            "resultState": result_state,
             "data": {
                 "operations": items,
                 "count": len(items),
                 "undoableCount": undoable_count,
+                "queryScope": _QUERY_SCOPE_CURRENT,
+                "filterApplied": {"undoableOnly": undoable_only, "limit": raw_limit},
+                "hasMore": has_more,
+                "scopeExhausted": scope_exhausted,
+                "resultState": result_state,
+                "currentSessionUndoableCount": current_session_undoable_count,
+                "scopeNote": _HISTORY_SCOPE_NOTE,
             },
-            "summary": (
-                f"已读取当前会话最近 {len(items)} 条操作记录（其中 {undoable_count} 条可撤回）。"
-                if items
-                else "当前会话没有符合条件的操作记录。"
-            ),
+            "summary": summary,
         }
 
     if name == "operation.recover":

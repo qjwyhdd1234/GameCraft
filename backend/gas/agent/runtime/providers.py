@@ -13,9 +13,44 @@ from .contracts import Binding
 
 
 class PlanningFailure(RuntimeError):
-    def __init__(self, message, attempt):
+    def __init__(self, message, attempt, diagnostic: dict[str, Any] | None = None):
         super().__init__(message)
         self.attempt = attempt
+        self.diagnostic = diagnostic if diagnostic is not None else classify_planning_failure(attempt, message)
+
+
+def classify_planning_failure(attempt: dict[str, Any] | None, message: str = "") -> dict[str, Any]:
+    """Classify isolated planning failures honestly without misattribution or blind retries.
+
+    Kinds: `protocol_unknown`, `tool_attempt`, `budget_insufficient`, `vision_unavailable`,
+    `attachment_missing`, `model_mismatch`, `timeout`, `unknown`.
+    """
+    att = attempt if isinstance(attempt, dict) else {}
+    msg = str(message or att.get("error") or att.get("text") or "").strip()
+    low = msg.lower()
+    if att.get("timed_out"):
+        kind = "timeout"
+    elif att.get("planner_protocol_rejected"):
+        kind = "protocol_unknown"
+    elif att.get("planner_tool_attempted") or att.get("tool_events"):
+        kind = "tool_attempt"
+    elif any(tok in low for tok in ("额度", "quota", "429", "rate limit", "rate_limit", "usage limit", "usage_limit", "credits", "resource_exhausted", "budget")):
+        kind = "budget_insufficient"
+    elif any(tok in low for tok in ("不支持图片", "vision_unavailable", "no_image_attachments", "model_marked_non_vision")):
+        kind = "vision_unavailable"
+    elif any(tok in low for tok in ("视觉附件不可用", "sha256_mismatch", "missing_file", "unreadable_file", "bytes_mismatch")):
+        kind = "attachment_missing"
+    elif any(tok in low for tok in ("模型不一致", "model mismatch", "与指定模型不一致")):
+        kind = "model_mismatch"
+    else:
+        kind = "unknown"
+    return {
+        "kind": kind,
+        "retryable": False,
+        "sandboxViolated": False,
+        "event": str(att.get("planner_tool_event") or ""),
+        "message": msg[:450],
+    }
 
 
 _NON_VISION_MARKERS = (
@@ -365,19 +400,32 @@ class Provider:
                         else str(r.get("error") or r.get("text") or "模型未返回有效结果")[:450]
                     )
                     receipt = _make_receipt(request_succeeded=False, error=err_msg)
-                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
-                    pf = PlanningFailure(err_msg, r)
+                    diagnostic = classify_planning_failure(r, err_msg)
+                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt, planningDiagnostic=diagnostic)
+                    pf = PlanningFailure(err_msg, r, diagnostic=diagnostic)
                     setattr(pf, "visual_receipt", receipt)
                     raise pf
                 if b.provider == "cli_agy" and r.get("reported_model") and r["reported_model"] != b.model:
                     err_msg = f"模型不一致，选择 {b.model}，服务报告 {r['reported_model']}，未执行工具。"
                     receipt = _make_receipt(request_succeeded=False, error=err_msg)
-                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt)
-                    pf = PlanningFailure(err_msg, r)
+                    diagnostic = classify_planning_failure(r, err_msg)
+                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt, planningDiagnostic=diagnostic)
+                    pf = PlanningFailure(err_msg, r, diagnostic=diagnostic)
                     setattr(pf, "visual_receipt", receipt)
                     raise pf
                 receipt = _make_receipt(request_succeeded=True)
-                return dict(r, attemptId=eff_attempt, visualReceipt=receipt)
+                usage_src = r.get("usage_source") or b.provider
+                usage_norm = r.get("usage_normalized") or m.normalize_provider_usage(
+                    r.get("usage") if isinstance(r.get("usage"), dict) else None,
+                    usage_src,
+                )
+                return dict(
+                    r,
+                    attemptId=eff_attempt,
+                    visualReceipt=receipt,
+                    usage_source=usage_src,
+                    usage_normalized=usage_norm,
+                )
 
             try:
                 async with asyncio.timeout(160):
@@ -453,10 +501,15 @@ class Provider:
             answer = msg.get("content") if isinstance(msg.get("content"), str) else ""
         else:
             raise ValueError(f"不支持所选协议 {proto}")
+        raw_usage = data.get("usageMetadata") or data.get("usage")
         return dict(
             text=answer,
             reported_model=data.get("modelVersion") or data.get("model"),
-            usage=data.get("usageMetadata") or data.get("usage"),
+            usage=raw_usage if isinstance(raw_usage, dict) and raw_usage else None,
             usage_source=proto,
+            usage_normalized=m.normalize_provider_usage(
+                raw_usage if isinstance(raw_usage, dict) else None,
+                proto,
+            ),
             provider_request_id=data.get("responseId") or data.get("id") or None,
         )

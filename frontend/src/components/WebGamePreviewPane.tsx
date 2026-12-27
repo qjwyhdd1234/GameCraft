@@ -97,6 +97,13 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   const [runtimeError, setRuntimeError] = useState<string>("");
   const [appChangeNote, setAppChangeNote] = useState<string>("");
   const [exportChoiceOpen, setExportChoiceOpen] = useState<boolean>(false);
+  const [pinnedPreview, setPinnedPreview] = useState<{
+    url: string;
+    lifecycleGen: number;
+    artifactId?: string;
+    sourceRevision?: string;
+    token: string;
+  } | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<{
     pageConnected?: boolean;
     frameVisible?: boolean;
@@ -134,7 +141,46 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   );
   const stale = Boolean(webState?.stale || revisionMismatch);
   const isUserControl = inputOwner === "user";
-  const iframeToken = `${projectId}_${webState?.lifecycleGen || 0}_${reloadNonce}`;
+  const liveIframeToken = `${projectId}_${webState?.lifecycleGen || 0}_${reloadNonce}`;
+
+  // Freeze active iframe while user is playing/taking over so background builds never interrupt play (D07).
+  useEffect(() => {
+    if (!running || !webState?.url) {
+      setPinnedPreview(null);
+      return;
+    }
+    if (!isUserControl) {
+      setPinnedPreview({
+        url: webState.url,
+        lifecycleGen: Number(webState.lifecycleGen || 0),
+        artifactId: webState.artifactId,
+        sourceRevision: webState.sourceRevision,
+        token: liveIframeToken,
+      });
+      return;
+    }
+    setPinnedPreview((prev) =>
+      prev ?? {
+        url: webState.url!,
+        lifecycleGen: Number(webState.lifecycleGen || 0),
+        artifactId: webState.artifactId,
+        sourceRevision: webState.sourceRevision,
+        token: liveIframeToken,
+      }
+    );
+  }, [running, webState?.url, webState?.lifecycleGen, webState?.artifactId, webState?.sourceRevision, liveIframeToken, isUserControl]);
+
+  const effectiveIframeUrl = isUserControl && pinnedPreview ? pinnedPreview.url : webState?.url || "";
+  const iframeToken = isUserControl && pinnedPreview ? pinnedPreview.token : liveIframeToken;
+  const hasNewBuildDuringTakeover = Boolean(
+    running &&
+      isUserControl &&
+      (Boolean((webState as any)?.newBuildAvailable) ||
+        (pinnedPreview &&
+          ((webState?.lifecycleGen && Number(webState.lifecycleGen) !== pinnedPreview.lifecycleGen) ||
+            (webState?.artifactId && pinnedPreview.artifactId && webState.artifactId !== pinnedPreview.artifactId) ||
+            (webState?.sourceRevision && pinnedPreview.sourceRevision && webState.sourceRevision !== pinnedPreview.sourceRevision))))
+  );
 
   const sendIframeCmd = useCallback(
     (cmd: "release_keys" | "focus") => {
@@ -184,6 +230,13 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
       notifyIframeTakeover(false, focusChat ? "escape_or_return_to_chat" : "release_control");
       try {
         iframeRef.current?.blur();
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof document !== "undefined" && document.pointerLockElement && typeof document.exitPointerLock === "function") {
+          document.exitPointerLock();
+        }
       } catch {
         // ignore
       }
@@ -576,8 +629,8 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     ? "is-loaded"
     : "is-loading";
 
-  const iframeSrc = running
-    ? `${webState!.url}${webState!.url.includes("?") ? "&" : "?"}_g=${encodeURIComponent(iframeToken)}`
+  const iframeSrc = running && effectiveIframeUrl
+    ? `${effectiveIframeUrl}${effectiveIframeUrl.includes("?") ? "&" : "?"}_g=${encodeURIComponent(iframeToken)}`
     : "";
 
   return (
@@ -636,7 +689,30 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
               ACK #{effectiveLastClientAckSeq}
             </span>
           )}
-          {stale && (
+          {hasNewBuildDuringTakeover ? (
+            <button
+              type="button"
+              className="web-stale-badge web-new-version-badge"
+              data-testid="web-new-version-badge"
+              onClick={() => {
+                if (webState?.url) {
+                  setPinnedPreview({
+                    url: webState.url,
+                    lifecycleGen: Number(webState.lifecycleGen || 0),
+                    artifactId: webState.artifactId,
+                    sourceRevision: webState.sourceRevision,
+                    token: liveIframeToken,
+                  });
+                }
+                setReloadNonce((n) => n + 1);
+                onToast("已切换到新版本试玩");
+              }}
+              disabled={Boolean(busyAction)}
+              title="后台已完成新构建，当前已为你保持试玩不中断；点击切换到新版本"
+            >
+              <RefreshCw size={11} /> 新版本可用（点击刷新）
+            </button>
+          ) : stale && (
             <button
               type="button"
               className="web-stale-badge"

@@ -240,12 +240,15 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
     def test_a3_budget_awareness_read_dedup_and_invalidation(self):
         with tempfile.TemporaryDirectory() as td:
             agent, pid, sid = _make_agent(Path(td))
-            call_counts = {"read": 0, "write": 0}
+            call_counts = {"read": 0, "list": 0, "write": 0}
 
             async def fake_execute(_agent, ctx, dec, _registry, _step):
-                ctx["callId"] = f"call_{call_counts['read']}_{call_counts['write']}"
-                if dec.tool == "project.list":
+                ctx["callId"] = f"call_{call_counts['read']}_{call_counts['list']}_{call_counts['write']}"
+                if dec.tool == "project.read":
                     call_counts["read"] += 1
+                    return {"ok": True, "verified": True, "mutated": False, "summary": "read main.lua", "content": "print(1)", "data": {"path": "main.lua"}}
+                if dec.tool == "project.list":
+                    call_counts["list"] += 1
                     return {"ok": True, "verified": True, "mutated": False, "summary": "listed", "data": {"files": ["main.lua"]}}
                 if dec.tool == "project.write":
                     call_counts["write"] += 1
@@ -263,10 +266,12 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
 
             client = _FakeClient(
                 [
+                    {"kind": "observe", "tool": "project.read", "args": {"path": "main.lua"}},
+                    {"kind": "observe", "tool": "project.read", "args": {"path": "main.lua"}},  # should hit in-turn cache
+                    {"kind": "observe", "tool": "project.list", "args": {}},  # live directory listing never cached
                     {"kind": "observe", "tool": "project.list", "args": {}},
-                    {"kind": "observe", "tool": "project.list", "args": {}},  # should hit in-turn cache
                     {"kind": "call", "tool": "project.write", "args": {"path": "main.lua", "content": "print(2)"}},
-                    {"kind": "observe", "tool": "project.list", "args": {}},  # cache invalidated after write
+                    {"kind": "observe", "tool": "project.read", "args": {"path": "main.lua"}},  # cache invalidated after write
                     {"kind": "finish", "message": "done", "outcome": "completed"},
                 ]
             )
@@ -294,13 +299,18 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
             with (
                 patch("gas.agent.runtime.intake.resolve", side_effect=fake_resolve),
                 patch("gas.agent.runtime.transactions.execute", side_effect=fake_execute),
-                patch("gas.agent.runtime.tools.registry", return_value={"project.list": ("list", None), "project.write": ("write", None)}),
+                patch(
+                    "gas.agent.runtime.tools.registry",
+                    return_value={"project.read": ("read", None), "project.list": ("list", None), "project.write": ("write", None)},
+                ),
             ):
                 res = asyncio.run(loop_mod.run(agent, {"user_text": "check and edit", "request_id": "req-dedup"}))
 
             self.assertEqual(res["status"], "completed")
             # 1st read executes, 2nd hits cache, write invalidates, 3rd read executes => 2 actual calls
             self.assertEqual(call_counts["read"], 2)
+            # project.list is intentionally non-cacheable (A2 freshness contract)
+            self.assertEqual(call_counts["list"], 2)
             self.assertEqual(call_counts["write"], 1)
             # Budget awareness injected into every model prompt
             self.assertIn("budget", client.prompts[0])

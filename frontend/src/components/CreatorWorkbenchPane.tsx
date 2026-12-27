@@ -497,6 +497,15 @@ export const CreatorWorkbenchPane: React.FC<{
   const [entityDirty, setEntityDirty] = useState(0);
   const [entityJumpTick, setEntityJumpTick] = useState(0);
   const rendered = useRef<StagePart[] | null>(null);
+  const renderMetaRef = useRef<{
+    mounted: boolean;
+    width: number;
+    height: number;
+    nonEmpty: boolean;
+    visible: boolean;
+    occluded: boolean;
+    renderedAtMs: number;
+  } | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
   const [modelUndoStack, setModelUndoStack] = useState<ModelUndoSnapshot[]>([]);
   const [modelRedoStack, setModelRedoStack] = useState<ModelUndoSnapshot[]>([]);
@@ -756,14 +765,23 @@ export const CreatorWorkbenchPane: React.FC<{
         if (agentRef.current !== handle) return { ok: false, error: "建模目标已切换，请重试。" };
         if (rendered.current !== stageParts) return { ok: false, error: "建模画面还在加载，请稍后重试。" };
         const parts = stageParts.map(part => tintHex && (!selectedPartName || selectedPartName === part.name) ? { ...part, color: tintHex } : part);
+        const rMeta = renderMetaRef.current;
         return {
-          ok: true, editor: tab, revision, project, session, dirty: stageDirtyRef.current, title: stageTitle, parts, selectedPartName, scaleXYZ, sockets: stageSockets,
+          ok: true, editor: tab, revision, renderRevision: revision, project, session, dirty: stageDirtyRef.current, title: stageTitle, parts, selectedPartName, scaleXYZ, sockets: stageSockets,
           draftId: editingCtx.activeDraftId, versionId: editingCtx.draftVersionId,
           objectId: loadedTarget?.objectId || "", path: loadedTarget?.path || "",
           targetObjectId: loadedTarget?.objectId || "", targetPath: loadedTarget?.path || "",
           className: loadedTarget?.className || "", isSingleMesh: Boolean(loadedTarget?.isSingleMesh),
           truncated: Boolean(loadedTarget?.truncated), hasDuplicateNames: Boolean(loadedTarget?.hasDuplicateNames),
           studioPlacementPreflight: activeDraftPreflight,
+          editorActive: tab === "workbench",
+          canvasMounted: Boolean(rMeta?.mounted),
+          canvasWidth: Number(rMeta?.width || 0),
+          canvasHeight: Number(rMeta?.height || 0),
+          canvasNonEmpty: Boolean(rMeta?.nonEmpty),
+          canvasVisible: Boolean(rMeta?.visible),
+          canvasOccluded: Boolean(rMeta?.occluded),
+          rendererRendered: rendered.current === stageParts,
         };
       }
       if (action === "agent.restore_build") {
@@ -846,7 +864,7 @@ export const CreatorWorkbenchPane: React.FC<{
         if (payload.buildTitle) {
           setStageTitleSync(payload.buildTitle);
           setLifecycleState("generated");
-          if (!payload.editing) setModelLoad(n => n + 1);
+          if (!payload.editing && !payload.keepCamera) setModelLoad(n => n + 1);
         }
         setStagePartsSync(parts);
         setStageDirtySync(true);
@@ -2751,7 +2769,7 @@ export const CreatorWorkbenchPane: React.FC<{
                 </button>
               </div>
             )}
-            <RenderStage3D key={`modeling-${stageReloadSeq}`} active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} toonProfile={activeDraftToonProfile} materials={activeDraftMaterials} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={parts => { rendered.current = parts; setStagePreviewFailed(false); }} />
+            <RenderStage3D key={`modeling-${stageReloadSeq}`} active={tab === "workbench"} mode="modeling" emptyMessage={modelProgress ? "正在等待后台返回首批部件…" : undefined} fitOnLoad={modelLoad} title={loadedTarget ? `${loadedTarget.name} (${stageParts.length} 部件)` : stageTitle} parts={stageParts} sockets={stageSockets} selectedPartName={selectedPartName} onSelectPart={setSelectedPartNameSync} onTransformPart={handleTransformPart} scaleVec={scaleXYZ} tintHex={tintHex || undefined} toonProfile={activeDraftToonProfile} materials={activeDraftMaterials} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} onRendered={(parts, meta) => { rendered.current = parts; renderMetaRef.current = meta || null; setStagePreviewFailed(false); }} />
           </section>
           {showManualPanels && (
             <section className="gc-panel-col">

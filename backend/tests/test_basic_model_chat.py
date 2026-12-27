@@ -287,6 +287,26 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
             if e["type"] == "model_frame" and e["step"]:
                 self.assertEqual(e["parts"][0]["color"], "#123456")
                 raise ValueError("渲染失败")
+            if e["type"] == "model_frame":
+                return {
+                    "ok": True,
+                    "runId": e.get("runId"),
+                    "draftId": e.get("draftId"),
+                    "step": e.get("step"),
+                    "seq": e.get("seq"),
+                    "frameId": e.get("frameId"),
+                    "requestId": e.get("requestId"),
+                    "turnId": e.get("turnId"),
+                    "callId": e.get("callId"),
+                    "projectId": e.get("projectId"),
+                    "sessionId": e.get("sessionId"),
+                    "renderRevision": (
+                        e.get("baseRevision")
+                        if e.get("step") == 0 and e.get("baseRevision")
+                        else f"rr_{e.get('step', 0)}"
+                    ),
+                    "visible": True,
+                }
             return {"ok": True}
 
         res = await self.agent.run_turn(

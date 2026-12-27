@@ -2719,6 +2719,7 @@ class WebPreviewManager:
         expected_source_revision: str = "",
         build_seq: int | None = None,
         expected_control_epoch: int | None = None,
+        force_reload: bool = False,
     ) -> dict[str, Any]:
         pid = str(project_id or "").strip()
         if not pid:
@@ -2762,6 +2763,58 @@ class WebPreviewManager:
                     "code": "STALE_REVISION",
                     "stage": "web.preview",
                     "error": f"Artifact sourceRevision {eff_rev} does not match expected {expected_source_revision}.",
+                }
+            # D07: While the user is actively controlling a running preview, never force-reload / interrupt gameplay.
+            existing = self._sessions.get(pid)
+            if (
+                not force_reload
+                and existing is not None
+                and existing.thread.is_alive()
+                and (st.user_taken_over or st.input_owner == "user")
+            ):
+                if artifact_id:
+                    st.latest_artifact_id = str(artifact_id)
+                if eff_rev:
+                    st.latest_source_revision = eff_rev
+                if eff_dig:
+                    st.latest_artifact_digest = eff_dig
+                if eff_breq:
+                    st.latest_build_request_id = eff_breq
+                gen = self._generations.get(pid, 0)
+                return {
+                    "ok": True,
+                    "deferredReload": True,
+                    "preservedRunning": True,
+                    "newBuildAvailable": True,
+                    "showingStalePreview": True,
+                    "staleReason": "user_takeover_deferred",
+                    "instanceKind": "user_preview",
+                    "projectId": pid,
+                    "previewSessionId": existing.preview_session_id,
+                    "buildRequestId": existing.build_request_id,
+                    "artifactId": existing.artifact_id,
+                    "sourceRevision": existing.source_revision,
+                    "artifactDigest": existing.artifact_digest,
+                    "pendingArtifactId": str(artifact_id or ""),
+                    "pendingSourceRevision": eff_rev,
+                    "pendingArtifactDigest": eff_dig,
+                    "latestArtifactId": st.latest_artifact_id,
+                    "latestSourceRevision": st.latest_source_revision,
+                    "latestArtifactDigest": st.latest_artifact_digest,
+                    "url": existing.url,
+                    "port": existing.port,
+                    "serveDir": str(existing.root_dir),
+                    "running": True,
+                    "lifecycleGen": gen,
+                    "previewGeneration": gen,
+                    "frameId": st.latest_frame_id,
+                    "viewport": dict(st.viewport),
+                    "inputOwner": st.input_owner,
+                    "focusOwner": st.input_owner,
+                    "userTakenOver": st.user_taken_over,
+                    "inputEpoch": st.input_epoch,
+                    "buildSeq": st.build_seq,
+                    "controlEpoch": st.control_epoch,
                 }
             self._stop_server_only(pid)
             self._release_ai_inputs_locked(st, reason="preview_restart")
@@ -3050,10 +3103,38 @@ class WebPreviewManager:
                 "controlEpoch": st.control_epoch,
                 "latestArtifactId": st.latest_artifact_id,
                 "latestSourceRevision": st.latest_source_revision,
+                "latestArtifactDigest": st.latest_artifact_digest,
                 "lastBuildError": st.last_build_error,
                 "lastBuildFailed": st.last_build_failed,
                 "lastFailedSourceRevision": st.last_failed_source_revision,
-                "showingStalePreview": bool(st.last_build_failed or (st.latest_source_revision and sess.source_revision and st.latest_source_revision != sess.source_revision)),
+                "newBuildAvailable": bool(
+                    st.latest_artifact_id and st.latest_artifact_id != sess.artifact_id
+                ) or bool(
+                    st.latest_source_revision
+                    and sess.source_revision
+                    and st.latest_source_revision != sess.source_revision
+                ),
+                "staleReason": (
+                    "build_failed"
+                    if st.last_build_failed
+                    else (
+                        "newer_build_available"
+                        if (
+                            (st.latest_artifact_id and st.latest_artifact_id != sess.artifact_id)
+                            or (
+                                st.latest_source_revision
+                                and sess.source_revision
+                                and st.latest_source_revision != sess.source_revision
+                            )
+                        )
+                        else ""
+                    )
+                ),
+                "showingStalePreview": bool(
+                    st.last_build_failed
+                    or (st.latest_source_revision and sess.source_revision and st.latest_source_revision != sess.source_revision)
+                    or (st.latest_artifact_id and st.latest_artifact_id != sess.artifact_id)
+                ),
                 "buildHistoryCount": len(st.build_history),
                 "lastExportZipPath": st.last_export_zip_path,
                 "externalWindowOpen": ext_open,
