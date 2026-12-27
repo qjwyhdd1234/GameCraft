@@ -180,6 +180,7 @@ def _strict_ack(ev: dict, *, render_rev: str, visible: bool = False, **overrides
         "draftId": ev["draftId"],
         "step": ev["step"],
         "seq": ev["seq"],
+        "editor": ev.get("editor", "workbench"),
         "draftVersion": ev["draftVersion"],
         "contentDigest": ev["contentDigest"],
         "renderRevision": render_rev,
@@ -379,6 +380,49 @@ class TestC02AckValidationAndLateFrames(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code2, "DUPLICATE_ACK")
         self.assertTrue(info2["duplicate"])
 
+        # Sender-controlled strictness: dropping or downgrading ACK contractVersion cannot bypass v2 proof!
+        downgraded_ack = _strict_ack(ev, render_rev="r1", visible=True)
+        downgraded_ack["contractVersion"] = "1"
+        downgraded_ack.pop("contentDigest", None)
+        ok_dg, code_dg, info_dg = editors.validate_model_frame_ack(ev, downgraded_ack, base_render_revision="r0")
+        self.assertFalse(ok_dg)
+        self.assertEqual(code_dg, "MISSING_STRICT_ACK_FIELD:contentDigest")
+        self.assertFalse(info_dg["visible"])
+
+        no_editor_ack = _strict_ack(ev, render_rev="r1", visible=True)
+        no_editor_ack.pop("editor", None)
+        ok_ne, code_ne, info_ne = editors.validate_model_frame_ack(ev, no_editor_ack, base_render_revision="r0")
+        self.assertFalse(ok_ne)
+        self.assertEqual(code_ne, "MISSING_STRICT_ACK_FIELD:editor")
+        self.assertFalse(info_ne["visible"])
+
+        no_rrev_ack = _strict_ack(ev, render_rev="r1", visible=True)
+        no_rrev_ack.pop("renderRevision", None)
+        no_rrev_ack.pop("revision", None)
+        ok_nr, code_nr, info_nr = editors.validate_model_frame_ack(ev, no_rrev_ack, base_render_revision="r0")
+        self.assertFalse(ok_nr)
+        self.assertEqual(code_nr, "MISSING_STRICT_ACK_FIELD:renderRevision")
+        self.assertFalse(info_nr["visible"])
+
+        # New unsaved draft explicitly reports draftVersionState="unassigned" and forbids fake version
+        ev_new = editors.build_model_frame_event(
+            ctx,
+            step=1,
+            title="NewDraft",
+            parts=[_part("P1")],
+            editing=False,
+            base_render_revision="r0",
+            draft_id="preview_new",
+            draft_version="",
+        )
+        self.assertEqual(ev_new["draftVersion"], "")
+        self.assertEqual(ev_new["draftVersionState"], "unassigned")
+        ok_fake_ver, code_fake_ver, _ = editors.validate_model_frame_ack(
+            ev_new, _strict_ack(ev_new, render_rev="r1", draftVersion="fake_v1"), base_render_revision="r0"
+        )
+        self.assertFalse(ok_fake_ver)
+        self.assertEqual(code_fake_ver, "ACK_VERSION_MISMATCH:draftVersion")
+
     async def test_c02_timeout_cleans_pending_and_late_frame_cannot_revive_cancelled_task(self) -> None:
         async def _timeout_emit(ev: dict):
             raise asyncio.TimeoutError("canvas timed out")
@@ -436,8 +480,34 @@ class TestC03C04C05C06GuardsAndRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["status"], "stale_target")
         self.assertEqual(res["errorCode"], "USER_STEER_PENDING")
+        self.assertTrue(res["interruptedBySteer"])
+        self.assertFalse(res["canvasVisible"])
+        self.assertFalse(res["canvasRendered"])
+        self.assertFalse(res["previewRendered"])
         self.assertFalse(res["mutated"])
         self.assertEqual(workbench_service(AssetWorkbenchManager, self.data_dir).list_drafts(), [])
+
+        # Resetting for a steered new callId in the same turn allows step=0 re-initialization and blue draft delivery
+        editors.reset_frame_state_for_new_call(ctx, new_call_id="call_c_steer_2")
+        async def _emit_after_steer(ev: dict):
+            rrev = "render_rev_0" if ev["step"] == 0 else "render_rev_2"
+            ctrl.revision = rrev
+            if ev["step"] >= 1:
+                ctrl.parts = copy.deepcopy(ev["parts"])
+                ctrl.title = ev["title"]
+            return _strict_ack(ev, render_rev=rrev, visible=ev["step"] >= 1)
+        ctx["emit"] = _emit_after_steer
+        res_new = await editors.invoke(
+            None,
+            "model.create",
+            {"title": "SteeredBlue", "parts": [_part("A", color="#0000ff")]},
+            ctx,
+        )
+        self.assertTrue(res_new["ok"], res_new)
+        self.assertTrue(res_new["draftSaved"])
+        self.assertTrue(res_new["canvasRendered"])
+        self.assertTrue(res_new["canvasVisible"])
+        self.assertEqual(res_new["draftVersionState"], "assigned")
 
         # Selection change during snapshot blocks queued stage.edit before dispatch
         ctx_sel = _base_ctx(self.data_dir, control=ctrl, selection=["PartA"])

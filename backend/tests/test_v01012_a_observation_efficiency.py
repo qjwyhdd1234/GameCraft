@@ -748,6 +748,118 @@ class TestA06StaleEvidenceAndFailurePreservation(unittest.TestCase):
             )
             self.assertTrue(out.hasNewInfo)
 
+    def test_model_view_exposes_known_paths_empty_scopes_missing_facts_and_stale_batch_warnings(self) -> None:
+        ledger = observation_summary.ObservationLedger(max_chars=1500, foreign_ids=("sess_secret_99",))
+
+        # Confirmed search hit with fileVersions
+        ledger.record(
+            "project.search",
+            {"query": "speed"},
+            {
+                "ok": True,
+                "verified": True,
+                "matches": [{"path": "src/game.js"}],
+                "fileVersions": {"src/game.js": "ver_aaa111"},
+            },
+            step=1,
+            scope_key="p:s",
+        )
+        # Confirmed empty scope
+        ledger.record(
+            "project.search",
+            {"query": "nonexistent", "path": "src/empty"},
+            {"ok": True, "verified": True, "matches": []},
+            step=2,
+            scope_key="p:s",
+        )
+        # Confirmed read_many version
+        ledger.record(
+            "project.read_many",
+            {"paths": ["index.html"]},
+            {
+                "ok": True,
+                "verified": True,
+                "items": [{"ok": True, "path": "index.html", "version": "ver_html222", "content": "<title>ok</title>"}],
+            },
+            step=3,
+            scope_key="p:s",
+        )
+        # Missing/truncated fact with next page
+        ledger.record(
+            "project.read_range",
+            {"path": "src/big.js", "startLine": 1, "endLine": 20},
+            _file_res(
+                "src/big.js",
+                "ver_big333",
+                "line1\n",
+                startLine=1,
+                endLine=20,
+                truncated=True,
+                eof=False,
+                nextStartLine=21,
+            ),
+            step=4,
+            scope_key="p:s",
+        )
+        # Real error fact
+        ledger.record(
+            "project.read",
+            {"path": "src/missing.js"},
+            {"ok": False, "errorCode": "ENOENT", "summary": "missing sess_secret_99"},
+            step=5,
+            scope_key="p:s",
+        )
+        # Stale batch query warning (needsReverify=False -> listed in staleBatchWarnings, NOT missingFacts)
+        ledger.record(
+            "operation.history",
+            {"operationId": "op_1234567890abcdef", "path": "src/game.js"},
+            {
+                "ok": False,
+                "errorCode": "STALE_BATCH_AFTER_LOCAL_WRITE",
+                "staleBatchQuery": True,
+                "expectedBatchAfterVersion": "ver_aaa111",
+                "currentVersion": "ver_bbb222",
+                "applicableScope": "historical_batch_pre_current_write",
+                "needsReverify": False,
+                "target": "src/game.js",
+            },
+            step=6,
+            scope_key="p:s",
+        )
+        # Verified write version update does NOT affect read counters
+        before_total = ledger.total_observations
+        before_dups = ledger.duplicate_calls
+        ledger.update_known_path("src/game.js", "ver_bbb222", scope_key="p:s")
+        self.assertEqual(ledger.total_observations, before_total)
+        self.assertEqual(ledger.duplicate_calls, before_dups)
+
+        view = ledger.build_model_view()
+        assert view is not None
+        raw = json.dumps(view, ensure_ascii=False, separators=(",", ":"))
+        self.assertLessEqual(len(raw), 1500)
+        self.assertNotIn("sess_secret_99", raw)
+
+        self.assertEqual(view["knownPathsAndVersions"]["src/game.js"], "ver_bbb222")
+        self.assertEqual(view["knownPathsAndVersions"]["index.html"], "ver_html222")
+        self.assertEqual(view["knownPathsAndVersions"]["src/big.js"], "ver_big333")
+        self.assertTrue(any(e["scope"] == "search:src/empty" and e["state"] == "empty_authorized_scope" for e in view["emptyScopes"]))
+        self.assertTrue(any(m["scope"] == "src/missing.js" and m["state"] == "error" for m in view["missingFacts"]))
+        self.assertTrue(any(m["scope"] == "src/big.js" and m.get("next") == "line:21" for m in view["missingFacts"]))
+        self.assertFalse(any(w["errorCode"] == "STALE_BATCH_AFTER_LOCAL_WRITE" for w in view["missingFacts"] if "errorCode" in w))
+        self.assertEqual(len(view["staleBatchWarnings"]), 1)
+        sw = view["staleBatchWarnings"][0]
+        self.assertEqual(sw["errorCode"], "STALE_BATCH_AFTER_LOCAL_WRITE")
+        self.assertEqual(sw["expectedVer"], "ver_aaa111")
+        self.assertEqual(sw["currentVer"], "ver_bbb222")
+        self.assertFalse(sw["needsReverify"])
+
+        # Invalidation drops obsolete path version without deleting unrelated paths
+        ledger.invalidate_path("src/game.js", reason="write")
+        view2 = ledger.build_model_view()
+        assert view2 is not None
+        self.assertNotIn("src/game.js", view2.get("knownPathsAndVersions", {}))
+        self.assertEqual(view2["knownPathsAndVersions"]["index.html"], "ver_html222")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

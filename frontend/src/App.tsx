@@ -2208,7 +2208,11 @@ export default function App() {
           }
           if (ackReqId) markHostAck(ackReqId);
           setTurnPhase((prev) => (prev === "sending" ? "accepted" : prev));
-          setLiveStatus((prev) => (!prev || prev.includes("正在发送") ? "任务已接收，正在等待模型…" : prev));
+          setLiveStatus((prev) =>
+            !prev || prev.includes("正在发送") || prev.includes("等待后台接收")
+              ? "任务已接收，正在等待模型…"
+              : prev
+          );
           return;
         }
         if (data.type === "model_frame" && data.frameId) {
@@ -2295,7 +2299,13 @@ export default function App() {
                 const snap = await editorAgent.current?.("agent.stage_snapshot", { editor: "workbench" });
                 if (snap?.ok && current() && snap.project === curPid && snap.session === sessId) {
                   if (data.baseRevision && data.baseRevision !== snap.revision) throw Error("模型已更改，请重新发送。");
-                  if (!data.editing && snap.dirty) throw Error("请先保存当前模型。");
+                  const prevBuild = liveBuild.current;
+                  const canReplaceOwnPreview =
+                    validation.reinitializedForNewCall === true &&
+                    Boolean(prevBuild) &&
+                    prevBuild?.turnId === turnId &&
+                    prevBuild?.revision === snap.revision;
+                  if (!data.editing && snap.dirty && !canReplaceOwnPreview) throw Error("请先保存当前模型。");
                   liveBuild.current = {
                     turnId,
                     callId: data.callId || undefined,
@@ -2364,6 +2374,8 @@ export default function App() {
               baseRevision: data.baseRevision || undefined,
               jobId: build.turnId,
               parts: data.parts,
+              ...(Object.prototype.hasOwnProperty.call(data, "materials") ? { materials: data.materials } : {}),
+              ...(Object.prototype.hasOwnProperty.call(data, "toonProfile") ? { toonProfile: data.toonProfile } : {}),
               editing: data.editing,
               beginBuild: validation.step === 1,
               keepCamera: Boolean(data.editing),
@@ -2558,7 +2570,7 @@ export default function App() {
           showToast(`已创建安全存档点：${data.checkpoint?.label || data.checkpoint?.id || ""}`);
         } else if (data.type === "steer_queued") {
           const txt = String(data.note?.text || "").trim();
-          const noteId = String(data.note?.id || `steer_${performance.now()}`);
+          const noteId = String(data.noteId || data.note?.noteId || data.note?.id || `steer_${performance.now()}`);
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markSteerQueued(reqId);
           if (txt) {
@@ -2568,24 +2580,58 @@ export default function App() {
             ]);
           }
           showToast("已收到调整，将在当前步骤应用");
+        } else if (data.type === "steer_consumed") {
+          const consumedNotes: Array<{ id?: string; noteId?: string; text?: string }> = Array.isArray(data.notes) ? data.notes : [];
+          const explicitIds = new Set(
+            [
+              ...(Array.isArray(data.noteIds) ? data.noteIds : []),
+              ...consumedNotes.map((n) => n?.noteId || n?.id || ""),
+            ]
+              .map((v) => String(v || "").trim())
+              .filter(Boolean)
+          );
+          setLiveSteers((prev) => {
+            if (explicitIds.size > 0) {
+              return prev.map((item) =>
+                item.state === "queued" && explicitIds.has(item.id)
+                  ? { ...item, state: "queued" }
+                  : item
+              );
+            }
+            return prev;
+          });
+          setLiveStatus("已接收调整，正在按最新要求重新规划…");
         } else if (data.type === "steer_applied") {
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markSteerApplied(reqId);
-          const appliedNotes: Array<{ id?: string; text?: string }> = Array.isArray(data.notes) ? data.notes : [];
-          const appliedIds = new Set(appliedNotes.map((n) => String(n?.id || "")).filter(Boolean));
-          const appliedTexts = new Set(appliedNotes.map((n) => String(n?.text || "").trim()).filter(Boolean));
-          setLiveSteers((prev) =>
-            prev.map((item) => {
-              if (item.state === "applied") return item;
-              if (!appliedIds.size && !appliedTexts.size) {
-                return { ...item, state: "applied", appliedAtMs: performance.now() };
-              }
-              if (appliedIds.has(item.id) || appliedTexts.has(item.text)) {
+          const appliedNotes: Array<{ id?: string; noteId?: string; text?: string }> = Array.isArray(data.notes) ? data.notes : [];
+          const appliedIds = new Set(
+            [
+              ...(Array.isArray(data.appliedNoteIds) ? data.appliedNoteIds : []),
+              ...(Array.isArray(data.noteIds) ? data.noteIds : []),
+              ...appliedNotes.map((n) => n?.noteId || n?.id || ""),
+            ]
+              .map((v) => String(v || "").trim())
+              .filter(Boolean)
+          );
+          setLiveSteers((prev) => {
+            if (appliedIds.size > 0) {
+              return prev.map((item) =>
+                item.state !== "applied" && appliedIds.has(item.id)
+                  ? { ...item, state: "applied", appliedAtMs: performance.now() }
+                  : item
+              );
+            }
+            // Fallback when legacy event carries no noteId: consume at most one queued entry in FIFO order.
+            let consumedOne = false;
+            return prev.map((item) => {
+              if (!consumedOne && item.state !== "applied") {
+                consumedOne = true;
                 return { ...item, state: "applied", appliedAtMs: performance.now() };
               }
               return item;
-            })
-          );
+            });
+          });
           showToast("已应用调整");
         } else if (data.type === "stage_snapshot" && data.snapshot) {
           setSnapshots((prev) => [data.snapshot, ...prev.filter((s) => s.id !== data.snapshot.id)]);

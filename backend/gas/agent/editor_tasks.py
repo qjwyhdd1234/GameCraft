@@ -4,15 +4,108 @@ import re
 import time
 
 
+STEER_DISPATCH_PRE_ABORTED = "pre_dispatch_aborted"
+STEER_DISPATCH_UNKNOWN = "dispatched_unknown"
+STEER_DISPATCH_COMMITTED = "committed_verified"
+
+OUTCOME_ABORTED_PRE_DISPATCH = "aborted_pre_dispatch"
+OUTCOME_DISPATCHED_UNKNOWN = "dispatched_unknown"
+OUTCOME_COMMITTED_VERIFIED = "committed_verified"
+
+
+def classify_steer_dispatch_outcome(
+    *,
+    dispatched: bool,
+    verified_committed: bool,
+    interrupted_by_steer: bool,
+    latest_version: str | None = None,
+    steering_seq: int | None = None,
+    initial_steering_seq: int | None = None,
+) -> dict:
+    """Classify the 3-state outcome when steering/disconnect interacts with a mutating step."""
+    if verified_committed:
+        out = {
+            "interruptedBySteer": bool(interrupted_by_steer),
+            "steerDispatchState": STEER_DISPATCH_COMMITTED,
+            "outcomeState": OUTCOME_COMMITTED_VERIFIED,
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
+            "retryAllowed": False,
+            "verified": True,
+        }
+        if latest_version is not None and str(latest_version).strip():
+            out["latestVersion"] = str(latest_version).strip()
+    elif dispatched:
+        out = {
+            "interruptedBySteer": bool(interrupted_by_steer),
+            "steerDispatchState": STEER_DISPATCH_UNKNOWN,
+            "outcomeState": OUTCOME_DISPATCHED_UNKNOWN,
+            "outcomeUnknown": True,
+            "requiresReconcile": True,
+            "retryAllowed": False,
+            "verified": False,
+        }
+    else:
+        out = {
+            "interruptedBySteer": bool(interrupted_by_steer),
+            "steerDispatchState": STEER_DISPATCH_PRE_ABORTED,
+            "outcomeState": OUTCOME_ABORTED_PRE_DISPATCH,
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
+            "retryAllowed": True,
+            "mutated": False,
+            "verified": False,
+        }
+    if steering_seq is not None:
+        out["steeringSeq"] = steering_seq
+    if initial_steering_seq is not None:
+        out["initialSteeringSeq"] = initial_steering_seq
+    return out
+
+
 class StageOutcomeUnknownError(ValueError):
     """Raised when a mutating stage command was dispatched but ACK/read-back is ambiguous or timed out."""
 
-    def __init__(self, message: str, *, action: str = "", code: str = "OUTCOME_UNKNOWN") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        action: str = "",
+        code: str = "OUTCOME_UNKNOWN",
+        interrupted_by_steer: bool = False,
+        steer_dispatch_state: str = STEER_DISPATCH_UNKNOWN,
+        outcome_state: str = OUTCOME_DISPATCHED_UNKNOWN,
+        retry_allowed: bool = False,
+        reconcile_action: str = "",
+    ) -> None:
         super().__init__(message)
         self.action = action
         self.code = code
         self.outcome_unknown = True
         self.requires_reconcile = True
+        self.interrupted_by_steer = bool(interrupted_by_steer)
+        self.steer_dispatch_state = str(steer_dispatch_state or STEER_DISPATCH_UNKNOWN)
+        self.outcome_state = str(outcome_state or OUTCOME_DISPATCHED_UNKNOWN)
+        self.retry_allowed = bool(retry_allowed)
+        self.reconcile_action = str(reconcile_action or "")
+
+    def to_dict(self) -> dict:
+        out = {
+            "ok": False,
+            "status": "unknown",
+            "code": self.code,
+            "action": self.action,
+            "summary": str(self),
+            "interruptedBySteer": self.interrupted_by_steer,
+            "steerDispatchState": self.steer_dispatch_state,
+            "outcomeState": self.outcome_state,
+            "outcomeUnknown": True,
+            "requiresReconcile": True,
+            "retryAllowed": False,
+        }
+        if self.reconcile_action:
+            out["reconcileAction"] = self.reconcile_action
+        return out
 
 
 _UNSET = object()
@@ -90,6 +183,8 @@ def check_task_guard(
             "stage": stage,
             "mutated": False,
             "verified": False,
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
             "summary": "已收到停止指令，已冻结新派发并取消未提交修改。",
         }
     cur_steer = read_steering_seq(ctx)
@@ -101,8 +196,13 @@ def check_task_guard(
             "stage": stage,
             "steeringSeq": cur_steer,
             "initialSteeringSeq": initial_steering_seq,
-            "mutated": False,
-            "verified": False,
+            **classify_steer_dispatch_outcome(
+                dispatched=False,
+                verified_committed=False,
+                interrupted_by_steer=True,
+                steering_seq=cur_steer,
+                initial_steering_seq=initial_steering_seq,
+            ),
             "summary": f"检测到新的用户纠偏（steeringSeq {initial_steering_seq} -> {cur_steer}），已拦截旧决策写入。",
         }
     if initial_selection is not _UNSET and ctx.get("selection") != initial_selection:
@@ -113,6 +213,8 @@ def check_task_guard(
             "stage": stage,
             "mutated": False,
             "verified": False,
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
             "summary": "当前选区已变化，已拦截针对旧选区的写入。",
         }
     if initial_selected_part is not _UNSET:
@@ -125,13 +227,15 @@ def check_task_guard(
                 "stage": stage,
                 "mutated": False,
                 "verified": False,
+                "outcomeUnknown": False,
+                "requiresReconcile": False,
                 "summary": "当前选中部件已变化，已拦截针对旧部件的写入。",
             }
     boundary_cb = ctx.get("_checkCommitBoundary")
     if callable(boundary_cb):
         abort = boundary_cb()
         if isinstance(abort, dict) and abort.get("ok") is False:
-            return {
+            res = {
                 "ok": False,
                 "code": str(abort.get("code") or abort.get("error") or "SCOPE_CHANGED").upper(),
                 "status": str(abort.get("status") or "stale_target"),
@@ -140,6 +244,19 @@ def check_task_guard(
                 "verified": False,
                 "summary": str(abort.get("summary") or abort.get("message") or "提交边界校验未通过，已放弃本次写入。"),
             }
+            for passthrough_key in (
+                "interruptedBySteer",
+                "steerDispatchState",
+                "outcomeState",
+                "outcomeUnknown",
+                "requiresReconcile",
+                "retryAllowed",
+                "steeringSeq",
+                "initialSteeringSeq",
+            ):
+                if passthrough_key in abort:
+                    res[passthrough_key] = abort[passthrough_key]
+            return res
     ctx_ok = ctx.get("context_ok")
     if callable(ctx_ok) and not ctx_ok():
         return {
@@ -149,6 +266,8 @@ def check_task_guard(
             "stage": stage,
             "mutated": False,
             "verified": False,
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
             "summary": "工程、会话或场景已变化，停止操作。",
         }
     return None
@@ -269,7 +388,7 @@ async def execute_forest_task(orchestrator, session, editor, bridge, *, option, 
     raise RuntimeError("旧执行入口已停用，请通过 AgentOrchestrator.run_turn 提交。")
 
 
-async def stage_command(control, action, payload, *, pre_dispatch_check=None):
+async def stage_command(control, action, payload, *, pre_dispatch_check=None, post_dispatch_steer_check=None):
     if callable(pre_dispatch_check):
         abort = pre_dispatch_check()
         if isinstance(abort, dict) and abort.get("ok") is False:
@@ -279,15 +398,37 @@ async def stage_command(control, action, payload, *, pre_dispatch_check=None):
     mutating = action in ("agent.stage_apply", "agent.restore_build", "agent.bind_draft")
     response = await control.dispatch_command(action, payload, source="editor_agent", wait_ack=True,timeout=15 if payload.get("refineId") else 6)
     result = response.get("result") or {}
+    steer_interrupted = False
+    if mutating and callable(post_dispatch_steer_check):
+        try:
+            steer_interrupted = bool(post_dispatch_steer_check())
+        except Exception:
+            steer_interrupted = False
+    if isinstance(response, dict) and response.get("interruptedBySteer") is True:
+        steer_interrupted = True
     if response.get("ackTimeout"):
         msg = result.get("error") or "未收到工作台画面回执，请检查当前预览。"
         if mutating:
-            raise StageOutcomeUnknownError(msg, action=action, code="ACK_TIMEOUT")
+            raise StageOutcomeUnknownError(
+                msg,
+                action=action,
+                code="ACK_TIMEOUT",
+                interrupted_by_steer=steer_interrupted,
+                steer_dispatch_state=STEER_DISPATCH_UNKNOWN,
+                outcome_state=OUTCOME_DISPATCHED_UNKNOWN,
+            )
         raise ValueError(msg)
     if response.get("ok") is not True or result.get("ok") is not True:
         msg = result.get("error") or "未收到工作台画面回执，请检查当前预览。"
         if mutating and not result and response.get("dispatched") is True:
-            raise StageOutcomeUnknownError(msg, action=action, code="OUTCOME_UNKNOWN")
+            raise StageOutcomeUnknownError(
+                msg,
+                action=action,
+                code="OUTCOME_UNKNOWN",
+                interrupted_by_steer=steer_interrupted,
+                steer_dispatch_state=STEER_DISPATCH_UNKNOWN,
+                outcome_state=OUTCOME_DISPATCHED_UNKNOWN,
+            )
         raise ValueError(msg)
     return result
 

@@ -505,6 +505,10 @@ export const CreatorWorkbenchPane: React.FC<{
     visible: boolean;
     occluded: boolean;
     renderedAtMs: number;
+    materials?: Record<string, any> | null;
+    toonProfile?: ToonMaterialProfile | null;
+    materialKeys?: string[];
+    shading?: "pbr" | "toon";
   } | null>(null);
   const [previous, setPrevious] = useState<{ before: StagePart[]; after: StagePart[]; selection: string; tint: string; jobId?: string } | null>(null);
   const [modelUndoStack, setModelUndoStack] = useState<ModelUndoSnapshot[]>([]);
@@ -522,6 +526,10 @@ export const CreatorWorkbenchPane: React.FC<{
   const [assetAudit, setAssetAudit] = useState<any>(null);
   const [activeDraftToonProfile, setActiveDraftToonProfile] = useState<ToonMaterialProfile | null>(null);
   const [activeDraftMaterials, setActiveDraftMaterials] = useState<Record<string, any> | null>(null);
+  const activeDraftToonProfileRef = useRef<ToonMaterialProfile | null>(null);
+  const activeDraftMaterialsRef = useRef<Record<string, any> | null>(null);
+  useEffect(() => { activeDraftToonProfileRef.current = activeDraftToonProfile; }, [activeDraftToonProfile]);
+  useEffect(() => { activeDraftMaterialsRef.current = activeDraftMaterials; }, [activeDraftMaterials]);
   const [historicalPreview, setHistoricalPreview] = useState<{
     draftId: string;
     versionId: string;
@@ -782,6 +790,12 @@ export const CreatorWorkbenchPane: React.FC<{
           canvasVisible: Boolean(rMeta?.visible),
           canvasOccluded: Boolean(rMeta?.occluded),
           rendererRendered: rendered.current === stageParts,
+          materials: activeDraftMaterialsRef.current,
+          toonProfile: activeDraftToonProfileRef.current,
+          renderedMaterials: rMeta?.materials ?? null,
+          renderedToonProfile: rMeta?.toonProfile ?? null,
+          renderedMaterialKeys: rMeta?.materialKeys ?? [],
+          renderedShading: rMeta?.shading ?? null,
         };
       }
       if (action === "agent.restore_build") {
@@ -837,11 +851,23 @@ export const CreatorWorkbenchPane: React.FC<{
       const nextOverlay = parametricBasePartsRef.current
         ? diffPartsToOverlay(parametricBasePartsRef.current, parts)
         : manualOverlayRef.current;
+      const hasIncomingMaterials = Object.prototype.hasOwnProperty.call(payload, "materials");
+      const hasIncomingToon = Object.prototype.hasOwnProperty.call(payload, "toonProfile");
+      const nextMaterials = hasIncomingMaterials
+        ? (payload.materials && typeof payload.materials === "object" && !Array.isArray(payload.materials) ? payload.materials : null)
+        : (payload.beginBuild ? null : activeDraftMaterialsRef.current);
+      const nextToon = hasIncomingToon
+        ? (payload.toonProfile && typeof payload.toonProfile === "object" ? payload.toonProfile : null)
+        : (payload.beginBuild ? null : activeDraftToonProfileRef.current);
+      const resolvedIncoming = resolveDraftRenderInput(
+        { materials: nextMaterials, toonProfile: nextToon },
+        parts
+      );
       flushSync(() => {
         setPreviousSync((prev) =>
           applyJobId && prev?.jobId === applyJobId
-            ? { ...prev, after: parts }
-            : { before: stageParts, after: parts, selection: selectedPartName, tint: tintHex, jobId: applyJobId }
+            ? { ...prev, after: resolvedIncoming.parts }
+            : { before: stageParts, after: resolvedIncoming.parts, selection: selectedPartName, tint: tintHex, jobId: applyJobId }
         );
         setModelUndoStackSync((stack) => {
           const top = stack[stack.length - 1];
@@ -866,20 +892,25 @@ export const CreatorWorkbenchPane: React.FC<{
           setLifecycleState("generated");
           if (!payload.editing && !payload.keepCamera) setModelLoad(n => n + 1);
         }
-        setStagePartsSync(parts);
+        activeDraftMaterialsRef.current = resolvedIncoming.materials;
+        activeDraftToonProfileRef.current = resolvedIncoming.toonProfile;
+        setActiveDraftMaterials(resolvedIncoming.materials);
+        setActiveDraftToonProfile(resolvedIncoming.toonProfile);
+        setStagePartsSync(resolvedIncoming.parts);
         setStageDirtySync(true);
         if (parametricBasePartsRef.current) setManualOverlaySync(nextOverlay);
         setTintHexSync("");
-        if (!parts.some(part => part.name === selectedPartName)) setSelectedPartNameSync("");
+        if (!resolvedIncoming.parts.some(part => part.name === selectedPartName)) setSelectedPartNameSync("");
         setStatusMsg("正在核对后台 Agent 的建模预览…");
       });
       const deadline = performance.now() + 3000;
-      while (rendered.current !== parts && agentRef.current && performance.now() < deadline) {
+      const expectedParts = stagePartsRef.current;
+      while (rendered.current !== expectedParts && agentRef.current && performance.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 30));
       }
       const actual = await agentRef.current?.("agent.stage_snapshot", {});
-      if (rendered.current !== parts || !actual?.ok) return { ok: false, error: "画面已切换或渲染未确认，请检查预览。" };
-      setStatusMsg(payload.buildTitle ? payload.label + " · " + parts.length + " 个部件 · 尚未保存" : "后台 Agent 已更新建模预览 · 未写入实机");
+      if (rendered.current !== expectedParts || !actual?.ok) return { ok: false, error: "画面已切换或渲染未确认，请检查预览。" };
+      setStatusMsg(payload.buildTitle ? payload.label + " · " + expectedParts.length + " 个部件 · 尚未保存" : "后台 Agent 已更新建模预览 · 未写入实机");
       return actual;
     };
     agentRef.current = handle;

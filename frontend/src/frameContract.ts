@@ -19,9 +19,10 @@ export interface IncomingModelFrame {
   projectId?: string;
   sessionId?: string;
   editor?: string;
-  target?: string;
+  target?: string | { draftId?: string; [key: string]: unknown };
   draftId?: string;
   draftVersion?: string;
+  draftVersionState?: "assigned" | "unassigned";
   contentDigest?: string;
   baseRevision?: string;
   revision?: string;
@@ -55,13 +56,28 @@ export interface FrameValidationContext {
   activeSessionId: string;
   activeRequestId: string | null;
   liveBuild: ActiveBuildState | null;
+  expectedEditor?: string;
 }
 
 export type FrameValidationResult =
-  | { ok: true; mode: "init" | "direct_first" | "append"; turnId: string; step: number; seq: number }
+  | {
+      ok: true;
+      mode: "init" | "direct_first" | "append";
+      turnId: string;
+      step: number;
+      seq: number;
+      reinitializedForNewCall?: boolean;
+    }
   | { ok: false; code: string; error: string };
 
+const FRAME_CONTRACT_V2 = "2";
+
+function isNonNegativeInt(val: unknown): val is number {
+  return typeof val === "number" && Number.isInteger(val) && val >= 0;
+}
+
 export function validateModelFrame(frame: IncomingModelFrame, ctx: FrameValidationContext): FrameValidationResult {
+  const isV2 = String(frame.contractVersion || "") === FRAME_CONTRACT_V2;
   const frameId = String(frame.frameId || "").trim();
   if (!frameId) {
     return { ok: false, code: "missing_frame_id", error: "缺少 frameId，已忽略无效画布帧。" };
@@ -69,6 +85,9 @@ export function validateModelFrame(frame: IncomingModelFrame, ctx: FrameValidati
   const eventRequest = String(frame.request_id || frame.requestId || "").trim();
   if (!ctx.activeRequestId) {
     return { ok: false, code: "no_active_request", error: "当前无执行中任务，已拒绝迟到画布帧。" };
+  }
+  if (isV2 && !eventRequest) {
+    return { ok: false, code: "missing_request", error: "v2 画布帧缺少 requestId，已拒绝。" };
   }
   if (eventRequest && eventRequest !== ctx.activeRequestId) {
     return { ok: false, code: "request_mismatch", error: "画布帧不属于当前请求，已拒绝。" };
@@ -79,18 +98,56 @@ export function validateModelFrame(frame: IncomingModelFrame, ctx: FrameValidati
   if (!frame.sessionId || frame.sessionId !== ctx.activeSessionId) {
     return { ok: false, code: "session_mismatch", error: "会话已切换，已拒绝旧会话画布帧。" };
   }
+  const expectedEditor = ctx.expectedEditor || "workbench";
+  const incomingEditor = typeof frame.editor === "string" ? frame.editor.trim() : "";
+  if (isV2) {
+    if (!incomingEditor || incomingEditor !== expectedEditor) {
+      return { ok: false, code: "wrong_editor", error: `画布帧编辑器不符（期望 ${expectedEditor}，收到 ${incomingEditor || "空"}），已拒绝。` };
+    }
+  } else if (frame.editor !== undefined && incomingEditor !== expectedEditor) {
+    return { ok: false, code: "wrong_editor", error: `画布帧编辑器不符（期望 ${expectedEditor}，收到 ${incomingEditor || "空"}），已拒绝。` };
+  }
   const turnId = String(frame.turnId || frame.runId || "").trim();
   if (!turnId) {
     return { ok: false, code: "missing_turn_id", error: "缺少 turnId/runId，已拒绝画布帧。" };
   }
-  const step = Number(frame.step ?? 0);
-  const seq = Number(frame.seq ?? step);
-  if (!Number.isInteger(step) || step < 0) {
+  const rawStep = frame.step ?? 0;
+  if (!isNonNegativeInt(rawStep)) {
     return { ok: false, code: "invalid_step", error: "画布帧 step 非法，已拒绝。" };
+  }
+  const step = rawStep;
+
+  const hasExplicitSeq = frame.seq !== undefined;
+  const rawSeq = hasExplicitSeq ? frame.seq : isV2 ? undefined : step;
+  if (!isNonNegativeInt(rawSeq)) {
+    return { ok: false, code: "seq_invalid", error: "画布帧 seq 非法，必须为非负整数。" };
+  }
+  const seq = rawSeq;
+
+  const incomingCallId = String(frame.callId || "").trim();
+  const incomingDraftId = String(frame.draftId || "").trim();
+  const targetDraftId =
+    frame.target && typeof frame.target === "object" && typeof frame.target.draftId === "string"
+      ? frame.target.draftId.trim()
+      : "";
+  if (incomingDraftId && targetDraftId && incomingDraftId !== targetDraftId) {
+    return { ok: false, code: "draft_mismatch", error: "画布帧 draftId 与 target.draftId 不一致，已拒绝。" };
   }
 
   const build = ctx.liveBuild;
   if (step === 0) {
+    // Allow steer-triggered re-initialization within the same activeRequestId for a brand-new callId (step=0, seq=0).
+    const isNewCallReinit =
+      Boolean(build) &&
+      seq === 0 &&
+      Boolean(incomingCallId) &&
+      Boolean(build?.callId) &&
+      incomingCallId !== build?.callId &&
+      Boolean(eventRequest) &&
+      eventRequest === ctx.activeRequestId;
+    if (isNewCallReinit) {
+      return { ok: true, mode: "init", turnId, step, seq, reinitializedForNewCall: true };
+    }
     if (build && build.turnId === turnId && build.step > 0) {
       return { ok: false, code: "stale_init_frame", error: "收到过期的初始化画布帧。" };
     }
@@ -100,16 +157,32 @@ export function validateModelFrame(frame: IncomingModelFrame, ctx: FrameValidati
     return { ok: true, mode: "init", turnId, step, seq };
   }
 
+  // Non-empty content frame checks (step >= 1)
+  if (isV2) {
+    const contentDigest = typeof frame.contentDigest === "string" ? frame.contentDigest.trim() : "";
+    if (!contentDigest) {
+      return { ok: false, code: "missing_digest", error: "v2 非空内容帧缺少 contentDigest，已拒绝。" };
+    }
+  }
+
   // Validate callId consistency when active build is bound to a specific tool call
-  const incomingCallId = String(frame.callId || "").trim();
+  const sameCall = !build?.callId || !incomingCallId || build.callId === incomingCallId;
   if (build && build.turnId === turnId && build.callId && incomingCallId && build.callId !== incomingCallId) {
     if (step <= build.step) {
       return { ok: false, code: "stale_call_id", error: "收到旧调用的迟到画布帧，已拒绝。" };
     }
   }
 
-  // Compatibility: allow direct step === 1 (e.g. mesh.py) when no step === 0 init frame arrived yet
+  // Enforce draft binding within the active build & same call
+  if (build && build.draftId && sameCall && incomingDraftId !== build.draftId) {
+    return { ok: false, code: "draft_mismatch", error: `画布帧草稿不符（期望 ${build.draftId}，收到 ${incomingDraftId || "空"}），已拒绝。` };
+  }
+
+  // Direct step === 1 without step === 0 init is forbidden in v2, allowed only for legacy clients.
   if (!build && step === 1) {
+    if (isV2) {
+      return { ok: false, code: "v2_direct_first", error: "v2 协议要求先接收 step=0 初始化帧，已拒绝首帧直发。" };
+    }
     if (!Array.isArray(frame.parts) || frame.parts.length === 0) {
       return { ok: false, code: "empty_parts", error: "首帧缺少有效部件数据。" };
     }
@@ -125,8 +198,13 @@ export function validateModelFrame(frame: IncomingModelFrame, ctx: FrameValidati
   if (step !== build.step + 1) {
     return { ok: false, code: "step_gap", error: `画布帧跳号（期望 ${build.step + 1}，收到 ${step}），已拒绝。` };
   }
-  if (typeof build.seq === "number" && Number.isFinite(seq) && seq <= build.seq) {
-    return { ok: false, code: "stale_seq", error: "收到乱序 seq 的画布帧，已忽略。" };
+  if (typeof build.seq === "number" && Number.isFinite(build.seq) && sameCall) {
+    if (seq <= build.seq) {
+      return { ok: false, code: "stale_seq", error: "收到乱序 seq 的画布帧，已忽略。" };
+    }
+    if (seq !== build.seq + 1) {
+      return { ok: false, code: "seq_gap", error: `画布帧 seq 跳号（期望 ${build.seq + 1}，收到 ${seq}），已拒绝。` };
+    }
   }
   return { ok: true, mode: "append", turnId, step, seq };
 }
@@ -168,10 +246,12 @@ export interface ModelFrameAckPayload {
   callId?: string;
   projectId?: string;
   sessionId?: string;
+  editor?: string;
   step: number;
   seq: number;
   draftId?: string;
   draftVersion?: string;
+  draftVersionState?: "assigned" | "unassigned";
   contentDigest?: string;
   renderRevision?: string;
   revision?: string;
@@ -196,9 +276,11 @@ export function buildModelFrameAck(
     error?: string;
   }
 ): ModelFrameAckPayload {
+  const isV2 = String(frame.contractVersion || "") === FRAME_CONTRACT_V2;
   const step = Number(frame.step ?? 0);
   const seq = Number(frame.seq ?? step);
   const renderRevision = opts.ok ? (opts.renderRevision || undefined) : undefined;
+  const hasDraftVersion = typeof frame.draftVersion === "string" && frame.draftVersion.trim().length > 0;
   const payload: ModelFrameAckPayload = {
     type: "model_frame_ack",
     contractVersion: frame.contractVersion || undefined,
@@ -210,10 +292,12 @@ export function buildModelFrameAck(
     callId: frame.callId || undefined,
     projectId: frame.projectId || undefined,
     sessionId: frame.sessionId || undefined,
+    editor: frame.editor || undefined,
     step,
     seq,
     draftId: frame.draftId || undefined,
-    draftVersion: frame.draftVersion || undefined,
+    draftVersion: hasDraftVersion ? frame.draftVersion : isV2 ? "" : undefined,
+    draftVersionState: hasDraftVersion ? "assigned" : "unassigned",
     contentDigest: frame.contentDigest || undefined,
     renderRevision,
     revision: renderRevision,

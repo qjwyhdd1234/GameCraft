@@ -3188,7 +3188,11 @@ export const ChatPane: React.FC<Props> = ({
                 <div className="dc-live-head">
                   <div className="dc-live-focus">
                     <span className="dc-beacon" aria-hidden="true" />
-                    <span className="dc-live-focus-text">{liveStatus || "正在执行任务…"}</span>
+                    <span className="dc-live-focus-text">
+                      {turnPhase !== "idle" && turnPhase !== "sending" && /^(正在发送|正在等待后台接收|等待后台接收)/.test((liveStatus || "").trim())
+                        ? "任务已接收，正在等待模型…"
+                        : liveStatus || "正在执行任务…"}
+                    </span>
                   </div>
                   <div className="dc-live-controls">
                     <span className="ag-live-timer mono">
@@ -3576,12 +3580,22 @@ export const ChatPane: React.FC<Props> = ({
           const phaseLabel = phaseLabelMap[effectivePhase];
           const runningTool = [...liveTools].reverse().find((t) => t.status === "running");
           const latestDoneTool = [...liveTools].reverse().find((t) => t.status === "ok" || t.status === "err");
+          const rawLiveStatus = (liveStatus || "").trim();
+          const isStalePreAckStatus =
+            effectivePhase !== "sending" &&
+            /^(正在发送|正在等待后台接收|等待后台接收)/.test(rawLiveStatus);
+          const isRedundantPhaseStatus =
+            rawLiveStatus === phaseLabel ||
+            rawLiveStatus === `${phaseLabel}…` ||
+            rawLiveStatus === `${phaseLabel}...`;
+          const filteredLiveStatus =
+            isStalePreAckStatus || isRedundantPhaseStatus ? "" : rawLiveStatus;
           const activeDetail =
             effectivePhase === "tool_running" && runningTool
               ? `${describeToolAction(runningTool.tool).label}${runningTool.detail ? ` · ${runningTool.detail}` : ""}`
               : turnMeta?.lastTool && effectivePhase === "tool_running"
               ? turnMeta.lastTool
-              : liveStatus || "";
+              : filteredLiveStatus;
           const recentOutcome =
             turnMeta?.lastOutcome ||
             (latestDoneTool

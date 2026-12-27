@@ -163,6 +163,80 @@ def _lookup_internal_undo_token(journal: Any, turn_id: str, op_id: str) -> str:
     return ""
 
 
+def _find_current_turn_verified_write(
+    journal: Any,
+    run_id: str,
+    target_path: str,
+    current_version: str,
+    expected_batch_after_version: str = "",
+) -> dict[str, str] | None:
+    """Return matching verified write metadata if the current turn wrote target_path to current_version."""
+    import json
+    from .contracts import normalize_target
+
+    if not run_id or not target_path or not current_version:
+        return None
+    writes_fn = getattr(journal, "writes", None)
+    if not callable(writes_fn):
+        return None
+    norm_target = normalize_target(target_path)
+    if not norm_target:
+        return None
+    if expected_batch_after_version and current_version == expected_batch_after_version:
+        return None
+    try:
+        rows = writes_fn(run_id)
+    except Exception:
+        return None
+    for row in reversed(list(rows or ())):
+        if not isinstance(row, dict) or row.get("state") != "verified":
+            continue
+        try:
+            parsed = json.loads(row.get("result") or "{}")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if parsed.get("ok") is not True or parsed.get("verified") is not True or parsed.get("mutated") is not True:
+            continue
+        tool_name = str(row.get("tool") or "").strip()
+        if tool_name == "project.commit_stage":
+            changes = parsed.get("changes")
+            if not isinstance(changes, list):
+                continue
+            for ch in changes:
+                if not isinstance(ch, dict):
+                    continue
+                if ch.get("committed") is False or ch.get("verified") is False or ch.get("ok") is False:
+                    continue
+                ch_status = str(ch.get("status") or "").strip().lower()
+                if ch_status and ch_status not in ("committed", "verified", "completed"):
+                    continue
+                if normalize_target(ch.get("path") or "") != norm_target:
+                    continue
+                ch_ver = str(ch.get("version") or ch.get("afterVersion") or "").strip()
+                if ch_ver and ch_ver == current_version:
+                    return {
+                        "operationId": str(row.get("id") or ""),
+                        "tool": tool_name,
+                        "baseVersion": str(ch.get("beforeVersion") or ch.get("baseVersion") or ""),
+                        "version": ch_ver,
+                    }
+        else:
+            row_target = normalize_target(parsed.get("target") or parsed.get("path") or "")
+            if row_target != norm_target:
+                continue
+            row_ver = str(parsed.get("version") or parsed.get("versionId") or parsed.get("afterVersion") or "").strip()
+            if row_ver and row_ver == current_version:
+                return {
+                    "operationId": str(row.get("id") or ""),
+                    "tool": tool_name,
+                    "baseVersion": str(parsed.get("baseVersion") or parsed.get("beforeVersion") or ""),
+                    "version": row_ver,
+                }
+    return None
+
+
 async def _invoke_recover(agent: Any, args: dict[str, Any], ctx: dict[str, Any], sid: str, pid: str) -> dict[str, Any]:
     from . import authz, project as files, transactions
     from .contracts import uid
@@ -434,10 +508,87 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     or found.get("operationId") != args["operationId"]):
                 return _reject("当前会话没有可核验的批量提交。", code="batch_unavailable")
             token = _lookup_internal_undo_token(journal, found["turnId"], found["operationId"])
-            delta = files.verified_batch_diff(op_ctx, token, args["path"]) if token else None
-            if not delta:
-                return _reject("无法安全读取差异，文件可能已变更或不在该批次中。请核对当前文件。",
-                               code="batch_diff_unavailable")
+            detail = (
+                files.verified_batch_diff_detail(op_ctx, token, args["path"])
+                if token
+                else {"ok": False, "code": "batch_diff_unavailable", "staleBatchQuery": False, "diff": None}
+            )
+            if not detail.get("ok"):
+                if detail.get("staleBatchQuery") is True:
+                    expected_ver = str(detail.get("expectedBatchAfterVersion") or "")
+                    current_ver = str(detail.get("currentVersion") or "")
+                    run_id = str(ctx.get("runId") or "").strip()
+                    matched_write = _find_current_turn_verified_write(
+                        journal,
+                        run_id,
+                        args["path"],
+                        current_ver,
+                        expected_batch_after_version=expected_ver,
+                    )
+                    if matched_write is not None:
+                        error_code = "STALE_BATCH_AFTER_LOCAL_WRITE"
+                        needs_reverify = False
+                        summary_msg = (
+                            f"旧批次差异仅适用于本次写入前的历史版本（{expected_ver or 'unknown'}）；"
+                            f"本轮已核验写入 {matched_write['operationId']} 将 {args['path']} 更新为当前版本 "
+                            f"{current_ver}，因此已拒绝复用旧批次差异。若需查看最新内容请直接读取当前文件；"
+                            "仅因该过期历史查询无需重复核验。"
+                        )
+                    else:
+                        error_code = "STALE_BATCH_VERSION_MISMATCH"
+                        needs_reverify = True
+                        summary_msg = (
+                            f"旧批次差异仅适用于历史版本（{expected_ver or 'unknown'}），"
+                            f"当前文件 {args['path']} 已变更为 {current_ver or 'unknown'}（本轮无匹配的已核验本地写入）。"
+                            "已拒绝复用旧批次差异，请直接读取当前文件重新核验。"
+                        )
+                    stale_meta: dict[str, Any] = {
+                        "queryScope": _QUERY_SCOPE_CURRENT,
+                        "path": args["path"],
+                        "operationId": args["operationId"],
+                        "staleBatchQuery": True,
+                        "errorCode": error_code,
+                        "staleReason": "superseded_by_newer_version",
+                        "expectedBatchAfterVersion": expected_ver,
+                        "currentVersion": current_ver,
+                        "applicableScope": "historical_batch_pre_current_write",
+                        "needsReverify": needs_reverify,
+                    }
+                    if matched_write is not None:
+                        stale_meta["supersededByOperationId"] = matched_write["operationId"]
+                        stale_meta["supersededByBaseVersion"] = matched_write["baseVersion"]
+                        stale_meta["supersededByVersion"] = matched_write["version"]
+                    return {
+                        "ok": False,
+                        "verified": False,
+                        "mutated": False,
+                        "status": "rejected",
+                        "effect": "read",
+                        "target": args["path"],
+                        "code": "batch_diff_stale",
+                        "errorCode": error_code,
+                        "staleBatchQuery": True,
+                        "staleReason": "superseded_by_newer_version",
+                        "expectedBatchAfterVersion": expected_ver,
+                        "currentVersion": current_ver,
+                        "applicableScope": "historical_batch_pre_current_write",
+                        "needsReverify": needs_reverify,
+                        "error": summary_msg,
+                        "summary": summary_msg,
+                        "data": stale_meta,
+                    }
+                return {
+                    **_reject(
+                        "无法安全读取差异，文件可能已变更或不在该批次中。请核对当前文件。",
+                        data={"queryScope": _QUERY_SCOPE_CURRENT, "staleBatchQuery": False},
+                        code="batch_diff_unavailable",
+                    ),
+                    "effect": "read",
+                    "target": args["path"],
+                    "errorCode": "batch_diff_unavailable",
+                    "staleBatchQuery": False,
+                }
+            delta = detail["diff"]
             return {"ok": True, "verified": True, "mutated": False, "status": "verified",
                     "effect": "read", "target": args["path"], "resultState": "non_empty",
                     "data": {**delta, "queryScope": _QUERY_SCOPE_CURRENT, "resultState": "non_empty"},

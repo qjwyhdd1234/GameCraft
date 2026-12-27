@@ -161,14 +161,25 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         async def _emit(ev: dict):
             emitted.append(ev)
             if ev.get("type") == "model_frame":
+                rev = "rev_frame_0" if ev["step"] == 0 else "rev_frame_1"
                 ack = {
                     "ok": True,
+                    "contractVersion": ev.get("contractVersion", "2"),
+                    "frameId": ev["frameId"],
+                    "requestId": ev["requestId"],
                     "runId": ev["runId"],
                     "turnId": ev["turnId"],
+                    "callId": ev["callId"],
+                    "projectId": ev["projectId"],
+                    "sessionId": ev["sessionId"],
                     "step": ev["step"],
                     "seq": ev["seq"],
                     "draftId": ev["draftId"],
-                    "revision": "rev_frame_0" if ev["step"] == 0 else "rev_frame_1",
+                    "editor": ev.get("editor", "workbench"),
+                    "draftVersion": ev.get("draftVersion", ""),
+                    "contentDigest": ev["contentDigest"],
+                    "renderRevision": rev,
+                    "revision": rev,
                 }
                 if visible is not None and ev["step"] >= 1:
                     ack["visible"] = visible
@@ -291,7 +302,7 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deliv["status"], "saved_unbound")
         self.assertTrue(deliv["draftSaved"])
         self.assertFalse(deliv["previewBound"])
-        self.assertIsNone(deliv["canvasVisible"])
+        self.assertFalse(deliv["canvasVisible"])
         self.assertFalse(deliv["placedInStudio"])
         self.assertTrue(deliv["recoveryAvailable"])
         self.assertIn("画布 WebSocket 已断开", deliv["bindError"] or "")
@@ -637,14 +648,25 @@ class RuntimeDeliveryRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
         async def emit_step0_visible_only(ev: dict):
             if ev.get("type") == "model_frame":
+                rev = "rev_frame_0" if ev["step"] == 0 else "rev_frame_1"
                 return {
                     "ok": True,
+                    "contractVersion": ev.get("contractVersion", "2"),
+                    "frameId": ev["frameId"],
+                    "requestId": ev["requestId"],
                     "runId": ev["runId"],
                     "turnId": ev["turnId"],
+                    "callId": ev["callId"],
+                    "projectId": ev["projectId"],
+                    "sessionId": ev["sessionId"],
                     "step": ev["step"],
                     "seq": ev["seq"],
                     "draftId": ev["draftId"],
-                    "revision": "rev_frame_0" if ev["step"] == 0 else "rev_frame_1",
+                    "editor": ev.get("editor", "workbench"),
+                    "draftVersion": ev.get("draftVersion", ""),
+                    "contentDigest": ev["contentDigest"],
+                    "renderRevision": rev,
+                    "revision": rev,
                     "visible": ev["step"] == 0,
                 }
             return None

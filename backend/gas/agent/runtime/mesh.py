@@ -876,21 +876,29 @@ def _check_commit_boundary(ctx: dict[str, Any], stage: str) -> dict[str, Any] | 
         code = str(abort.get("code") or "SCOPE_CHANGED").upper()
         status = str(abort.get("status") or "stale_target")
         msg = str(abort.get("summary") or "提交边界校验未通过，已放弃本次写入。")
+        extra_flags = {
+            "status": status,
+            "mutated": False,
+            "verified": False,
+            "localSaved": False,
+            "draftSaved": False,
+            "previewRendered": False,
+            "canvasRendered": False,
+            "canvasVisible": False,
+            "studioApplied": False,
+        }
+        data_flags = {"code": code, "status": status}
+        if code == "USER_STEER_PENDING":
+            extra_flags["interruptedBySteer"] = True
+            extra_flags["canReinitFromStep0"] = True
+            data_flags["interruptedBySteer"] = True
+            data_flags["canReinitFromStep0"] = True
         return _err(
             code,
             msg,
             stage=stage,
-            data={"code": code, "status": status},
-            extra={
-                "status": status,
-                "mutated": False,
-                "verified": False,
-                "localSaved": False,
-                "draftSaved": False,
-                "previewRendered": False,
-                "canvasRendered": False,
-                "studioApplied": False,
-            },
+            data=data_flags,
+            extra=extra_flags,
         )
     return None
 
@@ -971,7 +979,7 @@ async def _emit_model_frame_with_ack(
         )
 
     init_state_map = ctx.setdefault("_meshStep0Acked", {})
-    init_key = (str(ctx.get("turnId") or ctx.get("runId") or ""), draft_id)
+    init_key = (str(ctx.get("turnId") or ctx.get("runId") or ""), str(ctx.get("callId") or ""), draft_id)
     render_rev_after_step0 = base_render_rev
     if not init_state_map.get(init_key):
         step0_event = build_model_frame_event(
@@ -989,6 +997,10 @@ async def _emit_model_frame_with_ack(
         ok0, reason0, info0 = await _send_and_validate(step0_event, base_render_rev, 0)
         if not ok0:
             ctx["_lastMeshFrameError"] = reason0
+            ctx["canvasVisible"] = False
+            ctx["canvasRendered"] = False
+            ctx["previewRendered"] = False
+            ctx["_previewFrameAcked"] = False
             return False
         render_rev_after_step0 = str(info0.get("renderRevision") or base_render_rev)
         init_state_map[init_key] = True
@@ -1011,6 +1023,10 @@ async def _emit_model_frame_with_ack(
     ok1, reason1, info1 = await _send_and_validate(step1_event, render_rev_after_step0, 1)
     if not ok1:
         ctx["_lastMeshFrameError"] = reason1
+        ctx["canvasVisible"] = False
+        ctx["canvasRendered"] = False
+        ctx["previewRendered"] = False
+        ctx["_previewFrameAcked"] = False
         return False
 
     ctx["_lastMeshFrameError"] = ""
@@ -1018,6 +1034,7 @@ async def _emit_model_frame_with_ack(
         ctx["_frameRevision"] = info1["renderRevision"]
     ctx["_previewFrameAcked"] = True
     ctx["canvasRendered"] = True
+    ctx["previewRendered"] = True
     ctx["_modelStep"] = max(int(ctx.get("_modelStep") or 0), 1)
     ctx["lastDeliveryMode"] = eff_mode
     timing = ctx.setdefault("timing", {})
@@ -1030,6 +1047,8 @@ async def _emit_model_frame_with_ack(
         ctx["canvasVisible"] = True
         if "firstVisibleMonotonic" not in timing:
             timing["firstVisibleMonotonic"] = time.monotonic()
+    else:
+        ctx["canvasVisible"] = False
     return True
 
 
@@ -2807,8 +2826,10 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "toonProfile": toon_profile,
             "localSaved": True,
             "draftSaved": True,
-            "previewRendered": preview_rendered,
-            "canvasRendered": preview_rendered,
+            "draftVersionState": "assigned" if version_id else "unassigned",
+            "previewRendered": bool(preview_rendered),
+            "canvasRendered": bool(preview_rendered),
+            "canvasVisible": bool(preview_rendered and ctx.get("canvasVisible") is True),
             "recoveryAvailable": True,
             "studioApplied": False,
             "targetCompatibility": "not_tested",

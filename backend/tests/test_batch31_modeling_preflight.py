@@ -235,11 +235,21 @@ class TestBatch31ModelingPreflight(unittest.IsolatedAsyncioTestCase):
             fail_ctrl.revision = rev
             return {
                 "ok": True,
+                "contractVersion": ev.get("contractVersion", "2"),
+                "frameId": ev["frameId"],
+                "requestId": ev["requestId"],
                 "runId": ev["runId"],
                 "turnId": ev["turnId"],
+                "callId": ev["callId"],
+                "projectId": ev["projectId"],
+                "sessionId": ev["sessionId"],
                 "step": ev["step"],
                 "seq": ev["seq"],
                 "draftId": ev["draftId"],
+                "editor": ev.get("editor", "workbench"),
+                "draftVersion": ev.get("draftVersion", ""),
+                "contentDigest": ev["contentDigest"],
+                "renderRevision": rev,
                 "revision": rev,
             }
 

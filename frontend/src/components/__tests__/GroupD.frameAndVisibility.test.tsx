@@ -165,6 +165,7 @@ describe("Group D: Frame contract validation & real visibility ACK (C01, C02, D0
       sessionId: "sess-1",
       draftId: "draft-1",
       draftVersion: "dv-2",
+      draftVersionState: "assigned",
       contentDigest: "sha256:abc",
       renderRevision: "rev-render-9",
       revision: "rev-render-9",
@@ -172,6 +173,65 @@ describe("Group D: Frame contract validation & real visibility ACK (C01, C02, D0
       deliveryMode: "streaming_incremental",
       ok: true,
       visible: true,
+    });
+  });
+
+  it("enforces strict v2 checks and supports steer re-init on a new callId at step=0 seq=0", () => {
+    const ctx = {
+      activeProjectId: "p",
+      activeSessionId: "s",
+      activeRequestId: "r",
+      liveBuild: { turnId: "t", callId: "c1", step: 1, seq: 1, draftId: "d1", revision: "r1" },
+    };
+    const base: IncomingModelFrame = {
+      type: "model_frame",
+      contractVersion: "2",
+      frameId: "f2",
+      requestId: "r",
+      projectId: "p",
+      sessionId: "s",
+      editor: "workbench",
+      turnId: "t",
+      runId: "t",
+      callId: "c1",
+      target: { draftId: "d1" },
+      draftId: "d1",
+      baseRevision: "r1",
+      contentDigest: "h2",
+      step: 2,
+      seq: 2,
+      parts: [{ name: "next" }],
+    };
+
+    expect(validateModelFrame(base, ctx)).toMatchObject({ ok: true, mode: "append", step: 2, seq: 2 });
+    expect(validateModelFrame({ ...base, seq: 9 }, ctx)).toMatchObject({ ok: false, code: "seq_gap" });
+    expect(validateModelFrame({ ...base, seq: "bad" as unknown as number }, ctx)).toMatchObject({ ok: false, code: "seq_invalid" });
+    expect(validateModelFrame({ ...base, draftId: "wrong" }, ctx)).toMatchObject({ ok: false, code: "draft_mismatch" });
+    expect(validateModelFrame({ ...base, requestId: undefined }, ctx)).toMatchObject({ ok: false, code: "missing_request" });
+    expect(validateModelFrame({ ...base, editor: "vfx" }, ctx)).toMatchObject({ ok: false, code: "wrong_editor" });
+    expect(validateModelFrame({ ...base, contentDigest: undefined }, ctx)).toMatchObject({ ok: false, code: "missing_digest" });
+    expect(validateModelFrame({ ...base, step: 1, seq: 1 }, { ...ctx, liveBuild: null })).toMatchObject({
+      ok: false,
+      code: "v2_direct_first",
+    });
+
+    // Steer-triggered new callId in same activeRequestId may re-init cleanly from step=0, seq=0
+    expect(
+      validateModelFrame(
+        { ...base, frameId: "f0-new", callId: "c2", draftId: "d2", target: { draftId: "d2" }, step: 0, seq: 0, parts: [] },
+        ctx
+      )
+    ).toMatchObject({ ok: true, mode: "init", step: 0, seq: 0, reinitializedForNewCall: true });
+
+    // Unsaved draft ACK explicitly carries draftVersionState="unassigned" and editor
+    const unassignedAck = buildModelFrameAck(
+      { ...base, draftVersion: "", editor: "workbench" },
+      { requestId: "r", turnId: "t", renderRevision: "r2", ok: true, visible: true }
+    );
+    expect(unassignedAck).toMatchObject({
+      editor: "workbench",
+      draftVersion: "",
+      draftVersionState: "unassigned",
     });
   });
 });

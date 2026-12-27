@@ -1,6 +1,8 @@
 """Freeze engine, project, explicit mode, attachments and task at intake. No text parsing."""
 
+from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 from . import authz
 from .contracts import digest, uid
@@ -117,6 +119,316 @@ def _resolve_selection_and_images(agent, req, project, sid, root, data_dir):
     return picks, selection_details, tuple(images)
 
 
+def _pick_key(req: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for key in keys:
+        if key in req and req[key] is not None:
+            return req[key]
+    return default
+
+
+def _norm_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _norm_approvals(raw: Any) -> dict[str, Any] | list[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        return deepcopy(raw)
+    if isinstance(raw, (list, tuple)):
+        return [deepcopy(x) for x in raw]
+    return []
+
+
+def extract_turn_constraints(req: dict[str, Any]) -> dict[str, Any]:
+    """Extract a normalized, deep-copied permission and runtime constraint snapshot from a turn request."""
+    if not isinstance(req, dict):
+        raise ValueError("请求必须为字典对象。")
+
+    project_id = str(_pick_key(req, "project_id", "projectId", default="") or "").strip()
+    session_id = str(_pick_key(req, "session_id", "sessionId", default="") or "").strip()
+    mode = str(_pick_key(req, "mode", default="agent") or "agent").strip() or "agent"
+    preview_only = bool(_pick_key(req, "preview_only", "previewOnly", default=False))
+    explicit_read_only = bool(_pick_key(req, "read_only", "readOnly", default=False))
+    read_only_effective = bool(mode != "agent" or preview_only or explicit_read_only)
+
+    raw_allow_studio = _pick_key(req, "allow_studio", "allowStudio", default=None)
+    allow_studio = True if raw_allow_studio is None else bool(raw_allow_studio)
+
+    raw_model_frames = _pick_key(req, "modelFrames", "model_frames", default=False)
+    model_frames = bool(raw_model_frames)
+    raw_strict_ack = _pick_key(req, "strictFrameAck", "strict_frame_ack", default=False)
+    strict_frame_ack = bool(raw_strict_ack)
+
+    raw_sel = _pick_key(req, "selection", default=[])
+    selection = deepcopy(list(raw_sel)) if isinstance(raw_sel, (list, tuple)) else []
+    raw_sel_details = _pick_key(req, "selection_details", "selectionDetails", default=[])
+    selection_details = deepcopy(list(raw_sel_details)) if isinstance(raw_sel_details, (list, tuple)) else []
+    raw_pick_ids = _pick_key(req, "pick_ids", "pickIds", default=[])
+    pick_ids = deepcopy(list(raw_pick_ids)) if isinstance(raw_pick_ids, (list, tuple)) else []
+    raw_focused = _pick_key(req, "focused_part_paths", "focusedPartPaths", default=[])
+    focused_part_paths = _norm_str_list(raw_focused)
+
+    active_editor = str(_pick_key(req, "active_editor", "activeEditor", default="") or "").strip()
+    raw_model_ctx = _pick_key(req, "model_context", "modelContext", default={})
+    model_context = deepcopy(raw_model_ctx) if isinstance(raw_model_ctx, dict) else {}
+
+    locked_fields = _norm_str_list(_pick_key(req, "locked_fields", "lockedFields", default=[]))
+    locked_objects = _norm_str_list(_pick_key(req, "locked_objects", "lockedObjects", default=[]))
+    locked_part_paths = _norm_str_list(_pick_key(req, "locked_part_paths", "lockedPartPaths", default=[]))
+    editable_fields = _norm_str_list(_pick_key(req, "editable_fields", "editableFields", default=[]))
+    require_approval_tools = _norm_str_list(
+        _pick_key(req, "require_approval_tools", "requireApprovalTools", default=[])
+    )
+    approvals = _norm_approvals(_pick_key(req, "approvals", default=None))
+    approval_id = str(_pick_key(req, "approval_id", "approvalId", default="") or "").strip()
+
+    provider = str(_pick_key(req, "provider_override", "provider", default="") or "").strip()
+    model = str(_pick_key(req, "model_override", "model", default="") or "").strip()
+    effort = str(_pick_key(req, "effort_override", "effort", default="") or "").strip()
+
+    raw_speed = _pick_key(req, "speed", default=None)
+    speed = str(raw_speed).strip() if raw_speed is not None and str(raw_speed).strip() else None
+
+    raw_wf_domain = _pick_key(req, "workflow_domain", "workflowDomain", default=None)
+    workflow_domain = str(raw_wf_domain).strip() if raw_wf_domain is not None and str(raw_wf_domain).strip() else None
+
+    raw_mentioned = _pick_key(req, "mentioned_files", "mentionedFiles", default=[])
+    mentioned_files = deepcopy(list(raw_mentioned)) if isinstance(raw_mentioned, (list, tuple)) else []
+    raw_ref_imgs = _pick_key(req, "reference_images", "referenceImages", default=[])
+    reference_images = deepcopy(list(raw_ref_imgs)) if isinstance(raw_ref_imgs, (list, tuple)) else []
+    raw_att_imgs = _pick_key(req, "attached_images", "attachedImages", default=[])
+    attached_images = deepcopy(list(raw_att_imgs)) if isinstance(raw_att_imgs, (list, tuple)) else []
+
+    raw_mem = _pick_key(req, "memory_enabled", "memoryEnabled", default=None)
+    memory_enabled = bool(raw_mem) if raw_mem is not None else None
+    is_worker = bool(_pick_key(req, "is_worker", "worker", default=False))
+    origin = str(_pick_key(req, "origin", default="") or "").strip()
+
+    out: dict[str, Any] = {
+        "project_id": project_id,
+        "session_id": session_id,
+        "mode": mode,
+        "preview_only": preview_only,
+        "read_only": read_only_effective,
+        "allow_studio": allow_studio,
+        "model_frames": model_frames,
+        "modelFrames": model_frames,
+        "strict_frame_ack": strict_frame_ack,
+        "strictFrameAck": strict_frame_ack,
+        "selection": selection,
+        "selection_details": selection_details,
+        "pick_ids": pick_ids,
+        "focused_part_paths": focused_part_paths,
+        "active_editor": active_editor,
+        "model_context": model_context,
+        "locked_fields": locked_fields,
+        "locked_objects": locked_objects,
+        "locked_part_paths": locked_part_paths,
+        "editable_fields": editable_fields,
+        "require_approval_tools": require_approval_tools,
+        "approvals": approvals,
+        "provider": provider,
+        "model": model,
+        "effort": effort,
+        "mentioned_files": mentioned_files,
+        "reference_images": reference_images,
+        "attached_images": attached_images,
+        "is_worker": is_worker,
+    }
+    if approval_id:
+        out["approval_id"] = approval_id
+    if speed is not None:
+        out["speed"] = speed
+    if workflow_domain is not None:
+        out["workflow_domain"] = workflow_domain
+    if memory_enabled is not None:
+        out["memory_enabled"] = memory_enabled
+    if origin:
+        out["origin"] = origin
+    if req.get("read_only_probe") is not None:
+        out["read_only_probe"] = bool(req.get("read_only_probe"))
+    if req.get("project_root_override") is not None:
+        out["project_root_override"] = str(req.get("project_root_override"))
+    for meta_key in ("frameEpoch", "viewGeneration", "permissionVersion"):
+        if meta_key in req and req[meta_key] is not None:
+            out[meta_key] = deepcopy(req[meta_key])
+    return out
+
+
+def _normalize_steer_notes(steer_notes: list[dict[str, Any]] | tuple[Any, ...]) -> list[dict[str, Any]]:
+    if not isinstance(steer_notes, (list, tuple)):
+        raise ValueError("steer_notes 必须为列表。")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw_note in steer_notes:
+        if isinstance(raw_note, str):
+            text = raw_note
+            note_id = uid("note")
+            entry: dict[str, Any] = {"noteId": note_id, "id": note_id, "text": text}
+        elif isinstance(raw_note, dict):
+            entry = deepcopy(raw_note)
+            raw_id = str(raw_note.get("noteId") or raw_note.get("id") or "").strip()
+            note_id = raw_id or uid("note")
+            if note_id in seen_ids:
+                raise ValueError(f"追加指令存在重复 noteId：{note_id}")
+            entry["noteId"] = note_id
+            entry["id"] = note_id
+            entry["text"] = str(raw_note.get("text") or "")
+        else:
+            raise ValueError("每条追加指令必须为字典或字符串。")
+        seen_ids.add(note_id)
+        normalized.append(entry)
+    return normalized
+
+
+def build_followup_turn_request(
+    parent_request: dict[str, Any],
+    steer_notes: list[dict[str, Any]],
+    *,
+    parent_run_id: str = "",
+) -> dict[str, Any]:
+    """Build a follow-up turn request that preserves 100% of parent constraints without polluting user_text.
+
+    Guarantees:
+    - Never downgrades or forces `speed="fast"`.
+    - Keeps original `user_text` verbatim; stores steer notes structurally with unique `noteId`s.
+    - Binds fresh child `request_id` with `parentRequestId`, `parentRunId`, and `steerNoteIds`.
+    - Ensures follow-up effective permission boundary is equal to or stricter than the parent request.
+    """
+    parent_constraints = extract_turn_constraints(parent_request)
+    normalized_notes = _normalize_steer_notes(steer_notes)
+    steer_note_ids = [n["noteId"] for n in normalized_notes]
+
+    parent_request_id = str(
+        _pick_key(parent_request, "request_id", "requestId", default="") or ""
+    ).strip()
+    resolved_parent_run_id = str(
+        parent_run_id or _pick_key(parent_request, "run_id", "runId", default="") or ""
+    ).strip()
+    new_request_id = uid("request")
+    while parent_request_id and new_request_id == parent_request_id:
+        new_request_id = uid("request")
+
+    raw_parent_text = parent_request.get("user_text")
+    if raw_parent_text is None:
+        raw_parent_text = parent_request.get("message")
+    original_user_text = "" if raw_parent_text is None else str(raw_parent_text)
+
+    raw_parent_steer_seq = _pick_key(parent_request, "steeringSeq", "steering_seq", default=0)
+    try:
+        parent_steer_seq = int(raw_parent_steer_seq or 0)
+    except (TypeError, ValueError):
+        parent_steer_seq = 0
+    next_steer_seq = parent_steer_seq + len(normalized_notes)
+
+    followup: dict[str, Any] = {
+        "project_id": parent_constraints["project_id"],
+        "session_id": parent_constraints["session_id"],
+        "request_id": new_request_id,
+        "parentRequestId": parent_request_id,
+        "parentRunId": resolved_parent_run_id,
+        "isFollowupTurn": True,
+        "user_text": original_user_text,
+        "steeringNotes": normalized_notes,
+        "steerNoteIds": steer_note_ids,
+        "steerMeta": {
+            "kind": "steer_followup",
+            "parentRequestId": parent_request_id,
+            "parentRunId": resolved_parent_run_id,
+            "steerNoteIds": list(steer_note_ids),
+            "noteCount": len(normalized_notes),
+        },
+        "steeringSeq": next_steer_seq,
+        "mode": parent_constraints["mode"],
+        "preview_only": parent_constraints["preview_only"],
+        "read_only": parent_constraints["read_only"],
+        "allow_studio": parent_constraints["allow_studio"],
+        "model_frames": parent_constraints["model_frames"],
+        "modelFrames": parent_constraints["modelFrames"],
+        "strict_frame_ack": parent_constraints["strict_frame_ack"],
+        "strictFrameAck": parent_constraints["strictFrameAck"],
+        "selection": deepcopy(parent_constraints["selection"]),
+        "selection_details": deepcopy(parent_constraints["selection_details"]),
+        "pick_ids": deepcopy(parent_constraints["pick_ids"]),
+        "focused_part_paths": deepcopy(parent_constraints["focused_part_paths"]),
+        "active_editor": parent_constraints["active_editor"],
+        "model_context": deepcopy(parent_constraints["model_context"]),
+        "locked_fields": deepcopy(parent_constraints["locked_fields"]),
+        "locked_objects": deepcopy(parent_constraints["locked_objects"]),
+        "locked_part_paths": deepcopy(parent_constraints["locked_part_paths"]),
+        "editable_fields": deepcopy(parent_constraints["editable_fields"]),
+        "require_approval_tools": deepcopy(parent_constraints["require_approval_tools"]),
+        "approvals": deepcopy(parent_constraints["approvals"]),
+        "mentioned_files": deepcopy(parent_constraints["mentioned_files"]),
+        "reference_images": deepcopy(parent_constraints["reference_images"]),
+        "attached_images": deepcopy(parent_constraints["attached_images"]),
+        "provider": parent_constraints["provider"],
+        "model": parent_constraints["model"],
+        "effort": parent_constraints["effort"],
+    }
+    if parent_constraints["provider"]:
+        followup["provider_override"] = parent_constraints["provider"]
+    if parent_constraints["model"]:
+        followup["model_override"] = parent_constraints["model"]
+    if parent_constraints["effort"]:
+        followup["effort_override"] = parent_constraints["effort"]
+    if "approval_id" in parent_constraints:
+        followup["approval_id"] = parent_constraints["approval_id"]
+    if "speed" in parent_constraints:
+        followup["speed"] = parent_constraints["speed"]
+    if "workflow_domain" in parent_constraints:
+        followup["workflow_domain"] = parent_constraints["workflow_domain"]
+    if "memory_enabled" in parent_constraints:
+        followup["memory_enabled"] = parent_constraints["memory_enabled"]
+    if parent_constraints["is_worker"]:
+        followup["is_worker"] = True
+        followup["worker"] = True
+    if "origin" in parent_constraints:
+        followup["origin"] = parent_constraints["origin"]
+    if "read_only_probe" in parent_constraints:
+        followup["read_only_probe"] = parent_constraints["read_only_probe"]
+    if "project_root_override" in parent_constraints:
+        followup["project_root_override"] = parent_constraints["project_root_override"]
+    for meta_key in ("frameEpoch", "viewGeneration", "permissionVersion"):
+        if meta_key in parent_constraints:
+            followup[meta_key] = deepcopy(parent_constraints[meta_key])
+    for tok_key in ("cancelToken", "cancel_token"):
+        if tok_key in parent_request and parent_request[tok_key] is not None:
+            followup["cancelToken"] = parent_request[tok_key]
+            break
+
+    # Verify follow-up boundary is strictly equivalent or stricter than parent.
+    followup_constraints = extract_turn_constraints(followup)
+    if parent_constraints["read_only"] and not followup_constraints["read_only"]:
+        raise ValueError("续轮约束校验失败：只读边界被弱化。")
+    if parent_constraints["preview_only"] and not followup_constraints["preview_only"]:
+        raise ValueError("续轮约束校验失败：previewOnly 边界被弱化。")
+    if parent_constraints["mode"] != "agent" and followup_constraints["mode"] != parent_constraints["mode"]:
+        raise ValueError("续轮约束校验失败：非写模式被改变。")
+    if not parent_constraints["allow_studio"] and followup_constraints["allow_studio"]:
+        raise ValueError("续轮约束校验失败：allowStudio 边界被弱化。")
+    if parent_constraints["is_worker"] and not followup_constraints["is_worker"]:
+        raise ValueError("续轮约束校验失败：worker 边界被弱化。")
+    if parent_request_id and followup["request_id"] == parent_request_id:
+        raise ValueError("续轮约束校验失败：子请求不得复用父 request_id。")
+    if followup["user_text"] != original_user_text:
+        raise ValueError("续轮约束校验失败：原始 user_text 被污染。")
+    return followup
+
+
 def resolve(agent, req):
     sid = req["session_id"]
     sess = agent.db.get_session(sid)
@@ -167,13 +479,20 @@ def resolve(agent, req):
         agent, req, project, sid, root, data_dir
     )
     cfg_engine = cfg["engine"]
-    provider = req.get("provider_override") or cfg_engine.get("provider") or sess.get("provider")
+    provider = (
+        req.get("provider_override")
+        or req.get("provider")
+        or cfg_engine.get("provider")
+        or sess.get("provider")
+    )
     if not provider:
         raise ValueError("请先选择模型通道。")
-    model = req.get("model_override") or (
-        cfg_engine.get("model") if cfg_engine.get("provider") == provider else ""
+    model = (
+        req.get("model_override")
+        or req.get("model")
+        or (cfg_engine.get("model") if cfg_engine.get("provider") == provider else "")
     )
-    effort = req.get("effort_override") or cfg_engine.get("effort") or "high"
+    effort = req.get("effort_override") or req.get("effort") or cfg_engine.get("effort") or "high"
     client = Provider(cfg_engine, provider, model, effort)
     if images and not client.supports_images():
         raise ValueError(
@@ -272,6 +591,35 @@ def resolve(agent, req):
         bindingRev=binding_rev,
     )
 
+    raw_mode = req.get("mode", "agent")
+    mode = str(raw_mode or "agent").strip() or "agent"
+    raw_preview_only = bool(
+        req.get("previewOnly") if "previewOnly" in req and req.get("previewOnly") is not None else req.get("preview_only")
+    )
+    explicit_read_only = bool(
+        req.get("readOnly") if "readOnly" in req and req.get("readOnly") is not None else req.get("read_only")
+    )
+    # authz.is_read_only checks (mode != "agent" or previewOnly is True), so force previewOnly when explicit read_only=True.
+    effective_preview_only = bool(raw_preview_only or (explicit_read_only and mode == "agent"))
+    effective_read_only = bool(mode != "agent" or raw_preview_only or explicit_read_only)
+    raw_allow_studio = _pick_key(req, "allow_studio", "allowStudio", default=None)
+    allow_studio = (True if raw_allow_studio is None else bool(raw_allow_studio)) if engine_kind == "roblox" else False
+    raw_locked_fields = _pick_key(req, "locked_fields", "lockedFields", default=[])
+    raw_locked_objects = _pick_key(req, "locked_objects", "lockedObjects", default=[])
+    raw_locked_part_paths = _pick_key(req, "locked_part_paths", "lockedPartPaths", default=[])
+    raw_editable_fields = _pick_key(req, "editable_fields", "editableFields", default=[])
+    raw_require_approval = _pick_key(req, "require_approval_tools", "requireApprovalTools", default=[])
+    raw_approvals = _pick_key(req, "approvals", default=None)
+    raw_model_context = _pick_key(req, "model_context", "modelContext", default={})
+    raw_active_editor = str(_pick_key(req, "active_editor", "activeEditor", default="") or "").strip()
+    raw_focused_parts = _pick_key(req, "focused_part_paths", "focusedPartPaths", default=[])
+    raw_mentioned_files = _pick_key(req, "mentioned_files", "mentionedFiles", default=[])
+    raw_parent_request_id = str(_pick_key(req, "parentRequestId", "parent_request_id", default="") or "").strip()
+    raw_parent_run_id = str(_pick_key(req, "parentRunId", "parent_run_id", default="") or "").strip()
+    raw_steer_note_ids = _pick_key(req, "steerNoteIds", "steer_note_ids", default=None)
+    raw_steering_notes = _pick_key(req, "steeringNotes", "steering_notes", default=None)
+    raw_steer_meta = _pick_key(req, "steerMeta", "steer_meta", default=None)
+
     ctx = dict(
         sessionId=sid,
         projectId=project["id"],
@@ -291,10 +639,11 @@ def resolve(agent, req):
         memoryMode=memory_mode,
         memoryExplicitlyDisabled=memory_explicitly_disabled,
         requestId=request,
-        mode=req.get("mode", "agent"),
-        previewOnly=bool(req.get("preview_only")),
+        mode=mode,
+        previewOnly=effective_preview_only,
+        readOnly=effective_read_only,
         origin=req.get("origin") or ("worker" if worker else "chat"),
-        allowStudio=bool(req.get("allow_studio", True)) if engine_kind == "roblox" else False,
+        allowStudio=allow_studio,
         worker=worker,
         control=getattr(agent, "control_plane", None),
         selection=picks,
@@ -305,14 +654,15 @@ def resolve(agent, req):
         pendingPlanCancelled=False,
         approvalId=approval_id,
         approval=approval,
-        lockedObjects=[str(x).strip() for x in (req.get("locked_objects") or []) if str(x).strip()],
-        lockedPartPaths=[str(x).strip() for x in (req.get("locked_part_paths") or []) if str(x).strip()],
-        editableFields=[str(x).strip() for x in (req.get("editable_fields") or []) if str(x).strip()],
-        requireApprovalTools=[
-            str(x).strip() for x in (req.get("require_approval_tools") or []) if str(x).strip()
-        ],
-        mentionedFiles=list(req.get("mentioned_files") or []),
-        modelContext=req.get("model_context") or {},
+        approvals=_norm_approvals(raw_approvals),
+        lockedFields=_norm_str_list(raw_locked_fields),
+        lockedObjects=_norm_str_list(raw_locked_objects),
+        lockedPartPaths=_norm_str_list(raw_locked_part_paths),
+        editableFields=_norm_str_list(raw_editable_fields),
+        requireApprovalTools=_norm_str_list(raw_require_approval),
+        mentionedFiles=deepcopy(list(raw_mentioned_files)) if isinstance(raw_mentioned_files, (list, tuple)) else [],
+        modelContext=deepcopy(raw_model_context) if isinstance(raw_model_context, dict) else {},
+        activeEditor=raw_active_editor,
         modelFrames=bool(req.get("modelFrames") if "modelFrames" in req else req.get("model_frames")),
         strictFrameAck=bool(
             req.get("strictFrameAck") if "strictFrameAck" in req else req.get("strict_frame_ack", False)
@@ -342,13 +692,30 @@ def resolve(agent, req):
             if req.get("viewGeneration") is not None
             else {}
         ),
+        **({"parentRequestId": raw_parent_request_id} if raw_parent_request_id else {}),
+        **({"parentRunId": raw_parent_run_id} if raw_parent_run_id else {}),
+        **(
+            {"steerNoteIds": deepcopy(list(raw_steer_note_ids))}
+            if isinstance(raw_steer_note_ids, (list, tuple))
+            else {}
+        ),
+        **(
+            {"steeringNotes": deepcopy(list(raw_steering_notes))}
+            if isinstance(raw_steering_notes, (list, tuple))
+            else {}
+        ),
+        **(
+            {"steerMeta": deepcopy(raw_steer_meta)}
+            if isinstance(raw_steer_meta, dict)
+            else {}
+        ),
         dataDir=data_dir,
         context_ok=current,
         studioId="",
         studioFile="",
         constraints=[],
         instruction=text,
-        focusedPartPaths=req.get("focused_part_paths") or [],
+        focusedPartPaths=_norm_str_list(raw_focused_parts),
     )
     return ctx, client
 

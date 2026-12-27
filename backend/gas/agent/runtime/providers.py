@@ -8,7 +8,8 @@ from typing import Any
 
 from ...engines.cc_switch import resolve_cc_switch_provider
 from .. import models as m
-from . import evidence as ev_mod
+from ..runtime_policy import AgentRuntimePolicy
+from . import context_budget as cb, evidence as ev_mod
 from .contracts import Binding
 
 
@@ -145,6 +146,73 @@ class Provider:
             "supportsImages": supported,
             "reason": reason,
             "degradedStatus": None if supported else "image_unavailable",
+        }
+
+    def model_window_info(self, policy: AgentRuntimePolicy | None = None) -> dict[str, Any]:
+        """Resolve context window capability and provenance for the bound model."""
+        pol = policy if isinstance(policy, AgentRuntimePolicy) else AgentRuntimePolicy().clamp()
+        tokens, source = pol.resolve_model_window(self.binding.model, self.binding.provider)
+        return {
+            "provider": self.binding.provider,
+            "model": self.binding.model,
+            "windowTokens": int(tokens),
+            "windowSource": source,
+            "outputReserveTokens": int(pol.output_reserve_tokens),
+            "safetyMarginTokens": int(pol.safety_margin_tokens),
+            "turnSoftTokenBudget": int(pol.turn_soft_token_budget),
+        }
+
+    def model_window_tokens(self, policy: AgentRuntimePolicy | None = None) -> int:
+        """Return a positive integer context window token limit (never None)."""
+        return int(self.model_window_info(policy=policy)["windowTokens"])
+
+    def _measure_outbound_request(
+        self,
+        system: Any,
+        prompt: Any,
+        *,
+        attempt_id: str,
+        image_count: int,
+        adapter_kind: str,
+    ) -> dict[str, Any]:
+        """Measure sanitized outbound serialization counts at the exact adapter boundary.
+
+        Contains lengths, byte sizes, conservative token estimates, and window provenance only.
+        Never includes raw prompts, source code, credentials, image bytes, or private handles.
+        """
+        sys_s = str(system or "")
+        prm_s = str(prompt or "")
+        sys_chars = len(sys_s)
+        prm_chars = len(prm_s)
+        sys_bytes = len(sys_s.encode("utf-8"))
+        prm_bytes = len(prm_s.encode("utf-8"))
+        if adapter_kind == "cli":
+            joined = sys_s + "\n" + prm_s
+            wire_chars = len(joined)
+            wire_bytes = len(joined.encode("utf-8"))
+            est_tokens = cb.estimate_tokens_conservative(joined)
+        else:
+            wire_chars = sys_chars + prm_chars
+            wire_bytes = sys_bytes + prm_bytes
+            est_tokens = cb.estimate_tokens_conservative(sys_s) + cb.estimate_tokens_conservative(prm_s)
+        win = self.model_window_info()
+        return {
+            "attemptId": attempt_id,
+            "adapterKind": adapter_kind,
+            "provider": self.binding.provider,
+            "model": self.binding.model,
+            "systemChars": sys_chars,
+            "systemUtf8Bytes": sys_bytes,
+            "promptChars": prm_chars,
+            "promptUtf8Bytes": prm_bytes,
+            "wireChars": wire_chars,
+            "wireUtf8Bytes": wire_bytes,
+            "imageCount": int(image_count),
+            "estimatedInputTokens": est_tokens,
+            "isEstimated": True,
+            "windowTokens": win["windowTokens"],
+            "windowSource": win["windowSource"],
+            "sanitized": True,
         }
 
     async def ask(
@@ -375,6 +443,13 @@ class Provider:
             send_images = tuple(send_paths)
 
             if b.provider.startswith("cli_"):
+                req_measurement = self._measure_outbound_request(
+                    system,
+                    prompt,
+                    attempt_id=eff_attempt,
+                    image_count=len(send_images),
+                    adapter_kind="cli",
+                )
                 # Never point a planning subprocess at the game or grant write access.
                 try:
                     with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
@@ -392,6 +467,7 @@ class Provider:
                         )
                 except BaseException as exc:
                     setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
+                    setattr(exc, "request_measurement", req_measurement)
                     raise
                 if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
                     err_msg = (
@@ -401,17 +477,31 @@ class Provider:
                     )
                     receipt = _make_receipt(request_succeeded=False, error=err_msg)
                     diagnostic = classify_planning_failure(r, err_msg)
-                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt, planningDiagnostic=diagnostic)
+                    r = dict(
+                        r,
+                        attemptId=eff_attempt,
+                        visualReceipt=receipt,
+                        planningDiagnostic=diagnostic,
+                        requestMeasurement=req_measurement,
+                    )
                     pf = PlanningFailure(err_msg, r, diagnostic=diagnostic)
                     setattr(pf, "visual_receipt", receipt)
+                    setattr(pf, "request_measurement", req_measurement)
                     raise pf
                 if b.provider == "cli_agy" and r.get("reported_model") and r["reported_model"] != b.model:
                     err_msg = f"模型不一致，选择 {b.model}，服务报告 {r['reported_model']}，未执行工具。"
                     receipt = _make_receipt(request_succeeded=False, error=err_msg)
                     diagnostic = classify_planning_failure(r, err_msg)
-                    r = dict(r, attemptId=eff_attempt, visualReceipt=receipt, planningDiagnostic=diagnostic)
+                    r = dict(
+                        r,
+                        attemptId=eff_attempt,
+                        visualReceipt=receipt,
+                        planningDiagnostic=diagnostic,
+                        requestMeasurement=req_measurement,
+                    )
                     pf = PlanningFailure(err_msg, r, diagnostic=diagnostic)
                     setattr(pf, "visual_receipt", receipt)
+                    setattr(pf, "request_measurement", req_measurement)
                     raise pf
                 receipt = _make_receipt(request_succeeded=True)
                 usage_src = r.get("usage_source") or b.provider
@@ -425,16 +515,30 @@ class Provider:
                     visualReceipt=receipt,
                     usage_source=usage_src,
                     usage_normalized=usage_norm,
+                    requestMeasurement=req_measurement,
                 )
 
+            req_measurement = self._measure_outbound_request(
+                system,
+                prompt,
+                attempt_id=eff_attempt,
+                image_count=len(send_images),
+                adapter_kind="api",
+            )
             try:
                 async with asyncio.timeout(160):
                     res = await self._api(system, prompt, send_images)
             except BaseException as exc:
                 setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
+                setattr(exc, "request_measurement", req_measurement)
                 raise
             receipt = _make_receipt(request_succeeded=True)
-            return dict(res, attemptId=eff_attempt, visualReceipt=receipt)
+            return dict(
+                res,
+                attemptId=eff_attempt,
+                visualReceipt=receipt,
+                requestMeasurement=req_measurement,
+            )
 
     async def _api(self, system, text, images):
         b, cfg, ch = self.binding, self.engine, self.channel

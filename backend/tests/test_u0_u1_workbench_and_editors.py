@@ -280,7 +280,7 @@ class TestU0U1WorkbenchAndEditors(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res["ok"], res)
             self.assertTrue(events)
             self.assertFalse(res["data"]["previewRendered"])
-            self.assertIsNone(res["data"]["canvasVisible"])
+            self.assertFalse(res["data"]["canvasVisible"])
 
     def test_g05_model_create_schema_compact_and_balanced(self) -> None:
         desc = editors.SCHEMAS["model.create"]

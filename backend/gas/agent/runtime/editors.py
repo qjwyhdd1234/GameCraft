@@ -102,6 +102,8 @@ def build_model_frame_event(
     content_digest = digest(parts)
     eff_mode = delivery_mode if delivery_mode in VALID_DELIVERY_MODES else "atomic_final"
     eff_target = dict(target) if isinstance(target, dict) else {"draftId": draft_id}
+    eff_draft_version = str(draft_version or "")
+    eff_draft_version_state = "assigned" if eff_draft_version else "unassigned"
     event: dict[str, Any] = {
         "type": "model_frame",
         "contractVersion": FRAME_CONTRACT_VERSION,
@@ -124,7 +126,8 @@ def build_model_frame_event(
         # Strictly separated three version values:
         "contentDigest": content_digest,
         "batchDigest": content_digest,
-        "draftVersion": str(draft_version or ""),
+        "draftVersion": eff_draft_version,
+        "draftVersionState": eff_draft_version_state,
         "baseRevision": str(base_render_revision or ""),
         # Legacy alias for existing clients/tests:
         "revision": content_digest,
@@ -137,6 +140,52 @@ def build_model_frame_event(
     return event
 
 
+def reset_frame_state_for_new_call(ctx: dict[str, Any], new_call_id: str | None = None) -> None:
+    """Reset per-call realtime canvas frame cursors so a steered new callId can re-init from step=0.
+
+    Preserves any already-saved draft record (stored under `savedDraft` / `interruptedDrafts`)
+    and never mutates persisted storage.
+    """
+    if not isinstance(ctx, dict):
+        return
+    prev_draft = ctx.get("modelDraft")
+    if isinstance(prev_draft, dict) and prev_draft.get("draftId"):
+        interrupted = ctx.setdefault("interruptedDrafts", [])
+        if prev_draft.get("draftId") not in [d.get("draftId") for d in interrupted if isinstance(d, dict)]:
+            interrupted.append(
+                {
+                    "draftId": prev_draft.get("draftId"),
+                    "versionId": prev_draft.get("versionId"),
+                    "callId": ctx.get("callId"),
+                }
+            )
+    for key in (
+        "_expectedFrameStep",
+        "_modelStep",
+        "_previewFrameAcked",
+        "_frameRevision",
+        "_lastMeshFrameError",
+        "modelDraft",
+    ):
+        ctx.pop(key, None)
+    stages = ctx.get("_editorStages")
+    if isinstance(stages, dict):
+        stages.pop("workbench", None)
+    pending = ctx.get("_pendingModelFrames")
+    if isinstance(pending, dict):
+        pending.clear()
+    ctx["canvasVisible"] = False
+    ctx["canvasRendered"] = False
+    ctx["previewRendered"] = False
+    ctx["previewBound"] = False
+    if new_call_id:
+        ctx["callId"] = str(new_call_id)
+
+
+def _is_non_negative_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
 def validate_model_frame_ack(
     event: dict[str, Any],
     ack: Any,
@@ -146,14 +195,21 @@ def validate_model_frame_ack(
     strict: bool = False,
     acked_keys: set[tuple[str, str, int]] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Validate a `model_frame_ack` reply against event identity, version separation, order, and duplicates."""
+    """Validate a `model_frame_ack` reply against event identity, version separation, order, and duplicates.
+
+    Strict mode is determined solely by the sender event's `contractVersion == "2"` (or explicit
+    `strict=True` negotiated capability), never by the ACK's self-reported `contractVersion`.
+    """
     step = event.get("step")
     call_id = str(event.get("callId") or "")
     draft_id = str(event.get("draftId") or "")
-    dedup_key = (call_id, draft_id, int(step) if isinstance(step, int) and not isinstance(step, bool) else -1)
+    ev_draft_version = str(event.get("draftVersion") or "")
+    ev_draft_version_state = "assigned" if ev_draft_version else "unassigned"
+    dedup_key = (call_id, draft_id, step if _is_non_negative_int(step) else -1)
     empty_info: dict[str, Any] = {
         "renderRevision": "",
         "draftVersion": "",
+        "draftVersionState": ev_draft_version_state,
         "contentDigest": "",
         "visible": False,
         "duplicate": False,
@@ -167,7 +223,8 @@ def validate_model_frame_ack(
     if ack.get("ok") is not True:
         return False, "ACK_NOT_OK", empty_info
 
-    use_strict = bool(strict or str(ack.get("contractVersion") or "") == FRAME_CONTRACT_VERSION)
+    # Sender-controlled strictness: ACK cannot downgrade a v2 frame to legacy validation.
+    use_strict = bool(strict or str(event.get("contractVersion") or "") == FRAME_CONTRACT_VERSION)
 
     # Normalize requestId / request_id alias
     ack_norm = dict(ack)
@@ -178,57 +235,72 @@ def validate_model_frame_ack(
     for key in _CORE_REQUIRED_ACK_FIELDS:
         if key not in ack_norm or ack_norm[key] is None:
             return False, f"MISSING_ACK_FIELD:{key}", empty_info
+        if key in ("step", "seq") and not _is_non_negative_int(ack_norm[key]):
+            return False, f"INVALID_ACK_FIELD_TYPE:{key}", empty_info
         if ack_norm[key] != event.get(key):
             return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
 
-    if use_strict:
+    is_content_step = _is_non_negative_int(step) and step >= 1
+    claims_visible = ack_norm.get("visible") is True
+    require_proof = bool(is_content_step and (use_strict or claims_visible))
+
+    if use_strict or require_proof:
         for key in _STRICT_REQUIRED_ACK_FIELDS:
             if key not in ack_norm or ack_norm[key] is None or (isinstance(ack_norm[key], str) and not ack_norm[key].strip()):
                 return False, f"MISSING_STRICT_ACK_FIELD:{key}", empty_info
+            if key in ("step", "seq") and not _is_non_negative_int(ack_norm[key]):
+                return False, f"INVALID_ACK_FIELD_TYPE:{key}", empty_info
             if ack_norm[key] != event.get(key):
                 return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
-        for key in ("editor", "draftVersion", "contentDigest", "batchDigest"):
-            if key in ack_norm:
-                val = ack_norm[key]
-                ev_val = event.get(key)
-                if val is None or (isinstance(val, str) and not val.strip() and isinstance(ev_val, str) and ev_val.strip()):
-                    return False, f"MISSING_ACK_FIELD:{key}", empty_info
-                if ev_val not in (None, "") and val != ev_val:
-                    return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
-                if key == "draftVersion" and ev_val == "" and val not in ("", None):
-                    return False, "ACK_VERSION_MISMATCH:draftVersion", empty_info
-    else:
-        for key in _OPTIONAL_MATCH_ACK_FIELDS:
-            if key in ack_norm:
-                val = ack_norm[key]
-                ev_val = event.get(key)
-                if val is None or (isinstance(val, str) and not val.strip() and isinstance(ev_val, str) and ev_val.strip()):
-                    return False, f"MISSING_ACK_FIELD:{key}", empty_info
-                if ev_val not in (None, "") and val != ev_val:
-                    return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
-                if key == "draftVersion" and ev_val == "" and val not in ("", None):
-                    return False, "ACK_VERSION_MISMATCH:draftVersion", empty_info
+
+    if require_proof:
+        for key in ("editor", "contentDigest"):
+            val = ack_norm.get(key)
+            ev_val = event.get(key)
+            if not isinstance(val, str) or not val.strip():
+                return False, f"MISSING_STRICT_ACK_FIELD:{key}", empty_info
+            if ev_val not in (None, "") and val != ev_val:
+                return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
+
+    for key in _OPTIONAL_MATCH_ACK_FIELDS:
+        if key in ack_norm:
+            val = ack_norm[key]
+            ev_val = event.get(key)
+            if val is None or (isinstance(val, str) and not val.strip() and isinstance(ev_val, str) and ev_val.strip()):
+                return False, f"MISSING_ACK_FIELD:{key}", empty_info
+            if ev_val not in (None, "") and val != ev_val:
+                return False, f"ACK_IDENTITY_MISMATCH:{key}", empty_info
+            if key == "draftVersion" and ev_val == "" and val not in ("", None):
+                return False, "ACK_VERSION_MISMATCH:draftVersion", empty_info
 
     # Separate local renderRevision from draftVersion & contentDigest.
     raw_render_rev = ack_norm["renderRevision"] if "renderRevision" in ack_norm else ack_norm.get("revision")
-    render_rev = str(raw_render_rev or "")
+    if require_proof:
+        if not isinstance(raw_render_rev, str) or not raw_render_rev.strip():
+            return False, "MISSING_STRICT_ACK_FIELD:renderRevision", empty_info
+    render_rev = str(raw_render_rev or "").strip()
     if render_rev:
         if step == 0 and base_render_revision and render_rev != base_render_revision:
             return False, "RENDER_REVISION_MISMATCH", empty_info
-        if isinstance(step, int) and step >= 1 and base_render_revision and render_rev == base_render_revision:
+        if is_content_step and base_render_revision and render_rev == base_render_revision:
             return False, "RENDER_REVISION_NOT_ADVANCED", empty_info
 
     parts = event.get("parts")
     visible = bool(
-        ack_norm.get("visible") is True
-        and isinstance(step, int)
-        and step >= 1
+        claims_visible
+        and is_content_step
         and isinstance(parts, list)
         and len(parts) > 0
+        and render_rev
+        and (not base_render_revision or render_rev != base_render_revision)
+        and str(ack_norm.get("contentDigest") or "") == str(event.get("contentDigest") or "")
+        and bool(str(ack_norm.get("contentDigest") or "").strip())
     )
+    ack_draft_version = str(ack_norm.get("draftVersion") or "")
     info = {
         "renderRevision": render_rev,
-        "draftVersion": str(ack_norm.get("draftVersion") or ""),
+        "draftVersion": ack_draft_version if ev_draft_version else "",
+        "draftVersionState": "assigned" if (ev_draft_version and ack_draft_version) else "unassigned",
         "contentDigest": str(ack_norm.get("contentDigest") or ""),
         "visible": visible,
         "duplicate": False,
@@ -461,6 +533,7 @@ class _Call:
         if ctx.get("modelContext"):
             self.stages.setdefault(ctx["modelContext"].get("editor", "workbench"), ctx["modelContext"])
         self.sent = self.mutated = False
+        self.persisted = False
         self.outcome_unknown = False
         self.last_error_code = ""
         self.initial_steering_seq = tasks.read_steering_seq(ctx)
@@ -994,12 +1067,26 @@ class _Call:
             # Always clean up pending frame waiter on success, timeout, or error.
             pending.pop(frame_id, None)
         # Re-check stop/steering/scope BEFORE accepting ACK so a late frame never revives a cancelled task!
-        self.check("model_frame_ack")
+        try:
+            self.check("model_frame_ack")
+        except ValueError:
+            if self.last_error_code == "USER_STEER_PENDING" and not self.mutated and not self.persisted:
+                # ACK arrived cleanly and no draft was persisted yet; treat as a safe pre-save steer abort.
+                self.sent = False
+                ctx["_previewFrameAcked"] = False
+                ctx["canvasRendered"] = False
+                ctx["canvasVisible"] = False
+                ctx["previewRendered"] = False
+            raise
         # Legacy silent sink compatibility: non-dict None still treated as unconfirmed (not drawn),
         # while bool False or invalid/empty/mismatched/duplicate ACK raises clearly.
         if ack is None:
             self.sent = False
             ctx["_expectedFrameStep"] = step + 1
+            ctx["_previewFrameAcked"] = False
+            ctx["canvasRendered"] = False
+            ctx["canvasVisible"] = False
+            ctx["previewRendered"] = False
             return None
         ok_ack, reason_code, ack_info = validate_model_frame_ack(
             event,
@@ -1010,6 +1097,10 @@ class _Call:
             acked_keys=acked_keys,
         )
         if not ok_ack:
+            ctx["_previewFrameAcked"] = False
+            ctx["canvasRendered"] = False
+            ctx["canvasVisible"] = False
+            ctx["previewRendered"] = False
             if reason_code in ("RENDER_REVISION_MISMATCH", "RENDER_REVISION_NOT_ADVANCED"):
                 raise ValueError("建模画面版本不符。")
             raise ValueError(f"建模画面未确认（{reason_code}）。")
@@ -1031,10 +1122,22 @@ class _Call:
             timing = ctx.setdefault("timing", {})
             if "firstVisibleMonotonic" not in timing:
                 timing["firstVisibleMonotonic"] = time.monotonic()
+        elif step >= 1:
+            ctx["canvasVisible"] = False
+        try:
+            self.check("model_frame_done")
+        except ValueError:
+            if self.last_error_code == "USER_STEER_PENDING" and not self.persisted:
+                self.sent = False
+                self.mutated = False
+                ctx["_previewFrameAcked"] = False
+                ctx["canvasRendered"] = False
+                ctx["canvasVisible"] = False
+                ctx["previewRendered"] = False
+            raise
         if step:
             self.mutated = True
             ctx["_modelStep"] = step
-        self.check("model_frame_done")
         return revision
 
     async def model(self, name, args):
@@ -1214,6 +1317,7 @@ class _Call:
         self.sent = True
         saved = save_model(title, parts, meta, manager=self.store)
         self.sent, self.mutated = False, True
+        self.persisted = True
         ctx.setdefault("timing", {})["savedAtMonotonic"] = time.monotonic()
         ctx.setdefault("_draftProjects", {})[saved["draftId"]] = ctx.get("projectId")
         ctx.setdefault("_draftVersions", {})[saved["draftId"]] = saved["versionId"]
@@ -1329,13 +1433,17 @@ class _Call:
                     "recoveryAvailable": True,
                 }
         rendered = bool(ctx.get("_previewFrameAcked")) or (after is not None and not frames)
+        canvas_visible = bool(rendered and ctx.get("canvasVisible") is True)
+        draft_version_str = str(saved.get("versionId") or "")
+        draft_version_state = "assigned" if draft_version_str else "unassigned"
         draft_info = _draft_info(saved)
         preflight = draft_info["studioPlacementPreflight"]
         render_rev = str((after or {}).get("revision") or ctx.get("_frameRevision") or "")
         data = {
             **draft_info,
             **saved_link,
-            "draftVersion": saved["versionId"],
+            "draftVersion": draft_version_str,
+            "draftVersionState": draft_version_state,
             "contentDigest": digest(parts),
             "renderRevision": render_rev,
             "revision": saved["versionId"],
@@ -1347,7 +1455,7 @@ class _Call:
             "localSaved": True,
             "previewBound": bool(ctx.get("previewBound")),
             "previewRendered": bool(rendered),
-            "canvasVisible": ctx.get("canvasVisible"),
+            "canvasVisible": canvas_visible,
             "placedInStudio": False,
             "studioApplied": False,
             "bindError": ctx.get("bindError"),
@@ -1365,7 +1473,8 @@ class _Call:
                 token=self.remember(before, after),
             ),
             **saved_link,
-            "draftVersion": saved["versionId"],
+            "draftVersion": draft_version_str,
+            "draftVersionState": draft_version_state,
             "contentDigest": digest(parts),
             "renderRevision": render_rev,
             "deliveryMode": delivery_mode,
@@ -1374,7 +1483,7 @@ class _Call:
             "previewBound": bool(ctx.get("previewBound")),
             "previewRendered": bool(rendered),
             "canvasRendered": bool(rendered),
-            "canvasVisible": ctx.get("canvasVisible"),
+            "canvasVisible": canvas_visible,
             "placedInStudio": False,
             "studioApplied": False,
             "studioPlacementPreflight": preflight,
@@ -1412,6 +1521,8 @@ async def invoke(agent, name, args, ctx) -> dict:
         sqlite3.Error,
     ):
         reason = "工作台参数或回读无效，请检查当前草稿。"
+    if call.last_error_code == "USER_STEER_PENDING" and name == "model.create" and not call.persisted and not call.outcome_unknown and not call.sent:
+        call.mutated = False
     if call.last_error_code == "CANCELLED_BY_STOP" and not call.sent and not call.mutated:
         status = "cancelled"
     elif call.last_error_code in ("USER_STEER_PENDING", "SELECTION_CHANGED") and not call.sent and not call.mutated:
@@ -1425,6 +1536,11 @@ async def invoke(agent, name, args, ctx) -> dict:
     if call.last_error_code:
         extra["errorCode"] = call.last_error_code
         err_data["errorCode"] = call.last_error_code
+    if call.last_error_code == "USER_STEER_PENDING":
+        extra["interruptedBySteer"] = True
+        extra["canReinitFromStep0"] = not call.sent and not call.mutated
+        err_data["interruptedBySteer"] = True
+        err_data["canReinitFromStep0"] = not call.sent and not call.mutated
     if status == "unknown":
         extra.update(
             {
@@ -1445,16 +1561,18 @@ async def invoke(agent, name, args, ctx) -> dict:
             "draftVersionId": saved.get("versionId"),
         }
         draft_info = _draft_info(saved)
+        is_vis = bool(call.ctx.get("previewBound") and call.ctx.get("canvasVisible") is True)
         extra = {
             **extra,
             **saved_link,
             "draftVersion": saved.get("versionId"),
+            "draftVersionState": "assigned" if saved.get("versionId") else "unassigned",
             "draftSaved": True,
             "localSaved": True,
             "previewBound": bool(call.ctx.get("previewBound")),
-            "previewRendered": bool(call.ctx.get("previewBound") and call.ctx.get("canvasVisible")),
-            "canvasRendered": bool(call.ctx.get("previewBound") and call.ctx.get("canvasVisible")),
-            "canvasVisible": call.ctx.get("canvasVisible"),
+            "previewRendered": is_vis,
+            "canvasRendered": is_vis,
+            "canvasVisible": is_vis,
             "placedInStudio": bool(call.ctx.get("placedInStudio", False)),
             "studioApplied": bool(call.ctx.get("placedInStudio", False)),
             "studioPlacementPreflight": draft_info["studioPlacementPreflight"],
@@ -1462,4 +1580,11 @@ async def invoke(agent, name, args, ctx) -> dict:
             "recoveryAvailable": True,
         }
         err_data = {**draft_info, **err_data, **extra}
+    else:
+        extra.setdefault("previewRendered", False)
+        extra.setdefault("canvasRendered", False)
+        extra.setdefault("canvasVisible", False)
+        err_data.setdefault("previewRendered", False)
+        err_data.setdefault("canvasRendered", False)
+        err_data.setdefault("canvasVisible", False)
     return {**_result(reason, err_data, mutated=call.mutated, ok=False), "status": status, **extra}

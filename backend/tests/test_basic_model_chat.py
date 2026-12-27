@@ -30,6 +30,28 @@ from backend.tests.legacy_tree_fixture import _segment_part
 _REAL_PROVIDER_ASK = Provider.ask
 
 
+def _strict_frame_ack(event: dict, render_rev: str) -> dict:
+    return {
+        "ok": True,
+        "contractVersion": event.get("contractVersion", "2"),
+        "frameId": event["frameId"],
+        "requestId": event["requestId"],
+        "runId": event["runId"],
+        "turnId": event["turnId"],
+        "callId": event["callId"],
+        "projectId": event["projectId"],
+        "sessionId": event["sessionId"],
+        "draftId": event["draftId"],
+        "step": event["step"],
+        "seq": event["seq"],
+        "editor": event.get("editor", "workbench"),
+        "draftVersion": event.get("draftVersion", ""),
+        "contentDigest": event["contentDigest"],
+        "renderRevision": render_rev,
+        "revision": render_rev,
+    }
+
+
 class ModelChat(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -84,7 +106,7 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
             async def emit(event):
                 events.append(event["type"])
                 if event["type"] == "model_frame":
-                    return {"ok": True, "revision": f"r{event['step']}", "runId": event["runId"], "step": event["step"], "seq": event["seq"], "draftId": event["draftId"]}
+                    return _strict_frame_ack(event, f"r{event['step']}")
 
             with self.subTest(prompt=text):
                 req_id = f"req_{idx}"
@@ -162,7 +184,7 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         async def emit(event):
             if event["type"] == "model_frame":
                 stages.append(len(event["parts"]))
-                return {"ok": True, "revision": f"r{event['step']}", "runId": event["runId"], "step": event["step"], "seq": event["seq"], "draftId": event["draftId"]}
+                return _strict_frame_ack(event, f"r{event['step']}")
 
         with patch.object(Provider, "ask", new=_REAL_PROVIDER_ASK), patch(
             "gas.agent.runtime.providers.m.run_local_cli_turn", side_effect=cli
@@ -216,7 +238,7 @@ class ModelChat(unittest.IsolatedAsyncioTestCase):
         async def emit(e):
             if e["type"] == "model_frame":
                 frames.append(e["parts"])
-                return {"ok": True, "revision": f"r{e['step']}", "runId": e["runId"], "step": e["step"], "seq": e["seq"], "draftId": e["draftId"]}
+                return _strict_frame_ack(e, f"r{e['step']}")
 
         self.ask_mock.side_effect = reply
         res = await asyncio.wait_for(

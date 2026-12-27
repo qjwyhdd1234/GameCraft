@@ -551,5 +551,367 @@ class TestGroupEDeliveryEvidenceConsistency(unittest.TestCase):
         self.assertEqual(details[0]["goalId"], "g1")
 
 
+class TestB06T3StaleBatchEvidenceAndConsistency(unittest.IsolatedAsyncioTestCase):
+    """Exact B06 T3 replay + strict negative controls for stale historical batch queries."""
+
+    def _assert_summary_consistent(self, s: dict) -> None:
+        self.assertEqual(s["blockingFailuresCount"], len(s["blockingFailures"]))
+        self.assertEqual(len(s["unresolvedFailures"]), s["blockingFailuresCount"])
+        self.assertEqual(s["gate"]["blockingFailuresCount"], s["blockingFailuresCount"])
+        self.assertEqual(s["gate"]["unresolvedFailures"], s["unresolvedFailures"])
+        self.assertEqual(s["gate"]["staleQueryWarningsCount"], s["staleQueryWarningsCount"])
+        self.assertEqual(len(s["gate"]["staleQueryWarnings"]), s["staleQueryWarningsCount"])
+        self.assertEqual(s["hostVerification"]["blockingFailuresCount"], s["blockingFailuresCount"])
+        self.assertEqual(s["hostVerification"]["unresolvedFailures"], s["unresolvedFailures"])
+        self.assertEqual(s["hostVerification"]["staleQueryWarningsCount"], s["staleQueryWarningsCount"])
+        self.assertEqual(s["hostVerification"]["status"], s["status"])
+        self.assertEqual(s["hostVerification"]["ok"], s["ok"])
+
+    async def test_b06_t3_end_to_end_replay_and_external_edit_negative_control(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from gas.agent.runtime import operations, project
+        from gas.agent.runtime.contracts import digest
+        from gas.agent.runtime.journal import Journal
+        from gas.config import ConfigStore
+        from gas.db import StudioDB
+
+        with tempfile.TemporaryDirectory(prefix="gc_b06_t3_") as td:
+            base = Path(td).resolve()
+            data_dir = base / "data"
+            data_dir.mkdir()
+            root = base / "proj"
+            root.mkdir()
+            target_file = root / "src" / "game.js"
+            target_file.parent.mkdir(parents=True)
+            target_file.write_text("export const speed = 660;\n", encoding="utf-8")
+
+            cfg = ConfigStore(data_dir / "config.json")
+            pid = cfg.add_project(str(root), "B06T3", "web")["activeProjectId"]
+            db = StudioDB(data_dir / "db.sqlite")
+            journal = Journal(db)
+            sid = db.create_session(pid)["id"]
+            active_proj = cfg.get_project(pid)
+
+            class _StubAgent:
+                def __init__(self) -> None:
+                    self.config_store = cfg
+                    self.db = db
+                    self.journal = journal
+
+                def get_active_session(self) -> str:
+                    return sid
+
+            agent = _StubAgent()
+
+            def _make_ctx(run_id: str, call_id: str) -> dict:
+                return {
+                    "projectId": pid,
+                    "sessionId": sid,
+                    "runId": run_id,
+                    "callId": call_id,
+                    "root": root,
+                    "dataDir": data_dir,
+                    "engineKind": "web",
+                    "projectBinding": digest(active_proj),
+                    "context_ok": lambda: True,
+                }
+
+            # Turn 1: stage & commit src/game.js (660 -> 860)
+            r_t1, _ = journal.accept(sid, pid, "req_t1", "h_t1", {})
+            ctx_t1 = _make_ctx(r_t1, "call_stage")
+            r_read0 = await project.invoke(agent, "project.read", {"path": "src/game.js"}, ctx_t1)
+            v0 = r_read0["version"]
+            r_stage = await project.invoke(
+                agent,
+                "project.stage",
+                {
+                    "items": [
+                        {
+                            "op": "patch",
+                            "path": "src/game.js",
+                            "baseVersion": v0,
+                            "oldText": "660",
+                            "newText": "860",
+                        }
+                    ]
+                },
+                ctx_t1,
+            )
+            self.assertTrue(r_stage["ok"], r_stage)
+            op_key = journal.reserve(r_t1, "project.commit_stage", "fp_t1", 1)
+            r_commit = await project.invoke(
+                agent,
+                "project.commit_stage",
+                {"stageId": r_stage["stageId"], "manifestDigest": r_stage["manifestDigest"]},
+                ctx_t1,
+            )
+            self.assertTrue(r_commit["ok"], r_commit)
+            v1 = r_commit["changes"][0]["version"]
+            journal.mark(op_key, "verified", {**r_commit, "target": "src/game.js", "effect": "modify"})
+            journal.finish(r_t1, "completed", {"runId": r_t1, "status": "completed"})
+
+            # Turn 3: read old batch diff -> patch 860 -> 660 -> readback -> re-query old batch diff
+            r_t3, _ = journal.accept(sid, pid, "req_t3", "h_t3", {})
+            ctx_t3 = _make_ctx(r_t3, "call_hist_1")
+            hist1 = await operations.invoke(
+                agent, "operation.history", {"operationId": op_key, "path": "src/game.js"}, ctx_t3
+            )
+            self.assertTrue(hist1["ok"], hist1)
+            self.assertIn("-export const speed = 660;", hist1["data"]["diffPreview"])
+            self.assertIn("+export const speed = 860;", hist1["data"]["diffPreview"])
+
+            patch_key = journal.reserve(r_t3, "project.patch", "fp_patch_t3", 2)
+            r_patch = await project.invoke(
+                agent,
+                "project.patch",
+                {"path": "src/game.js", "baseVersion": v1, "oldText": "860", "newText": "660"},
+                _make_ctx(r_t3, "call_patch_t3"),
+            )
+            self.assertTrue(r_patch["ok"], r_patch)
+            v2 = r_patch["version"]
+            self.assertNotEqual(v1, v2)
+            patch_ev = {
+                **r_patch,
+                "id": patch_key,
+                "tool": "project.patch",
+                "target": "src/game.js",
+                "effect": "patch",
+            }
+            journal.mark(patch_key, "verified", patch_ev)
+
+            # Readback verification confirms 660 at v2
+            r_read2 = await project.invoke(agent, "project.read", {"path": "src/game.js"}, _make_ctx(r_t3, "call_rb_t3"))
+            self.assertTrue(r_read2["ok"])
+            self.assertEqual(r_read2["version"], v2)
+            self.assertIn("660", r_read2["content"])
+
+            # Re-query old batch diff after local verified write -> rejected with structured stale metadata
+            hist2 = await operations.invoke(
+                agent, "operation.history", {"operationId": op_key, "path": "src/game.js"}, _make_ctx(r_t3, "call_hist_2")
+            )
+            self.assertFalse(hist2["ok"])
+            self.assertTrue(hist2["staleBatchQuery"])
+            self.assertEqual(hist2["errorCode"], "STALE_BATCH_AFTER_LOCAL_WRITE")
+            self.assertEqual(hist2["staleReason"], "superseded_by_newer_version")
+            self.assertEqual(hist2["expectedBatchAfterVersion"], v1)
+            self.assertEqual(hist2["currentVersion"], v2)
+            self.assertEqual(hist2["applicableScope"], "historical_batch_pre_current_write")
+            self.assertFalse(hist2["needsReverify"])
+            self.assertEqual(hist2["data"]["supersededByOperationId"], patch_key)
+            self.assertEqual(hist2["data"]["supersededByBaseVersion"], v1)
+            self.assertEqual(hist2["data"]["supersededByVersion"], v2)
+
+            # Legacy verified_batch_diff still refuses and returns None
+            self.assertIsNone(project.verified_batch_diff(ctx_t3, r_commit["undoToken"], "src/game.js"))
+
+            # Summarize turn -> stale batch query becomes non-blocking warning, status=completed, 100% consistent
+            stale_fail = {
+                "tool": "operation.history",
+                "target": "src/game.js",
+                "effect": "read",
+                "errorCode": hist2["errorCode"],
+                "staleBatchQuery": hist2["staleBatchQuery"],
+                "staleReason": hist2["staleReason"],
+                "expectedBatchAfterVersion": hist2["expectedBatchAfterVersion"],
+                "currentVersion": hist2["currentVersion"],
+                "applicableScope": hist2["applicableScope"],
+                "needsReverify": hist2["needsReverify"],
+                "summary": hist2["summary"],
+            }
+            s_ok = delivery.summarize_turn(
+                exit_kind="finish",
+                outcome="completed",
+                reply="已恢复速度为 660。",
+                goals=[{"id": "g_speed", "target": "src/game.js", "effect": "modify"}],
+                verified_writes=[patch_ev],
+                unresolved_failures=[stale_fail],
+            )
+            self._assert_summary_consistent(s_ok)
+            self.assertEqual(s_ok["status"], "completed")
+            self.assertTrue(s_ok["ok"])
+            self.assertEqual(s_ok["unresolvedFailures"], [])
+            self.assertEqual(s_ok["blockingFailuresCount"], 0)
+            self.assertEqual(s_ok["staleQueryWarningsCount"], 1)
+            self.assertEqual(s_ok["gate"]["staleQueryWarnings"], ["src/game.js"])
+
+            # Negative control: external edit to v3 with NO verified local write matching v3 -> STALE_BATCH_VERSION_MISMATCH, needsReverify=True
+            target_file.write_text("export const speed = 795;\n", encoding="utf-8")
+            hist_ext = await operations.invoke(
+                agent, "operation.history", {"operationId": op_key, "path": "src/game.js"}, _make_ctx(r_t3, "call_hist_ext")
+            )
+            self.assertFalse(hist_ext["ok"])
+            self.assertTrue(hist_ext["staleBatchQuery"])
+            self.assertEqual(hist_ext["errorCode"], "STALE_BATCH_VERSION_MISMATCH")
+            self.assertTrue(hist_ext["needsReverify"])
+            self.assertNotEqual(hist_ext["currentVersion"], v2)
+
+            ext_fail = {
+                "tool": "operation.history",
+                "target": "src/game.js",
+                "effect": "read",
+                "errorCode": hist_ext["errorCode"],
+                "staleBatchQuery": hist_ext["staleBatchQuery"],
+                "expectedBatchAfterVersion": hist_ext["expectedBatchAfterVersion"],
+                "currentVersion": hist_ext["currentVersion"],
+                "needsReverify": hist_ext["needsReverify"],
+                "summary": hist_ext["summary"],
+            }
+            s_ext = delivery.summarize_turn(
+                exit_kind="finish",
+                outcome="completed",
+                reply="完成",
+                goals=[{"id": "g_speed", "target": "src/game.js", "effect": "modify"}],
+                verified_writes=[patch_ev],
+                unresolved_failures=[ext_fail],
+            )
+            self._assert_summary_consistent(s_ext)
+            self.assertEqual(s_ext["status"], "partial")
+            self.assertEqual(s_ext["blockingFailuresCount"], 1)
+            self.assertEqual(s_ext["staleQueryWarningsCount"], 0)
+
+    def test_stale_batch_query_negative_controls_strictly_block(self) -> None:
+        write_ev = {
+            "callId": "w1",
+            "tool": "project.patch",
+            "target": "src/game.js",
+            "effect": "patch",
+            "baseVersion": "v1",
+            "version": "v2",
+            "mutated": True,
+            "verified": True,
+        }
+        stale_fail = {
+            "tool": "operation.history",
+            "target": "src/game.js",
+            "effect": "read",
+            "errorCode": "STALE_BATCH_AFTER_LOCAL_WRITE",
+            "staleBatchQuery": True,
+            "expectedBatchAfterVersion": "v1",
+            "currentVersion": "v2",
+            "applicableScope": "historical_batch_pre_current_write",
+            "needsReverify": False,
+        }
+
+        # 1. No verified write in this turn -> MUST stay blocked
+        s_no_write = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            verified_writes=[],
+            unresolved_failures=[stale_fail],
+        )
+        self._assert_summary_consistent(s_no_write)
+        self.assertEqual(s_no_write["status"], "blocked")
+        self.assertEqual(s_no_write["blockingFailuresCount"], 1)
+        self.assertEqual(s_no_write["staleQueryWarningsCount"], 0)
+
+        # 2. Active goal unsatisfied -> MUST stay partial and keep blockingFailuresCount=1
+        s_unsat = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            goals=[
+                {"id": "g1", "target": "src/game.js", "effect": "modify"},
+                {"id": "g2", "target": "index.html", "effect": "modify"},
+            ],
+            verified_writes=[write_ev],
+            unresolved_failures=[stale_fail],
+        )
+        self._assert_summary_consistent(s_unsat)
+        self.assertEqual(s_unsat["status"], "partial")
+        self.assertEqual(s_unsat["blockingFailuresCount"], 1)
+        self.assertEqual(s_unsat["staleQueryWarningsCount"], 0)
+
+        # 3. Another real read failure exists -> MUST stay partial and NOT downgrade either
+        real_read_fail = {
+            "tool": "project.read",
+            "target": "src/missing.js",
+            "effect": "read",
+            "errorCode": "ENOENT",
+            "summary": "File not found",
+        }
+        s_other_fail = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            verified_writes=[write_ev],
+            unresolved_failures=[stale_fail, real_read_fail],
+        )
+        self._assert_summary_consistent(s_other_fail)
+        self.assertEqual(s_other_fail["status"], "partial")
+        self.assertEqual(s_other_fail["blockingFailuresCount"], 2)
+        self.assertEqual(s_other_fail["staleQueryWarningsCount"], 0)
+
+        # 4. Write conflict / write failure -> MUST stay partial
+        write_conflict = {
+            "tool": "project.patch",
+            "target": "src/other.js",
+            "effect": "patch",
+            "errorCode": "VERSION_CONFLICT",
+            "summary": "Conflict",
+        }
+        s_conflict = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            verified_writes=[write_ev],
+            unresolved_failures=[stale_fail, write_conflict],
+        )
+        self._assert_summary_consistent(s_conflict)
+        self.assertEqual(s_conflict["status"], "partial")
+        self.assertEqual(s_conflict["blockingFailuresCount"], 2)
+        self.assertEqual(s_conflict["staleQueryWarningsCount"], 0)
+
+        # 5. Version mismatch between stale query currentVersion and verified write version -> MUST stay partial
+        s_ver_mismatch = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            verified_writes=[write_ev],
+            unresolved_failures=[{**stale_fail, "currentVersion": "v3_external"}],
+        )
+        self._assert_summary_consistent(s_ver_mismatch)
+        self.assertEqual(s_ver_mismatch["status"], "partial")
+        self.assertEqual(s_ver_mismatch["blockingFailuresCount"], 1)
+        self.assertEqual(s_ver_mismatch["staleQueryWarningsCount"], 0)
+
+        # 6. Plain read failure (not marked stale) -> MUST stay partial
+        s_plain_read = delivery.summarize_turn(
+            exit_kind="finish",
+            outcome="completed",
+            reply="完成",
+            verified_writes=[write_ev],
+            unresolved_failures=[
+                {"tool": "operation.history", "target": "src/game.js", "effect": "read", "errorCode": "batch_diff_unavailable"}
+            ],
+        )
+        self._assert_summary_consistent(s_plain_read)
+        self.assertEqual(s_plain_read["status"], "partial")
+        self.assertEqual(s_plain_read["blockingFailuresCount"], 1)
+        self.assertEqual(s_plain_read["staleQueryWarningsCount"], 0)
+
+        # 7. Permission / conflict / needsReverify=True -> MUST stay partial
+        for bad_override in (
+            {"needsReverify": True},
+            {"staleBatchQuery": False},
+            {"errorCode": "PROBE_FAILED"},
+            {"errorCode": "EVIDENCE_MISMATCH"},
+            {"errorCode": "permission_denied"},
+        ):
+            with self.subTest(bad_override=bad_override):
+                s_bad = delivery.summarize_turn(
+                    exit_kind="finish",
+                    outcome="completed",
+                    reply="完成",
+                    verified_writes=[write_ev],
+                    unresolved_failures=[{**stale_fail, **bad_override}],
+                )
+                self._assert_summary_consistent(s_bad)
+                self.assertEqual(s_bad["status"], "partial")
+                self.assertEqual(s_bad["blockingFailuresCount"], 1)
+                self.assertEqual(s_bad["staleQueryWarningsCount"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

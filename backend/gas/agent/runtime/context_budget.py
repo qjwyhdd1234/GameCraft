@@ -23,6 +23,8 @@ import os
 import re
 from typing import Any
 
+from ..runtime_policy import AgentRuntimePolicy
+
 OPT_CONTEXT_BUDGET_ENV = "GAMECRAFT_OPT_CONTEXT_BUDGET"
 
 # Exact key order aligned with loop.serialize_model_payload for stable KV prefixes.
@@ -734,15 +736,7 @@ def _compact_arrow_hint(arrow_text: str) -> str:
 
 
 def _compact_prose_lossless(prose: str, raw_arg_block: str) -> str:
-    """Keep 100% of semantic contracts from prose while stripping pure English filler.
-
-    Always preserves:
-    - Full `-> ...` return hints (never truncates mid-word!)
-    - Embedded sub-schema definitions (`Part={...}`, `Edit={...}`, `Goal={...}`, `Alternatively {...}`)
-    - All permission/scope/safety boundary clauses
-    - All numeric/size/range limits
-    - All mutual-exclusion / alternative constraints (`OR`, `cannot specify both`, etc.)
-    """
+    """Keep 100% of semantic contracts from prose while stripping pure English filler."""
     p = " ".join(str(prose or "").split()).strip()
     if not p:
         return ""
@@ -820,12 +814,9 @@ def _compact_prose_lossless(prose: str, raw_arg_block: str) -> str:
                     pieces.append(m.group(0).strip())
 
     # 6. Keep short non-filler prose that fits concisely; never leave broken `…` cuts.
-    # For very concise descriptions (<= 40 chars total prose) with no extracted items, keep directly.
     if not pieces and len(p) <= 44:
         return p
 
-    # Preserve important qualifier sentences only if very short & unambiguous, otherwise concise tags win.
-    # Deduplicate adjacent identical phrases.
     deduped: list[str] = []
     seen_low: set[str] = set()
     for piece in pieces:
@@ -838,6 +829,394 @@ def _compact_prose_lossless(prose: str, raw_arg_block: str) -> str:
         seen_low.add(low)
         deduped.append(norm)
     return "; ".join(deduped)
+
+
+# ---------------------------------------------------------------------------
+# Mode-Aware Semantic Prose Overrides & Independent Semantic Contract Verifier
+# ---------------------------------------------------------------------------
+# High-risk / multi-mode tools MUST preserve mode-scoped write vs read-only
+# consequences, preconditions, confirmation requirements, scope boundaries,
+# and rollback/readback limits. Simple keyword extraction drops qualifiers and
+# can falsely tag a mutating mode (e.g. operation.recover mode='apply') as
+# "no file mutation". Each override below is checked independently by
+# `verify_tool_semantic_contracts()` (which shares ZERO regex rules with the
+# compactor). Any failure automatically falls back to the full raw description.
+
+_SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
+    "operation.recover": (
+        "3-way safe partial recovery (X/Y/Z) for single-file text project.patch after manual-edit undo conflict. "
+        "mode='preview' (operationId): read-only, no file mutation, returns diffPreview + single-use recoveryPlanId. "
+        "Obtain confirmation before mode='apply' (recoveryPlanId): writes an independent undoable compensation "
+        "operation preserving manual edits byte-for-byte. Refuses overlap, ambiguity, encoding/newline mismatch, "
+        "missing file, no-baseline legacy, multi-file, newer AI conflict, stale preview, cross-session/project."
+    ),
+    "operation.history": (
+        "list recent operations and committedPaths. Alternatively {operationId,path} reads one unchanged "
+        "project.commit_stage member's bounded before-to-current diff and current version for selective edit "
+        "without undoing the whole batch. Current session and project only with public operationId/turnId "
+        "(never exposes internal undo tokens)."
+    ),
+    "project.commit_stage": (
+        "re-verify versions, deterministic lock, recovery log, atomic apply with reverse rollback on failure, idempotent"
+    ),
+    "model.create": (
+        "create local draft (1..256 parts, batches for frames). "
+        "Part={name:unique,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],size:[w,h,d],"
+        "color:'#RRGGBB',rot?:[rx,ry,rz],transparency?:0..1}"
+    ),
+    "model.patch": (
+        "edit current model or inspected draft as a new draft (use stage.edit for linked objects). "
+        "Edit={index:zero-based,name:exact original,changed part fields only} or "
+        "{index:zero-based,name:exact original,remove:true} or full part with index:'new'"
+    ),
+    "model.reopen": (
+        "open saved draft, or read-only historical version snapshot without rolling back current version "
+        "or manual edits"
+    ),
+    "operation.undo": (
+        "undo verified op (scope='operation':operationId), prior turn (scope='turn':turnId), "
+        "one map object (scope='map_item':itemObjectId), or atmosphere preset (scope='atmosphere') "
+        "via host safety & conflict checks. Clarify with user if ambiguous. "
+        "On manual-edit conflict returns conflictDiagnostics."
+    ),
+    "project.stage": (
+        "stage multi-file changes in isolation without modifying project files"
+    ),
+    "project.discard_stage": (
+        "discard uncommitted stage without touching project files"
+    ),
+    "task.inspect": (
+        "read active/specified task progress; scope='project': read-only cross-session summary and "
+        "short-lived continuationRef without exposing foreign session/task/operation handles"
+    ),
+    "task.resume": (
+        "resume paused task in this session; scope='project' with continuationRef creates a new "
+        "independent task in this session without moving the original task or inheriting old verified "
+        "ops/approvals/undo handles; cancelled/completed tasks cannot be revived"
+    ),
+    "evidence.read": (
+        "read screenshots, scoped public operation receipts, or paginated run events in current project "
+        "and session (mode='summary' or rebind=true for cross-session; attachImage=true attaches "
+        "screenshot; events default to true tail page with totalEvents and prevCursor/nextCursor)"
+    ),
+    "stage.refine": (
+        "open one unlocked map preview placement in modeling, edit its parts, return to same map position "
+        "(objects[].assetId -> geometry[assetId]); preserve all other placements; preview only"
+    ),
+    "web.input": (
+        "send controlled structured input to active local preview only "
+        "(hard-rejects script/URL, letterbox, stale frame, unfocused, scope change, or user takeover)"
+    ),
+    "web.verify": (
+        "isolated browser causal check (instanceKind='isolated_verify') + screenshot evidence; "
+        "rejects self-reported PASS/silent/stale frames"
+    ),
+    "script.sync": (
+        "sync verified Luau source (or unique oldText->newText patch preserving full file tail, Unicode, CRLF) "
+        "to Studio with Edit-mode, project-binding, identity, class-mismatch, source-conflict, diff-preview, "
+        "readback, and undo protections"
+    ),
+    "script.undo": (
+        "restore Studio script modified by script.sync with Studio binding, Edit-mode, identity, "
+        "and post-sync conflict protections"
+    ),
+    "entity.apply": (
+        "apply numeric/boolean/string field edits to one uniquely identified Studio entity, respecting "
+        "object and per-field locks, with live readback and undo; property edit only (behaviorVerified=false)"
+    ),
+    "entity.inspect": (
+        "read live Studio entity fields, locks, component, and identity; property read only "
+        "(does not verify gameplay behavior)"
+    ),
+    "vfx.attach": (
+        "mount VFX nodes onto live Studio Attachment socket with readback and cleanup undo "
+        "(studio write, not preview)"
+    ),
+    "vfx.trigger": (
+        "trigger live mounted Studio VFX playback 'count' times with triggerCount readback "
+        "(studio write, not preview)"
+    ),
+    "vfx.remove": (
+        "remove only VFX nodes (and empty created Attachment) owned by this binding; "
+        "strictly preserves shared presets, unrelated children, and the host object"
+    ),
+}
+
+# Preserve full prose verbatim (only compacting `{...}` schema block) for multi-editor tools
+# whose per-branch ranges and rules are already compact and must never lose branch binding.
+_KEEP_RAW_PROSE_TOOLS: frozenset[str] = frozenset({
+    "stage.edit",
+    "scene.create",
+    "scene.patch",
+    "scene.inspect",
+})
+
+
+def _check_operation_recover_contract(desc: str) -> list[str]:
+    """Independent mode-scoped verifier for `operation.recover`."""
+    issues: list[str] = []
+    low = desc.lower()
+
+    # Locate mode='preview' and mode='apply' clauses independently.
+    prev_idx = low.find("mode='preview'")
+    if prev_idx < 0:
+        prev_idx = low.find('mode="preview"')
+    apply_idx = low.find("mode='apply'")
+    if apply_idx < 0:
+        apply_idx = low.find('mode="apply"')
+
+    if prev_idx < 0:
+        issues.append("missing_preview_mode_semantics")
+    if apply_idx < 0:
+        issues.append("missing_apply_mode_semantics")
+
+    # Anti-distortion: "no file mutation" MUST NOT appear unscoped across the whole tool
+    # or inside the `apply` clause!
+    nfm_idx = low.find("no file mutation")
+    if nfm_idx >= 0:
+        if prev_idx < 0:
+            issues.append("unscoped_no_file_mutation")
+        elif apply_idx >= 0 and prev_idx < apply_idx and nfm_idx > apply_idx:
+            issues.append("no_file_mutation_leaked_into_apply_mode")
+        elif apply_idx >= 0 and apply_idx < prev_idx and nfm_idx < prev_idx:
+            issues.append("no_file_mutation_leaked_into_apply_mode")
+
+    if prev_idx >= 0:
+        prev_slice = low[prev_idx : apply_idx if (apply_idx > prev_idx) else len(low)]
+        if "no file mutation" not in prev_slice and "read-only" not in prev_slice:
+            issues.append("preview_mode_missing_readonly_guard")
+        if "diffpreview" not in prev_slice and "diff" not in prev_slice:
+            issues.append("preview_mode_missing_diff_output")
+        if "recoveryplanid" not in prev_slice:
+            issues.append("preview_mode_missing_plan_id")
+
+    if apply_idx >= 0:
+        apply_slice = low[apply_idx:]
+        if "no file mutation" in apply_slice:
+            issues.append("apply_mode_falsely_marked_no_mutation")
+        if not any(tok in apply_slice for tok in ("writes", "write ", "mutates", "apply")):
+            issues.append("apply_mode_missing_write_consequence")
+        if "undoable" not in apply_slice or "compensation" not in apply_slice:
+            issues.append("apply_mode_missing_undoable_compensation")
+        if "manual edit" not in apply_slice:
+            issues.append("apply_mode_missing_manual_edit_preservation")
+
+    if "confirm" not in low:
+        issues.append("missing_user_confirmation_requirement")
+    if "single-file" not in low:
+        issues.append("missing_single_file_scope")
+    if "session" not in low or "project" not in low:
+        issues.append("missing_session_project_scope")
+    if "overlap" not in low:
+        issues.append("missing_overlap_refusal_boundary")
+    return issues
+
+
+def _check_clause_groups(desc: str, groups: tuple[tuple[str, tuple[str, ...]], ...]) -> list[str]:
+    """Verify every required semantic clause group has at least one exact literal marker present."""
+    low = desc.lower()
+    issues: list[str] = []
+    for label, markers in groups:
+        if not any(m in low for m in markers):
+            issues.append(f"missing_contract:{label}")
+    return issues
+
+
+# Independent declarative semantic contract assertions for multi-mode / high-risk tools.
+# Uses plain literal substring semantics (NO regex reuse with `_PERMISSION_PATTERNS`).
+_INDEPENDENT_SEMANTIC_CONTRACTS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "operation.history": (
+        ("list_recent_ops", ("list recent", "recent operations", "recent ops")),
+        ("committed_paths", ("committedpaths",)),
+        ("member_diff_mode_unchanged_member", ("unchanged",)),
+        ("member_diff_stage_binding", ("project.commit_stage",)),
+        ("member_diff_output", ("diff",)),
+        ("member_current_version", ("current version", "version")),
+        ("selective_edit_purpose", ("without undoing",)),
+        ("session_project_scope", ("session",)),
+        ("project_scope", ("project",)),
+        ("no_internal_undo_token_leak", ("never exposes internal undo tokens", "no internal undo token")),
+    ),
+    "project.commit_stage": (
+        ("reverify_versions", ("re-verify versions", "verify versions")),
+        ("deterministic_locking", ("lock",)),
+        ("recovery_log", ("recovery log",)),
+        ("apply_staged_changes", ("apply staged changes", "apply")),
+        ("rollback_on_failure", ("reverse rollback on failure", "rollback")),
+    ),
+    "model.create": (
+        ("local_draft_semantics", ("local draft",)),
+        ("part_count_bounds", ("1..256",)),
+        ("batch_frame_semantics", ("batches for frames", "frame")),
+        ("part_schema_definition", ("part={",)),
+    ),
+    "model.patch": (
+        ("new_draft_semantics", ("new draft",)),
+        ("linked_object_redirect", ("stage.edit",)),
+        ("edit_schema_fields", ("changed part fields only",)),
+        ("edit_schema_remove", ("remove:true",)),
+        ("edit_schema_new", ("index:'new'",)),
+    ),
+    "model.reopen": (
+        ("saved_draft_mode", ("saved draft",)),
+        ("historical_readonly_mode", ("read-only historical", "historical version snapshot")),
+        ("no_rollback_guard", ("without rolling back",)),
+    ),
+    "operation.undo": (
+        ("scope_operation", ("scope='operation'", 'scope="operation"')),
+        ("scope_turn", ("scope='turn'", 'scope="turn"')),
+        ("scope_map_item", ("scope='map_item'", 'scope="map_item"')),
+        ("scope_atmosphere", ("scope='atmosphere'", 'scope="atmosphere"')),
+        ("clarify_ambiguous", ("clarify with user",)),
+        ("conflict_diagnostics", ("conflictdiagnostics",)),
+    ),
+    "project.stage": (
+        ("isolated_staging", ("without modifying project files", "in isolation")),
+        ("bounds", ("1..8",)),
+        ("size_cap", ("192 kib",)),
+    ),
+    "project.discard_stage": (
+        ("no_project_mutation", ("without touching project files",)),
+    ),
+    "task.inspect": (
+        ("project_scope_mode", ("scope='project'", 'scope="project"')),
+        ("readonly_cross_session", ("read-only cross-session",)),
+        ("continuation_ref", ("continuationref",)),
+        ("no_foreign_handle_leak", ("without exposing foreign",)),
+    ),
+    "task.resume": (
+        ("paused_in_session", ("paused task",)),
+        ("continuation_new_independent", ("new independent task",)),
+        ("no_inherit_old_handles", ("without moving the original", "inheriting old verified ops")),
+        ("non_revivable", ("cannot be revived",)),
+    ),
+    "evidence.read": (
+        ("cross_session_mode", ("mode='summary'", 'mode="summary"')),
+        ("attach_image_semantics", ("attachimage=true",)),
+        ("tail_pagination", ("totalevents",)),
+        ("cursor_fields", ("prevcursor/nextcursor",)),
+        ("session_project_scope", ("session",)),
+    ),
+    "stage.edit": (
+        ("preview_only", ("preview only",)),
+        ("workbench_branch", ("workbench:",)),
+        ("map_branch", ("map:",)),
+        ("vfx_branch", ("vfx:",)),
+        ("entity_branch", ("entity:",)),
+    ),
+    "stage.refine": (
+        ("unlocked_guard", ("unlocked",)),
+        ("return_position", ("return to same map position", "return to same")),
+        ("preserve_others", ("preserve all other placements",)),
+        ("preview_only", ("preview only",)),
+    ),
+    "web.input": (
+        ("active_preview_only", ("active local preview only",)),
+        ("hard_rejects", ("hard-rejects",)),
+        ("user_takeover_guard", ("user takeover",)),
+        ("stale_frame_guard", ("stale frame",)),
+    ),
+    "web.verify": (
+        ("isolated_verify", ("isolated_verify",)),
+        ("screenshot_evidence", ("screenshot",)),
+        ("reject_self_reported", ("rejects self-reported",)),
+    ),
+    "script.sync": (
+        ("edit_mode_guard", ("edit-mode",)),
+        ("patch_tail_preservation", ("tail",)),
+        ("readback_protection", ("readback",)),
+        ("undo_protection", ("undo",)),
+        ("conflict_protection", ("conflict",)),
+    ),
+    "script.undo": (
+        ("edit_mode_guard", ("edit-mode",)),
+        ("binding_guard", ("binding",)),
+        ("conflict_guard", ("conflict",)),
+    ),
+    "entity.apply": (
+        ("lock_respect", ("lock",)),
+        ("readback_and_undo", ("readback",)),
+        ("undo_support", ("undo",)),
+        ("property_only_scope", ("property edit only",)),
+        ("behavior_not_verified", ("behaviorverified=false",)),
+    ),
+    "entity.inspect": (
+        ("property_read_only", ("property read only",)),
+        ("no_behavior_verify", ("does not verify gameplay behavior",)),
+    ),
+    "vfx.attach": (
+        ("studio_write_not_preview", ("studio write, not preview",)),
+        ("readback_guard", ("readback",)),
+        ("undo_guard", ("undo",)),
+    ),
+    "vfx.trigger": (
+        ("studio_write_not_preview", ("studio write, not preview",)),
+        ("trigger_count_readback", ("triggercount readback",)),
+    ),
+    "vfx.remove": (
+        ("owned_only_boundary", ("owned by this binding",)),
+        ("preserves_shared", ("preserves shared presets",)),
+        ("preserves_host", ("host object",)),
+    ),
+}
+
+
+def verify_tool_semantic_contracts(
+    raw_reg: dict[str, Any],
+    compacted: dict[str, str],
+) -> dict[str, Any]:
+    """Independently verify semantic contracts for tools without reusing compactor regexes.
+
+    Checks:
+    1. Every tool in `raw_reg` exists in `compacted` with no missing/extra tools.
+    2. For multi-mode / high-risk tools, validates mode-scoped read-only vs mutating
+       consequences, confirmation requirements, scope boundaries, preconditions,
+       rollback/readback semantics, and anti-distortion guards (e.g., preventing
+       `no file mutation` from being smeared across `operation.recover` `apply` mode).
+    3. Flags any unprovable or semantically degraded entry so callers fail closed to raw.
+    """
+    raw_map = _normalize_reg_map(raw_reg)
+    comp_map = {str(k): " ".join(str(v or "").split()) for k, v in (compacted or {}).items()}
+    raw_names = set(raw_map.keys())
+    comp_names = set(comp_map.keys())
+    missing_tools = sorted(raw_names - comp_names)
+    extra_tools = sorted(comp_names - raw_names)
+    violations: list[dict[str, Any]] = []
+    checked_contracts: list[str] = []
+
+    for name in sorted(raw_names & comp_names):
+        c_desc = comp_map[name]
+        issues: list[str] = []
+
+        if name == "operation.recover":
+            checked_contracts.append(name)
+            issues.extend(_check_operation_recover_contract(c_desc))
+        elif name in _INDEPENDENT_SEMANTIC_CONTRACTS:
+            checked_contracts.append(name)
+            issues.extend(_check_clause_groups(c_desc, _INDEPENDENT_SEMANTIC_CONTRACTS[name]))
+
+        # Generic anti-distortion guard: if raw tool has balanced `{...}` schema and
+        # mentions explicit mode write-vs-readonly wording, compacted must not strip prose
+        # down to an empty schema-only stub when the raw tool described mutation/rollback/scope.
+        r_desc = raw_map[name]
+        cs, ce = _find_balanced_brace_span(c_desc)
+        c_prose = c_desc[ce + 1 :].strip() if cs >= 0 else c_desc.strip()
+        if not c_prose and name in _INDEPENDENT_SEMANTIC_CONTRACTS:
+            issues.append("prose_stripped_on_contract_tool")
+        if r_desc and not c_desc:
+            issues.append("empty_compacted_description")
+
+        if issues:
+            violations.append({"tool": name, "issues": sorted(set(issues))})
+
+    return {
+        "ok": not missing_tools and not extra_tools and not violations,
+        "toolCount": len(raw_names),
+        "checkedContractTools": checked_contracts,
+        "missingTools": missing_tools,
+        "extraTools": extra_tools,
+        "violations": violations,
+    }
 
 
 def _normalize_reg_map(reg: dict[str, Any]) -> dict[str, str]:
@@ -1012,8 +1391,9 @@ def compact_tools_equivalent(
 ) -> dict[str, Any]:
     """Reversibly and equivalently compact tool catalog descriptions with fail-closed fallback.
 
-    Tools whose compacted form fails `verify_tool_catalog_equivalence()` automatically fall back
-    to their original description (whitespace-normalized).
+    Tools whose compacted form fails either `verify_tool_catalog_equivalence()` OR
+    the independent `verify_tool_semantic_contracts()` automatically fall back
+    to their complete original description (whitespace-normalized).
     """
     eff_enabled = is_context_budget_enabled() if enabled is None else bool(enabled)
     raw_map = _normalize_reg_map(reg)
@@ -1021,6 +1401,7 @@ def compact_tools_equivalent(
 
     if not eff_enabled:
         ver = verify_tool_catalog_equivalence(raw_map, raw_map)
+        sem_ver = verify_tool_semantic_contracts(raw_map, raw_map)
         return {
             "tools": dict(raw_map),
             "rawChars": len(raw_json),
@@ -1028,11 +1409,12 @@ def compact_tools_equivalent(
             "savedChars": 0,
             "savedRatio": 0.0,
             "toolCount": len(raw_map),
-            "equivalent": ver["ok"],
+            "equivalent": ver["ok"] and sem_ver["ok"],
             "fallbackTools": [],
             "typeAliases": {},
             "enabled": False,
             "verification": ver,
+            "semanticVerification": sem_ver,
         }
 
     compacted: dict[str, str] = {}
@@ -1043,23 +1425,37 @@ def compact_tools_equivalent(
             r_arg = r_desc[s : e + 1]
             r_prose = r_desc[e + 1 :].strip()
             c_arg = _compact_arg_block_reversible(r_arg)
-            c_prose = _compact_prose_lossless(r_prose, r_arg)
-            # Strip trailing space before '->' stays single space for clarity
+            if name in _KEEP_RAW_PROSE_TOOLS:
+                c_prose = r_prose
+            elif name in _SEMANTIC_PROSE_OVERRIDES:
+                c_prose = _SEMANTIC_PROSE_OVERRIDES[name]
+            else:
+                c_prose = _compact_prose_lossless(r_prose, r_arg)
             cand = f"{c_arg} {c_prose}".strip() if c_prose else c_arg
             # Never inflate description above raw
             compacted[name] = cand if len(cand) <= len(r_desc) else r_desc
         else:
             compacted[name] = r_desc
 
-    # Programmatic per-tool equivalence verification with automatic fail-closed fallback.
+    # Programmatic per-tool equivalence AND independent semantic contract verification
+    # with automatic fail-closed fallback to full original description.
     ver = verify_tool_catalog_equivalence(raw_map, compacted)
-    fallback_tools: list[dict[str, Any]] = []
+    sem_ver = verify_tool_semantic_contracts(raw_map, compacted)
+    fallback_reasons: dict[str, list[str]] = {}
     if not ver["ok"]:
         for mm in ver["mismatches"]:
-            tname = mm["tool"]
+            fallback_reasons.setdefault(mm["tool"], []).extend(mm["reasons"])
+    if not sem_ver["ok"]:
+        for viol in sem_ver["violations"]:
+            fallback_reasons.setdefault(viol["tool"], []).extend(viol["issues"])
+
+    fallback_tools: list[dict[str, Any]] = []
+    if fallback_reasons:
+        for tname in sorted(fallback_reasons.keys()):
             compacted[tname] = raw_map[tname]
-            fallback_tools.append({"tool": tname, "reasons": mm["reasons"]})
+            fallback_tools.append({"tool": tname, "reasons": sorted(set(fallback_reasons[tname]))})
         ver = verify_tool_catalog_equivalence(raw_map, compacted)
+        sem_ver = verify_tool_semantic_contracts(raw_map, compacted)
 
     comp_json = _json_compact(compacted)
     saved = len(raw_json) - len(comp_json)
@@ -1071,11 +1467,12 @@ def compact_tools_equivalent(
         "savedChars": saved,
         "savedRatio": ratio,
         "toolCount": len(raw_map),
-        "equivalent": ver["ok"],
+        "equivalent": ver["ok"] and sem_ver["ok"],
         "fallbackTools": fallback_tools,
         "typeAliases": dict(TYPE_ALIAS_TO_LONG),
         "enabled": True,
         "verification": ver,
+        "semanticVerification": sem_ver,
     }
 
 
@@ -1159,26 +1556,110 @@ def _estimate_must_keep_breakdown(system_text: str, payload: dict[str, Any], kee
     return out
 
 
+def preserve_history_turn_bounds(
+    text: str,
+    max_chars: int,
+    *,
+    head_ratio: float = 0.45,
+    tail_ratio: float = 0.50,
+    ref: str | None = None,
+) -> str:
+    """Bound a single history message structurally while keeping BOTH head and tail.
+
+    Purely positional (ZERO keyword or negation scanning) so opening context AND
+    closing constraints/exceptions from a prior turn survive bounding intact.
+    When ``len(text) <= max_chars`` returns ``text`` verbatim.
+    """
+    raw = str(text or "")
+    limit = int(max_chars)
+    if limit <= 0:
+        return ""
+    if len(raw) <= limit:
+        return raw
+
+    ref_suffix = f"; ref={ref}" if ref else ""
+    total_ratio = max(1e-6, float(head_ratio) + float(tail_ratio))
+    head_share = max(0.05, min(0.95, float(head_ratio) / total_ratio))
+
+    # Reserve room for marker `…[omitted N chars(; ref=...)]…` (worst-case digit width).
+    sample_marker = f"…[omitted {len(raw)} chars{ref_suffix}]…"
+    if limit <= len(sample_marker) + 2:
+        # Ultra-tight fallback: keep head + ellipsis + tail within `limit`.
+        if limit <= 1:
+            return raw[:limit]
+        avail = limit - 1
+        h = max(1, int(round(avail * head_share))) if avail >= 2 else 1
+        t = avail - h
+        return (raw[:h] + "…" + (raw[-t:] if t > 0 else ""))[:limit]
+
+    avail = limit - len(sample_marker)
+    head_len = max(1, int(avail * head_share))
+    tail_len = max(1, avail - head_len)
+    omitted = max(0, len(raw) - head_len - tail_len)
+    marker = f"…[omitted {omitted} chars{ref_suffix}]…"
+    # Guarantee strict len <= max_chars even if omitted digit count changes.
+    while head_len + len(marker) + tail_len > limit and (head_len > 1 or tail_len > 1):
+        if tail_len >= head_len and tail_len > 1:
+            tail_len -= 1
+        elif head_len > 1:
+            head_len -= 1
+        omitted = max(0, len(raw) - head_len - tail_len)
+        marker = f"…[omitted {omitted} chars{ref_suffix}]…"
+    # Reclaim any unused marker slack when `omitted` uses fewer digits than `len(raw)`.
+    while head_len + len(marker) + tail_len < limit and omitted > 0:
+        if tail_len <= head_len:
+            tail_len += 1
+        else:
+            head_len += 1
+        omitted = max(0, len(raw) - head_len - tail_len)
+        marker = f"…[omitted {omitted} chars{ref_suffix}]…"
+        if head_len + len(marker) + tail_len > limit:
+            if tail_len >= head_len and tail_len > 1:
+                tail_len -= 1
+            elif head_len > 1:
+                head_len -= 1
+            omitted = max(0, len(raw) - head_len - tail_len)
+            marker = f"…[omitted {omitted} chars{ref_suffix}]…"
+            break
+    return f"{raw[:head_len]}{marker}{raw[-tail_len:]}"
+
+
+def _history_text_key(msg: dict[str, Any]) -> str | None:
+    if isinstance(msg.get("text"), str):
+        return "text"
+    if isinstance(msg.get("content"), str):
+        return "content"
+    return None
+
+
 def enforce_context_budget(
     payload: dict[str, Any],
     *,
     window_tokens: int | None = None,
-    output_reserve: int = 8192,
+    output_reserve: int | None = None,
     image_tokens: int = 0,
-    safety_tokens: int = 2048,
+    safety_tokens: int | None = None,
     remaining_tokens: int | None = None,
     system_text: str = "",
     latest_batch_size: int = 0,
+    model_name: str = "",
+    provider: str = "",
+    policy: Any = None,
     enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Enforce 3-tier priority context budget without ever silently dropping Tier-1 items.
+
+    When ``window_tokens`` or ``remaining_tokens`` are omitted (``None``), falls back
+    to ``AgentRuntimePolicy`` conservative soft defaults so ``allowanceTokens`` and
+    ``remainingTokens`` are never silently ``None``.
 
     Priority order:
     - Tier 1 (MUST_KEEP): user verbatim, steering/corrections, active task, pendingPlan,
       complete tools contract, explicit attachments, permission flags, latest batch of results.
     - Tier 2 (PRIORITY): recent confirmed changes, versions, failures, conflicts, observed summaries,
       remaining gaps (`ledger`, `unresolvedSummary`, `preview`, `editor`, `studio`, `selections`).
-    - Tier 3 (COMPRESSIBLE): duplicate older reads, older non-latest results, oldest history turns,
+    - Tier 3 (COMPRESSIBLE): duplicate older reads, older non-latest results, oldest history turns
+      (bounded structurally with head+tail preservation via `preserve_history_turn_bounds`),
       verbose memory fragments, redundant capabilityAdvice/files lists.
     """
     eff_enabled = is_context_budget_enabled() if enabled is None else bool(enabled)
@@ -1186,15 +1667,39 @@ def enforce_context_budget(
     before = measure_payload_segments(system_text, work)
     est_before = _compute_payload_est_tokens(system_text, work)
 
-    allowance: int | None = None
+    pol = policy if policy is not None else AgentRuntimePolicy().clamp()
+    eff_output_reserve = (
+        int(output_reserve)
+        if output_reserve is not None
+        else int(getattr(pol, "output_reserve_tokens", 8_192))
+    )
+    eff_safety_tokens = (
+        int(safety_tokens)
+        if safety_tokens is not None
+        else int(getattr(pol, "safety_margin_tokens", 2_048))
+    )
+
     if window_tokens is not None:
-        w_cap = max(0, int(window_tokens) - int(output_reserve) - int(image_tokens) - int(safety_tokens))
-        r_cap = (
-            w_cap
-            if remaining_tokens is None
-            else max(0, int(remaining_tokens) - int(output_reserve) - int(image_tokens) - int(safety_tokens))
-        )
-        allowance = min(w_cap, r_cap)
+        eff_window = max(0, int(window_tokens))
+        window_source = "caller_explicit"
+    elif (model_name or provider) and hasattr(pol, "resolve_model_window"):
+        resolved_w, resolved_src = pol.resolve_model_window(model_name, provider)
+        eff_window = max(0, int(resolved_w))
+        window_source = "known_model_capability" if resolved_src == "known_model_capability" else "policy_default"
+    else:
+        eff_window = max(0, int(getattr(pol, "model_window_tokens", 64_000)))
+        window_source = "policy_default"
+
+    if remaining_tokens is not None:
+        eff_remaining = max(0, int(remaining_tokens))
+        remaining_source = "caller_explicit"
+    else:
+        eff_remaining = max(0, int(getattr(pol, "turn_soft_token_budget", eff_window)))
+        remaining_source = "policy_default"
+
+    w_cap = max(0, eff_window - eff_output_reserve - int(image_tokens) - eff_safety_tokens)
+    r_cap = max(0, eff_remaining - eff_output_reserve - int(image_tokens) - eff_safety_tokens)
+    allowance: int = min(w_cap, r_cap)
 
     actions: list[dict[str, Any]] = []
     results_list = work.get("results") if isinstance(work.get("results"), list) else []
@@ -1206,11 +1711,10 @@ def enforce_context_budget(
     keep_full_from = max(0, n_res - keep_latest)
 
     est = est_before
-    if eff_enabled and allowance is not None and est > allowance:
+    if eff_enabled and est > allowance:
         # Step 1 (Tier 3): Deduplicate strictly identical older file reads (NEVER touches latest batch!).
         if n_res > keep_latest:
             seen_keys: set[tuple[Any, ...]] = set()
-            # Seed with latest batch identical signatures so older exact duplicates can be folded.
             for idx in range(n_res - 1, keep_full_from - 1, -1):
                 ent = results_list[idx]
                 if isinstance(ent, dict):
@@ -1243,7 +1747,6 @@ def enforce_context_budget(
                 ent = results_list[idx]
                 if not isinstance(ent, dict) or ent.get("compacted"):
                     continue
-                # Preserve short failure summaries intact unless very large.
                 if ent.get("ok") is False and len(_json_compact(ent)) <= 240:
                     continue
                 results_list[idx] = _fold_result_entry(ent, reason="older_result")
@@ -1253,22 +1756,57 @@ def enforce_context_budget(
                 work["results"] = results_list
                 actions.append({"tier": 3, "action": "fold_older_results", "count": folded_count, "estAfter": est})
 
-        # Step 3 (Tier 3): Trim/drop oldest history turns while preserving newest turns and references.
+        # Step 3 (Tier 3): Bound long history entries preserving BOTH head AND tail structurally
+        # (never blindly slicing off trailing constraints!), supporting both `text` and `content`.
         if est > allowance and isinstance(work.get("history"), list) and work["history"]:
             hist = work["history"]
             dropped_hist = 0
             trimmed_hist = 0
-            # First shorten verbose older history text entries.
+            # 3a. Bound older history messages (before last 2) to 200 chars keeping head+tail.
             for idx in range(0, max(0, len(hist) - 2)):
                 if est <= allowance:
                     break
                 msg = hist[idx]
-                if isinstance(msg, dict) and isinstance(msg.get("text"), str) and len(msg["text"]) > 200:
-                    msg["text"] = msg["text"][:197] + "…"
+                if not isinstance(msg, dict):
+                    continue
+                tk = _history_text_key(msg)
+                if tk is None:
+                    continue
+                orig_val = msg[tk]
+                if len(orig_val) > 200:
+                    raw_ref = f"message:{msg['id']}" if msg.get("id") else None
+                    bounded = preserve_history_turn_bounds(orig_val, 200, ref=raw_ref)
+                    msg[tk] = bounded
                     msg["trimmed"] = True
+                    msg["originalChars"] = len(orig_val)
+                    msg["omittedChars"] = max(0, len(orig_val) - len(bounded))
+                    if raw_ref:
+                        msg["rawRef"] = raw_ref
                     trimmed_hist += 1
                     est = _compute_payload_est_tokens(system_text, work)
-            # Next drop oldest history entries one by one (keep at least latest 1 if possible).
+            # 3b. If still over allowance, bound recent 1-2 history messages to 400 chars keeping head+tail.
+            for idx in range(max(0, len(hist) - 2), len(hist)):
+                if est <= allowance:
+                    break
+                msg = hist[idx]
+                if not isinstance(msg, dict):
+                    continue
+                tk = _history_text_key(msg)
+                if tk is None:
+                    continue
+                orig_val = msg[tk]
+                if len(orig_val) > 400:
+                    raw_ref = f"message:{msg['id']}" if msg.get("id") else None
+                    bounded = preserve_history_turn_bounds(orig_val, 400, ref=raw_ref)
+                    msg[tk] = bounded
+                    msg["trimmed"] = True
+                    msg["originalChars"] = len(orig_val)
+                    msg["omittedChars"] = max(0, len(orig_val) - len(bounded))
+                    if raw_ref:
+                        msg["rawRef"] = raw_ref
+                    trimmed_hist += 1
+                    est = _compute_payload_est_tokens(system_text, work)
+            # 3c. Next drop oldest history entries one by one (keeping newest turns last).
             while est > allowance and len(hist) > 1:
                 hist.pop(0)
                 dropped_hist += 1
@@ -1287,6 +1825,7 @@ def enforce_context_budget(
                     "action": "compact_history",
                     "trimmedCount": trimmed_hist,
                     "droppedCount": dropped_hist,
+                    "preserveTurnBounds": True,
                     "estAfter": est,
                 })
 
@@ -1294,7 +1833,7 @@ def enforce_context_budget(
         if est > allowance and "memory" in work and work["memory"]:
             mem = work["memory"]
             if isinstance(mem, str) and len(mem) > 240:
-                work["memory"] = mem[:220] + "…[trimmed_for_budget]"
+                work["memory"] = preserve_history_turn_bounds(mem, 240, ref="memory")
                 est = _compute_payload_est_tokens(system_text, work)
                 actions.append({"tier": 3, "action": "compact_memory_text", "estAfter": est})
             elif isinstance(mem, list) and len(mem) > 1:
@@ -1346,7 +1885,7 @@ def enforce_context_budget(
 
     after = measure_payload_segments(system_text, work)
     budget_deficit: dict[str, Any] | None = None
-    if allowance is not None and est > allowance:
+    if est > allowance:
         deficit = est - allowance
         budget_deficit = {
             "overBudget": True,
@@ -1373,11 +1912,13 @@ def enforce_context_budget(
         "estimatedInputTokens": est,
         "estimatedBeforeTokens": est_before,
         "allowanceTokens": allowance,
-        "windowTokens": int(window_tokens) if window_tokens is not None else None,
-        "outputReserve": int(output_reserve),
+        "windowTokens": eff_window,
+        "windowSource": window_source,
+        "outputReserve": eff_output_reserve,
         "imageTokens": int(image_tokens),
-        "safetyTokens": int(safety_tokens),
-        "remainingTokens": int(remaining_tokens) if remaining_tokens is not None else None,
+        "safetyTokens": eff_safety_tokens,
+        "remainingTokens": eff_remaining,
+        "remainingSource": remaining_source,
         "before": before,
         "after": after,
         "compactionActions": actions,

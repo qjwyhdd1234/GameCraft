@@ -786,7 +786,73 @@ def confirmed(name, summary, data, args):
     return summary
 
 
-def _build_host_summary(writes, failures, host_receipts, recovered_failures=None, warnings=None):
+def _extract_verified_write_versions(w: dict, target: str) -> list[tuple[str, str]]:
+    """Return `(base_version, after_version)` pairs for a verified mutated write on `target`."""
+    if not _is_code_write_verified_record(w):
+        return []
+    if w.get("verified") is False:
+        return []
+    norm_t = normalize_target(target)
+    if not norm_t:
+        return []
+    w_tool = str(w.get("tool") or "").strip().lower()
+    if w_tool == "project.commit_stage":
+        committed_paths, _ = _extract_commit_stage_paths(w)
+        if norm_t not in committed_paths:
+            return []
+        out: list[tuple[str, str]] = []
+        raw_changes = w.get("changes")
+        if isinstance(raw_changes, list):
+            for ch in raw_changes:
+                if not isinstance(ch, dict):
+                    continue
+                if normalize_target(ch.get("path") or "") != norm_t:
+                    continue
+                ch_after = str(ch.get("version") or ch.get("afterVersion") or "").strip()
+                ch_base = str(ch.get("beforeVersion") or ch.get("baseVersion") or "").strip()
+                if ch_after:
+                    out.append((ch_base, ch_after))
+        return out
+    if norm_t not in _ev_target_set(w):
+        return []
+    w_after = str(w.get("version") or w.get("versionId") or w.get("afterVersion") or "").strip()
+    w_base = str(w.get("baseVersion") or w.get("beforeVersion") or "").strip()
+    return [(w_base, w_after)] if w_after else []
+
+
+def _is_stale_batch_query_after_verified_write(f: dict, writes: list[dict]) -> bool:
+    """Return True strictly when a read-only historical batch diff query was superseded by a verified write in this turn.
+
+    Never relaxes real write failures, conflicts, permission denials, missing evidence,
+    PROBE_FAILED, EVIDENCE_MISMATCH, external version mismatches, or unverified writes.
+    """
+    if not isinstance(f, dict):
+        return False
+    if f.get("effect") != "read":
+        return False
+    code = str(f.get("errorCode") or "").strip().upper()
+    if code != "STALE_BATCH_AFTER_LOCAL_WRITE":
+        return False
+    if f.get("staleBatchQuery") is False or f.get("needsReverify") is True:
+        return False
+    target = normalize_target(f.get("target") or "")
+    if not target:
+        return False
+    f_expected = str(f.get("expectedBatchAfterVersion") or "").strip()
+    f_current = str(f.get("currentVersion") or "").strip()
+    for w in writes:
+        for _w_base, w_after in _extract_verified_write_versions(w, target):
+            if not w_after:
+                continue
+            if f_expected and w_after == f_expected:
+                continue
+            if f_current and w_after != f_current:
+                continue
+            return True
+    return False
+
+
+def _build_host_summary(writes, failures, host_receipts, recovered_failures=None, warnings=None, stale_query_warnings=None):
     parts = []
     if writes:
         target_labels = []
@@ -825,6 +891,14 @@ def _build_host_summary(writes, failures, host_receipts, recovered_failures=None
                 warn_labels.append(tgt)
         if warn_labels:
             parts.append(f"探索性只读提醒 {len(warnings)} 项：{'、'.join(warn_labels)}。")
+    if stale_query_warnings:
+        stale_labels = []
+        for sw in stale_query_warnings:
+            tgt = str(sw.get("target") or sw.get("tool") or "").strip()
+            if tgt:
+                stale_labels.append(tgt)
+        if stale_labels:
+            parts.append(f"历史批次过期查询提醒 {len(stale_query_warnings)} 项：{'、'.join(stale_labels)}。")
     if recovered_failures:
         parts.append(f"已自动恢复 {len(recovered_failures)} 次失败尝试。")
     return " ".join(p for p in parts if p).strip()
@@ -897,24 +971,41 @@ def summarize_turn(
             )
         )
 
+    global_clean_for_warnings = (
+        changed
+        and not unknown
+        and not has_partial_op
+        and not has_failed_write
+        and goal_coverage in ("satisfied", "unlisted")
+        and not stale_items
+    )
     exploratory_read_failures = (
         [f for f in failures if _is_optional_exploratory_read(f)]
-        if (
-            changed
-            and not unknown
-            and not has_partial_op
-            and not has_failed_write
-            and goal_coverage in ("satisfied", "unlisted")
-            and not stale_items
-        )
+        if global_clean_for_warnings
         else []
     )
+    can_downgrade_stale_batch = global_clean_for_warnings and all(
+        _is_optional_exploratory_read(f) or _is_stale_batch_query_after_verified_write(f, writes)
+        for f in failures
+    )
+    stale_query_warnings = (
+        [
+            f
+            for f in failures
+            if not _is_optional_exploratory_read(f) and _is_stale_batch_query_after_verified_write(f, writes)
+        ]
+        if can_downgrade_stale_batch
+        else []
+    )
+    downgraded_ids = {id(f) for f in exploratory_read_failures} | {id(f) for f in stale_query_warnings}
     blocking_failures = (
-        [f for f in failures if not _is_optional_exploratory_read(f)]
-        if exploratory_read_failures
+        [f for f in failures if id(f) not in downgraded_ids]
+        if downgraded_ids
         else list(failures)
     )
-    has_blocking_failure = len(blocking_failures) > 0
+    unresolved_failure_labels = [f.get("target") or f.get("tool") for f in blocking_failures]
+    blocking_failures_count = len(blocking_failures)
+    has_blocking_failure = blocking_failures_count > 0
     has_stale_evidence = len(stale_items) > 0
 
     if unknown:
@@ -1050,6 +1141,7 @@ def summarize_turn(
         host_receipts or [],
         recovered_failures=recovered_failures,
         warnings=exploratory_read_failures,
+        stale_query_warnings=stale_query_warnings,
     )
     if ok:
         reason = ""
@@ -1065,6 +1157,34 @@ def summarize_turn(
         reason = str(unsatisfied_goals[0].get("reason") if unsatisfied_goals else "部分已登记目标尚未完成。")[:220]
     else:
         reason = final_reply[:220]
+
+    summary_gate = {
+        "passed": gate_passed,
+        "required": gate_required,
+        "unresolvedFailures": list(unresolved_failure_labels),
+        "blockingFailuresCount": blocking_failures_count,
+        "warnings": [w.get("target") or w.get("tool") for w in exploratory_read_failures],
+        "staleQueryWarnings": [sw.get("target") or sw.get("tool") for sw in stale_query_warnings],
+        "staleQueryWarningsCount": len(stale_query_warnings),
+        "goalCoverage": goal_coverage,
+        "operationVerified": operation_verified,
+        "allGoalsVerified": all_goals_verified,
+        "codeWriteVerified": code_write_verified,
+        "playtestVerified": playtest_verified,
+    }
+    summary_host_verification = {
+        "status": status,
+        "ok": ok,
+        "verifiedWritesCount": verified_count,
+        "blockingFailuresCount": blocking_failures_count,
+        "unresolvedFailures": list(unresolved_failure_labels),
+        "staleQueryWarningsCount": len(stale_query_warnings),
+        "unsatisfiedGoalsCount": len(unsatisfied_goals),
+        "staleEvidenceCount": len(stale_items),
+        "codeWriteVerified": code_write_verified,
+        "playtestVerified": playtest_verified,
+        "undoable": undoable,
+    }
 
     return dict(
         status=status,
@@ -1091,7 +1211,13 @@ def summarize_turn(
         hostSummary=host_summary,
         changed=changed,
         blockingFailures=blocking_failures,
+        unresolvedFailures=unresolved_failure_labels,
+        blockingFailuresCount=blocking_failures_count,
         warnings=exploratory_read_failures,
+        staleQueryWarnings=stale_query_warnings,
+        staleQueryWarningsCount=len(stale_query_warnings),
+        gate=summary_gate,
+        hostVerification=summary_host_verification,
         unsatisfiedGoals=unsatisfied_goals,
         staleEvidenceItems=stale_items,
         missingEvidenceDetails=missing_evidence_details,
@@ -1137,7 +1263,19 @@ def finish(
                     effect=str(item.get("effect") or ""),
                     undoToken=item.get("undoToken"),
                 )
-                for extra_k in ("verifiedAt", "status", "staged", "committedPaths", "changedPaths", "changes"):
+                for extra_k in (
+                    "verifiedAt",
+                    "status",
+                    "staged",
+                    "committedPaths",
+                    "changedPaths",
+                    "changes",
+                    "version",
+                    "baseVersion",
+                    "versionId",
+                    "ok",
+                    "verified",
+                ):
                     if extra_k in item:
                         vw[extra_k] = item[extra_k]
                 verified_writes.append(vw)
@@ -1175,7 +1313,11 @@ def finish(
     ok = summary["ok"]
     host_summary = summary["hostSummary"]
     failures_list = list(summary.get("blockingFailures") or [])
+    unresolved_failure_labels = list(summary.get("unresolvedFailures") or [])
+    blocking_failures_count = int(summary.get("blockingFailuresCount", len(failures_list)))
     warnings_list = list(summary.get("warnings") or [])
+    stale_query_warnings_list = list(summary.get("staleQueryWarnings") or [])
+    stale_query_warning_labels = [sw.get("target") or sw.get("tool") for sw in stale_query_warnings_list]
     unsatisfied_goals_list = list(summary.get("unsatisfiedGoals") or [])
     stale_items_list = list(summary.get("staleEvidenceItems") or [])
     missing_evidence_details_list = list(summary.get("missingEvidenceDetails") or [])
@@ -1266,7 +1408,9 @@ def finish(
         "initialStatus": status,
         "ok": ok,
         "verifiedWritesCount": len(writes),
-        "blockingFailuresCount": len(failures_list),
+        "blockingFailuresCount": blocking_failures_count,
+        "unresolvedFailures": list(unresolved_failure_labels),
+        "staleQueryWarningsCount": len(stale_query_warnings_list),
         "unsatisfiedGoalsCount": len(unsatisfied_goals_list),
         "staleEvidenceCount": len(stale_items_list),
         "unfinishedItems": unfinished_items,
@@ -1360,6 +1504,8 @@ def finish(
         visual_state["visualAssessment"] = dict(raw_vs["visualAssessment"])
     if warnings_list:
         receipt["warnings"] = warnings_list
+    if stale_query_warnings_list:
+        receipt["staleQueryWarnings"] = stale_query_warnings_list
     if isinstance(budget_report, dict) and budget_report:
         receipt["budgetReport"] = dict(budget_report)
     vis_cmp_receipt = ctx.get("visualComparison") if isinstance(ctx.get("visualComparison"), dict) else None
@@ -1411,8 +1557,11 @@ def finish(
         visualReviewed=visual_state["visualReviewed"],
         visualState=visual_state,
         verifiedOperations=[op["id"] for op in writes if op["state"] == "verified"],
-        unresolvedFailures=[f.get("target") or f.get("tool") for f in failures_list],
+        unresolvedFailures=list(unresolved_failure_labels),
+        blockingFailuresCount=blocking_failures_count,
         warnings=[w.get("target") or w.get("tool") for w in warnings_list],
+        staleQueryWarnings=stale_query_warning_labels,
+        staleQueryWarningsCount=len(stale_query_warnings_list),
         recoveredFailureCount=len(recovered_list),
         recoveredFailures=recovered_list,
         goalCoverage=summary["goalCoverage"],

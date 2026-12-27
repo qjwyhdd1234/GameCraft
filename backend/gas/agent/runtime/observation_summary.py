@@ -692,6 +692,7 @@ class ObservationRecord:
     _active: bool = field(default=True, repr=False)
     _target_key: str = field(default="", repr=False)
     _batch_id: str | None = field(default=None, repr=False)
+    _is_stale_batch_query: bool = field(default=False, repr=False)
 
     def to_model_dict(self) -> dict[str, Any]:
         return {
@@ -780,6 +781,8 @@ class ObservationLedger:
         self._active_fingerprints: set[tuple[Any, ...]] = set()
         self._active_slices: list[tuple[str, dict[str, Any]]] = []  # (scope_key, slice_spec)
         self._active_search_paths: dict[tuple[str, str], str] = {}  # (scope_key, path) -> version
+        self._known_path_versions: dict[tuple[str, str], str] = {}  # (scope_key, path) -> short_version
+        self._stale_batch_warnings: list[dict[str, Any]] = []
         self._last_step: int = 0
         self._active_target: str = ""
 
@@ -918,12 +921,57 @@ class ObservationLedger:
             is_covered = is_duplicate
             has_new = not is_duplicate
 
-        # Track search hit versions so path invalidation expires search records too.
+        # Track search hit versions and verified known paths so the model sees confirmed facts & versions.
         if tname == "project.search" and r.get("ok") is True and isinstance(r.get("fileVersions"), dict):
             for sp, sv in r["fileVersions"].items():
                 np = _normalize_rel_path(sp)
                 if np and isinstance(sv, str) and sv:
                     self._active_search_paths[(skey, np)] = sv
+                    short_sv = _short_version(sv)
+                    if short_sv:
+                        self._known_path_versions[(skey, np)] = short_sv
+        elif tname == "project.read_many" and r.get("ok") is True and isinstance(r.get("items"), list):
+            for it in r["items"]:
+                if not isinstance(it, dict) or it.get("ok") is not True:
+                    continue
+                np = _normalize_rel_path(it.get("path") or "")
+                short_iv = _short_version(it.get("version") or it.get("revision") or "")
+                if np and short_iv:
+                    self._known_path_versions[(skey, np)] = short_iv
+        elif tname in ("project.read", "project.read_range") and r.get("ok") is True and norm_path and version:
+            self._known_path_versions[(skey, norm_path)] = version
+
+        is_stale_batch = bool(r.get("staleBatchQuery") is True or data_obj.get("staleBatchQuery") is True)
+        if is_stale_batch:
+            stale_code = sanitize_obs_text(
+                r.get("errorCode") or data_obj.get("errorCode") or r.get("code") or "STALE_BATCH_VERSION_MISMATCH",
+                foreign_ids=self._foreign_ids,
+                max_len=36,
+            )
+            stale_entry: dict[str, Any] = {
+                "scope": scope_label,
+                "errorCode": stale_code,
+                "expectedVer": _short_version(
+                    r.get("expectedBatchAfterVersion") or data_obj.get("expectedBatchAfterVersion") or ""
+                ),
+                "currentVer": _short_version(r.get("currentVersion") or data_obj.get("currentVersion") or ""),
+                "applicableScope": sanitize_obs_text(
+                    r.get("applicableScope") or data_obj.get("applicableScope") or "historical_batch_pre_current_write",
+                    foreign_ids=self._foreign_ids,
+                    max_len=40,
+                ),
+                "needsReverify": bool(
+                    r.get("needsReverify") if "needsReverify" in r else data_obj.get("needsReverify", True)
+                ),
+            }
+            dedup_key = (stale_entry["scope"], stale_entry["errorCode"], stale_entry["expectedVer"], stale_entry["currentVer"])
+            if not any(
+                (w.get("scope"), w.get("errorCode"), w.get("expectedVer"), w.get("currentVer")) == dedup_key
+                for w in self._stale_batch_warnings
+            ):
+                self._stale_batch_warnings.append(stale_entry)
+                if len(self._stale_batch_warnings) > 8:
+                    self._stale_batch_warnings.pop(0)
 
         # Update active lookup structures & counters (NEVER refuse any read!)
         if not is_duplicate:
@@ -961,6 +1009,7 @@ class ObservationLedger:
             _active=True,
             _target_key=target_key,
             _batch_id=batch_id,
+            _is_stale_batch_query=is_stale_batch,
         )
         self._records.append(record)
         # Keep internal history bounded while preserving recent + active failure records.
@@ -1101,7 +1150,16 @@ class ObservationLedger:
         count += before_slices - len(self._active_slices)
         for key in [k for k in self._active_search_paths if k[1] == norm]:
             self._active_search_paths.pop(key, None)
+        for key in [k for k in self._known_path_versions if k[1] == norm]:
+            self._known_path_versions.pop(key, None)
         return count
+
+    def update_known_path(self, path: str, version: str, *, scope_key: str = "") -> None:
+        """Record a host-verified path version (e.g. after a verified write) without altering read metrics."""
+        np = _normalize_rel_path(path)
+        short_ver = _short_version(version)
+        if np and short_ver:
+            self._known_path_versions[(str(scope_key or "").strip(), np)] = short_ver
 
     def invalidate_paths(self, paths: Iterable[str], *, reason: str = "write") -> int:
         return sum(self.invalidate_path(p, reason=reason) for p in paths)
@@ -1132,6 +1190,7 @@ class ObservationLedger:
         self._active_fingerprints.clear()
         self._active_slices.clear()
         self._active_search_paths.clear()
+        self._known_path_versions.clear()
         for rec in self._records:
             if rec.resultState in ("error", "denied"):
                 continue
@@ -1162,8 +1221,10 @@ class ObservationLedger:
                 rec.changedSince = reason_clean
         if new_norm:
             self._active_slices = [(sk, sp) for sk, sp in self._active_slices if normalize_target(sp.get("path", "")) == new_norm]
+            self._known_path_versions = {k: v for k, v in self._known_path_versions.items() if normalize_target(k[1]) == new_norm}
         else:
             self._active_slices.clear()
+            self._known_path_versions.clear()
         self.consecutive_no_new_info_batches = 0
         return count
 
@@ -1174,6 +1235,7 @@ class ObservationLedger:
         self._active_fingerprints.clear()
         self._active_slices.clear()
         self._active_search_paths.clear()
+        self._known_path_versions.clear()
         for rec in self._records:
             if rec.resultState in ("error", "denied"):
                 continue
@@ -1276,8 +1338,61 @@ class ObservationLedger:
                 "请基于已有范围与状态自主决定继续补读、澄清或结束。"
             )
 
-        def _render(cur_entries: list[dict[str, Any]], cur_omitted: int, cur_hint: str | None) -> dict[str, Any]:
-            return {
+        known_paths_map: dict[str, str] = {}
+        for (_, np_key), short_ver in list(self._known_path_versions.items())[-12:]:
+            clean_p = sanitize_obs_text(np_key, foreign_ids=self._foreign_ids, max_len=48)
+            if clean_p and short_ver:
+                known_paths_map[clean_p] = short_ver
+
+        empty_scopes: list[dict[str, Any]] = []
+        seen_empty: set[tuple[str, str]] = set()
+        for rec in reversed(self._records):
+            if not rec._active or rec.resultState not in ("empty_authorized_scope", "empty_page"):
+                continue
+            key = (rec.scopeLabel, rec.resultState)
+            if key in seen_empty:
+                continue
+            seen_empty.add(key)
+            item: dict[str, Any] = {"scope": rec.scopeLabel, "state": rec.resultState}
+            if rec.availableNextPage:
+                item["next"] = rec.availableNextPage
+            empty_scopes.append(item)
+            if len(empty_scopes) >= 6:
+                break
+        empty_scopes.reverse()
+
+        missing_facts: list[dict[str, Any]] = []
+        seen_missing: set[tuple[str, str]] = set()
+        for rec in reversed(self._records):
+            if not rec._active:
+                continue
+            if rec._is_stale_batch_query:
+                continue
+            if rec.resultState in ("error", "denied") or (rec.resultState == "partial" and rec.availableNextPage):
+                key = (rec.scopeLabel, rec.resultState)
+                if key in seen_missing:
+                    continue
+                seen_missing.add(key)
+                m_item: dict[str, Any] = {"scope": rec.scopeLabel, "state": rec.resultState}
+                if rec.availableNextPage:
+                    m_item["next"] = rec.availableNextPage
+                missing_facts.append(m_item)
+                if len(missing_facts) >= 6:
+                    break
+        missing_facts.reverse()
+
+        stale_warnings = [dict(w) for w in self._stale_batch_warnings[-6:]]
+
+        def _render(
+            cur_entries: list[dict[str, Any]],
+            cur_omitted: int,
+            cur_hint: str | None,
+            cur_known: dict[str, str],
+            cur_empty: list[dict[str, Any]],
+            cur_missing: list[dict[str, Any]],
+            cur_stale: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            out: dict[str, Any] = {
                 "metrics": self.metrics(),
                 "window": {
                     "maxSteps": step_limit,
@@ -1290,11 +1405,20 @@ class ObservationLedger:
                 "entries": cur_entries,
                 "stagnationHint": cur_hint,
             }
+            if cur_known:
+                out["knownPathsAndVersions"] = cur_known
+            if cur_empty:
+                out["emptyScopes"] = cur_empty
+            if cur_missing:
+                out["missingFacts"] = cur_missing
+            if cur_stale:
+                out["staleBatchWarnings"] = cur_stale
+            return out
 
         def _size(obj: dict[str, Any]) -> int:
             return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
-        view = _render(entries, omitted, stagnation_hint)
+        view = _render(entries, omitted, stagnation_hint, known_paths_map, empty_scopes, missing_facts, stale_warnings)
         if _size(view) <= char_limit:
             return view
 
@@ -1308,11 +1432,15 @@ class ObservationLedger:
             if e.get("availableNextPage") and len(str(e["availableNextPage"])) > 18:
                 e["availableNextPage"] = str(e["availableNextPage"])[:17] + "…"
         cur_hint = stagnation_hint
-        view = _render(slim_entries, omitted, cur_hint)
+        cur_known = dict(list(known_paths_map.items())[-6:])
+        cur_empty = list(empty_scopes[-4:])
+        cur_missing = list(missing_facts[-4:])
+        cur_stale = list(stale_warnings[-4:])
+        view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
         if _size(view) <= char_limit:
             return view
 
-        # Phase 2: drop oldest non-failure entries first, then oldest overall.
+        # Phase 2: drop oldest non-failure entries first so compact summaries stay visible.
         while slim_entries and _size(view) > char_limit:
             drop_idx = next(
                 (i for i, e in enumerate(slim_entries) if e.get("resultState") not in ("error", "denied")),
@@ -1320,12 +1448,25 @@ class ObservationLedger:
             )
             slim_entries.pop(drop_idx)
             omitted += 1
-            view = _render(slim_entries, omitted, cur_hint)
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
 
-        # Phase 3: drop stagnationHint if still over budget.
+        # Phase 3: shed optional summary sections only if still over budget.
+        if _size(view) > char_limit and cur_empty:
+            cur_empty = []
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
         if _size(view) > char_limit and cur_hint is not None:
             cur_hint = None
-            view = _render(slim_entries, omitted, cur_hint)
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
+        while cur_known and _size(view) > char_limit:
+            first_k = next(iter(cur_known))
+            cur_known.pop(first_k, None)
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
+        if _size(view) > char_limit and cur_missing:
+            cur_missing = []
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
+        if _size(view) > char_limit and cur_stale:
+            cur_stale = []
+            view = _render(slim_entries, omitted, cur_hint, cur_known, cur_empty, cur_missing, cur_stale)
 
         # Phase 4: extreme tiny budget fallback guarantees <= char_limit.
         if _size(view) > char_limit:

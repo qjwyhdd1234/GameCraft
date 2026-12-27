@@ -3494,11 +3494,21 @@ def create_app(
             active_op_id: str | None = None
             active_turn_id: str | None = None
             active_pid: str = ""
+            deferred_done_event: dict[str, Any] | None = None
+            cur_req_payload: dict[str, Any] = dict(raw)
 
-            async def _send(ev: dict[str, Any]):
+            async def _send(ev: dict[str, Any], *, _allow_defer: bool = True):
+                nonlocal deferred_done_event
                 if my_seq != turn_seq:
                     return
                 ev_type = ev.get("type")
+                if (
+                    _allow_defer
+                    and ev_type == "done"
+                    and orchestrator.steer_broker.has_pending(session_id)
+                ):
+                    deferred_done_event = ev
+                    return
                 if ev_type == "model_frame" and (raw.get("model_frames") is True or raw.get("modelFrames") is True):
                     frame_id = str(ev.get("frameId") or "").strip() or uuid.uuid4().hex
                     ack = model_frames[frame_id] = asyncio.get_running_loop().create_future()
@@ -3613,24 +3623,73 @@ def create_app(
                     "REQUEST_IN_FLIGHT", "REQUEST_OUTCOME_UNKNOWN"
                 ):
                     return
-                # If a live steering note arrived during the tail of a turn, continue seamlessly.
+                # If a live steering note arrived during the tail of a turn, continue seamlessly
+                # preserving ALL parent turn constraints (never force speed="fast", never drop modelFrames/locks).
+                # Emit `steer_consumed` only; `steer_applied` is emitted only after verified write/render evidence.
                 # Stop is triggered deterministically by `type == "cancel"`, never by stop-word regex.
-                if my_seq == turn_seq and orchestrator.steer_broker.has_pending(session_id):
+                while my_seq == turn_seq and orchestrator.steer_broker.has_pending(session_id):
+                    deferred_done_event = None
                     tail_notes = orchestrator.steer_broker.drain(session_id)
-                    if tail_notes:
-                        await _send({"type": "steer_applied", "notes": tail_notes})
-                        joined = "\n".join(n["text"] for n in tail_notes)
-                        await orchestrator.run_turn(
-                            session_id=session_id,
-                            user_text=f"【接续实时插话纠偏】{joined}",
-                            mode=str(raw.get("mode") or "agent"),
-                            speed="fast",
-                            workflow_domain=raw.get("workflow_domain"),
-                            provider_override=raw.get("provider"),
-                            model_override=raw.get("model"),
-                            effort_override=raw.get("effort"),
-                            emit=_send,
-                        )
+                    if not tail_notes:
+                        break
+                    from .agent.runtime import intake as runtime_intake
+
+                    followup_req = runtime_intake.build_followup_turn_request(
+                        cur_req_payload,
+                        tail_notes,
+                        parent_run_id=str(active_turn_id or ""),
+                    )
+                    cur_req_payload = followup_req
+                    note_ids = list(followup_req.get("steerNoteIds") or [])
+                    await _send({
+                        "type": "steer_consumed",
+                        "notes": followup_req.get("steeringNotes") or tail_notes,
+                        "noteIds": note_ids,
+                        "steeringSeq": followup_req.get("steeringSeq"),
+                    })
+                    followup_opts: dict[str, Any] = {
+                        "session_id": session_id,
+                        "user_text": followup_req["user_text"],
+                        "mode": followup_req["mode"],
+                        "workflow_domain": followup_req.get("workflow_domain"),
+                        "provider_override": followup_req.get("provider_override"),
+                        "model_override": followup_req.get("model_override"),
+                        "effort_override": followup_req.get("effort_override"),
+                        "project_id": followup_req.get("project_id") or active_pid or None,
+                        "request_id": followup_req.get("request_id"),
+                        "parentRequestId": followup_req.get("parentRequestId"),
+                        "parentRunId": followup_req.get("parentRunId"),
+                        "isFollowupTurn": True,
+                        "steeringSeq": followup_req.get("steeringSeq"),
+                        "steeringNotes": followup_req.get("steeringNotes"),
+                        "steerNoteIds": note_ids,
+                        "steerMeta": followup_req.get("steerMeta"),
+                        "model_frames": bool(followup_req.get("model_frames")),
+                        "modelFrames": bool(followup_req.get("modelFrames")),
+                        "preview_only": bool(followup_req.get("preview_only")),
+                        "read_only": bool(followup_req.get("read_only")),
+                        "allow_studio": bool(followup_req.get("allow_studio")),
+                        "selection": followup_req.get("selection"),
+                        "selection_details": followup_req.get("selection_details"),
+                        "pick_ids": followup_req.get("pick_ids"),
+                        "focused_part_paths": followup_req.get("focused_part_paths"),
+                        "model_context": followup_req.get("model_context"),
+                        "locked_fields": followup_req.get("locked_fields"),
+                        "locked_objects": followup_req.get("locked_objects"),
+                        "locked_part_paths": followup_req.get("locked_part_paths"),
+                        "editable_fields": followup_req.get("editable_fields"),
+                        "require_approval_tools": followup_req.get("require_approval_tools"),
+                        "approvals": followup_req.get("approvals"),
+                        "approval_id": followup_req.get("approval_id"),
+                        "emit": _send,
+                    }
+                    if followup_req.get("speed") is not None:
+                        followup_opts["speed"] = followup_req["speed"]
+                    await orchestrator.run_turn(**followup_opts)
+                if deferred_done_event is not None and my_seq == turn_seq:
+                    final_ev = deferred_done_event
+                    deferred_done_event = None
+                    await _send(final_ev, _allow_defer=False)
             except asyncio.CancelledError:
                 if my_seq == turn_seq:
                     try:
@@ -3686,8 +3745,31 @@ def create_app(
                 if rtype == "steer":
                     msg = str(raw.get("message") or "").strip()
                     if msg:
+                        req_note_id = str(raw.get("noteId") or raw.get("note_id") or "").strip()
                         entry = orchestrator.steer_broker.push(session_id, msg)
-                        await websocket.send_json({"type": "steer_queued", "note": entry})
+                        if req_note_id:
+                            existing_ids = {
+                                str(n.get("id") or "")
+                                for n in orchestrator.steer_broker.peek(session_id)
+                                if n is not entry
+                            }
+                            if req_note_id not in existing_ids:
+                                entry["id"] = req_note_id
+                        entry["noteId"] = entry["id"]
+                        active_req_id = (
+                            (active_submission or {}).get("request_id")
+                            or (active_submission or {}).get("requestId")
+                            if active_task and not active_task.done()
+                            else raw.get("request_id") or raw.get("requestId")
+                        )
+                        queued_ev: dict[str, Any] = {
+                            "type": "steer_queued",
+                            "note": entry,
+                            "noteId": entry["id"],
+                        }
+                        if active_req_id:
+                            queued_ev["request_id"] = active_req_id
+                        await websocket.send_json(queued_ev)
                         if not active_task or active_task.done():
                             drained = orchestrator.steer_broker.drain(session_id)
                             if drained:

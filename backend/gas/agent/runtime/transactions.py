@@ -2,9 +2,40 @@
 
 import json
 from pathlib import Path
+from .. import editor_tasks as tasks
 from . import authz
 from .contracts import digest, infer_operation_effect, infer_operation_target, uid
 from .tools import READS
+
+
+def _min_steer_seq(*values: int | None) -> int | None:
+    valid = [v for v in values if isinstance(v, int) and not isinstance(v, bool)]
+    return min(valid) if valid else None
+
+
+def _steer_advanced_since(agent, ctx: dict, baseline_seq: int | None) -> bool:
+    sid = ctx.get("sessionId")
+    steer_broker = getattr(agent, "steer_broker", None)
+    if sid and steer_broker is not None and hasattr(steer_broker, "has_pending"):
+        try:
+            if steer_broker.has_pending(sid):
+                return True
+        except Exception:
+            pass
+    cur_seq = tasks.read_steering_seq(ctx)
+    if baseline_seq is not None and cur_seq is not None and cur_seq > baseline_seq:
+        return True
+    return False
+
+
+def _extract_latest_version(result: dict | None) -> str | None:
+    if not isinstance(result, dict):
+        return None
+    for key in ("draftVersionId", "afterVersion", "version", "versionId", "revision"):
+        val = result.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
 
 
 def validate_target_ref_boundary(
@@ -74,8 +105,49 @@ def check_write_commit_boundary(
     target: str = "",
     effect: str = "",
     args: dict | None = None,
+    initial_steering_seq: int | None = None,
 ) -> dict | None:
-    """Re-verify context, pending user steer, pending pick, highlight version, and bound targetRef generation right before write commit."""
+    """Re-verify context, pending user steer, steeringSeq, pending pick, highlight version, and bound targetRef generation right before write commit."""
+    cur_steer_seq = tasks.read_steering_seq(ctx)
+    baseline_steer_seq = _min_steer_seq(
+        initial_steering_seq,
+        ctx.get("_initialSteeringSeq") if isinstance(ctx.get("_initialSteeringSeq"), int) and not isinstance(ctx.get("_initialSteeringSeq"), bool) else None,
+        ctx.get("initialSteeringSeq") if isinstance(ctx.get("initialSteeringSeq"), int) and not isinstance(ctx.get("initialSteeringSeq"), bool) else None,
+    )
+    sid = ctx.get("sessionId")
+    steer_broker = getattr(agent, "steer_broker", None)
+    if sid and steer_broker is not None and hasattr(steer_broker, "has_pending") and steer_broker.has_pending(sid):
+        return {
+            "ok": False,
+            "status": "stale_target",
+            "code": "USER_STEER_PENDING",
+            **tasks.classify_steer_dispatch_outcome(
+                dispatched=False,
+                verified_committed=False,
+                interrupted_by_steer=True,
+                steering_seq=cur_steer_seq,
+                initial_steering_seq=baseline_steer_seq,
+            ),
+            "summary": "收到用户追加指令，已放弃旧写入并交由模型重新决策。",
+            "target": target,
+            "effect": effect,
+        }
+    if baseline_steer_seq is not None and cur_steer_seq is not None and cur_steer_seq > baseline_steer_seq:
+        return {
+            "ok": False,
+            "status": "stale_target",
+            "code": "USER_STEER_PENDING",
+            **tasks.classify_steer_dispatch_outcome(
+                dispatched=False,
+                verified_committed=False,
+                interrupted_by_steer=True,
+                steering_seq=cur_steer_seq,
+                initial_steering_seq=baseline_steer_seq,
+            ),
+            "summary": f"检测到用户纠偏（steeringSeq {baseline_steer_seq} -> {cur_steer_seq}），已拦截旧决策写入。",
+            "target": target,
+            "effect": effect,
+        }
     ctx_ok = ctx.get("context_ok")
     if callable(ctx_ok) and not ctx_ok():
         return {
@@ -84,20 +156,9 @@ def check_write_commit_boundary(
             "mutated": False,
             "status": "rejected",
             "code": "CONTEXT_CHANGED",
+            "outcomeUnknown": False,
+            "requiresReconcile": False,
             "summary": "工程、会话或指令已改变，已取消本次写入。",
-            "target": target,
-            "effect": effect,
-        }
-    sid = ctx.get("sessionId")
-    steer_broker = getattr(agent, "steer_broker", None)
-    if sid and steer_broker is not None and hasattr(steer_broker, "has_pending") and steer_broker.has_pending(sid):
-        return {
-            "ok": False,
-            "verified": False,
-            "mutated": False,
-            "status": "stale_target",
-            "code": "USER_STEER_PENDING",
-            "summary": "收到用户追加指令，已放弃旧写入并交由模型重新决策。",
             "target": target,
             "effect": effect,
         }
@@ -110,6 +171,8 @@ def check_write_commit_boundary(
                 "mutated": False,
                 "status": "stale_target",
                 "code": "TARGET_PENDING",
+                "outcomeUnknown": False,
+                "requiresReconcile": False,
                 "summary": "用户正在更新目标点选，已放弃旧写入并交由模型按最新目标重新决策。",
                 "target": target,
                 "effect": effect,
@@ -126,6 +189,8 @@ def check_write_commit_boundary(
                 "mutated": False,
                 "status": "stale_target",
                 "code": "TARGET_CHANGED",
+                "outcomeUnknown": False,
+                "requiresReconcile": False,
                 "summary": "用户已更新目标高亮，已放弃旧写入并交由模型按最新目标重新决策。",
                 "target": target,
                 "effect": effect,
@@ -168,10 +233,18 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             "summary": f"工具返回无效结果：{type(r).__name__}",
         }
 
+    pre_lock_steer_seq = tasks.read_steering_seq(ctx)
     async with agent.write_lock:
         is_task_op = tool.startswith("task.")
         if not is_task_op:
-            abort = check_write_commit_boundary(agent, ctx, target=target, effect=effect, args=args)
+            abort = check_write_commit_boundary(
+                agent,
+                ctx,
+                target=target,
+                effect=effect,
+                args=args,
+                initial_steering_seq=pre_lock_steer_seq,
+            )
             if abort is not None:
                 return abort
         approval_id = "" if is_task_op else str(ctx.get("approvalId") or "").strip()
@@ -345,7 +418,12 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             ctx["_allowInternalUndoToken"] = True
         if not is_task_op:
             ctx["_checkCommitBoundary"] = lambda: check_write_commit_boundary(
-                agent, ctx, target=target, effect=effect, args=args
+                agent,
+                ctx,
+                target=target,
+                effect=effect,
+                args=args,
+                initial_steering_seq=pre_lock_steer_seq,
             )
         if tool in ("model.create", "model.patch"):
             _persist_progress(
@@ -400,6 +478,58 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             else:
                 mutation_status = "unknown" if r.get("mutated") else "none"
             report.setdefault("mutationStatus", mutation_status)
+
+            # Classify 3-state steer/dispatch outcome without turning pre-dispatch aborts into blocking "unknown" failures.
+            steer_arrived_during_exec = bool(
+                r.get("interruptedBySteer") is True
+                or _steer_advanced_since(agent, ctx, pre_lock_steer_seq)
+            )
+            cur_steer_seq = tasks.read_steering_seq(ctx)
+            is_steer_abort = bool(
+                state == "stale_target"
+                and r.get("mutated") is not True
+                and (
+                    r.get("code") == "USER_STEER_PENDING"
+                    or r.get("errorCode") == "USER_STEER_PENDING"
+                    or r.get("steerDispatchState") == tasks.STEER_DISPATCH_PRE_ABORTED
+                    or steer_arrived_during_exec
+                )
+            )
+            steer_meta: dict = {}
+            if is_steer_abort:
+                steer_meta = tasks.classify_steer_dispatch_outcome(
+                    dispatched=False,
+                    verified_committed=False,
+                    interrupted_by_steer=True,
+                    steering_seq=cur_steer_seq,
+                    initial_steering_seq=pre_lock_steer_seq,
+                )
+                mutation_status = "none"
+                report["mutationStatus"] = "none"
+                report["mutated"] = False
+                report["verified"] = False
+                r = dict(r, mutated=False, verified=False)
+            elif state == "unknown":
+                steer_meta = tasks.classify_steer_dispatch_outcome(
+                    dispatched=True,
+                    verified_committed=False,
+                    interrupted_by_steer=steer_arrived_during_exec,
+                    steering_seq=cur_steer_seq,
+                    initial_steering_seq=pre_lock_steer_seq,
+                )
+            elif state == "verified" and r.get("mutated") is True and steer_arrived_during_exec:
+                steer_meta = tasks.classify_steer_dispatch_outcome(
+                    dispatched=True,
+                    verified_committed=True,
+                    interrupted_by_steer=True,
+                    latest_version=_extract_latest_version(r),
+                    steering_seq=cur_steer_seq,
+                    initial_steering_seq=pre_lock_steer_seq,
+                )
+            if steer_meta:
+                report.update(steer_meta)
+                r = {**r, **steer_meta}
+
             if (
                 (r.get("ok") is True and r.get("mutated") is True)
                 or state in ("partial", "unknown")
@@ -417,6 +547,30 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 ctx["_sourceRevisionDirty"] = True
             journal.mark(key, state, report)
             return dict(r, status=state, mutationStatus=mutation_status, target=op_target, effect=effect)
+        except tasks.StageOutcomeUnknownError as exc:
+            steer_arrived_during_exec = bool(
+                exc.interrupted_by_steer
+                or _steer_advanced_since(agent, ctx, pre_lock_steer_seq)
+            )
+            unknown_report = {
+                "ok": False,
+                "verified": False,
+                "status": "unknown",
+                "mutationStatus": "unknown",
+                "code": exc.code,
+                "target": target,
+                "effect": effect,
+                "summary": str(exc),
+                **tasks.classify_steer_dispatch_outcome(
+                    dispatched=True,
+                    verified_committed=False,
+                    interrupted_by_steer=steer_arrived_during_exec,
+                    steering_seq=tasks.read_steering_seq(ctx),
+                    initial_steering_seq=pre_lock_steer_seq,
+                ),
+            }
+            journal.mark(key, "unknown", unknown_report)
+            raise
         except BaseException:
             journal.mark(key, "unknown")
             raise

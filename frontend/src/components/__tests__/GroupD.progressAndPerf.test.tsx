@@ -205,4 +205,33 @@ describe("Group D: Compact progress bar, steering distinction & monotonic perf t
     expect(hook.getSummary().sendToHostAck.count).toBe(20);
     expect(Object.isFrozen(hook)).toBe(true);
   });
+
+  it("hides contradictory waiting-for-accept subtitle once phase is accepted", () => {
+    renderChatPaneWithPhase({
+      turnPhase: "accepted",
+      liveStatus: "正在等待后台接收…",
+    });
+    expect(screen.getByTestId("progress-bar-phase").textContent).toBe("任务已接收");
+    expect(screen.getByTestId("composer-progress-bar").textContent).not.toContain("正在等待后台接收");
+  });
+
+  it("records sendingPaintSkipped=true instead of fake paint timestamp when response finishes before paint", () => {
+    // Case 1: turn finishes before markSendingPainted ever fires
+    markTurnStart("fast-1", { sessionId: "s1", projectId: "p1" }, 100);
+    markTurnDone("fast-1", 112);
+    markSendingPainted("fast-1", 130);
+
+    // Case 2: doneMs < sendingPaintedMs
+    markTurnStart("fast-2", { sessionId: "s1", projectId: "p1" }, 200);
+    markSendingPainted("fast-2", 240);
+    markTurnDone("fast-2", 215);
+
+    const snap = getPerfSnapshot();
+    const t1 = snap.turns.find((t) => t.requestId === "fast-1");
+    const t2 = snap.turns.find((t) => t.requestId === "fast-2");
+    expect(t1).toMatchObject({ sendingPaintedMs: null, sendingPaintSkipped: true });
+    expect(t2).toMatchObject({ sendingPaintedMs: null, sendingPaintSkipped: true, sendingPaintSkipReason: "response_before_paint" });
+    expect(snap.intervals.sendToPaint.count).toBe(0);
+    expect(snap.intervals.sendToPaint.skipped).toBe(2);
+  });
 });

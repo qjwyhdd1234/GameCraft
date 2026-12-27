@@ -12,6 +12,8 @@ export interface PerfTurnTrace {
   projectId?: string;
   sendClickedMs: number;
   sendingPaintedMs: number | null;
+  sendingPaintSkipped: boolean;
+  sendingPaintSkipReason?: "completed_before_paint" | "response_before_paint";
   hostAckMs: number | null;
   firstModelTextMs: number | null;
   firstToolResultMs: number | null;
@@ -26,6 +28,8 @@ export interface PerfTurnTrace {
 
 export interface PerfIntervalSummary {
   count: number;
+  missing?: number;
+  skipped?: number;
   p50Ms: number | null;
   p95Ms: number | null;
   minMs: number | null;
@@ -89,6 +93,7 @@ function getOrCreate(requestId: string, atMs = nowMono(), meta?: { sessionId?: s
       projectId: meta?.projectId,
       sendClickedMs: roundMs(atMs),
       sendingPaintedMs: null,
+      sendingPaintSkipped: false,
       hostAckMs: null,
       firstModelTextMs: null,
       firstToolResultMs: null,
@@ -121,9 +126,20 @@ export function markTurnStart(requestId: string, meta?: { sessionId?: string; pr
 export function markSendingPainted(requestId: string, atMs = nowMono()): void {
   if (!requestId) return;
   const trace = tracesById.get(requestId);
-  if (trace && trace.sendingPaintedMs === null) {
-    trace.sendingPaintedMs = roundMs(atMs);
+  if (!trace || trace.sendingPaintedMs !== null || trace.sendingPaintSkipped) return;
+  const paintedMs = roundMs(atMs);
+  // Do not backfill or record a fake sending-state paint if the turn already finished.
+  if (trace.doneMs !== null && paintedMs >= trace.doneMs) {
+    trace.sendingPaintSkipped = true;
+    trace.sendingPaintSkipReason = "completed_before_paint";
+    return;
   }
+  if (trace.doneMs !== null && trace.doneMs < paintedMs) {
+    trace.sendingPaintSkipped = true;
+    trace.sendingPaintSkipReason = "response_before_paint";
+    return;
+  }
+  trace.sendingPaintedMs = paintedMs;
 }
 
 export function markHostAck(requestId: string, atMs = nowMono()): void {
@@ -189,6 +205,14 @@ export function markTurnDone(requestId: string, atMs = nowMono()): void {
   const trace = tracesById.get(requestId);
   if (trace && trace.doneMs === null) {
     trace.doneMs = roundMs(atMs);
+    if (trace.sendingPaintedMs === null) {
+      trace.sendingPaintSkipped = true;
+      trace.sendingPaintSkipReason = "completed_before_paint";
+    } else if (trace.doneMs < trace.sendingPaintedMs) {
+      trace.sendingPaintSkipped = true;
+      trace.sendingPaintSkipReason = "response_before_paint";
+      trace.sendingPaintedMs = null;
+    }
   }
 }
 
@@ -221,11 +245,28 @@ export function getPerfSnapshot(): PerfTraceSnapshot {
     }
   }
 
+  const paintValues: number[] = [];
+  let paintSkipped = 0;
+  let paintMissing = 0;
+  for (const t of turns) {
+    if (t.sendingPaintSkipped) {
+      paintSkipped += 1;
+    } else if (t.sendingPaintedMs !== null && Number.isFinite(t.sendingPaintedMs)) {
+      if (t.doneMs !== null && t.doneMs < t.sendingPaintedMs) {
+        paintSkipped += 1;
+      } else {
+        paintValues.push(t.sendingPaintedMs - t.sendClickedMs);
+      }
+    } else {
+      paintMissing += 1;
+    }
+  }
+
   return Object.freeze({
     turns: Object.freeze(turns),
     latest: turns.length ? turns[turns.length - 1] : null,
     intervals: Object.freeze({
-      sendToPaint: summarize(diff((t) => t.sendingPaintedMs)),
+      sendToPaint: { ...summarize(paintValues), missing: paintMissing, skipped: paintSkipped },
       sendToHostAck: summarize(diff((t) => t.hostAckMs)),
       sendToFirstText: summarize(diff((t) => t.firstModelTextMs)),
       sendToFirstTool: summarize(diff((t) => t.firstToolResultMs)),

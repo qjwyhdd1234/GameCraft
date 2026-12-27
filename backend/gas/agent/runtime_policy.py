@@ -1,9 +1,73 @@
 """Safe Agent Runtime Policy: tiered routing, paired tool pruning, read-only cache & circuit breakers."""
 from __future__ import annotations
-import copy, json, os, time
+import copy, json, os, re, time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+# Conservative documented context window caps (tokens) by model family.
+# Unknown models ALWAYS fall back to policy.model_window_tokens with
+# windowSource="conservative_default" rather than returning None.
+CONSERVATIVE_DEFAULT_WINDOW_TOKENS = 64_000
+CONSERVATIVE_DEFAULT_TURN_SOFT_BUDGET = 128_000
+
+_KNOWN_MODEL_WINDOW_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
+    # Google Gemini families (1M context window)
+    ("gemini-4", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?4\b", re.I), 1_000_000),
+    ("gemini-3", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?3\b", re.I), 1_000_000),
+    ("gemini-2.5", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?2\.5\b", re.I), 1_000_000),
+    ("gemini-2.0", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?2\.0\b", re.I), 1_000_000),
+    ("gemini-1.5", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?1\.5\b", re.I), 1_000_000),
+    ("gemini-helium", re.compile(r"\bhelium\b", re.I), 1_000_000),
+    ("gemini-neon", re.compile(r"\bneon\b", re.I), 1_000_000),
+    ("gemini-flash", re.compile(r"\bgemini\b.*\bflash\b", re.I), 1_000_000),
+    ("gemini-pro", re.compile(r"\bgemini\b.*\bpro\b", re.I), 1_000_000),
+    # OpenAI GPT-5/6/Astra & reasoning families (conservative lower bounds)
+    ("gpt-6-astra", re.compile(r"(?:^|[/\-_.])(?:gpt[\-_. ]?6|astra)\b", re.I), 200_000),
+    ("gpt-5", re.compile(r"(?:^|[/\-_.])gpt[\-_. ]?5\b", re.I), 200_000),
+    ("gpt-4.1", re.compile(r"(?:^|[/\-_.])gpt[\-_. ]?4\.1\b", re.I), 1_000_000),
+    ("gpt-4o", re.compile(r"(?:^|[/\-_.])gpt[\-_. ]?4o\b", re.I), 128_000),
+    ("openai-o3-o4", re.compile(r"(?:^|[/\-_.])o[34](?:[\-_.]|$)", re.I), 200_000),
+    # Anthropic Claude families
+    ("claude", re.compile(r"(?:^|[/\-_.])claude(?:[\-_.]|\s|$)", re.I), 200_000),
+    # Common open-weight API families
+    ("deepseek", re.compile(r"(?:^|[/\-_.])deepseek(?:[\-_.]|\s|$)", re.I), 64_000),
+    ("qwen", re.compile(r"(?:^|[/\-_.])qwen\d*(?:[\-_.]|\s|$)", re.I), 128_000),
+)
+
+
+def resolve_model_window_info(
+    model_name: str = "",
+    provider: str = "",
+    *,
+    fallback_tokens: int = CONSERVATIVE_DEFAULT_WINDOW_TOKENS,
+) -> dict[str, Any]:
+    """Resolve model context window capability with explicit provenance.
+
+    Returns ``{windowTokens, windowSource, matchedFamily, isKnownModel}``.
+    Never returns ``None`` for ``windowTokens``; unrecognized models receive
+    ``fallback_tokens`` tagged ``windowSource="conservative_default"``.
+    """
+    m_name = str(model_name or "").strip()
+    prov = str(provider or "").strip()
+    safe_fallback = _clamp_int(fallback_tokens, 8_000, 2_000_000, CONSERVATIVE_DEFAULT_WINDOW_TOKENS)
+    if m_name:
+        for family, pattern, cap in _KNOWN_MODEL_WINDOW_RULES:
+            if pattern.search(m_name):
+                return {
+                    "windowTokens": int(cap),
+                    "windowSource": "known_model_capability",
+                    "matchedFamily": family,
+                    "isKnownModel": True,
+                    "provider": prov,
+                }
+    return {
+        "windowTokens": safe_fallback,
+        "windowSource": "conservative_default",
+        "matchedFamily": None,
+        "isKnownModel": False,
+        "provider": prov,
+    }
 
 def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
     try:
@@ -35,6 +99,10 @@ class AgentRuntimePolicy:
     max_backoff_sec: float = 30.0
     max_steps_per_turn: int = 16
     max_tokens_per_turn: int = 600_000
+    model_window_tokens: int = CONSERVATIVE_DEFAULT_WINDOW_TOKENS
+    output_reserve_tokens: int = 8_192
+    safety_margin_tokens: int = 2_048
+    turn_soft_token_budget: int = CONSERVATIVE_DEFAULT_TURN_SOFT_BUDGET
 
     def clamp(self) -> "AgentRuntimePolicy":
         self.version = _clamp_int(self.version, 1, 999, 1)
@@ -53,7 +121,29 @@ class AgentRuntimePolicy:
         self.max_backoff_sec = max(self.base_backoff_sec, _clamp_float(self.max_backoff_sec, 2.0, 60.0, 30.0))
         self.max_steps_per_turn = _clamp_int(self.max_steps_per_turn, 4, 40, 16)
         self.max_tokens_per_turn = _clamp_int(self.max_tokens_per_turn, 8_000, 1_000_000, 600_000)
+        self.model_window_tokens = _clamp_int(
+            self.model_window_tokens, 8_000, 2_000_000, CONSERVATIVE_DEFAULT_WINDOW_TOKENS
+        )
+        self.output_reserve_tokens = _clamp_int(self.output_reserve_tokens, 512, 64_000, 8_192)
+        self.safety_margin_tokens = _clamp_int(self.safety_margin_tokens, 256, 32_000, 2_048)
+        self.turn_soft_token_budget = _clamp_int(
+            self.turn_soft_token_budget, 8_000, 1_000_000, CONSERVATIVE_DEFAULT_TURN_SOFT_BUDGET
+        )
         return self
+
+    def resolve_model_window(self, model_name: str = "", provider: str = "") -> tuple[int, str]:
+        """Return ``(window_tokens, window_source)`` for the given model and provider."""
+        info = resolve_model_window_info(
+            model_name=model_name,
+            provider=provider,
+            fallback_tokens=self.model_window_tokens,
+        )
+        return int(info["windowTokens"]), str(info["windowSource"])
+
+    def resolve_model_window_tokens(self, model_name: str = "", provider: str = "") -> int:
+        """Return a positive integer context window token limit (never None)."""
+        tokens, _source = self.resolve_model_window(model_name=model_name, provider=provider)
+        return int(tokens)
 
     def resolve_model(self, default_model: str, *, read_only: bool = False, micro_fast: bool = False) -> str:
         if not self.tiered_routing_enabled:

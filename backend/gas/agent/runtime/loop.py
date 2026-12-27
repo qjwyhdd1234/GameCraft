@@ -13,6 +13,7 @@ from ..telemetry import TurnMetricsAccumulator
 from . import (
     context_budget,
     delivery,
+    editors as editors_mod,
     intake,
     observation_summary,
     playtest,
@@ -1028,7 +1029,14 @@ def _compact_prompt_payload(base: dict, *, latest_batch_size: int = 0) -> tuple[
                 if not isinstance(m, dict):
                     continue
                 limit = 1600 if idx >= len(recent) - 2 else 800
-                item = {"id": m.get("id"), "role": m.get("role"), "text": str(m.get("text") or "")[:limit]}
+                msg_id = m.get("id")
+                raw_text = str(m.get("text") or "")
+                bounded_text = context_budget.preserve_history_turn_bounds(
+                    raw_text,
+                    limit,
+                    ref=(f"message:{msg_id}" if msg_id is not None else None),
+                )
+                item = {"id": msg_id, "role": m.get("role"), "text": bounded_text}
                 refs = m.get("references")
                 if isinstance(refs, dict) and refs:
                     item["references"] = refs
@@ -2126,6 +2134,8 @@ async def run(agent, req):
     accepted_at_ms = int(time.time() * 1000)
     ctx["timing"] = {}
     events, results, edits = [], [], []
+    pending_steer_notes: list[dict] = []
+    applied_steer_note_ids: set[str] = set()
     verified_writes, unresolved_failures, recovered_failures = [], [], []
     model_total_sec = 0.0
     tool_total_sec = 0.0
@@ -2464,6 +2474,17 @@ async def run(agent, req):
                         first_write_sec = now_rel
                 elif res.get("status") not in ("partial", "unknown", "rolled_back"):
                     return
+                if res.get("ok") is True and res.get("mutated"):
+                    r_data_cs = res.get("data") if isinstance(res.get("data"), dict) else {}
+                    cs_changes = res.get("changes") or r_data_cs.get("changes") or []
+                    if isinstance(cs_changes, list):
+                        for ch in cs_changes:
+                            if not isinstance(ch, dict):
+                                continue
+                            ch_path = normalize_target(ch.get("path") or "")
+                            ch_ver = str(ch.get("afterVersion") or ch.get("version") or "").strip()
+                            if ch_path and ch_ver and ch.get("ok") is not False and ch.get("committed") is not False:
+                                obs_ledger.update_known_path(ch_path, ch_ver, scope_key=f"{pid}:{sid}")
                 ledger_files_read.clear()
                 ledger_read_slice_sigs.clear()
                 ledger_search_hits.clear()
@@ -2486,6 +2507,16 @@ async def run(agent, req):
                 ledger_files_read.pop(nt, None)
                 ledger_read_slice_sigs.difference_update({s for s in ledger_read_slice_sigs if s[0] == nt})
                 obs_ledger.invalidate_path(nt, reason=tname)
+                r_data_w = res.get("data") if isinstance(res.get("data"), dict) else {}
+                new_ver_w = str(
+                    res.get("version")
+                    or r_data_w.get("version")
+                    or res.get("versionId")
+                    or r_data_w.get("versionId")
+                    or ""
+                ).strip()
+                if new_ver_w:
+                    obs_ledger.update_known_path(nt, new_ver_w, scope_key=f"{pid}:{sid}")
             if tname in ("web.initialize", "operation.undo"):
                 ledger_files_read.clear()
                 ledger_read_slice_sigs.clear()
@@ -2867,7 +2898,11 @@ async def run(agent, req):
             dict(
                 id=m.get("id"),
                 role=m["role"],
-                text=m["content"][:2000],
+                text=context_budget.preserve_history_turn_bounds(
+                    str(m.get("content") or ""),
+                    2000,
+                    ref=(f"message:{m.get('id')}" if m.get("id") is not None else None),
+                ),
                 references=(m.get("meta") or {}).get("runtimeRefs", {}),
             )
             for m in prior
@@ -3054,23 +3089,108 @@ async def run(agent, req):
         user_corrections: list[dict] = []
         pending_pick_waits = 0
         latest_batch_size = 0
-        for step in range(1, policy.max_steps_per_turn + 1):
+
+        def _steer_note_id(note: dict) -> str:
+            return str(note.get("noteId") or note.get("id") or "").strip()
+
+        async def _drain_and_consume_steers(*, reset_frame: bool = False, new_call_id: str | None = None) -> list[dict]:
+            nonlocal no_new_info_streak
             notes = agent.steer_broker.drain(sid)
-            if notes:
-                if _is_explicit_cancel(notes):
-                    ctx["cancelRequested"] = True
-                    raise asyncio.CancelledError
-                edits.extend(n["text"] for n in notes if isinstance(n, dict) and n.get("text"))
-                ctx["steeringSeq"] = int(ctx.get("steeringSeq") or 0) + len(notes)
+            if reset_frame:
+                editors_mod.reset_frame_state_for_new_call(ctx, new_call_id=new_call_id or uid("call"))
+            if not notes:
+                return []
+            if _is_explicit_cancel(notes):
+                ctx["cancelRequested"] = True
+                raise asyncio.CancelledError
+            normalized_notes: list[dict] = []
+            for n in notes:
+                if not isinstance(n, dict):
+                    continue
+                txt = str(n.get("text") or "").strip()
+                if not txt:
+                    continue
+                nid = _steer_note_id(n) or f"st_{uid('note')[-8:]}"
+                normalized_notes.append({**n, "id": nid, "noteId": nid, "text": txt})
+            if not normalized_notes:
+                return []
+            edits.extend(n["text"] for n in normalized_notes)
+            ctx["steeringSeq"] = int(ctx.get("steeringSeq") or 0) + len(normalized_notes)
+            ctx["instruction"] = "\n".join([req["user_text"], *edits])
+            pending_steer_notes.extend(normalized_notes)
+            ctx["pendingSteerNoteIds"] = [_steer_note_id(n) for n in pending_steer_notes]
+            ledger_seen_obs_sigs.clear()
+            ledger_search_hits.clear()
+            ledger_seen_meta.clear()
+            ledger_read_slice_sigs.clear()
+            obs_ledger.invalidate_on_user_steer(reason="user_steer")
+            no_new_info_streak = 0
+            note_ids = [_steer_note_id(n) for n in normalized_notes]
+            agent.journal.event(rid, "steer", {"count": len(edits), "noteIds": note_ids, "state": "consumed"})
+            # Only emit `steer_consumed` here; `steer_applied` requires post-steer verified write/render evidence.
+            await emit({
+                "type": "steer_consumed",
+                "notes": normalized_notes,
+                "noteIds": note_ids,
+                "steeringSeq": ctx["steeringSeq"],
+            })
+            return normalized_notes
+
+        async def _maybe_emit_steer_applied(tool_name: str, res: dict) -> None:
+            if not pending_steer_notes or agent.steer_broker.has_pending(sid):
+                return
+            if not (res.get("ok") is True and res.get("verified") is True and res.get("mutated") is True):
+                return
+            r_data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            if tool_name in ("model.create", "model.patch", "mesh.generate") and editors_mod.resolve_model_frames_enabled(ctx):
+                if not (ctx.get("canvasVisible") is True or res.get("previewBound") is True or r_data.get("canvasVisible") is True):
+                    return
+            to_apply = [n for n in pending_steer_notes if _steer_note_id(n) and _steer_note_id(n) not in applied_steer_note_ids]
+            if not to_apply:
+                return
+            applied_ids = [_steer_note_id(n) for n in to_apply]
+            applied_steer_note_ids.update(applied_ids)
+            pending_steer_notes.clear()
+            ctx["pendingSteerNoteIds"] = []
+            evidence = {
+                "tool": tool_name,
+                "callId": ctx.get("callId"),
+                "draftId": res.get("draftId") or r_data.get("draftId"),
+                "version": res.get("version") or res.get("versionId") or r_data.get("versionId") or r_data.get("version"),
+                "canvasVisible": ctx.get("canvasVisible"),
+                "mutated": True,
+                "verified": True,
+            }
+            agent.journal.event(rid, "steer.applied", {"noteIds": applied_ids, "evidence": evidence})
+            await emit({
+                "type": "steer_applied",
+                "notes": to_apply,
+                "noteIds": applied_ids,
+                "appliedNoteIds": applied_ids,
+                "steeringSeq": int(ctx.get("steeringSeq") or 0),
+                "evidence": evidence,
+            })
+
+        # Seed pending_steer_notes when launched as a structured followup turn (no premature steer_applied).
+        initial_steer_notes = req.get("steeringNotes") or req.get("steering_notes")
+        if isinstance(initial_steer_notes, list) and initial_steer_notes:
+            for sn in initial_steer_notes:
+                if not isinstance(sn, dict):
+                    continue
+                s_txt = str(sn.get("text") or "").strip()
+                if not s_txt:
+                    continue
+                s_nid = _steer_note_id(sn) or f"st_{uid('note')[-8:]}"
+                norm_sn = {**sn, "id": s_nid, "noteId": s_nid, "text": s_txt}
+                edits.append(s_txt)
+                pending_steer_notes.append(norm_sn)
+            if pending_steer_notes:
+                ctx["steeringSeq"] = max(int(ctx.get("steeringSeq") or 0), len(pending_steer_notes))
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
-                ledger_seen_obs_sigs.clear()
-                ledger_search_hits.clear()
-                ledger_seen_meta.clear()
-                ledger_read_slice_sigs.clear()
-                obs_ledger.invalidate_on_user_steer(reason="user_steer")
-                no_new_info_streak = 0
-                agent.journal.event(rid, "steer", {"count": len(edits)})
-                await emit({"type": "steer_applied", "notes": notes})
+                ctx["pendingSteerNoteIds"] = [_steer_note_id(n) for n in pending_steer_notes]
+
+        for step in range(1, policy.max_steps_per_turn + 1):
+            await _drain_and_consume_steers()
             if vp_stream is not None and hasattr(vp_stream, "get_highlight_snapshot"):
                 cur_hl, cur_hl_ver, ev_obj = vp_stream.get_highlight_snapshot()
             else:
@@ -3102,6 +3222,8 @@ async def run(agent, req):
             if user_corrections:
                 base["userCorrections"] = list(user_corrections)
                 base["pendingUserCorrection"] = user_corrections[-1]
+            if agent.steer_broker.has_pending(sid):
+                await _drain_and_consume_steers()
             if not ctx["context_ok"]():
                 raise ValueError("当前工程或会话已改变，已停止。")
             elapsed_now = time.monotonic() - start
@@ -3194,12 +3316,18 @@ async def run(agent, req):
             compact_payload, prompt_breakdown = _compact_prompt_payload(base, latest_batch_size=latest_batch_size)
             delivered_count = min(len(results), max(3, latest_batch_size))
             if ctx_budget_enabled:
-                cb_window = getattr(policy, "model_window_tokens", None)
+                if hasattr(policy, "resolve_model_window_tokens"):
+                    cb_window = policy.resolve_model_window_tokens(binding.model, binding.provider)
+                else:
+                    cb_window = getattr(policy, "model_window_tokens", None)
                 cb_res = context_budget.enforce_context_budget(
                     compact_payload,
                     window_tokens=cb_window,
                     system_text=SYSTEM,
                     latest_batch_size=max(1, latest_batch_size) if latest_batch_size > 0 else 1,
+                    model_name=binding.model,
+                    provider=binding.provider,
+                    policy=policy,
                     enabled=True,
                 )
                 compact_payload = cb_res["payload"]
@@ -3214,6 +3342,12 @@ async def run(agent, req):
                     "segments": seg_metrics.get("segments"),
                     "stablePrefixRatio": seg_metrics.get("stablePrefixRatio"),
                     "isEstimated": True,
+                    "windowTokens": cb_budget.get("windowTokens"),
+                    "allowanceTokens": cb_budget.get("allowanceTokens"),
+                    "remainingTokens": cb_budget.get("remainingTokens"),
+                    "windowSource": cb_budget.get("windowSource"),
+                    "remainingSource": cb_budget.get("remainingSource"),
+                    "compactionActions": cb_budget.get("compactionActions"),
                     "estimatedInputTokens": cb_budget.get("estimatedInputTokens"),
                     "budgetDeficit": cb_budget.get("budgetDeficit"),
                 }
@@ -3633,6 +3767,9 @@ async def run(agent, req):
                     post_verify_observe_streak += 1
                 continue
             if not d.tool:
+                if agent.steer_broker.has_pending(sid):
+                    await _drain_and_consume_steers()
+                    continue
                 exit_kind = d.kind
                 outcome = d.outcome
                 reply = d.message.strip()
@@ -3720,7 +3857,12 @@ async def run(agent, req):
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
             verified_at = datetime.now(timezone.utc).isoformat()
             stage_evidence = _stage_evidence(d.tool, r)
-            if not r.get("ok"):
+            is_steer_interrupt = bool(
+                r.get("interruptedBySteer") is True
+                or r.get("errorCode") == "USER_STEER_PENDING"
+                or r.get("code") == "USER_STEER_PENDING"
+            )
+            if not r.get("ok") and not (is_steer_interrupt and r.get("steerDispatchState") == "pre_dispatch_aborted"):
                 _mark_first_reject(step)
                 _record_blocked_action(d.tool, op_target, r, summary)
             if op_effect != "read" or d.tool not in tools.READS or d.tool in ("playtest.control", "operation.undo"):
@@ -3740,6 +3882,16 @@ async def run(agent, req):
             events.append(event)
             agent.journal.event(rid, "tool", event)
             await emit({"type": "tool_end", "id": f"{rid}_{step}", **event})
+            if is_steer_interrupt and (
+                r.get("status") == "stale_target"
+                or (r.get("canReinitFromStep0") is True and not r.get("mutated"))
+            ):
+                # Same-turn steer interruption before draft persistence: reset frame cursors and re-decide cleanly.
+                await _drain_and_consume_steers(reset_frame=True, new_call_id=uid("call"))
+                results.append(dict(tool=d.tool, **summarize(r)))
+                if len(results) > 8:
+                    results.pop(0)
+                continue
             if r.get("status") == "stale_target":
                 if r.get("code") == "TARGET_PENDING":
                     pending_pick_waits += 1
@@ -4140,6 +4292,8 @@ async def run(agent, req):
                 ):
                     agent.journal.consume_pending_plan(active_pending["id"], rid)
                     plan_consumed = True
+                if r.get("mutated") and r.get("verified"):
+                    await _maybe_emit_steer_applied(d.tool, r)
                 if d.final and r.get("ok") and not agent.steer_broker.has_pending(sid):
                     exit_kind = "final"
                     reply = d.message.strip()
@@ -4176,6 +4330,18 @@ async def run(agent, req):
                     reason=summary,
                     callId=ctx.get("callId"),
                     runId=rid,
+                    **{
+                        fk: (r[fk] if fk in r else r_fail_data[fk])
+                        for fk in (
+                            "staleBatchQuery",
+                            "staleReason",
+                            "expectedBatchAfterVersion",
+                            "currentVersion",
+                            "applicableScope",
+                            "needsReverify",
+                        )
+                        if fk in r or fk in r_fail_data
+                    },
                 )
                 if not any(
                     f.get("tool") == fail_entry["tool"]

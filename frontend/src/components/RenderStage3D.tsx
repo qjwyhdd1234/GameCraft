@@ -309,6 +309,10 @@ export interface RenderFrameMeta {
   visible: boolean;
   occluded: boolean;
   renderedAtMs: number;
+  materials?: Record<string, any> | null;
+  toonProfile?: ToonMaterialProfile | null;
+  materialKeys?: string[];
+  shading?: "pbr" | "toon";
 }
 
 export const RenderStage3D: React.FC<{
@@ -444,10 +448,19 @@ export const RenderStage3D: React.FC<{
     [mode, parts, vfx?.showProp]
   );
 
-  // Parameter-only changes also need a fresh frame acknowledgement.
+  const materialsRef = useRef<Record<string, any> | null>(materials || null);
+  const toonProfileRef = useRef<ToonMaterialProfile | null>(toonProfile || null);
+  const effectiveShadingRef = useRef<"pbr" | "toon">(
+    geometryRenderMode === "toon" || hasAnyToon ? "toon" : "pbr"
+  );
+  materialsRef.current = materials || null;
+  toonProfileRef.current = toonProfile || null;
+  effectiveShadingRef.current = geometryRenderMode === "toon" || hasAnyToon ? "toon" : "pbr";
+
+  // Parameter-only changes (including materials and toonProfile) also need a fresh frame acknowledgement.
   useEffect(() => {
     pendingFirstFrameRef.current = { pending: true, parts: activeParts };
-  }, [activeParts, vfx, entity, active]);
+  }, [activeParts, materials, toonProfile, vfx, entity, active]);
 
   const partGeometryKey = useMemo(
     () =>
@@ -1183,6 +1196,10 @@ export const RenderStage3D: React.FC<{
           visible,
           occluded,
           renderedAtMs: performance.now(),
+          materials: materialsRef.current,
+          toonProfile: toonProfileRef.current,
+          materialKeys: materialsRef.current ? Object.keys(materialsRef.current).sort() : [],
+          shading: effectiveShadingRef.current,
         });
       }
 

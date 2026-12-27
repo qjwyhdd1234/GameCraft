@@ -1654,8 +1654,13 @@ def _read_live_for_stage(root: Path, data: Path, path: str, limit: int) -> tuple
         return _snapshot(parent, parts[-1], max_bytes=limit)
 
 
-def verified_batch_diff(ctx, token, path):
-    """Read one small text delta only while the exact committed file remains current."""
+def verified_batch_diff_detail(ctx, token, path):
+    """Read one small text delta while the exact committed file remains current.
+
+    Never relaxes the version guard. Returns a structured dict so callers can
+    distinguish a missing/invalid batch record from a historical batch whose
+    target file has since moved to a newer version.
+    """
     try:
         root, data = ctx["root"], ctx["dataDir"]
         scope, _ = _stage_scope(ctx)
@@ -1669,11 +1674,33 @@ def verified_batch_diff(ctx, token, path):
             rows = [x for x in original["items"] if x.get("path") == path]
             _require(len(rows) == 1 and rows[0].get("op") in ("patch", "replace"))
             before = rows[0]["beforeContent"]
+            expected_after = rows[0].get("afterVersion")
             limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
             _require(isinstance(before, str))
             _validate(before, max_bytes=limit)
             now, version, _ = _read_live_for_stage(root, data, path, limit)
-            _require(now is not None and version and version == rows[0]["afterVersion"])
+            if now is None or not version:
+                return {
+                    "ok": False,
+                    "code": "batch_diff_unavailable",
+                    "staleBatchQuery": False,
+                    "path": path,
+                    "diff": None,
+                }
+            if version != expected_after:
+                return {
+                    "ok": False,
+                    "code": "batch_diff_stale",
+                    "errorCode": "STALE_BATCH_VERSION_MISMATCH",
+                    "staleBatchQuery": True,
+                    "staleReason": "superseded_by_newer_version",
+                    "path": path,
+                    "expectedBatchAfterVersion": str(expected_after or ""),
+                    "currentVersion": str(version),
+                    "applicableScope": "historical_batch_pre_current_write",
+                    "needsReverify": True,
+                    "diff": None,
+                }
             _validate(now, max_bytes=limit)
             # Bound the diff work and output. Never return full file snapshots or private handles.
             _require(max(before.count("\n"), now.count("\n")) <= 5000)
@@ -1682,9 +1709,27 @@ def verified_batch_diff(ctx, token, path):
             delta = "\n".join(lines[2:])
             _require(0 < len(delta) <= 4000 and ctx["context_ok"]())
             _validate(delta, max_bytes=8192)
-            return {"path": path, "version": version, "diffPreview": delta}
+            return {
+                "ok": True,
+                "staleBatchQuery": False,
+                "path": path,
+                "version": version,
+                "diff": {"path": path, "version": version, "diffPreview": delta},
+            }
     except (_Denied, OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
+        return {
+            "ok": False,
+            "code": "batch_diff_unavailable",
+            "staleBatchQuery": False,
+            "path": path if isinstance(path, str) else "",
+            "diff": None,
+        }
+
+
+def verified_batch_diff(ctx, token, path):
+    """Read one small text delta only while the exact committed file remains current."""
+    detail = verified_batch_diff_detail(ctx, token, path)
+    return detail["diff"] if detail.get("ok") else None
 
 
 def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None, *, live_ident: dict | None = None) -> bool:

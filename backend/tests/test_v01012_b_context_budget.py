@@ -58,24 +58,40 @@ class TestB07ToolCatalogCompaction(unittest.TestCase):
         self.assertEqual(set(result["tools"].keys()), set(reg.keys()))
         # Must stay stably sorted
         self.assertEqual(list(result["tools"].keys()), sorted(reg.keys()))
-        # Real measured savings vs raw AND strictly better than safe baseline
+        # Real measured savings vs raw while preserving full mode-scoped semantics
         self.assertLess(result["compactedChars"], result["rawChars"])
-        self.assertGreater(result["savedRatio"], 0.40)
-        self.assertLess(result["compactedChars"], safe_len)
+        self.assertTrue(result["semanticVerification"]["ok"], result["semanticVerification"]["violations"])
         # Critical contracts preserved (whereas _safe_compact_prompt_tools truncated/dropped them)
         self.assertIn("->", result["tools"]["project.read"])
         self.assertIn("64 KiB", result["tools"]["project.read"])
         self.assertIn("->", result["tools"]["project.search"])
         self.assertIn("Part=", result["tools"]["model.create"])
+        self.assertIn("local draft", result["tools"]["model.create"].lower())
+        self.assertIn("batches for frames", result["tools"]["model.create"].lower())
         self.assertIn("Edit=", result["tools"]["model.patch"])
         self.assertIn("Goal=", result["tools"]["task.create"])
         self.assertIn("Alternatively", result["tools"]["operation.history"])
+        self.assertIn("unchanged", result["tools"]["operation.history"].lower())
+        self.assertIn("project.commit_stage", result["tools"]["operation.history"])
         self.assertIn("read-only", result["tools"]["cloud.capabilities"].lower())
         self.assertIn("isolated_verify", result["tools"]["web.verify"])
+        self.assertIn("rollback", result["tools"]["project.commit_stage"].lower())
+        self.assertIn("atomic", result["tools"]["project.commit_stage"].lower())
+        self.assertIn("idempotent", result["tools"]["project.commit_stage"].lower())
+        # operation.recover must clearly separate preview (no file mutation) from apply (writes compensation op)
+        rec_desc = result["tools"]["operation.recover"].lower()
+        p_idx = rec_desc.index("mode='preview'")
+        a_idx = rec_desc.index("mode='apply'")
+        self.assertIn("no file mutation", rec_desc[p_idx:a_idx])
+        self.assertNotIn("no file mutation", rec_desc[a_idx:])
+        self.assertIn("writes an independent undoable compensation", rec_desc[a_idx:])
         # Programmatic comparison against safe_baseline confirms baseline lost contracts
         safe_ver = cb.verify_tool_catalog_equivalence(reg, safe_baseline)
         self.assertFalse(safe_ver["ok"])
         self.assertGreater(len(safe_ver["mismatches"]), 0)
+        safe_sem = cb.verify_tool_semantic_contracts(reg, safe_baseline)
+        self.assertFalse(safe_sem["ok"])
+        self.assertGreater(len(safe_sem["violations"]), 0)
 
     def test_readonly_and_roblox_catalogs_equivalent_zero_fallbacks(self) -> None:
         for ctx in (
@@ -86,8 +102,62 @@ class TestB07ToolCatalogCompaction(unittest.TestCase):
                 reg = tools.registry(ctx)
                 res = cb.compact_tools_equivalent(reg)
                 self.assertTrue(res["equivalent"], res["verification"]["mismatches"])
+                self.assertTrue(res["semanticVerification"]["ok"], res["semanticVerification"]["violations"])
                 self.assertEqual(res["fallbackTools"], [])
-                self.assertGreater(res["savedRatio"], 0.40)
+                self.assertLess(res["compactedChars"], res["rawChars"])
+
+    def test_independent_semantic_verifier_catches_57068b8_distortions(self) -> None:
+        ctx = {"projectId": "p1", "sessionId": "s1", "engineKind": "web", "mode": "agent", "root": "/tmp", "allowStudio": False}
+        reg = tools.registry(ctx)
+        baseline = cb.compact_tools_equivalent(reg)["tools"]
+        # Inject exact buggy outputs observed in 57068b8 review (05-生产入口探针.json).
+        buggy_cases = [
+            (
+                "operation.recover",
+                '{mode:"preview"|"apply",operationId?:str,recoveryPlanId?:str} no file mutation; session; obtain confirmation',
+                "unscoped_no_file_mutation",
+            ),
+            (
+                "operation.history",
+                "{limit?:num,undoableOnly?:bool} Alternatively {operationId,path}; session; never exposes internal undo tokens",
+                "missing_contract:member_diff_mode_unchanged_member",
+            ),
+            (
+                "project.commit_stage",
+                "{stageId,manifestDigest}",
+                "missing_contract:rollback_on_failure",
+            ),
+            (
+                "model.create",
+                "{title:str,parts?:Part[],batches?:Part[][]} Part={name:unique,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],size:[w,h,d],color:'#RRGGBB',rot?:[rx,ry,rz],transparency?:0..1}; 1..256",
+                "missing_contract:batch_frame_semantics",
+            ),
+        ]
+        for tool_name, bad_desc, expected_issue in buggy_cases:
+            with self.subTest(tool=tool_name):
+                mutated = dict(baseline)
+                mutated[tool_name] = bad_desc
+                sem = cb.verify_tool_semantic_contracts(reg, mutated)
+                self.assertFalse(sem["ok"])
+                viol_map = {v["tool"]: v["issues"] for v in sem["violations"]}
+                self.assertIn(tool_name, viol_map)
+                self.assertIn(expected_issue, viol_map[tool_name])
+
+    def test_semantic_verifier_failure_triggers_raw_fallback(self) -> None:
+        reg = tools.registry(
+            {"projectId": "p1", "sessionId": "s1", "engineKind": "web", "mode": "agent", "root": "/tmp", "allowStudio": False}
+        )
+        sub_reg = {"operation.recover": reg["operation.recover"]}
+        bad_override = {
+            **cb._SEMANTIC_PROSE_OVERRIDES,
+            "operation.recover": "no file mutation; session; obtain confirmation",
+        }
+        with patch.dict(cb._SEMANTIC_PROSE_OVERRIDES, bad_override, clear=False):
+            res = cb.compact_tools_equivalent(sub_reg, enabled=True)
+        self.assertTrue(res["equivalent"])
+        self.assertEqual(len(res["fallbackTools"]), 1)
+        self.assertEqual(res["fallbackTools"][0]["tool"], "operation.recover")
+        self.assertEqual(res["tools"]["operation.recover"], " ".join(reg["operation.recover"][0].split()))
 
     def test_expand_tool_description_reverses_type_aliases_safely(self) -> None:
         comp = "{name:str,enabled?:bool,count?:int,mode:'str'|'bool',meta?:obj}"
@@ -557,6 +627,125 @@ class TestB12IsolatedPlanningDiagnostics(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("GameCraft", str(captured["folder"]))
         self.assertEqual(out["usage_normalized"]["prompt_tokens"], 100)
         self.assertEqual(out["usage_normalized"]["cached_tokens"], 40)
+        self.assertEqual(out["requestMeasurement"]["wireChars"], len("SYS\nPROMPT"))
+        self.assertEqual(out["requestMeasurement"]["adapterKind"], "cli")
+        self.assertTrue(out["requestMeasurement"]["isEstimated"])
+        self.assertTrue(out["requestMeasurement"]["sanitized"])
+        self.assertNotIn("PROMPT", json.dumps(out["requestMeasurement"]))
+        self.assertNotIn("SYS", json.dumps(out["requestMeasurement"]))
+
+
+class TestGroupCPolicyAndTurnBounds(unittest.TestCase):
+    def test_runtime_policy_provides_positive_default_and_known_model_windows(self) -> None:
+        from gas.agent.runtime_policy import AgentRuntimePolicy
+
+        pol = AgentRuntimePolicy()
+        self.assertIsInstance(pol.model_window_tokens, int)
+        self.assertGreater(pol.model_window_tokens, 0)
+        self.assertEqual(pol.output_reserve_tokens, 8_192)
+        self.assertEqual(pol.safety_margin_tokens, 2_048)
+        self.assertGreaterEqual(pol.turn_soft_token_budget, pol.model_window_tokens)
+
+        for model_name, prov, expected_min in (
+            ("gemini-4-pro", "cli_agy", 1_000_000),
+            ("gemini-helium-high", "cli_agy", 1_000_000),
+            ("gemini-neon-fast", "gemini_api", 1_000_000),
+            ("gemini-2.5-flash", "gemini_api", 1_000_000),
+            ("gpt-6.3-astra", "cli_codex", 200_000),
+            ("gpt-5-mini", "openai_compat", 200_000),
+            ("claude-sonnet-4", "custom:1", 200_000),
+        ):
+            with self.subTest(model=model_name):
+                tokens, src = pol.resolve_model_window(model_name, prov)
+                self.assertGreaterEqual(tokens, expected_min)
+                self.assertEqual(src, "known_model_capability")
+                self.assertEqual(pol.resolve_model_window_tokens(model_name, prov), tokens)
+
+        unk_tokens, unk_src = pol.resolve_model_window("totally-unknown-model-xyz", "openai_compat")
+        self.assertEqual(unk_tokens, pol.model_window_tokens)
+        self.assertEqual(unk_src, "conservative_default")
+
+    def test_enforce_context_budget_defaults_never_none_and_compacts_279k(self) -> None:
+        payload = {
+            "user": "keep exact",
+            "history": [{"id": f"m{i}", "role": "user", "content": "中" * 4500} for i in range(48)],
+            "results": [{"tool": "project.read", "data": "z" * 6000} for _ in range(6)],
+        }
+        res = cb.enforce_context_budget(payload, latest_batch_size=1, enabled=True)
+        b = res["budget"]
+        self.assertIsNotNone(b["windowTokens"])
+        self.assertIsNotNone(b["remainingTokens"])
+        self.assertIsNotNone(b["allowanceTokens"])
+        self.assertEqual(b["windowSource"], "policy_default")
+        self.assertEqual(b["remainingSource"], "policy_default")
+        self.assertTrue(b["isEstimated"])
+        self.assertGreater(b["estimatedBeforeTokens"], 200_000)
+        self.assertLessEqual(b["estimatedInputTokens"], b["allowanceTokens"])
+        self.assertGreater(len(b["compactionActions"]), 0)
+        self.assertIsNone(b["budgetDeficit"])
+        self.assertEqual(res["payload"]["user"], "keep exact")
+
+        # Known model passed with window_tokens=None resolves known_model_capability
+        res_known = cb.enforce_context_budget(
+            {"user": "hi"},
+            model_name="gemini-helium-high",
+            provider="cli_agy",
+        )
+        self.assertEqual(res_known["budget"]["windowTokens"], 1_000_000)
+        self.assertEqual(res_known["budget"]["windowSource"], "known_model_capability")
+        self.assertIsNotNone(res_known["budget"]["remainingTokens"])
+
+    def test_preserve_history_turn_bounds_keeps_head_and_tail_structurally(self) -> None:
+        sample = "QA_HISTORY_START" + "示意说明" * 430 + "。DO_NOT_TOUCH_FAR_TOWER"
+        for lim in (2000, 1600, 800, 200):
+            with self.subTest(limit=lim):
+                out = cb.preserve_history_turn_bounds(sample, lim, ref="message:m1")
+                self.assertLessEqual(len(out), lim)
+                self.assertIn("QA_HISTORY_START", out)
+                self.assertIn("DO_NOT_TOUCH_FAR_TOWER", out)
+                if len(sample) > lim:
+                    self.assertIn("omitted", out)
+                    self.assertIn("ref=message:m1", out)
+        # Single-line Chinese text with tail exception & cross-turn negation
+        cjk_line = "开场目标说明" * 200 + "，但请绝对不要修改东侧塔楼的灯光配置。"
+        bounded = cb.preserve_history_turn_bounds(cjk_line, 300)
+        self.assertLessEqual(len(bounded), 300)
+        self.assertTrue(bounded.startswith("开场目标说明"))
+        self.assertTrue(bounded.endswith("不要修改东侧塔楼的灯光配置。"))
+
+        # Short message stays verbatim
+        self.assertEqual(cb.preserve_history_turn_bounds("short msg", 200), "short msg")
+
+        # enforce_context_budget applies head+tail preservation when compacting `content` history
+        hist_payload = {
+            "user": "next turn",
+            "history": [
+                {"id": "h1", "role": "user", "content": sample},
+                {"id": "h2", "role": "assistant", "content": "收到。"},
+            ],
+        }
+        res = cb.enforce_context_budget(
+            hist_payload,
+            window_tokens=11_400,
+            output_reserve=8_192,
+            safety_tokens=2_048,  # allowance = 1160
+        )
+        h0 = res["payload"]["history"][0]
+        self.assertTrue(h0.get("trimmed"))
+        self.assertEqual(h0.get("rawRef"), "message:h1")
+        self.assertIn("QA_HISTORY_START", h0["content"])
+        self.assertIn("DO_NOT_TOUCH_FAR_TOWER", h0["content"])
+
+    def test_provider_window_info_helper(self) -> None:
+        prov = providers.Provider({}, "cli_codex", "gpt-6.3-astra", "high")
+        info = prov.model_window_info()
+        self.assertEqual(info["windowTokens"], 200_000)
+        self.assertEqual(info["windowSource"], "known_model_capability")
+        self.assertEqual(prov.model_window_tokens(), 200_000)
+
+        unk = providers.Provider({"openaiApiKey": "k", "openaiBaseUrl": "http://127.0.0.1:1/v1"}, "openai_compat", "custom-local-x", "medium")
+        self.assertEqual(unk.model_window_info()["windowSource"], "conservative_default")
+        self.assertGreater(unk.model_window_tokens(), 0)
 
 
 if __name__ == "__main__":
