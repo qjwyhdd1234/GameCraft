@@ -213,6 +213,99 @@ class TestCodexExecHardening(unittest.TestCase):
         self.assertEqual(args[args.index("--web-search") + 1], "disabled")
 
 
+class TestAgyIsolatedRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_guard_discards_first_process_and_restarts_in_plan_mode(self) -> None:
+        # Exercise the stream reader and process teardown on Windows and macOS.
+        spawn = asyncio.create_subprocess_exec
+        commands = []
+
+        async def run_stream(*args, **kwargs):
+            commands.append(args)
+            if len(commands) == 1:
+                events = [
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "discard"}},
+                    {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file"}},
+                ]
+            else:
+                events = [{"event": "result", "result": {"status": "SUCCESS", "response": '{"kind":"finish"}'}}]
+            code = "print(" + repr("\n".join(map(json.dumps, events))) + ",flush=True)"
+            return await spawn(sys.executable, "-c", code, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(models, "find_agy_bin", return_value="agy"), \
+                patch.object(asyncio, "create_subprocess_exec", side_effect=run_stream):
+            result = await models.run_local_cli_turn(
+                "cli_agy", "original", Path(tmp), engine_cfg={}, model="gemini-helium-high",
+                effort="high", editor_only=True, timeout=60,
+            )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["text"], '{"kind":"finish"}')
+        self.assertEqual(result["outer_cli_calls"], 2)
+        first, second = result["cli_attempts"]
+        self.assertTrue(first["intercepted"])
+        self.assertEqual(first["intercept_event"], "step_update:tool")
+        self.assertFalse(second["intercepted"])
+        self.assertNotEqual(first["attemptId"], second["attemptId"])
+        self.assertEqual(len(commands), 2)
+        for cmd in commands:
+            self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", cmd)
+            self.assertIn("--no-server", cmd)
+            self.assertNotIn("--resume", cmd)
+            self.assertNotIn("--dangerously-skip-permissions", cmd)
+        retry_prompt = commands[1][commands[1].index("-p") + 1]
+        self.assertTrue(retry_prompt.startswith("original"))
+        self.assertIn("禁止使用任何内置/本地工具", retry_prompt)
+        self.assertNotIn("discard", retry_prompt)
+
+    async def test_unknown_step_is_rejected_without_claiming_tool_use_or_retrying(self) -> None:
+        spawn = asyncio.create_subprocess_exec
+        for step, expected in (
+            ({"step_type": "future_step", "state": "ERROR", "error": {"code": 429}}, "额度用尽"),
+            ({"step_type": "unknown", "text_delta": "private data"}, "无法识别"),
+            ("malformed", "无法识别"),
+        ):
+            async def run_stream(*args, **kwargs):
+                event = json.dumps({"event": "step_update", "step_update": step})
+                return await spawn(sys.executable, "-c", f"print({event!r})", **kwargs)
+
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(models, "find_agy_bin", return_value="agy"), \
+                    patch.object(asyncio, "create_subprocess_exec", side_effect=run_stream) as execute:
+                result = await models.run_local_cli_turn(
+                    "cli_agy", "original", Path(tmp), engine_cfg={}, model="gemini-helium-high",
+                    effort="high", editor_only=True, timeout=60,
+                )
+                self.assertFalse(result["ok"])
+                self.assertIn(expected, result["error"])
+                self.assertNotIn("内部工具", result["error"])
+                self.assertNotIn("private data", str(result))
+                self.assertEqual(execute.await_count, 1)
+                self.assertTrue(result["cli_attempts"][0]["intercepted"])
+                self.assertEqual(result["cli_attempts"][0]["intercept_event"], "step_update:unrecognized")
+                self.assertFalse(result.get("planner_tool_attempted"))
+
+    async def test_guard_does_not_retry_indefinitely_or_on_unrelated_failures(self) -> None:
+        for reason, expected in (("repeated", 2), ("quota", 1), ("dirty", 1), ("budget", 1)):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                async def fail(*args):
+                    if reason == "dirty":
+                        (Path(tmp) / "unexpected").touch()
+                    args[-1].update(cli_process_started=True, outer_cli_calls=1,
+                                    planner_tool_attempted=reason != "quota")
+                    raise RuntimeError(reason)
+
+                with patch.object(models, "_execute_cli", side_effect=fail) as execute:
+                    result = await models.run_local_cli_turn(
+                        "cli_agy", "original", Path(tmp), engine_cfg={}, model="gemini-helium-high",
+                        effort="high", editor_only=True, timeout=10 if reason == "budget" else 60,
+                    )
+                self.assertFalse(result["ok"])
+                self.assertEqual(execute.await_count, expected)
+                self.assertEqual(len(result["cli_attempts"]), expected)
+                self.assertEqual(result["error"], reason)
+
+
 class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
     async def test_codex_editor_only_retries_once_and_recovers(self) -> None:
         seen_prompts: list[str] = []
@@ -348,7 +441,7 @@ class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
                         print("shell_tool stable true")
                         sys.exit(0)
 
-                    prompt = sys.stdin.read()
+                    prompt = sys.stdin.buffer.read().decode("utf-8")
                     sf = Path({str(state_file)!r})
                     n = int(sf.read_text()) if sf.exists() else 0
                     sf.write_text(str(n + 1))
@@ -371,13 +464,18 @@ class TestCodexRetryAndSpawnPrecision(unittest.IsolatedAsyncioTestCase):
                 ),
                 encoding="utf-8",
             )
-            fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+            if os.name == "nt":
+                launcher = Path(tmp_bin) / "fake_codex.cmd"
+                launcher.write_text(f'@echo off\n"{sys.executable}" "{fake_codex}" %*\n', encoding="utf-8")
+            else:
+                fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+                launcher = fake_codex
 
             res = await models.run_local_cli_turn(
                 "cli_codex",
                 "plan prompt",
                 Path(tmp_empty),
-                engine_cfg={"codexBin": str(fake_codex)},
+                engine_cfg={"codexBin": str(launcher)},
                 model="gpt-6.3-astra",
                 effort="high",
                 mode="ask",

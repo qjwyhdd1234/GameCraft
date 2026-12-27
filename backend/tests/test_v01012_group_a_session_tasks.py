@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import sqlite3
 import tempfile
@@ -444,7 +445,7 @@ class GroupASessionTasksTests(unittest.IsolatedAsyncioTestCase):
         # Legacy DB without background_summary_json migrates cleanly
         legacy_path = self.tmp / "legacy.db"
         legacy_db = StudioDB(legacy_path)
-        with sqlite3.connect(legacy_path) as con:
+        with closing(sqlite3.connect(legacy_path)) as con, con:
             con.execute(
                 """CREATE TABLE agent_tasks(
                 id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,

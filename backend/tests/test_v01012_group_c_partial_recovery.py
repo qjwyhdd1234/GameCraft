@@ -100,7 +100,9 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
     ) -> tuple[str, str, str]:
         target = self.root_a / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(initial_text, encoding="utf-8")
+        # The X/Y/Z fixtures include literal LF, CRLF and mixed byte sequences.
+        # Platform newline translation would change the conflict being tested.
+        target.write_bytes(initial_text.encode("utf-8"))
 
         def _do_patch(parsed: dict) -> dict:
             rd = next(r for r in reversed(parsed["results"]) if r.get("tool") == "project.read")
@@ -147,7 +149,7 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         rid, oid, secret = await self._seed_and_patch("game.js", x, "660", "760")
         path = self.root_a / "game.js"
         z = "// 人工改动\n" + x.replace("660", "760")
-        path.write_text(z)
+        path.write_bytes(z.encode("utf-8"))
         hdr = {"X-GameCraft-Token": get_local_auth_token()}
         def connect():
             return TestClient(create_app(config_store=self.cfg, db=self.db),
@@ -178,15 +180,15 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(post("recover", **apply, confirmed="true")["ok"])
         apply["confirmed"] = True
         self.assertFalse(post("recover", **apply, sessionId=other)["ok"])
-        self.assertEqual(path.read_text(), z)
+        self.assertEqual(path.read_bytes().decode("utf-8"), z)
         z += "// 预览后又编辑\n"
-        path.write_text(z)
+        path.write_bytes(z.encode("utf-8"))
         self.assertFalse(post("recover", **apply)["ok"])
-        self.assertEqual(path.read_text(), z)
+        self.assertEqual(path.read_bytes().decode("utf-8"), z)
         apply["recoveryPlanId"] = post("recover", **preview)["recoveryPlanId"]
         out = post("recover", **apply)
         self.assertTrue(out.get("ok") and out.get("verified") and out.get("mutated"), str(out)[:550])
-        self.assertEqual(path.read_text(), z.replace("760", "660"))
+        self.assertEqual(path.read_bytes().decode("utf-8"), z.replace("760", "660"))
         receipt = out["operationReceipt"]
         self.assertTrue(receipt["undoable"])
         self.assertEqual(receipt["recoverySource"]["operationId"], oid)
@@ -200,9 +202,9 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(post("recover", **apply)["ok"])
         restored = post("undo", undoToken=receipt["undoToken"], scope="turn")
         self.assertTrue(restored["ok"], restored)
-        self.assertEqual(path.read_text(), z)
+        self.assertEqual(path.read_bytes().decode("utf-8"), z)
         self.assertFalse(post("recover", **apply)["ok"])
-        self.assertEqual(path.read_text(), z)
+        self.assertEqual(path.read_bytes().decode("utf-8"), z)
         with self.agent.journal.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_runs WHERE state='running'").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_operations WHERE run NOT IN (SELECT run FROM agent_runs)").fetchone()[0], 0)
@@ -447,7 +449,7 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         leg_rec_path.write_text(json.dumps(leg_rec), encoding="utf-8")
         leg_file = self.root_a / "src/legacy.js"
         leg_z = "// note\nconst v = 20;\n"
-        leg_file.write_text(leg_z, encoding="utf-8")
+        leg_file.write_text(leg_z, encoding="utf-8", newline="")
         r_leg = await operations.invoke(self.agent, "operation.undo", {"operationId": leg_op_id, "scope": "operation"}, ctx)
         self.assertFalse(r_leg["ok"])
         self.assertFalse(r_leg["conflictDiagnostics"]["trustedDiffAvailable"])
@@ -456,8 +458,8 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(leg_file.read_text(encoding="utf-8"), leg_z)
 
         # 7) Multi-file atomic batch (project.commit_stage) -> non_single_text_patch
-        (self.root_a / "src/b1.js").write_text("export const A = 1;\n", encoding="utf-8")
-        (self.root_a / "src/b2.js").write_text("export const B = 2;\n", encoding="utf-8")
+        (self.root_a / "src/b1.js").write_text("export const A = 1;\n", encoding="utf-8", newline="")
+        (self.root_a / "src/b2.js").write_text("export const B = 2;\n", encoding="utf-8", newline="")
 
         def _commit_stage(parsed: dict) -> dict:
             st = next(r for r in reversed(parsed["results"]) if r.get("tool") == "project.stage")
@@ -508,7 +510,7 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
             request_id="rc03_batch",
         )
         batch_op = next(op for op in self.agent.journal.writes(r_batch["runId"]) if op["tool"] == "project.commit_stage")
-        (self.root_a / "src/b1.js").write_text("// manual\nexport const A = 10;\n", encoding="utf-8")
+        (self.root_a / "src/b1.js").write_text("// manual\nexport const A = 10;\n", encoding="utf-8", newline="")
         r_batch_prev = await operations.invoke(
             self.agent, "operation.recover", {"mode": "preview", "operationId": batch_op["id"]}, ctx
         )
@@ -547,7 +549,7 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
             session_id=self.sid_a, user_text="再改 y", mode="agent", allow_studio=False, request_id="rc03_seq2"
         )
         seq_file = self.root_a / "src/seq.js"
-        seq_file.write_text("// note\nconst x = 10;\nconst y = 20;\n", encoding="utf-8")
+        seq_file.write_text("// note\nconst x = 10;\nconst y = 20;\n", encoding="utf-8", newline="")
         r_sub = await operations.invoke(self.agent, "operation.recover", {"mode": "preview", "operationId": sub_op1}, ctx)
         self.assertFalse(r_sub["ok"])
         self.assertEqual(r_sub["code"], "subsequent_ai_write_conflict")
@@ -558,7 +560,7 @@ class GroupCPartialRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "src/stale.js", "const speed = 660;\nconst lives = 3;\n", "speed = 660", "speed = 760", req_id="rc04_seed"
         )
         target = self.root_a / "src/stale.js"
-        target.write_text("// first edit\nconst speed = 760;\nconst lives = 3;\n", encoding="utf-8")
+        target.write_text("// first edit\nconst speed = 760;\nconst lives = 3;\n", encoding="utf-8", newline="")
         ctx = {"sessionId": self.sid_a, "projectId": self.pid_a, "runId": "probe_rc04"}
 
         prev = await operations.invoke(self.agent, "operation.recover", {"mode": "preview", "operationId": op_id}, ctx)

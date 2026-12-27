@@ -399,7 +399,7 @@ _CODEX_PLANNER_DISABLED_FEATURES = (
     "in_app_browser",
     "sleep_tool",
 )
-_CODEX_PLANNER_RETRY_NOTICE = (
+_PLANNER_RETRY_NOTICE = (
     "\n\n[宿主安全提醒 / 严格约束]\n"
     "上一次输出尝试调用了 CLI 内置/本地工具，已被宿主立即停止并丢弃。\n"
     "当前处于严格只读 JSON 规划模式：禁止使用任何内置/本地工具、shell、文件读写、搜索、MCP、网页或子代理；"
@@ -1646,23 +1646,40 @@ def _parse_single_call_input_tokens(usage_obj: dict[str, Any]) -> int:
     return v + c if (c > 0 and v < c * 10 and "cache_read_input_tokens" in usage_obj) else max(v, 0)
 
 
+def _agy_guard_reason(ev: dict[str, Any]) -> str:
+    """Reject unrecognized events without attributing them to tool use."""
+    event = ev.get("event")
+    if event == "step_update":
+        payload = ev.get("step_update")
+    elif event == "result":
+        payload = ev.get("result")
+    else:
+        payload = {}
+    if not isinstance(payload, dict):
+        return "unrecognized"
+    if any(obj.get(k) for obj in (ev, payload)
+           for k in ("tool_info", "tool_name", "tool_calls", "tool_events", "denied_actions")):
+        return "tool"
+    if event == "step_update":
+        step = payload.get("step_type")
+        if step in ("tool", "tool_call"):
+            return "tool"
+        if step not in (
+            "user_input", "system_message", "agent_response", "planner_response",
+            "thinking", "thought", "planner_thought", "error",
+        ):
+            return "unrecognized"
+    elif event not in ("init", "result", "error", "failed"):
+        return "unrecognized"
+    return ""
+
+
 def _planner_tool_attempt(provider: str, ev: dict[str, Any]) -> bool:
     """Only allow conversation bookkeeping, reasoning and text in the planner stream."""
+    if provider == "cli_agy":
+        return bool(_agy_guard_reason(ev))
     if ev.get("tool_name") or ev.get("tool_info") or ev.get("tool_calls"):
         return True
-    if provider == "cli_agy":
-        event = ev.get("event")
-        if event == "step_update":
-            step = ev.get("step_update") or {}
-            return bool(step.get("tool_info") or step.get("tool_name") or step.get("tool_calls")
-                        or step.get("step_type") not in {
-                            "user_input", "system_message", "agent_response", "planner_response",
-                            "thinking", "thought", "planner_thought", "error",
-                        })
-        if event == "result":
-            result = ev.get("result") or {}
-            return bool(result.get("denied_actions") or result.get("tool_calls") or result.get("tool_events"))
-        return event not in ("init", "error", "failed")
     event = ev.get("type")
     if event in ("item.started", "item.updated", "item.completed", "message"):
         return (ev.get("item") or {}).get("type") not in ("agent_message", "reasoning", "error")
@@ -1681,7 +1698,7 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
         "first_transport_sec": att.get("first_transport_sec"),
         "ttft_sec": att.get("ttft_sec"),
         "stream_tail_sec": att.get("stream_tail_sec"),
-        "intercepted": bool(att.get("planner_tool_attempted")),
+        "intercepted": bool(att.get("planner_tool_attempted") or att.get("planner_protocol_rejected")),
         "intercept_event": att.get("planner_tool_event") or "",
         "usage": usage if isinstance(usage, dict) else None,
         "usage_visible": bool(usage),
@@ -1713,9 +1730,9 @@ async def run_local_cli_turn(
     fresh_prompt: str = "",
     editor_only: bool = False,
 ) -> dict[str, Any]:
-    """Run a single CLI attempt. An editor planner has no delegated tool authority.
+    """Run a CLI turn. An editor planner has no delegated tool authority.
 
-    For ``cli_codex`` in ``editor_only`` mode, if the first attempt triggers the
+    For either isolated planner, if the first attempt triggers the
     read-only internal-tool guard, that process is immediately terminated and its
     output discarded; one clean fresh retry is then attempted with an explicit
     no-tools / JSON-only reminder.
@@ -1765,13 +1782,13 @@ async def run_local_cli_turn(
     # recorder. They do not go in cli_attempts, the journal or model prompts.
     timing = [(t_turn_0, result.pop("_stream_started_at", None))]
     first_summary = _summarize_cli_attempt(result, 1)
-    if editor_only and provider == "cli_codex" and result.get("planner_tool_attempted") is True:
+    if editor_only and provider in ("cli_codex", "cli_agy") and result.get("planner_tool_attempted") is True:
         prev_outer_calls = int(result.get("outer_cli_calls") or 0)
         first_event = str(result.get("planner_tool_event") or "")
         rem_timeout = int(timeout - (time.perf_counter() - t_turn_0))
         if rem_timeout >= 15 and project_root.is_dir() and not any(project_root.iterdir()):
             retry_attempt = _new_attempt()
-            retry_prompt = prompt + _CODEX_PLANNER_RETRY_NOTICE
+            retry_prompt = prompt + _PLANNER_RETRY_NOTICE
             retry_start = time.perf_counter()
             try:
                 retry_attempt.update(await _execute_cli(
@@ -2027,6 +2044,18 @@ async def _execute_cli(
                 ev_kind = str(ev.get("type") or ev.get("event") or "unknown")[:48]
                 item_obj = ev.get("item")
                 item_kind = str(item_obj.get("type") or "")[:48] if isinstance(item_obj, dict) else ""
+                if provider == "cli_agy":
+                    # Unrecognized stream steps can be provider errors. Fail closed
+                    # without retrying an ambiguous event or logging its contents.
+                    item_kind = _agy_guard_reason(ev)
+                    ev_kind = ev.get("event") if ev.get("event") in ("step_update", "result") else "event"
+                    if item_kind == "unrecognized":
+                        attempt["planner_protocol_rejected"] = True
+                        attempt["planner_tool_event"] = f"{ev_kind}:unrecognized"
+                        step = ev.get("step_update")
+                        if isinstance(step, dict) and (step.get("error") or step.get("state") == "ERROR"):
+                            raise RuntimeError(_cli_failure(provider, str(step.get("error") or step.get("summary") or "")))
+                        raise RuntimeError("Antigravity 返回无法识别的规划事件，已停止并丢弃回复。请检查账号额度和 CLI 版本。")
                 attempt["planner_tool_attempted"] = True
                 attempt["planner_tool_event"] = f"{ev_kind}:{item_kind}" if item_kind else ev_kind
                 raise RuntimeError("只读规划期间 CLI 尝试调用内部工具，已停止并丢弃回复。")
