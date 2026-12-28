@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import threading
@@ -674,6 +675,37 @@ def _snapshot(directory, filename, stack=None, lock_storage=None, *, max_bytes=_
         return None, None, 0o600
 
 
+def _remove_created_file_with_archive(
+    *,
+    live_file: Path,
+    archive_file: Path,
+    expected_version: str | None,
+    max_bytes: int,
+) -> None:
+    """Undo a created file when the private journal is on another volume.
+
+    ``os.rename`` is atomic only within one volume.  The old implementation
+    rejected a perfectly valid project whenever the project and GameCraft data
+    directories lived on different Windows drives.  Copying a verified backup
+    to the journal volume, then re-checking the live file before unlinking it,
+    preserves the no-overwrite and readback guarantees without pretending that
+    a cross-volume rename is atomic.
+    """
+    _require(not _is_reparse_or_link(live_file), "Symlink or junction rejected")
+    _require(not _is_reparse_or_link(archive_file), "Archive path unavailable")
+    before, observed, _ = _snapshot(live_file.parent, live_file.name, max_bytes=max_bytes)
+    _require(before is not None and observed == expected_version, "File changed before undo")
+    archive_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shutil.copyfile(str(live_file), str(archive_file))
+    copied, _copied_version, _ = _snapshot(archive_file.parent, archive_file.name, max_bytes=max_bytes)
+    # The archive has a new inode and therefore a different file version.  Its
+    # content and byte-level identity are what must match the live snapshot.
+    _require(copied == before, "Archive readback conflict")
+    current, current_version, _ = _snapshot(live_file.parent, live_file.name, max_bytes=max_bytes)
+    _require(current == before and current_version == observed, "File changed during undo")
+    os.unlink(str(live_file))
+
+
 def _stage(directory, content, mode, stack, *, max_bytes=_LIMIT):
     _validate(content, max_bytes=max_bytes)
     temp = ".gc-" + secrets.token_hex(16)
@@ -930,10 +962,6 @@ def _write(name, args, ctx, pending, stack):
     if patch_meta is not None:
         record_payload["patchMeta"] = patch_meta
     _prepare(folder, token, record_payload)
-    if create:
-        folder_stat = os.fstat(folder) if use_posix else os.lstat(folder)
-        dir_stat = os.fstat(directory) if use_posix else os.lstat(directory)
-        _require(folder_stat.st_dev == dir_stat.st_dev, "Undo requires same-volume storage")
     if undo and after:
         _prepare(folder, restoration(after), dict(scope=scope, version=original["logical"]))
     _require(ctx["context_ok"](), "Project context changed")
@@ -989,13 +1017,25 @@ def _write(name, args, ctx, pending, stack):
         src_temp = str(live / temp) if temp else None
         dst_file = str(live / filename)
         dst_archive = str(folder / archive)
+        cross_volume_undo = False
         if create:
             _require(not _is_reparse_or_link(live / filename), "Symlink or junction rejected")
             # Atomic publication without overwriting even a racing creator.
             os.link(src_temp, dst_file)
         elif updated is None:
             _require(not _is_reparse_or_link(live / filename), "Symlink or junction rejected")
-            os.rename(dst_file, dst_archive)
+            folder_stat = os.lstat(folder)
+            live_dir_stat = os.lstat(live)
+            if folder_stat.st_dev == live_dir_stat.st_dev:
+                os.rename(dst_file, dst_archive)
+            else:
+                cross_volume_undo = True
+                _remove_created_file_with_archive(
+                    live_file=Path(dst_file),
+                    archive_file=Path(dst_archive),
+                    expected_version=version,
+                    max_bytes=limit,
+                )
         else:
             _require(not _is_reparse_or_link(live / filename), "Symlink or junction rejected")
             backup_path = live / (".gc-bak-" + secrets.token_hex(8))
@@ -1025,7 +1065,11 @@ def _write(name, args, ctx, pending, stack):
         if create:
             os.unlink(src_temp)
         if updated is None:
-            _require(_read(folder, archive, max_bytes=limit)[1] == version, "Archive conflict")
+            archived, archived_version, _ = _snapshot(folder, archive, max_bytes=limit)
+            if cross_volume_undo:
+                _require(archived == content, "Archive conflict")
+            else:
+                _require(archived_version == version, "Archive conflict")
     actual, observed, _ = _snapshot(live, filename, max_bytes=limit)
     _require(actual == updated and observed == after, "Readback conflict")
     extra_readback = {}

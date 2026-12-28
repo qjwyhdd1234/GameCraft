@@ -1701,6 +1701,16 @@ async def _decide_with_progress(request, status, step, started, deadline, verifi
         await asyncio.gather(ticker, return_exceptions=True)
 
 
+def _timeout_delivery_state(*, timed_out: bool, verified_write_count: int) -> tuple[str, str, bool]:
+    """Return exit kind, host state and whether the timeout is recoverable."""
+    partial = bool(timed_out and verified_write_count > 0)
+    if partial:
+        return "partial", "partial", True
+    if timed_out:
+        return "timeout", "blocked", False
+    return "error", "blocked", False
+
+
 class _CompatSessionOpener:
     """Minimal ProviderAdapter opener used by ModelSessionManager on the compat JSON/CLI path."""
 
@@ -5247,7 +5257,14 @@ async def run(agent, req):
                 ms_mgr.handle_auth_failure(sid, str(exc)[:200], project_id=pid)
             elif err_cat in ("SESSION_INVALID", "CONTEXT_EXPIRED"):
                 ms_mgr.invalidate(sid, str(exc)[:200], project_id=pid)
-        exit_kind, state = ("timeout" if timed_out else "error"), "blocked"
+        # A provider timeout after verified writes is recoverable progress.  Do
+        # not surface it as a fatal model error because the host has already
+        # committed real changes and the user can continue or undo them.  A
+        # timeout with no verified mutation remains blocked and fail-closed.
+        exit_kind, state, partial_timeout = _timeout_delivery_state(
+            timed_out=timed_out,
+            verified_write_count=len(verified_writes),
+        )
         if timed_out:
             wait_note = "本轮等待超时，已停止后续操作。"
             write_note = (
@@ -5258,8 +5275,12 @@ async def run(agent, req):
         else:
             reply = str(exc)[:490] or type(exc).__name__
         error_reason = reply
-        await emit(pe_mod.make_error(turn_id=rid, session_id=sid, message=reply, code=err_cat).to_dict())
-        turn_tel.mark_first_user_visible("error")
+        if partial_timeout:
+            await status(reply)
+            turn_tel.mark_first_user_visible("partial")
+        else:
+            await emit(pe_mod.make_error(turn_id=rid, session_id=sid, message=reply, code=err_cat).to_dict())
+            turn_tel.mark_first_user_visible("error")
     except asyncio.CancelledError:
         turn_tel.record_error_category("CANCELLED")
         await emit(pe_mod.make_cancelled(turn_id=rid, session_id=sid).to_dict())
@@ -5287,7 +5308,7 @@ async def run(agent, req):
         vp_cleanup = getattr(agent, "viewport_stream", None)
         if vp_cleanup is not None and hasattr(vp_cleanup, "release_pinned_frames"):
             vp_cleanup.release_pinned_frames(owner=rid)
-        if exit_kind in ("cancelled", "timeout", "error", "budget"):
+        if exit_kind in ("cancelled", "timeout", "error", "budget", "partial"):
             try:
                 await playtest.cleanup_agent_playtest(agent, rid)
             except Exception:

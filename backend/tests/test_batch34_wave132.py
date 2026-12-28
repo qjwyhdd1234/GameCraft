@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 import tempfile
 import unittest
 import uuid
@@ -32,6 +34,32 @@ def _call(name: str, args: dict, ctx: dict) -> dict:
 
 
 class TestWave132Round10(unittest.TestCase):
+    def test_cross_volume_create_and_undo_remains_safe(self) -> None:
+        """A project on E: must work with GameCraft data on C: or same volume."""
+        root_parent = Path.cwd()
+        data_parent = Path(tempfile.gettempdir())
+        if os.path.splitdrive(str(root_parent))[0].lower() == os.path.splitdrive(str(data_parent))[0].lower():
+            self.skipTest("test host exposes only one volume")
+        root = Path(tempfile.mkdtemp(prefix="gc-r8-root-", dir=str(root_parent)))
+        data_dir = Path(tempfile.mkdtemp(prefix="gc-r8-data-", dir=str(data_parent)))
+        try:
+            ctx = _ctx(root, data_dir)
+            created = _call("project.create", {"path": "src/game.js", "content": "export const v = 1;\n"}, ctx)
+            self.assertTrue(created["ok"], created)
+            target = root / "src" / "game.js"
+            self.assertTrue(target.is_file())
+            undone = _call("project.undo", {"undoToken": created["undoToken"]}, ctx)
+            self.assertTrue(undone["ok"], undone)
+            self.assertFalse(target.exists())
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(data_dir, ignore_errors=True)
+
+    def test_timeout_after_verified_write_is_recoverable_partial(self) -> None:
+        self.assertEqual(loop._timeout_delivery_state(timed_out=True, verified_write_count=1), ("partial", "partial", True))
+        self.assertEqual(loop._timeout_delivery_state(timed_out=True, verified_write_count=0), ("timeout", "blocked", False))
+        self.assertEqual(loop._timeout_delivery_state(timed_out=False, verified_write_count=1), ("error", "blocked", False))
+
     def test_p1_01_and_p1_02_parallel_delivery_json_retry_and_real_read_many_compaction(self) -> None:
         # 4 x 7000-char results (> 24k total) must all stay full on first delivery.
         four = [
