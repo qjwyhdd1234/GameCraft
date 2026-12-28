@@ -36,9 +36,15 @@ def emit_web_preview_event(project_id: str, reason: str, root: Path | None = Non
     try:
         st = _PREVIEW_MGR.status(project_id=project_id)
         cur_rev = ""
+        source = {}
         if root is not None and root.is_dir():
             try:
-                cur_rev = str(inspect_web_project(root, project_id=project_id).get("sourceRevision") or "")
+                inspection = inspect_web_project(root, project_id=project_id)
+                cur_rev = str(inspection.get("sourceRevision") or "")
+                source = {
+                    "hasIndexHtml": inspection.get("entry") == "index.html",
+                    "fileCount": int(inspection.get("fileCount") or 0),
+                }
             except Exception:
                 cur_rev = ""
         running_rev = str(st.get("sourceRevision") or "")
@@ -50,6 +56,7 @@ def emit_web_preview_event(project_id: str, reason: str, root: Path | None = Non
                 "reason": reason,
                 "state": {
                     **st,
+                    **source,
                     "currentSourceRevision": cur_rev,
                     "stale": stale,
                 },
@@ -161,6 +168,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             overwrite=raw_overwrite,
         )
         written = list(res.get("writtenFiles") or [])
+        if written:
+            emit_web_preview_event(pid, "source_changed", root=root)
         res["receipt"] = make_receipt(
             operation_id=op_id,
             project_id=pid,

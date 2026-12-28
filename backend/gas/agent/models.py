@@ -2953,7 +2953,7 @@ async def _execute_cli(
                 idle_sec = now - last_activity_ts
                 total_sec = now - t0
                 elapsed_min = int(total_sec // 60)
-                if eff_req >= 180 and elapsed_min >= 5 and elapsed_min - last_heartbeat_min >= 3:
+                if hard_cap is None and elapsed_min >= 5 and elapsed_min - last_heartbeat_min >= 3:
                     last_heartbeat_min = elapsed_min
                     await _emit({"type": "status", "text": f"⏳ 任务仍在持续推进中（已运行 {elapsed_min} 分钟），不设总时长强杀；如需中止可随时点停止。"})
                 if idle_sec > eff_idle:

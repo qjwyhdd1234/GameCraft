@@ -2153,6 +2153,54 @@ body,
   flex: 0 1 auto;
   min-width: 0;
 }
+.gc-engine-bar, .gc-engine-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 5px 4px;
+}
+.gc-engine-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.gc-engine-bar button:hover:not(:disabled) { background: var(--glass-highlight); color: var(--ink); }
+.gc-engine-bar button:disabled { opacity: .65; cursor: default; }
+.gc-web-transfer {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  background: var(--composer-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.gc-web-transfer > div[title] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+.composer-model-routing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 7px;
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
+}
 .composer-bar-left > button {
   flex-shrink: 0;
 }

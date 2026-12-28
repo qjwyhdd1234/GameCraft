@@ -346,13 +346,13 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_classification_preserves_user_goal(self):
         for raw in ("在这片地图上变出一片森林", "生成一片梦幻的森林", "种一些树", "build a forest"):
-            self.assertEqual(classify_voice_intent(raw, "atmosphere")["scope"], "layout", raw)
+            self.assertEqual(classify_voice_intent(raw, "atmosphere", legacy_keyword_routing=True)["scope"], "layout", raw)
         for raw in ("森林里的灯光调亮", "森林的黄昏氛围", "把森林的光线改成梦幻蓝色"):
-            self.assertEqual(classify_voice_intent(raw)["scope"], "atmosphere")
+            self.assertEqual(classify_voice_intent(raw, legacy_keyword_routing=True)["scope"], "atmosphere")
         for raw in ("在森林里建一座桥", "把树林变成荒地", "建造森林小屋", "add a forest path", "给森林加一盏灯"):
             self.assertFalse(wants_forest(raw), raw)
         for raw in ("生成一座桥", "布置一条道路", "创建一个蘑菇模型"):
-            self.assertNotEqual(classify_voice_intent(raw, "atmosphere")["scope"], "atmosphere")
+            self.assertNotEqual(classify_voice_intent(raw, "atmosphere", legacy_keyword_routing=True)["scope"], "atmosphere")
 
     async def test_proposal_failure_never_uses_stock_forest(self):
         from gas.engines.voice_intent_engine import build_voice_proposal

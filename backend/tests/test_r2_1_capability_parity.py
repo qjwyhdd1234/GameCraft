@@ -99,14 +99,29 @@ class TestR21CapabilityParity(unittest.TestCase):
                 self.assertTrue(u.get("reason"), f"Missing reason on {u['name']}")
                 self.assertTrue(u.get("howToEnable"), f"Missing howToEnable on {u['name']}")
 
-        # Verify exact counts noted in v0.10.9 review (global=47, gameplay=35, lighting=42)
+        # The live manifest stays complete when a legacy domain label is present
         gp = build_capability_manifest(studio_connected=True, workflow_domain="gameplay_system")
-        lt = build_capability_manifest(studio_connected=True, workflow_domain="lighting_atmosphere")
+        self.assertEqual(gp["toolCount"], gp["globalToolCount"])
+        self.assertTrue(gp["modelDecides"])
+        self.assertFalse(gp["keywordRouting"])
+        self.assertIn("map_editor_action", {t["name"] for t in gp["availableInCurrentTurn"]})
+
+        # Historical exact counts remain available only through the explicit compatibility switch
+        gp_legacy = build_capability_manifest(
+            studio_connected=True,
+            workflow_domain="gameplay_system",
+            legacy_domain_filter=True,
+        )
+        lt = build_capability_manifest(
+            studio_connected=True,
+            workflow_domain="lighting_atmosphere",
+            legacy_domain_filter=True,
+        )
         gl = build_capability_manifest(studio_connected=True)
         self.assertEqual(gl["toolCount"], 47)
-        self.assertEqual(gp["toolCount"], 35)
+        self.assertEqual(gp_legacy["toolCount"], 35)
         self.assertEqual(lt["toolCount"], 42)
-        map_unavail = next(u for u in gp["unavailableInCurrentTurn"] if u["name"] == "map_editor_action")
+        map_unavail = next(u for u in gp_legacy["unavailableInCurrentTurn"] if u["name"] == "map_editor_action")
         self.assertEqual(map_unavail["reason"], "requires_scope_expansion")
 
     def test_four_protocol_loops_deliver_exact_manifest_and_support_live_expansion(self) -> None:
@@ -147,7 +162,15 @@ class TestR21CapabilityParity(unittest.TestCase):
             # Live scope expansion via LocalToolExecutor remains intact in non-read-only mode.
             ex = LocalToolExecutor(project_id="p1", project_root=Path(td), studio_bridge=bridge, allow_studio=True)
             ex.set_turn_tool_context(workflow_domain="gameplay_system")
-            before_names = {t["name"] for t in get_tool_schemas(read_only=False, allow_studio=True, workflow_domain="gameplay_system")}
+            before_names = {
+                t["name"]
+                for t in get_tool_schemas(
+                    read_only=False,
+                    allow_studio=True,
+                    workflow_domain="gameplay_system",
+                    legacy_domain_filter=True,
+                )
+            }
             self.assertNotIn("map_editor_action", before_names)
             disc = asyncio.run(ex.execute("discover_capabilities", {"request_tools": ["map_editor_action"]}))
             self.assertTrue(disc["ok"])
@@ -281,9 +304,9 @@ class TestR21CapabilityParity(unittest.TestCase):
             r_gp = client.get("/api/capabilities", headers=hdr_auth, params={"workflow_domain": "gameplay_system"})
             self.assertEqual(r_gp.status_code, 200)
             body_gp = r_gp.json()
-            self.assertEqual(body_gp["toolCount"], 35)
-            self.assertEqual(len(body_gp["availableInCurrentTurn"]), 35)
-            self.assertTrue(any(u["name"] == "map_editor_action" and u["reason"] == "requires_scope_expansion" for u in body_gp["unavailableInCurrentTurn"]))
+            self.assertEqual(body_gp["toolCount"], body_gp["globalToolCount"])
+            self.assertEqual(len(body_gp["availableInCurrentTurn"]), body_gp["globalToolCount"])
+            self.assertIn("map_editor_action", {t["name"] for t in body_gp["availableInCurrentTurn"]})
 
             r_gl = client.get("/api/capabilities", headers=hdr_auth)
             self.assertEqual(r_gl.json()["toolCount"], 47)

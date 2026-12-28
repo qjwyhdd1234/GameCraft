@@ -852,6 +852,15 @@ def _is_stale_batch_query_after_verified_write(f: dict, writes: list[dict]) -> b
     return False
 
 
+_CREATION_RECEIPT_LABELS = {
+    "model.create": "创建本地草稿",
+    "model.patch": "修改本地草稿",
+    "scene.place_model": "将草稿放入 Studio",
+    "scene.create": "在 Studio 创建物件",
+    "scene.patch": "修改 Studio 物件",
+}
+
+
 def _build_host_summary(writes, failures, host_receipts, recovered_failures=None, warnings=None, stale_query_warnings=None):
     parts = []
     if writes:
@@ -859,7 +868,10 @@ def _build_host_summary(writes, failures, host_receipts, recovered_failures=None
         for w in writes:
             tgt = str(w.get("target") or "").strip()
             eff = str(w.get("effect") or "").strip()
-            if tgt and eff:
+            label = _CREATION_RECEIPT_LABELS.get(w.get("tool"))
+            if label and (not tgt or tgt.startswith(("scene_", "draft_"))):
+                target_labels.append(label)
+            elif tgt and eff:
                 target_labels.append(f"{tgt}（{eff}）")
             elif tgt:
                 target_labels.append(tgt)
@@ -1345,6 +1357,23 @@ def finish(
 
     final_reply = summary["reply"] if is_model_authored else ""
 
+    # Keep unresolved task failures blocking until reconciled. Distinguish
+    # earlier attempts from this turn's readback without interpreting prose.
+    prior_failure_count = sum(
+        1 for f in failures_list if f.get("runId") and f["runId"] != rid
+    )
+    only_prior_blockers = (
+        status == "partial" and changed and summary["operationVerified"]
+        and not error_reason and not unsatisfied_goals_list and not stale_items_list
+        and outcome not in ("cannot_complete", "declined")
+        and prior_failure_count > 0 and prior_failure_count == blocking_failures_count
+    )
+    if only_prior_blockers:
+        system_error_text = (
+            f"本轮已回读核验 {len(writes)} 项修改。此前还有 {prior_failure_count} 项操作未解决，"
+            "整项任务仍为部分完成。"
+        )
+
     model_claims_done = bool(
         is_model_authored
         and effective_ek in ("finish", "final")
@@ -1355,6 +1384,7 @@ def finish(
         {
             "tool": str(f.get("tool") or ""),
             "target": str(f.get("target") or ""),
+            "priorTurn": bool(f.get("runId") and f["runId"] != rid),
             "errorCode": str(f.get("errorCode") or ""),
             "reason": str(f.get("summary") or f.get("reason") or "")[:180],
         }
@@ -1419,13 +1449,16 @@ def finish(
         "playtestVerified": playtest_verified,
         "verificationSummary": verification_summary,
         "historicalGoalIds": historical_goal_ids_list,
+        "priorTurnFailureCount": prior_failure_count,
         "conflictWithModelReply": reply_conflicts_host,
         "undoable": undoable,
         "initialUndoable": undoable,
         "currentUndoable": undoable,
         "undone": False,
     }
-    if reply_conflicts_host:
+    if only_prior_blockers:
+        host_summary = system_error_text
+    elif reply_conflicts_host:
         conflict_note = "宿主核验发现未完成或失败项（与模型答复不一致），请以宿主核验状态为准并按需撤销。"
         host_summary = f"{conflict_note} {host_summary}".strip() if host_summary else conflict_note
 
@@ -1458,7 +1491,7 @@ def finish(
         hostVerification=host_verification,
         recoveredFailureCount=len(recovered_list),
         recoveredFailures=recovered_list,
-        reason=summary["reason"],
+        reason=system_error_text if only_prior_blockers else summary["reason"],
         createdAt=datetime.now(timezone.utc).isoformat(),
     )
     if changed and isinstance(ctx.get("recoverySource"), dict):
@@ -1603,6 +1636,7 @@ def finish(
         **({"providerReceivedImages": provider_images} if provider_images else {}),
         **({"visualInputUnsupported": True} if ctx.get("visualInputUnsupported") else {}),
         **({"visualStatus": ctx["visualUnsupportedCode"]} if ctx.get("visualUnsupportedCode") else {}),
+        **({"suggestedEngine": ctx["suggestedEngine"]} if ctx.get("suggestedEngine") and not changed else {}),
         **({"budgetReport": dict(budget_report)} if isinstance(budget_report, dict) and budget_report else {}),
         **({"error": system_error_text} if (not ok and system_error_text) else {}),
     )

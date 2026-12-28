@@ -897,7 +897,11 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         self.assertEqual(r_full["resolved"], "continuous")
 
         # 2) Stage planner emits 5-stage Part-by-Part Locked Sculpting plan for hero/character/part-sculpt requests
-        stages = build_stage_plan("按效果图分部件单独精雕黑铁骑士模型", has_reference=True)
+        stages = build_stage_plan(
+            "按效果图分部件单独精雕黑铁骑士模型",
+            has_reference=True,
+            legacy_keyword_routing=True,
+        )
         stage_ids = [s["id"] for s in stages]
         self.assertEqual(
             stage_ids,
@@ -1009,7 +1013,7 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         from gas.agent.workflow import infer_verification_contract
 
         # 1) All 9 options (auto + 8 concrete workflows) and all 7 playbooks present
-        domains = list_workflow_domains()
+        domains = list_workflow_domains(include_legacy=True)
         self.assertEqual(len(domains), 9)
         kb = read_knowledge_bundle()
         self.assertIn("5.5 studs", kb["scenePropExperience"])
@@ -1077,8 +1081,12 @@ class TestRuntimeAuditFixes(unittest.TestCase):
         # 5) KV-cache static prefix remains byte-identical across different domains while dynamic turn block isolates domain rules
         with tempfile.TemporaryDirectory() as td:
             proj = Path(td)
-            st_ui, dyn_ui = build_split_experience_injection(proj, "优化手机竖屏 HUD 按钮布局", domain_info=d_ui)
-            st_char, dyn_char = build_split_experience_injection(proj, "精雕铁骑士头盔", domain_info=d_char)
+            st_ui, dyn_ui = build_split_experience_injection(
+                proj, "优化手机竖屏 HUD 按钮布局", domain_info=d_ui, legacy_keyword_routing=True
+            )
+            st_char, dyn_char = build_split_experience_injection(
+                proj, "精雕铁骑士头盔", domain_info=d_char, legacy_keyword_routing=True
+            )
             self.assertEqual(st_ui, st_char)
             self.assertIn("ResetOnSpawn", dyn_ui)
             self.assertNotIn("Cloth Sim", dyn_ui)
@@ -1090,7 +1098,11 @@ class TestRuntimeAuditFixes(unittest.TestCase):
             client = TestClient(app)
             r_dom = client.get("/api/workflow/domains")
             self.assertEqual(r_dom.status_code, 200)
-            self.assertEqual(len(r_dom.json()["domains"]), 9)
+            self.assertEqual(len(r_dom.json()["domains"]), 1)
+            self.assertTrue(r_dom.json()["domains"][0]["modelDecides"])
+            r_legacy = client.get("/api/workflow/domains?include_legacy=true")
+            self.assertEqual(r_legacy.status_code, 200)
+            self.assertEqual(len(r_legacy.json()["domains"]), 9)
             r_kb = client.get("/api/knowledge")
             self.assertEqual(r_kb.status_code, 200)
             kjson = r_kb.json()

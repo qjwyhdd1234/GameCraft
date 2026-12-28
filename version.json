@@ -1,7 +1,7 @@
 {
-  "version": "0.10.12",
+  "version": "0.10.13",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-26",
-  "notes": "GameCraft v0.10.12：统一接入 92 项 Agent 运行时工具（含四平台 2D/音频/动画只读检查、本地特效全流程、地图取回与云素材目录）；修复几何 QA 悬空误判（BVH 相交/双向表面与边接触/包含检测）、网格候选多错诊断与局部修补护栏、特效目标绑定与 EVIDENCE_MISMATCH 诊断、Agent 有界进展返修、以及 Roblox Studio 生产桥接与 Luau JSON 协议规范化；升级三元组安全 QA 沙盒。"
+  "publishedAt": "2026-12-28",
+  "notes": "GameCraft v0.10.13：完善跨会话任务隔离与三方冲突局部恢复（中文警告卡、预览差异与可撤销补偿）；新增在途并发请求保护（REQUEST_IN_FLIGHT）与发送防抖；修复画布实时预览 v2 ACK 校验、画面可见后中途改口（supersededBySteer）与上下文预算生效；补齐 Roblox Studio 非选中只读回读、跨模型接手与中断恢复，以及 Web 3D 创作交接和超预算安全收口。"
 }

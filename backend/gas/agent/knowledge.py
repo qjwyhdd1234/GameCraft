@@ -513,12 +513,18 @@ def build_split_experience_injection(
     model_name: str = "",
     effort: str = "",
     strength_profile: dict[str, Any] | None = None,
+    legacy_keyword_routing: bool = False,
 ) -> tuple[str, str]:
-    """Return `(stable_system_block, dynamic_turn_block)` so static knowledge stays KV-cacheable while domain playbooks route cleanly."""
+    """Return stable and dynamic context without choosing a workflow for the model.
+
+    A concrete ``domain_info`` may still be supplied by a caller that is
+    replaying an old explicit user choice.  The default live path is neutral
+    and never classifies ``user_text`` with a keyword router.
+    """
     if not enabled:
         return "", ""
 
-    from .domain_workflows import build_domain_workflow_prompt, classify_workflow_domain
+    from .domain_workflows import build_domain_workflow_prompt, build_model_decides_prompt
 
     _ensure_user_memory()
     engine_kind = detect_project_engine(project_root, project_kind)
@@ -532,19 +538,18 @@ def build_split_experience_injection(
     if vtxt:
         stable_sections.append(vtxt)
 
-    # 2) Dynamic per-turn block: active domain dedicated playbook + live workspace scan + matched local skills
+    # 2) Dynamic per-turn block: model-owned capability choice + live workspace scan + matched local skills
     dynamic_sections: list[str] = []
-    dom_info = domain_info or classify_workflow_domain(
-        user_text,
-        has_picks=bool(has_model_pick or has_scene_pick),
-    )
-    dom_block = build_domain_workflow_prompt(
-        dom_info,
-        user_text=user_text,
-        model_name=model_name,
-        effort=effort,
-        strength_profile=strength_profile,
-    )
+    if domain_info is None or not legacy_keyword_routing:
+        dom_block = build_model_decides_prompt()
+    else:
+        dom_block = build_domain_workflow_prompt(
+            domain_info,
+            user_text=user_text,
+            model_name=model_name,
+            effort=effort,
+            strength_profile=strength_profile,
+        )
     if dom_block:
         dynamic_sections.append(dom_block)
 
@@ -552,14 +557,14 @@ def build_split_experience_injection(
     if proj_ctx:
         dynamic_sections.append("=== 当前工作区实时上下文 ===\n" + proj_ctx)
 
-    if not is_cli_provider:
+    if legacy_keyword_routing and not is_cli_provider:
         matched = _match_skill_snippets(user_text, engine_kind, max_skills=2, max_chars_per_skill=1100)
         if matched:
             sk_lines = ["=== 本轮按任务动态挂载的本地 Skills ==="]
             for sname, snippet in matched:
                 sk_lines.append(f"[Skill: {sname}]\n{snippet}")
             dynamic_sections.append("\n\n".join(sk_lines))
-    else:
+    elif legacy_keyword_routing:
         matched = _match_skill_snippets(user_text, engine_kind, max_skills=3, max_chars_per_skill=80)
         if matched:
             dynamic_sections.append("=== 建议优先参考的本地 Skills ===\n" + ", ".join(sn for sn, _ in matched))
@@ -576,14 +581,20 @@ def build_experience_injection(
     has_scene_pick: bool = False,
     is_cli_provider: bool = False,
     enabled: bool = True,
+    legacy_keyword_routing: bool = False,
 ) -> str:
-    """Build compact, topic- & engine-aware permanent experience + project state + Skills block."""
+    """Build compact experience context for a model-owned turn.
+
+    The old keyword-sized topic selection is available only to explicit legacy
+    callers.  Production callers should leave ``legacy_keyword_routing`` off
+    so the model chooses which knowledge to inspect through Skills tools.
+    """
     if not enabled:
         return ""
 
     _ensure_user_memory()
     engine_kind = detect_project_engine(project_root, project_kind)
-    q = (user_text or "").lower()
+    q = (user_text or "").lower() if legacy_keyword_routing else ""
 
     want_modeling = has_model_pick or any(
         k in q
@@ -637,14 +648,14 @@ def build_experience_injection(
     if proj_ctx:
         sections.append("=== 当前工作区实时上下文 ===\n" + proj_ctx)
 
-    if not is_cli_provider:
+    if legacy_keyword_routing and not is_cli_provider:
         matched = _match_skill_snippets(user_text, engine_kind, max_skills=2, max_chars_per_skill=1100)
         if matched:
             sk_lines = ["=== 本轮按任务动态挂载的本地 Skills ==="]
             for sname, snippet in matched:
                 sk_lines.append(f"[Skill: {sname}]\n{snippet}")
             sections.append("\n\n".join(sk_lines))
-    else:
+    elif legacy_keyword_routing:
         matched = _match_skill_snippets(user_text, engine_kind, max_skills=3, max_chars_per_skill=80)
         if matched:
             sections.append("=== 建议优先参考的本地 Skills ===\n" + ", ".join(sn for sn, _ in matched))

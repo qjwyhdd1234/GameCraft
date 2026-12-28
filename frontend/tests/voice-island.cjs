@@ -56,6 +56,12 @@ function mockVoice() {
       return { getTracks: () => [track], getAudioTracks: () => [track] };
     },
   } });
+  // The production hook only auto-enters wake-word standby when the browser
+  // already reports microphone permission as granted. Keep this probe focused
+  // on the voice lifecycle by modeling that explicit host permission state.
+  Object.defineProperty(navigator, 'permissions', { value: {
+    query: async () => ({ state: 'granted' }),
+  }, configurable: true });
   const node = () => ({ connect() {}, disconnect() {}, gain: { value: 0 } });
   window.AudioContext = class {
     state = 'running';

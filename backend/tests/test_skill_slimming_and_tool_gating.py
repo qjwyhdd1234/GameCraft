@@ -108,12 +108,24 @@ class TestSkillSlimmingAndToolGating(unittest.TestCase):
         self.assertNotIn("studio_apply_scene_patch", low_names)
         self.assertIn("read_skill_section", low_names)
 
-        # UI/Audio domain must prune modeling & workbench tools
+        # Domain labels do not prune the live model's capability catalog
         ui_tools = get_tool_schemas(read_only=False, allow_studio=True, workflow_domain="ui_hud")
         ui_names = {t["name"] for t in ui_tools}
-        self.assertNotIn("model_part_sculpt", ui_names)
-        self.assertNotIn("map_editor_action", ui_names)
-        self.assertLess(len(ui_tools), len(all_tools))
+        self.assertIn("model_part_sculpt", ui_names)
+        self.assertIn("map_editor_action", ui_names)
+        self.assertEqual(len(ui_tools), len(all_tools))
+
+        # Historical pruning is available only through an explicit compatibility switch
+        legacy_ui_tools = get_tool_schemas(
+            read_only=False,
+            allow_studio=True,
+            workflow_domain="ui_hud",
+            legacy_domain_filter=True,
+        )
+        legacy_ui_names = {t["name"] for t in legacy_ui_tools}
+        self.assertNotIn("model_part_sculpt", legacy_ui_names)
+        self.assertNotIn("map_editor_action", legacy_ui_names)
+        self.assertLess(len(legacy_ui_tools), len(all_tools))
 
         # Verify stage pruning
         ver_tools = get_tool_schemas(
@@ -126,7 +138,7 @@ class TestSkillSlimmingAndToolGating(unittest.TestCase):
         self.assertNotIn("blender_run", ver_names)
 
         # Token estimation
-        self.assertGreater(estimate_tool_schemas_tokens(all_tools), estimate_tool_schemas_tokens(ui_tools))
+        self.assertGreater(estimate_tool_schemas_tokens(all_tools), estimate_tool_schemas_tokens(legacy_ui_tools))
 
 
 if __name__ == "__main__":

@@ -261,6 +261,8 @@ export const api = {
   getConfig: () => req<AppConfig>("/api/config"),
   patchConfig: (patch: Record<string, any>) =>
     req<AppConfig>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
+  newWebProject: (expectedProjectId: string) =>
+    req<AppConfig>("/api/projects/new-web", { method: "POST", body: JSON.stringify({ expectedProjectId }) }),
   addProject: (root: string, name?: string, kind = "roblox") =>
     req<AppConfig>("/api/projects", { method: "POST", body: JSON.stringify({ root, name, kind }) }),
 

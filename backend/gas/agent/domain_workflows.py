@@ -1,7 +1,11 @@
-"""Smart 8-Domain Game-Dev Workflow Router, Sub-Tracks, Stage 0 Concept Art & Dynamic Stage Footers.
+"""Legacy domain catalog and compatibility playbooks.
 
-Routes every turn into 1 of 8 specialized game-dev workflows (with automatic sub-track
-disambiguation inside Character/Creature, Scene Props/Foliage, and Animation/VFX):
+The catalog and lexical classifier remain available for old reports, explicit
+user hints, and migration fixtures. The live Agent does not route a turn with
+this module. It receives the host-approved capability contracts and decides its
+own tools, decomposition, and sequence.
+
+Historical domains include:
 1. character_outfit      -> sub-tracks: humanoid_outfit | creature_monster
 2. scene_prop_foliage    -> sub-tracks: hard_surface | foliage_organic
 3. map_level             -> multi-angle concept + vertical layers + 5-pt ground + 3-tier eco clusters
@@ -33,10 +37,10 @@ USER_KNOWLEDGE_OVERRIDE_DIR = APP_DATA_DIR / "knowledge"
 WORKFLOW_DOMAIN_CATALOG: list[dict[str, Any]] = [
     {
         "id": "auto",
-        "label": "自动工种",
-        "shortLabel": "自动工种",
-        "icon": "🧭",
-        "desc": "根据指令与上下文自动分流到最匹配的专属工作流",
+        "label": "模型自主选择",
+        "shortLabel": "模型自主",
+        "icon": "🧠",
+        "desc": "模型根据用户目标、观察结果和工具契约自主组合能力与顺序",
         "playbookFiles": [],
         "preferredTools": [],
         "gateKind": "auto",
@@ -1493,8 +1497,13 @@ def select_turn_subtopic_skills(
     return out
 
 
-def list_workflow_domains() -> list[dict[str, Any]]:
-    """Return catalog metadata safe to send to frontend & API callers."""
+def list_workflow_domains(*, include_legacy: bool = False) -> list[dict[str, Any]]:
+    """Return the public routing catalog.
+
+    The default public surface exposes only model-owned routing. Historical
+    concrete domains require the explicit ``include_legacy`` switch.
+    """
+    catalog = WORKFLOW_DOMAIN_CATALOG if include_legacy else WORKFLOW_DOMAIN_CATALOG[:1]
     return [
         {
             "id": d["id"],
@@ -1504,9 +1513,92 @@ def list_workflow_domains() -> list[dict[str, Any]]:
             "desc": d["desc"],
             "preferredTools": list(d["preferredTools"]),
             "gateKind": d["gateKind"],
+            "routingMode": AI_NATIVE_ROUTING_MODE if d["id"] == "auto" else "explicit_hint",
+            "modelDecides": d["id"] == "auto",
+            "keywordRouting": False,
+            "domainLocked": False,
         }
-        for d in WORKFLOW_DOMAIN_CATALOG
+        for d in catalog
     ]
+
+
+# AI-native execution policy
+#
+# The historical domain catalog remains available for explicit user hints and
+# old inspection APIs.  It must never be used as an automatic dispatcher.  The
+# live Agent receives the complete host-approved tool catalog and makes its own
+# capability and sequencing decisions from the user goal and observations.
+AI_NATIVE_ROUTING_MODE = "model_decides"
+
+AI_NATIVE_CAPABILITY_GROUPS: tuple[dict[str, str], ...] = (
+    {"id": "observe", "label": "观察与证据", "description": "读取工程、场景、画面、资产和运行结果"},
+    {"id": "project", "label": "工程文件", "description": "搜索、读取、创建、修改和校验项目文件"},
+    {"id": "studio", "label": "实机引擎", "description": "读取、修改、保存和回读当前引擎场景"},
+    {"id": "asset", "label": "资产与建模", "description": "生成、检查和精修模型、材质、部件与资源"},
+    {"id": "effect", "label": "效果与交互", "description": "处理动画、特效、界面、玩法和可交互内容"},
+    {"id": "verify", "label": "验证与恢复", "description": "运行检查、试玩、冲突保护、撤销和证据闭环"},
+    {"id": "memory", "label": "项目记忆", "description": "按需检索项目记忆并隔离不同工程与会话"},
+)
+
+
+def build_model_decides_context(
+    *,
+    requested_domain: str | None = None,
+    user_hint: str = "",
+) -> dict[str, Any]:
+    """Build the neutral routing context used by the live Agent.
+
+    This function deliberately does not inspect user text.  The model sees the
+    user request, the full host-approved tool contracts, and live observations.
+    A concrete value is retained only as an explicit user hint for explanation
+    and audit.  It never grants, removes, or orders a capability.
+    """
+    requested = str(requested_domain or "auto").strip().lower() or "auto"
+    explicit_hint = requested if requested in VALID_CONCRETE_DOMAINS else ""
+    return {
+        "routingMode": AI_NATIVE_ROUTING_MODE,
+        "modelDecides": True,
+        "keywordRouting": False,
+        "fixedWorkflow": False,
+        "requestedDomain": requested,
+        "userHint": str(user_hint or explicit_hint or "")[:240],
+        "domain": "model_decides",
+        "domainLabel": "模型自主选择能力",
+        "domainShortLabel": "模型自主",
+        "domainIcon": "🧠",
+        "domainLocked": False,
+        "autoDetected": False,
+        "skipWorkflowPrompt": True,
+        "preferredTools": [],
+        "secondaryDomains": [],
+        "capabilityGroups": [dict(item) for item in AI_NATIVE_CAPABILITY_GROUPS],
+        "reason": "模型根据用户目标、实时观察和工具契约自主选择能力与顺序，宿主不做关键词分流。",
+    }
+
+
+def build_model_decides_prompt(
+    *,
+    requested_domain: str | None = None,
+    user_hint: str = "",
+) -> str:
+    """Return the short policy block for an AI-native turn.
+
+    It describes available capability families without selecting one for the
+    model.  Detailed tool contracts remain the source of truth in the prompt.
+    """
+    ctx = build_model_decides_context(requested_domain=requested_domain, user_hint=user_hint)
+    groups = "、".join(f"{x['label']}（{x['description']}）" for x in ctx["capabilityGroups"])
+    hint = str(ctx.get("userHint") or "").strip()
+    hint_line = f"用户额外提示的能力方向：{hint}。请自行判断是否需要，不能把它当成强制流程。" if hint else "用户没有指定能力方向，请完全根据目标和证据判断。"
+    return (
+        "=== AI 原生能力选择 ===\n"
+        "本轮由模型自主理解目标、选择工具和安排顺序。宿主不会根据关键词替模型选择工种，"
+        "也不会因为某个能力标签而隐藏其他可用工具。\n"
+        f"可组合的能力族：{groups}\n"
+        f"{hint_line}\n"
+        "先用必要的只读观察获得依据，再选择最小充分的操作并回读验证。发现需求跨越多个能力族时自行组合，"
+        "不要输出或等待一个预设工作流名称。权限、工程范围、事务、人工修改保护和撤销由宿主强制执行。"
+    )
 
 
 def _read_knowledge_file(filename: str) -> str:

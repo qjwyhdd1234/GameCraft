@@ -796,18 +796,18 @@ class SpatialAndApiTests(unittest.TestCase):
             self.assertEqual(detect_project_engine(godot_proj), "godot")
 
             # Modeling turn injects modeling rules, skips bloated map rules
-            inj_model = build_experience_injection(proj, "用 Blender 重做角色布料和 UV 贴图", is_cli_provider=False)
+            inj_model = build_experience_injection(proj, "用 Blender 重做角色布料和 UV 贴图", is_cli_provider=False, legacy_keyword_routing=True)
             self.assertIn("Texel Density", inj_model)
             self.assertIn("已完成核心 UI 阶段", inj_model)
             self.assertNotIn("通用 3D 地图与关卡制作实战经验库", inj_model)
 
             # Map turn injects map rules, skips cloth/rigging rules
-            inj_map = build_experience_injection(proj, "按效果图优化场景光影、地形动线和植被分层", is_cli_provider=False)
+            inj_map = build_experience_injection(proj, "按效果图优化场景光影、地形动线和植被分层", is_cli_provider=False, legacy_keyword_routing=True)
             self.assertIn("Leading Lines", inj_map)
             self.assertNotIn("通用 3D 建模实战经验库", inj_map)
 
             # Pure code/UI bugfix stays lean (does not inject full 3D cloth/terrain playbooks)
-            inj_ui = build_experience_injection(proj, "修复背包界面按钮点击报错的脚本 bug", project_kind="roblox", is_cli_provider=False)
+            inj_ui = build_experience_injection(proj, "修复背包界面按钮点击报错的脚本 bug", project_kind="roblox", is_cli_provider=False, legacy_keyword_routing=True)
             self.assertNotIn("通用 3D 建模实战经验库", inj_ui)
             self.assertNotIn("通用 3D 地图与关卡制作实战经验库", inj_ui)
 

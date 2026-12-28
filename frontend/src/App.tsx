@@ -437,13 +437,6 @@ export default function App() {
   const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
   const [agentMode, setAgentMode] = useState<AgentMode>("agent");
   const [workflowSpeed, setWorkflowSpeed] = useState<WorkflowSpeed>("auto");
-  const [workflowDomain, setWorkflowDomain] = useState<WorkflowDomainId>("auto");
-  const [lastDetectedDomain, setLastDetectedDomain] = useState<{
-    id: WorkflowDomainId;
-    label: string;
-    shortLabel: string;
-    icon: string;
-  } | null>(null);
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogGroup[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const syncedFixedEffortKeyRef = useRef<string>("");
@@ -750,6 +743,8 @@ export default function App() {
 
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
+  const newWebBusy = useRef(false);
+  const [webDraft, setWebDraft] = useState<{ projectId: string; text: string } | null>(null);
   activeProjectIdRef.current = activeProjectId;
   const activeProjectObj = config?.projects?.find((p) => p.id === activeProjectId) || null;
   const platformMeta = resolvePlatformViewportMeta(activeProjectObj?.kind);
@@ -1905,7 +1900,7 @@ export default function App() {
       if (cancelled) return;
       let list = res.sessions || [];
       if (list.length === 0) {
-        const created = await api.createSession(activeProjectId, "空间地图与建模", config?.engine.provider);
+        const created = await api.createSession(activeProjectId, isWebProject ? "Web 游戏创作" : "空间地图与建模", config?.engine.provider);
         if (cancelled) return;
         list = [created];
       }
@@ -2546,7 +2541,7 @@ export default function App() {
             refreshModels(curPid);
           }
         } else if (data.type === "workflow_route") {
-          setLiveStatus(data.reason || "工作流已选择，正在准备执行…");
+          setLiveStatus(data.reason || "模型正在选择所需能力，准备执行…");
           setLiveRoute({
             requested: data.requested || "auto",
             resolved: data.resolved || "fast",
@@ -2554,20 +2549,12 @@ export default function App() {
             lane: data.lane || (data.microFast ? "micro_fast" : data.resolved || "fast"),
             autoRouted: Boolean(data.autoRouted),
             reason: data.reason || "",
-            domain: data.domain || undefined,
-            domainLabel: data.domainLabel || "",
-            domainShortLabel: data.domainShortLabel || "",
-            domainIcon: data.domainIcon || "",
-            domainLocked: Boolean(data.domainLocked),
+            domain: "auto",
+            domainLabel: "模型自主选择能力",
+            domainShortLabel: "模型自主",
+            domainIcon: "🧠",
+            domainLocked: false,
           });
-          if (data.domain && data.domainShortLabel) {
-            setLastDetectedDomain({
-              id: data.domain as WorkflowDomainId,
-              label: data.domainLabel || data.domainShortLabel,
-              shortLabel: data.domainShortLabel,
-              icon: data.domainIcon || "🧭",
-            });
-          }
         } else if (data.type === "workflow_stages") {
           setLiveStages(data.stages || []);
         } else if (data.type === "workflow_gate") {
@@ -2939,7 +2926,7 @@ export default function App() {
         mentioned_files: files,
         mode: agentMode,
         speed: featureBuild ? "continuous" : workflowSpeed,
-        workflow_domain: workflowDomain,
+        workflow_domain: "auto",
         feature_build: featureBuild,
         provider: config.engine.provider,
         model: config.engine.model || "",
@@ -3449,7 +3436,7 @@ export default function App() {
       project_id: reqProjectId,
       mode: agentMode,
       speed: workflowSpeed,
-      workflow_domain: workflowDomain,
+      workflow_domain: "auto",
       provider: config?.engine.provider,
       model: config?.engine.model || "",
       effort: resolveRequestEffort(config?.engine.provider || "", config?.engine.model || "", config?.engine.effort),
@@ -4725,6 +4712,35 @@ export default function App() {
             ) : (
             <ChatPane
               projectId={activeProjectId}
+              platformLabel={platformMeta.label}
+              onManageProjects={() => openSettingsTab("workspaces")}
+              webDraft={webDraft}
+              onDraftConsumed={() => setWebDraft(null)}
+              onNewWebProject={isWebProject ? undefined : async (text) => {
+                if (newWebBusy.current || sendingRef.current || activeProjectId !== activeProjectIdRef.current) return;
+                newWebBusy.current = true;
+                try {
+                  const updated = await api.newWebProject(activeProjectId);
+                  const next = updated.projects.find(p => p.id === updated.activeProjectId);
+                  if (!next || next.kind !== "web" || next.id === activeProjectId) throw new Error("新工程身份未确认");
+                  if (activeProjectIdRef.current !== activeProjectId) {
+                    setConfig(await api.getConfig());
+                    showToast("工程已切换，未转入指令", "warn");
+                    return;
+                  }
+                  setWebDraft(text ? { projectId: next.id, text } : null);
+                  setConfig(updated);
+                  setCreatorTab(null);
+                  setActiveSession(null);
+                  setModelChat(false);
+                  navigateWorkbench("spatial");
+                  showToast(text ? "已进入独立 Web 工程，请检查输入框后发送" : "已新建独立 Web 工程");
+                } catch (e: any) {
+                  showToast(e?.message || "创建 Web 工程失败", "error");
+                } finally {
+                  newWebBusy.current = false;
+                }
+              }}
               widthPercent={rightPaneCollapsed ? 100 : chatWidthPct}
               rightCollapsed={rightPaneCollapsed}
               onExpandRight={() => setRightCollapsedSmooth(false)}
@@ -4737,8 +4753,6 @@ export default function App() {
               effort={(config?.engine.effort as EffortLevel) || "high"}
               mode={agentMode}
               speed={workflowSpeed}
-              workflowDomain={workflowDomain}
-              lastDetectedDomain={lastDetectedDomain}
               attachedPicks={attachedPicks}
               mentionedFiles={mentionedFiles}
               sending={sending}
@@ -4810,21 +4824,6 @@ export default function App() {
                     ? "已切为「持续」模式：分阶段推进 + 自动存档点 + 独立冷眼评审"
                     : "已切为「快速」模式：单轮极速 + 代码硬验收门禁"
                 );
-              }}
-              onChangeWorkflowDomain={(dom) => {
-                setWorkflowDomain(dom);
-                const labels: Record<WorkflowDomainId, string> = {
-                  auto: "🧭 自动工种（按指令自动分流专属工作流）",
-                  character_outfit: "🎭 角色与服饰精雕流（分部件母版锁定）",
-                  scene_prop_foliage: "🏛️ 场景部件与植被建模流",
-                  map_level: "🗺️ 地图与关卡构建流",
-                  gameplay_system: "⚙️ 核心玩法与系统流",
-                  ui_hud: "📱 UI 与多屏交互流",
-                  animation_vfx: "🎞️ 骨骼动作与特效流",
-                  debug_qa_opt: "🩺 排查修复与专项质检流",
-                  design_orchestration: "📐 方案定调与跨领域总控流",
-                };
-                showToast(`工作流已切为：${labels[dom]}`);
               }}
               onRemovePick={(id) => setAttachedPicks((prev) => prev.filter((p) => p.pick.id !== id))}
               onAddMentionFile={handleAddMentionFile}

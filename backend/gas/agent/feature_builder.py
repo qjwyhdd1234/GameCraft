@@ -272,13 +272,30 @@ def upsert_feature_plan(
     summary: str = "",
     steps: list[dict[str, Any]] | None = None,
     mode: str = "append",
+    legacy_keyword_decomposition: bool = False,
 ) -> dict[str, Any]:
-    """Create or merge feature build steps into `docs/design/.genex-builds.json` without losing done history."""
+    """Create or merge model-authored build steps without losing done history.
+
+    A live Agent must decide task decomposition. The old keyword decomposer is
+    available only for explicit migration callers and is disabled by default.
+    """
     with _BUILDS_LOCK:
         data = load_builds(project_root)
         existing: list[dict[str, Any]] = list(data.get("steps") or [])
 
-        incoming_raw = steps if steps else decompose_feature_steps(goal)
+        if steps:
+            incoming_raw = steps
+        elif legacy_keyword_decomposition:
+            incoming_raw = decompose_feature_steps(goal)
+        else:
+            incoming_raw = [{
+                "id": _slug_id(goal, "model-plan") if goal.strip() else "model-plan",
+                "title": "模型自主规划（待模型提交步骤）",
+                "status": "pending",
+                "note": goal.strip()[:400],
+                "verifyKind": "none",
+                "focus": "由后台模型根据目标、观察和工具回执决定拆解、顺序与验证方式。",
+            }]
         if not incoming_raw:
             raise ValueError("请提供功能需求描述或具体的 steps 列表")
 

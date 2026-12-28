@@ -259,6 +259,9 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     entries: list[dict[str, Any]] = []
     for mod, enabled, disabled_reason in module_specs:
         for name, desc in mod.SCHEMAS.items():
+            if mod is project and name == "project.create":
+                extensions = ", ".join(sorted(project.create_extensions(ctx)))
+                desc = f"{{path, content}} create a new text/code file in current project only ({extensions}), max 32 KiB"
             if mod is project and project._web_project(ctx) and name == "project.read":
                 desc = "{path} -> content, version, truncated?, nextCursor? (up to 64 KiB UTF-8). Continue incomplete data with project.read_range(path, cursor=nextCursor)."
             if mod is project and project._web_project(ctx) and name in ("project.create", "project.replace_file"):

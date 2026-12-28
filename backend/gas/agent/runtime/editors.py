@@ -311,25 +311,25 @@ def validate_model_frame_ack(
 
 _PART = (
     "{name:unique string,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],"
-    "size:[w,h,d],color:'#RRGGBB',rot?:[rx,ry,rz] radians,transparency?:0..1}"
-    " Y up, center pos, positive size, ground y=0"
+    "size:[w,h,d],color:'#RRGGBB',rot?:[rx,ry,rz] XYZ radians (±2π max per axis),transparency?:0..1}"
+    " Y up, center pos, positive size, ground y=0. Cylinder axis Y. Cone is local-only, not placeable in Studio."
 )
 _EDIT = (
     "{index:zero-based,name:exact original,changed part fields only} or "
     "{index:zero-based,name:exact original,remove:true} or full part with index:'new'"
 )
 SCHEMAS: dict[str, str] = {
-    "model.create": "{title:string,parts?:Part[],batches?:Part[][]} create local draft (1..256 parts, batches for frames). Part={name:unique,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],size:[w,h,d],color:'#RRGGBB',rot?:[rx,ry,rz],transparency?:0..1}",
+    "model.create": "{title:string,parts?:Part[],batches?:Part[][]} create local draft (1..256 parts, batches for frames). Part=" + _PART,
     "model.patch": "{edits?:Edit[],batches?:Edit[][],baseRevision?:string,draftId?:string,versionId?:string} "
     "edit current model or inspected draft as a new draft. Use stage.edit for linked objects. Edit="
-    + _EDIT,
+    + _EDIT + ". rot uses XYZ radians (±2π max per axis).",
     "model.list": "{query?:string,limit?:1..50} search saved local drafts by name or id",
     "model.inspect": "{draftId?:string,versionId?:string,cursor?:string} read current model or saved parts (paged) plus materials & rig metadata",
     "model.reopen": "{draftId:string,versionId:string} open saved draft (or read-only historical version snapshot without rolling back current version or manual edits)",
     "model.undo": "{undoToken:string} restore model preview at its verified revision, keep saved copies",
-    "stage.read": "{editor:workbench|map|vfx|entity} inspect open preview before stage.edit",
+    "stage.read": "{editor:workbench|map|vfx|entity} inspect already open editor before stage.edit. An unopened editor has no snapshot. Creating a new local draft does not require stage.read.",
     "stage.edit": "{editor:workbench|map|vfx|entity,baseRevision:stage.read.revision,edits?:Edit[],patch?:object,parts?:Part[]} preview only. "
-    "workbench: edits as model.patch. map: patch {maxItems?:int 1..120,minSpacing?:1..40,"
+    "workbench: edits as model.patch. Part.rot in XYZ radians (±2π max per axis). map: patch {maxItems?:int 1..120,minSpacing?:1..40,"
     "seed?:int 0..999999}, supply parts (1..32 original) for new asset or patch.assetIds:string[] "
     "for requested library assets. vfx: patch dotted keys core.intensity 0.4..2, "
     "sparks.rate 8..70, smoke.opacity 0.05..1, light.range 4..32, <layer>.enabled bool, "

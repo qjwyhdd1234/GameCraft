@@ -53,7 +53,7 @@ SCHEMAS: dict[str, str] = {
     ),
     "scene.patch": (
         '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"},"detachSurfaceSnaps?":false}]} '
-        'or whole-Model PivotTo: {"modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}} '
+        'Part changes omit modelId (use id and fingerprint from scene.inspect). Allowed set: position, rotation XYZ degrees, size, color, material, transparency, canCollide. Or whole-Model PivotTo: {"modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}} '
         '(for current Studio selection, omit modelId/targetRef; NEVER pass modelRootId or debug:... as modelId; '
         'pass modelId ONLY for models created by scene.create, or pass targetRef from scene.resolve; follow scene.inspect modelTransformTarget.patchArgs). '
         "Connected parts still allow color/material/transparency/canCollide edits; transform on Snap/Glue-only parts requires detachSurfaceSnaps:true."
@@ -61,7 +61,7 @@ SCHEMAS: dict[str, str] = {
     "scene.place_model": (
         '{"draftId":"...","versionId?":"...","name?":"...","position?":[x,y,z],'
         '"rotation?":[rx,ry,rz],"scale?":1.0} places a verified saved local model draft '
-        "into live Roblox Studio with readback and undo."
+        "into live Roblox Studio with readback and undo. Max 96 parts, no cones. Placement rotation is XYZ degrees, draft rot is radians."
     ),
     "scene.undo": '{"undoToken":"..."} restores one verified batch in this project and session.',
 }
@@ -290,7 +290,7 @@ def _validate(name: str, args: Json) -> None:
                 set(args) in ({"changes"}, {"targetRef", "changes"})
                 and isinstance(args["changes"], list)
                 and 1 <= len(args["changes"]) <= _LIMIT,
-                SCHEMAS[name],
+                'Part patch accepts changes[1..96] and optional targetRef only. Omit modelId, use scene.inspect parts[].id and fingerprint.',
             )
             if "targetRef" in args:
                 _check(_name(args["targetRef"]), "Invalid targetRef")
@@ -305,7 +305,7 @@ def _validate(name: str, args: Json) -> None:
                     and isinstance(c["set"], dict)
                     and c["set"]
                     and set(c["set"]) <= _FIELDS,
-                    SCHEMAS[name],
+                    "Each change requires unique id, fingerprint and nonempty set. Allowed set fields: position, rotation (XYZ degrees), size, color, material, transparency, canCollide.",
                 )
                 if "detachSurfaceSnaps" in c:
                     _check(type(c["detachSurfaceSnaps"]) is bool, "detachSurfaceSnaps must be boolean")

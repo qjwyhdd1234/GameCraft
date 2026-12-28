@@ -685,11 +685,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "build_plan_upsert",
-        "description": "Create or append structured feature build steps into the project's live Builds progress tracker (`docs/design/.genex-builds.json`). Preserves completed history unless mode='replace_pending'.",
+        "description": "Create or append model-authored structured feature build steps into the project's live Builds progress tracker (`docs/design/.genex-builds.json`). The host does not infer steps from keywords. Preserves completed history unless mode='replace_pending'.",
         "parameters": {
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "Feature goal text (auto-decomposed if steps is omitted)"},
+                "goal": {"type": "string", "description": "Feature goal context. If steps is omitted, save a neutral pending model-plan marker without decomposing by keywords."},
                 "summary": {"type": "string", "description": "Short Chinese overall progress summary"},
                 "mode": {"type": "string", "enum": ["append", "replace_pending"]},
                 "steps": {
@@ -1202,6 +1202,7 @@ def _explain_unavailable_tool(
     task_stage: str,
     studio_connected: bool,
     engine: str,
+    legacy_domain_filter: bool = False,
 ) -> tuple[str, str]:
     if tname in _DISABLED_LOCAL_SUBAGENT_TOOLS:
         return "disabled_by_policy", "本地自定义子代理委派工具默认保持关闭。"
@@ -1219,7 +1220,7 @@ def _explain_unavailable_tool(
     if stage_l in ("verify", "audit", "qa", "inspect") and tname in _VERIFY_STAGE_EXCLUDED_TOOLS:
         return "requires_scope_expansion", "当前处于验收/质检阶段，已收窄写入工具；可在执行阶段或通过 request_tools 申请解锁。"
     dom = (workflow_domain or "").strip().lower()
-    if dom and dom not in ("auto", "design_orchestration"):
+    if legacy_domain_filter and dom and dom not in ("auto", "design_orchestration"):
         if tname in _DOMAIN_EXCLUDED_TOOLS.get(dom, frozenset()):
             return "requires_scope_expansion", f"当前领域（{dom}）未默认下发该工具；可调用 discover_capabilities(request_tools=['{tname}']) 申请本轮临时解锁。"
         if dom in ("ui_hud", "audio_camera_feel", "gameplay_system", "debug_qa_opt") and tname in _AUDIO_UI_EXCLUDED_WORKBENCH_TOOLS:
@@ -1245,6 +1246,7 @@ def build_capability_manifest(
     strength_profile: dict[str, Any] | None = None,
     task_stage: str = "",
     expanded_tools: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    legacy_domain_filter: bool = False,
 ) -> dict[str, Any]:
     """Dynamically assemble the real, single-source GameCraft capability manifest.
 
@@ -1269,6 +1271,7 @@ def build_capability_manifest(
         strength_profile=strength_profile,
         task_stage=task_stage,
         expanded_tools=exp_set,
+        legacy_domain_filter=legacy_domain_filter,
     )
     active_names = {str(t.get("name") or "") for t in active_schemas}
 
@@ -1305,6 +1308,7 @@ def build_capability_manifest(
                 task_stage=task_stage,
                 studio_connected=studio_connected,
                 engine=eng,
+                legacy_domain_filter=legacy_domain_filter,
             )
             unavailable_in_turn.append(
                 {
@@ -1373,6 +1377,9 @@ def build_capability_manifest(
 
     return {
         "ok": True,
+        "routingMode": "model_decides",
+        "modelDecides": True,
+        "keywordRouting": False,
         "engine": eng,
         "connected": bool(studio_connected),
         "studioCount": int(studio_count),
@@ -1383,6 +1390,7 @@ def build_capability_manifest(
             "allowStudio": bool(allow_studio),
             "taskStage": str(task_stage or ""),
             "expandedTools": sorted(exp_set),
+            "legacyDomainFilter": bool(legacy_domain_filter),
         },
         "toolCount": len(active_schemas),
         "globalToolCount": len(TOOL_SCHEMAS),
@@ -1535,8 +1543,15 @@ def get_tool_schemas(
     strength_profile: dict[str, Any] | None = None,
     task_stage: str = "",
     expanded_tools: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    legacy_domain_filter: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return filtered tool schemas respecting read-only mode, Studio isolation, lane, domain, strength, stage, and turn scope expansions."""
+    """Return host-approved tool schemas.
+
+    Domain labels do not restrict the live Agent by default. The model receives
+    the complete capability set and chooses the relevant tools. The historical
+    domain pruning remains available only when ``legacy_domain_filter=True``
+    for old reports and migration fixtures.
+    """
     if workflow_domain == "editor_plan" and read_only and not allow_studio:
         return []
     base = READ_ONLY_TOOL_SCHEMAS if read_only else TOOL_SCHEMAS
@@ -1547,7 +1562,7 @@ def get_tool_schemas(
         excluded.update(_MICRO_FAST_EXCLUDED_TOOLS)
     else:
         dom = (workflow_domain or "").strip().lower()
-        if dom and dom not in ("auto", "design_orchestration"):
+        if legacy_domain_filter and dom and dom not in ("auto", "design_orchestration"):
             if dom in _DOMAIN_EXCLUDED_TOOLS:
                 excluded.update(_DOMAIN_EXCLUDED_TOOLS[dom])
             if dom in ("ui_hud", "audio_camera_feel", "gameplay_system", "debug_qa_opt"):
@@ -2931,6 +2946,7 @@ class LocalToolExecutor:
                 summary=str(args.get("summary") or ""),
                 steps=args.get("steps") if isinstance(args.get("steps"), list) else None,
                 mode=str(args.get("mode") or "append"),
+                legacy_keyword_decomposition=False,
             )
 
         if name == "build_step_update":

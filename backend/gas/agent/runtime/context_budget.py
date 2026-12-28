@@ -859,16 +859,6 @@ _SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
     "project.commit_stage": (
         "re-verify versions, deterministic lock, recovery log, atomic apply with reverse rollback on failure, idempotent"
     ),
-    "model.create": (
-        "create local draft (1..256 parts, batches for frames). "
-        "Part={name:unique,shape:block|ball|cylinder|cone|wedge,pos:[x,y,z],size:[w,h,d],"
-        "color:'#RRGGBB',rot?:[rx,ry,rz],transparency?:0..1}"
-    ),
-    "model.patch": (
-        "edit current model or inspected draft as a new draft (use stage.edit for linked objects). "
-        "Edit={index:zero-based,name:exact original,changed part fields only} or "
-        "{index:zero-based,name:exact original,remove:true} or full part with index:'new'"
-    ),
     "model.reopen": (
         "open saved draft, or read-only historical version snapshot without rolling back current version "
         "or manual edits"
@@ -921,11 +911,11 @@ _SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
         "and post-sync conflict protections"
     ),
     "entity.apply": (
-        "apply numeric/boolean/string field edits to one uniquely identified Studio entity, respecting "
+        "requires path and id or handle from entity.inspect. Apply numeric/boolean/string field edits to one uniquely identified Studio entity, respecting "
         "object and per-field locks, with live readback and undo; property edit only (behaviorVerified=false)"
     ),
     "entity.inspect": (
-        "read live Studio entity fields, locks, component, and identity; property read only "
+        "read live Studio entity fields, color, locks and identity by unique full path or path with id/handle, query for list, {} for selection; property read only "
         "(does not verify gameplay behavior)"
     ),
     "vfx.attach": (
@@ -945,6 +935,7 @@ _SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
 # Preserve full prose verbatim (only compacting `{...}` schema block) for multi-editor tools
 # whose per-branch ranges and rules are already compact and must never lose branch binding.
 _KEEP_RAW_PROSE_TOOLS: frozenset[str] = frozenset({
+    "model.create", "model.patch", "scene.place_model", "stage.read",
     "stage.edit",
     "scene.create",
     "scene.patch",

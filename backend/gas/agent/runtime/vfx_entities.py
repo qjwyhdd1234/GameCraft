@@ -77,12 +77,12 @@ SCHEMAS: dict[str, str] = {
     "vfx.undo": "{undoToken:string} remove only the VFX nodes/attachment created by one vfx.attach call.",
     "entity.inspect": (
         "{path?:string, id?:string, handle?:string, query?:string} read live Studio character/entity "
-        "fields, locks, component, and unique identity (or list matches when query is given). "
+        "fields, color, locks and identity. Use unique full path, path with id/handle, query for a list, or {} for selection. "
         "Property read only; does not verify gameplay behavior."
     ),
     "entity.apply": (
         "{path:string, id?:string, handle?:string, changes:object, lockedFields?:string[], expected?:object} "
-        "apply numeric/boolean/string field edits to one uniquely identified Studio entity/character, "
+        "requires path and id or handle from entity.inspect. Apply numeric/boolean/string field edits to one uniquely identified Studio entity/character, "
         "respecting object and per-field locks, with live readback and undo. "
         "Scope boundary: property edit only (behaviorVerified=false)."
     ),
@@ -313,12 +313,12 @@ def _check_commit_boundary(ctx: dict[str, Any], *, target: str = "", effect: str
 
 def _norm_ident(args: dict[str, Any]) -> str:
     raw = str(args.get("id") or "").strip()
-    if raw:
-        return raw
     handle = str(args.get("handle") or "").strip()
     if handle.startswith("debug:"):
-        return handle[6:]
-    return handle
+        handle = handle[6:]
+    if raw and handle and raw != handle:
+        return ""
+    return raw or handle
 
 
 def _parse_bridge_dict(raw: Any) -> dict[str, Any]:
@@ -1014,6 +1014,12 @@ async def _handle_entity_inspect(agent: Any, args: dict[str, Any], ctx: dict[str
     unknown = sorted(set(args) - allowed)
     if unknown:
         return _reject(f"entity.inspect 包含未知参数：{', '.join(unknown)}。", effect="read")
+    if any(k in args and (not isinstance(args[k], str) or not args[k].strip()) for k in ("path", "id", "handle")):
+        return _reject("实体路径及标识不得为空。", code="invalid_target", effect="read")
+    if ("id" in args or "handle" in args) and not _norm_ident(args):
+        return _reject("实体标识缺失或不一致。", code="identity_mismatch", effect="read")
+    if "query" in args and len(args) != 1:
+        return _reject("列表查询与精确读取不能混用。", code="invalid_target", effect="read")
     bridge, studio_id, err = _check_studio_edit(agent, ctx, is_write=False)
     if err:
         return err
@@ -1042,7 +1048,7 @@ async def _handle_entity_inspect(agent: Any, args: dict[str, Any], ctx: dict[str
             "summary": f"已列出 {len(items)} 个可检视实体（仅用于身份区分与属性读取）。",
         }
 
-    payload = {"op": "inspect"}
+    payload = {"op": "inspect", "byIdentity": True}
     path = str(args.get("path") or "").strip()
     ident = _norm_ident(args)
     if path:
@@ -1139,6 +1145,7 @@ async def _handle_entity_apply(agent: Any, args: dict[str, Any], ctx: dict[str, 
     before = {k: fields[k]["value"] for k in keys if k in fields}
     write_payload: dict[str, Any] = {
         "op": "write",
+        "byIdentity": True,
         "id": original["id"],
         "path": original["path"],
         "className": original["className"],
@@ -1249,6 +1256,7 @@ async def _handle_entity_undo(agent: Any, args: dict[str, Any], ctx: dict[str, A
 
     write_payload: dict[str, Any] = {
         "op": "write",
+        "byIdentity": True,
         "id": ident,
         "path": path,
         "className": record["className"],
@@ -1277,6 +1285,8 @@ async def _handle_entity_undo(agent: Any, args: dict[str, Any], ctx: dict[str, A
     if post.get("ok") is not True or not isinstance(post.get("entity"), dict):
         return _reject("撤回后回读失败。", code="undo_readback_failed", effect="undo", target=path, status="unknown", mutated=True)
     post_fields = post["entity"].get("fields") or {}
+    if any(post["entity"].get(k) != record.get(k) for k in ("id", "objectId", "component", "path", "className")):
+        return _reject("撤回后回读目标已变化。", code="undo_readback_identity_mismatch", effect="undo", target=path, status="unknown", mutated=True)
     for k, exp_v in restore_vals.items():
         if k not in post_fields or not _fields_match(exp_v, post_fields[k].get("value")):
             return _reject(f"撤回回读字段 {k} 不匹配。", code="undo_readback_mismatch", effect="undo", target=path, status="unknown", mutated=True)

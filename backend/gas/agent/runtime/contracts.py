@@ -739,6 +739,7 @@ class Decision:
     outcome: str = ""
     visualAssessment: dict | None = None
     calls: tuple[dict, ...] = ()
+    suggestedEngine: str = ""
 
     @classmethod
     def parse(cls, text):
@@ -764,6 +765,7 @@ class Decision:
             "outcome",
             "visualAssessment",
             "calls",
+            "suggestedEngine",
         }
         if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
@@ -860,7 +862,13 @@ class Decision:
             item.get("outcome", ""),
             raw_va,
             parsed_calls,
+            item.get("suggestedEngine", ""),
         )
+        if "suggestedEngine" in item and (
+            decision.kind != "clarify"
+            or decision.suggestedEngine not in ("web", "roblox", "mini_wx", "mini_tt")
+        ):
+            raise ValueError("平台建议仅允许在追问中指定受支持的目标工程类型")
         if type(decision.final) is not bool or (decision.final and decision.kind != "call"):
             raise ValueError("仅允许最终操作请求确认结束")
         if (

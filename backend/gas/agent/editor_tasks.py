@@ -339,6 +339,9 @@ def apply_part_edits(parts, plan):
             base = parts[index]
         if not fields or not all(_valid_field(key, value) for key, value in fields.items()):
             raise ValueError("部件参数无效，未修改。")
+        # Static pose only. Validate incoming edits, never reinterpret an existing draft.
+        if "rot" in fields and any(abs(angle) > math.tau for angle in fields["rot"]):
+            raise ValueError(f"部件 {name} 的 rot 需要 XYZ 弧度，每轴限 ±2π（90° = 1.570796）。请换算后重试，未修改。")
         if index == "new":
             updated.append({**base, **fields})
         else:

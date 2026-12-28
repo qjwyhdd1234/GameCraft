@@ -98,18 +98,18 @@ class WorkflowEngineTests(unittest.TestCase):
         self.assertTrue(broker.is_stop_request([stop_note]))
 
     def test_stage_planner_domains(self):
-        map_stages = build_stage_plan("按效果图把主岛地图做出来", has_reference=True)
+        map_stages = build_stage_plan("按效果图把主岛地图做出来", has_reference=True, legacy_keyword_routing=True)
         self.assertEqual(len(map_stages), 4)
         self.assertEqual(map_stages[0]["id"], "layout_atmosphere_terrain")
         self.assertEqual(map_stages[1]["id"], "causal_dressing")
         self.assertEqual(map_stages[2]["id"], "multiangle_color_polish")
         self.assertEqual(map_stages[-1]["id"], "playability_final_audit")
 
-        gp_stages = build_stage_plan("实现背包 UI 与烹饪交互玩法系统")
+        gp_stages = build_stage_plan("实现背包 UI 与烹饪交互玩法系统", legacy_keyword_routing=True)
         self.assertEqual(len(gp_stages), 4)
         self.assertEqual(gp_stages[-1]["gateKind"], "gameplay")
 
-        mdl_stages = build_stage_plan("用 Blender 建模一个带摆动动画的风车模型", has_reference=True)
+        mdl_stages = build_stage_plan("用 Blender 建模一个带摆动动画的风车模型", has_reference=True, legacy_keyword_routing=True)
         self.assertEqual(len(mdl_stages), 3)
         self.assertEqual(mdl_stages[-1]["gateKind"], "motion")
 
@@ -308,7 +308,12 @@ class WorkflowEngineTests(unittest.TestCase):
             self.assertEqual(seed["stats"]["done"], 1)
 
             # Append new feature plan
-            planned = upsert_feature_plan(proj, goal="实现家园种植系统", mode="append")
+            planned = upsert_feature_plan(
+                proj,
+                goal="实现家园种植系统",
+                mode="append",
+                legacy_keyword_decomposition=True,
+            )
             self.assertEqual(planned["stats"]["done"], 1)
             self.assertEqual(planned["stats"]["total"], 5)
 

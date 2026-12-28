@@ -531,6 +531,38 @@ class ConfigStore:
         fallback = projects or _default_projects()
         return fallback[0] if fallback else None
 
+    def new_web_project(self, expected_project_id: str) -> dict[str, Any]:
+        """User-initiated creation only. Never import/retype an existing directory."""
+        with self._lock:
+            current = self.load()
+            if not expected_project_id or current.get("activeProjectId") != expected_project_id:
+                raise ValueError("当前工程已切换，请在新工程中重试。")
+            # Isolated QA instances must not create projects in the desktop library.
+            base = (
+                Path.home() / "AI Games"
+                if self.path.resolve() == (_desktop_data_dir() / "config.json").resolve()
+                else self.path.parent / "projects"
+            )
+            if base.is_symlink():
+                raise ValueError("默认目录是符号链接，请在工作区手动导入独立 Web 目录。")
+            base = base.resolve()
+            if any(
+                base.is_relative_to(Path(p["root"]).expanduser().resolve())
+                for p in current.get("projects", []) if p.get("root")
+            ):
+                raise ValueError("默认目录位于已有工程中，请在工作区导入独立 Web 目录。")
+            base.mkdir(parents=True, exist_ok=True)
+            root = base / ("Web-" + uuid.uuid4().hex[:12])
+            root.mkdir(mode=0o700)
+            try:
+                return self.add_project(str(root), "Web 游戏 · " + root.name[-6:], "web")
+            except Exception:
+                try:
+                    root.rmdir()  # Never remove a nonempty directory.
+                except OSError:
+                    pass
+                raise
+
     def add_project(self, root: str, name: str | None = None, kind: str = "roblox") -> dict[str, Any]:
         import uuid as _uuid
 

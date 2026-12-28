@@ -38,9 +38,14 @@ from .contracts import (
     uid,
     validate_goal_binding,
 )
+from ..domain_workflows import build_model_decides_context
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
 你自己理解用户需求并决定下一步。禁止调用命令行、内置工具、网页或文件，只能输出下面的 JSON 让宿主执行。
+engineKind 是当前工程平台。先判断用户要求的实际交付平台是否匹配。若要制作的游戏需要其他平台，直接用 clarify 说明当前平台和应切换的平台，并在顶层加 suggestedEngine（web、roblox、mini_wx 或 mini_tt）。不要在错误项目里试写、变相存成文本或自行切换。讨论、参考或跨平台素材无需据此切换。
+长代码生成时用户要等完整 JSON 返回才能看到结果。按任务选取尽早可操作的小版本，在可独立验证时尽量分模块落盘（单次新增代码建议约 2–4 千字符），必要的原子修改仍可一起提交。保留已有内容，按 budget.remainingSec 给核验和答复留出时间。
+若 budget.replyOnly 为 true，操作时间已用完，仅可输出 finish，简述已有证据和未核验项。预览服务启动不代表试玩验证通过，未达目标须如实说明。
+自主选择能力与执行顺序，可跨领域组合。只按实际需要查询。宿主已核验的回读可直接作证，避免重复读图、重复查日志或无依据追加修改。
 观察 {"kind":"observe","tool":"工具名","args":{}}；多个独立只读观察可合并为 {"kind":"observe","calls":[{"tool":"工具名","args":{}},...]}（最多4项，仅限只读工具）。
 申请操作 {"kind":"call","tool":"工具名","args":{}}。
 提问 {"kind":"clarify","message":"..."}；给方案选项 {"kind":"propose","message":"..."}；回答或结束 {"kind":"finish","message":"..."}。
@@ -639,6 +644,7 @@ def _client_supports_images(client) -> bool:
 
 _STABLE_PREFIX_KEYS = (
     "tools",
+    "engineKind",
     "mode",
     "readOnly",
     "origin",
@@ -785,6 +791,13 @@ def _safe_compact_prompt_tools(
         if sig_end >= 0:
             arg_block = _compact_arg_block(text[: sig_end + 1])
             prose = text[sig_end + 1 :].strip()
+            # Keep units available even when the user disables full tool descriptions.
+            if name in {"model.create", "model.patch", "stage.edit"}:
+                out[name] = arg_block + " rot:XYZ radians ±2π"
+                continue
+            if name in {"scene.create", "scene.place_model", "scene.patch"}:
+                out[name] = arg_block + " rotation:XYZ degrees"
+                continue
             allowed_prose = min(max_prose_chars, max(0, max_desc_chars - len(arg_block) - 1))
             if not prose or allowed_prose <= 0:
                 out[name] = arg_block
@@ -1199,6 +1212,20 @@ def _mark_superseded_read_failures(
                     f["supersededByCallId"] = call_id
 
 
+_TURN_SEC = 420
+_RECEIPT_SEC = 45
+
+
+def _receipt_window(elapsed, verified_writes, *, used, cli):
+    """One bounded final answer for an already-mutated turn. Never grants more tool time."""
+    threshold = providers_mod.MIN_CLI_SEC + providers_mod.CLI_CLEANUP_SEC + 1 if cli else 0
+    return bool(verified_writes and not used and _TURN_SEC - threshold <= elapsed < _TURN_SEC)
+
+
+def _receipt_answer(d):
+    return d.kind == "finish" and not (d.goals or d.calls or d.tool or d.taskId or d.goalId)
+
+
 def _build_budget_report(
     *,
     stop_reason: str,
@@ -1249,7 +1276,7 @@ def _build_budget_report(
     max_steps = int(getattr(policy, "max_steps_per_turn", 16) or 16)
     max_tokens = int(getattr(policy, "max_tokens_per_turn", 600000) or 600000)
     reason_zh = {
-        "time_budget": f"耗时已达上限（{round(elapsed_sec, 1)}s/420s）",
+        "time_budget": f"耗时已达上限（{round(elapsed_sec, 1)}s/{_TURN_SEC}s）",
         "token_budget": f"Token 用量已达上限（{tokens_used}/{max_tokens}）",
         "step_budget": f"决策步数已达上限（{step}/{max_steps}）",
     }.get(stop_reason, "已达到本轮预算上限")
@@ -1260,7 +1287,7 @@ def _build_budget_report(
         "tokensUsed": tokens_used,
         "maxTokens": max_tokens,
         "elapsedSec": round(elapsed_sec, 1),
-        "maxSec": 420,
+        "maxSec": _TURN_SEC,
         "checkedItems": checked,
         "unverifiedItems": unverified,
         "nextStep": next_step,
@@ -1640,6 +1667,25 @@ def _record_provider_telemetry(
         ttft_ms=_sec_to_ms(raw_ttft),
         stream_tail_ms=_sec_to_ms(result_or_info.get("stream_tail_sec")),
     )
+
+
+async def _decide_with_progress(request, status, step, started, deadline, verified_count):
+    """Report only measured wait and verified writes. Never echo unparsed CLI data."""
+    async def heartbeat():
+        while True:
+            await asyncio.sleep(15)
+            now = time.monotonic()
+            await status(
+                f"第 {step} 次决策 · 等待模型 {int(now - started)} 秒 · "
+                f"已核验 {verified_count} 项写入 · 本轮剩余约 {max(0, int(deadline - now))} 秒 · 可停止"
+            )
+
+    ticker = asyncio.create_task(heartbeat())
+    try:
+        return await request
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
 
 
 async def decide(client, prompt, acc, ctx, agent):
@@ -2131,6 +2177,10 @@ async def run(agent, req):
         "nonTerminal": True,
     })
     start = time.monotonic()
+    deadline = start + _TURN_SEC
+    receipt_used = False
+    if isinstance(client, providers_mod.Provider):
+        client.turn_deadline = deadline
     accepted_at_ms = int(time.time() * 1000)
     ctx["timing"] = {}
     events, results, edits = [], [], []
@@ -2852,7 +2902,7 @@ async def run(agent, req):
                 "stepsUsed": max(0, cur_step - 1),
                 "maxSteps": int(getattr(policy, "max_steps_per_turn", 16) or 16),
                 "elapsedSec": round(elapsed_sec, 1),
-                "maxSec": 420,
+                "maxSec": _TURN_SEC,
                 "knownTokensUsed": acc_snap.get("totalTokens") if usage_status != "unknown" else None,
                 "usageStatus": usage_status,
                 "cacheReadStatus": acc_snap.get("cacheReadStatus") or "unknown",
@@ -2945,6 +2995,7 @@ async def run(agent, req):
         # Include only live, bound capabilities. No domain or object-specific routes.
         base = dict(
             history=history,
+            engineKind=ctx["engineKind"],
             mode=ctx["mode"],
             origin=ctx["origin"],
             previewOnly=bool(ctx.get("previewOnly")),
@@ -2964,6 +3015,24 @@ async def run(agent, req):
             user=req["user_text"],
             steering=edits,
             results=results,
+        )
+        requested_domain = str(req.get("workflow_domain") or "auto").strip().lower() or "auto"
+        # Keep an explicit UI hint visible to the model, while making the
+        # routing decision and sequence entirely model-owned.  This payload is
+        # deliberately independent of the user's wording and never filters the
+        # registry below.
+        selection_policy = build_model_decides_context(requested_domain=requested_domain)
+        # The actual, permission-scoped tool registry below is authoritative. Do
+        # not repeat the public catalog, labels and UI descriptions per decision.
+        base["capabilitySelection"] = {
+            key: selection_policy[key] for key in (
+                "routingMode", "modelDecides", "keywordRouting", "fixedWorkflow",
+                "domain", "domainLocked", "preferredTools", "userHint",
+            )
+        }
+        base["capabilitySelectionPrompt"] = (
+            "先用必要的只读观察核对未知信息。已有充分证据即可行动或交付。"
+            "userHint 仅为可选参考，不改变权限或工具。"
         )
         if active_task:
             base["task"] = _task_prompt_view(active_task)
@@ -3232,11 +3301,11 @@ async def run(agent, req):
             max_steps_now = int(getattr(policy, "max_steps_per_turn", 16) or 16)
             max_tokens_now = int(getattr(policy, "max_tokens_per_turn", 600000) or 600000)
             budget_ok, _budget_msg = policy.check_turn_budget(step, tokens_now)
-            if elapsed_now > 420 or not budget_ok:
+            if elapsed_now >= _TURN_SEC or receipt_used or not budget_ok:
                 exit_kind = "budget"
                 stop_reason = (
                     "time_budget"
-                    if elapsed_now > 420
+                    if elapsed_now >= _TURN_SEC or receipt_used
                     else ("token_budget" if tokens_now >= max_tokens_now else "step_budget")
                 )
                 budget_report, reply = _build_budget_report(
@@ -3292,6 +3361,14 @@ async def run(agent, req):
                 base["unresolvedSummary"] = unresolved_summary
             else:
                 base.pop("unresolvedSummary", None)
+            reply_only = _receipt_window(
+                elapsed_now, verified_writes, used=receipt_used, cli=binding.provider.startswith("cli_"),
+            )
+            if reply_only:
+                receipt_used = True
+                deadline = min(start + _TURN_SEC + _RECEIPT_SEC, time.monotonic() + _RECEIPT_SEC)
+                if isinstance(client, providers_mod.Provider):
+                    client.turn_deadline = deadline
             base["budget"] = {
                 "step": step,
                 "maxSteps": max_steps_now,
@@ -3300,7 +3377,9 @@ async def run(agent, req):
                 "maxTokens": max_tokens_now,
                 "tokensRemaining": max(0, max_tokens_now - tokens_now),
                 "elapsedSec": round(elapsed_now, 1),
-                "maxSec": 420,
+                "remainingSec": max(0, int(deadline - time.monotonic())),
+                "replyOnly": reply_only,
+                "maxSec": _TURN_SEC,
             }
             base["studio"] = ctx.get("studioFile") or ctx.get("studioError") or "不可用"
             if ctx.get("studioMode"):
@@ -3359,7 +3438,10 @@ async def run(agent, req):
             if prompt_chars > prompt_max_chars:
                 prompt_max_chars = prompt_chars
             last_prompt_breakdown = prompt_breakdown
-            await status(f"{binding.model} · 第 {step} 次决策 · 正在等待模型")
+            await status(
+                "正在根据已有回执整理答复，不再修改工程。"
+                if reply_only else f"{binding.model} · 第 {step} 次决策 · 正在等待模型"
+            )
             model_tick = time.monotonic()
             attempts_before_step = len(acc.attempts)
             decision_after_reject = first_reject_at is not None
@@ -3368,8 +3450,11 @@ async def run(agent, req):
             model_prompt_text = serialize_model_payload(compact_payload)
             prev_model_prompt_text = model_prompt_text
             try:
-                async with asyncio.timeout(max(0, 420 - (time.monotonic() - start))):
-                    raw = await decide(client, model_prompt_text, acc, ctx, agent)
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    raw = await _decide_with_progress(
+                        decide(client, model_prompt_text, acc, ctx, agent),
+                        status, step, model_tick, deadline, len(verified_writes),
+                    )
             finally:
                 model_step_sec = time.monotonic() - model_tick
                 model_total_sec += model_step_sec
@@ -3428,6 +3513,13 @@ async def run(agent, req):
                     hint += " 本次响应较长，可选择更小的独立修改以减少转义和重试成本。"
                 results.append({"ok": False, "errorCode": code, "summary": hint + " 只回复一个含 kind 的 JSON 对象。"})
                 continue
+            if (reply_only or time.monotonic() >= start + _TURN_SEC) and not _receipt_answer(d):
+                # No calls, batch reads, task updates or goal revisions after the cutoff.
+                ctx.pop("_lastVisualAttemptImages", None)
+                agent.journal.event(rid, "decision.rejected", {"step": step, "errorCode": "REPLY_ONLY"})
+                exit_kind = "budget"
+                error_reason = reply = "本轮操作时间已用完，已保留核验过的改动。追加操作未执行。"
+                break
             valid += 1
             turn_tel.mark_event("decisionParsed")
             submitted_visuals = ctx.pop("_lastVisualAttemptImages", None)
@@ -3771,6 +3863,8 @@ async def run(agent, req):
                     await _drain_and_consume_steers()
                     continue
                 exit_kind = d.kind
+                if d.suggestedEngine and d.suggestedEngine != ctx["engineKind"]:
+                    ctx["suggestedEngine"] = d.suggestedEngine
                 outcome = d.outcome
                 reply = d.message.strip()
                 if reply:
@@ -4503,10 +4597,20 @@ async def run(agent, req):
                 verified_writes=verified_writes,
             )
             error_reason = reply
-    except TimeoutError:
-        exit_kind, state = "timeout", "blocked"
-        reply = "模型或工具等待超时，已停止后续操作。"
+    except (TimeoutError, providers_mod.PlanningFailure) as exc:
+        timed_out = isinstance(exc, TimeoutError) or exc.diagnostic.get("kind") == "timeout"
+        exit_kind, state = ("timeout" if timed_out else "error"), "blocked"
+        if timed_out:
+            wait_note = "本轮等待超时，已停止后续操作。"
+            write_note = (
+                f"已核验 {len(verified_writes)} 项写入，请先查看回执再继续。"
+                if verified_writes else "尚无已核验写入，请先检查当前工程和操作记录。"
+            )
+            reply = f"{wait_note}{write_note}"
+        else:
+            reply = str(exc)[:490] or type(exc).__name__
         error_reason = reply
+        turn_tel.mark_first_user_visible("error")
     except asyncio.CancelledError:
         exit_kind, state = "cancelled", "cancelled"
         reply = "已停止后续操作。"

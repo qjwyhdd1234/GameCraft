@@ -2,6 +2,7 @@
 
 import asyncio
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,10 @@ from .. import models as m
 from ..runtime_policy import AgentRuntimePolicy
 from . import context_budget as cb, evidence as ev_mod
 from .contracts import Binding
+
+
+CLI_CLEANUP_SEC = 4
+MIN_CLI_SEC = 15
 
 
 class PlanningFailure(RuntimeError):
@@ -81,6 +86,8 @@ def _as_optional_bool(value):
 class Provider:
     def __init__(self, engine, provider, model, effort):
         self.engine = dict(engine)
+        # Each intake owns a fresh provider. CLI retries share this turn deadline.
+        self.turn_deadline: float | None = None
         self.channel = {}
         if provider == "cli_codex":
             model = model or m.codex_default_model()
@@ -107,6 +114,15 @@ class Provider:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("请先明确选择后台模型，未发起创作。")
         self.binding = Binding(provider, model.strip(), effort)
+
+    def planning_seconds(self) -> int:
+        if self.turn_deadline is None:
+            return 360
+        # Leave time to terminate a subprocess and record its final receipt.
+        remaining = int(self.turn_deadline - time.monotonic()) - CLI_CLEANUP_SEC
+        if remaining < MIN_CLI_SEC:
+            raise TimeoutError("本轮剩余时间不足，未启动新的模型请求。")
+        return remaining
 
     def supports_images(self) -> bool:
         provider_low = (self.binding.provider or "").lower()
@@ -463,7 +479,7 @@ class Provider:
                             mode="ask",
                             attached_images=list(send_images),
                             editor_only=True,
-                            timeout=150,
+                            timeout=self.planning_seconds(),
                         )
                 except BaseException as exc:
                     setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))

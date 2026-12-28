@@ -11,8 +11,7 @@ from typing import Any, Awaitable, Callable
 import uuid
 
 from .forest import wants_forest
-from ..agent.domain_workflows import DOMAIN_BY_ID, classify_workflow_domain
-from ..agent.feature_builder import decompose_feature_steps
+from ..agent.domain_workflows import build_model_decides_context
 from ..config import SNAPSHOTS_DIR, ConfigStore
 from .concept_art import (
     _call_gemini_native_image,
@@ -79,11 +78,37 @@ def sanitize_spoken_summary(text: str, max_chars: int = 86) -> str:
 # ---------------------------------------------------------------------------
 # Intent scope & mood diagnosis
 # ---------------------------------------------------------------------------
-def classify_voice_intent(utterance: str, explicit_scope: str = "auto") -> dict[str, Any]:
+def classify_voice_intent(
+    utterance: str,
+    explicit_scope: str = "auto",
+    *,
+    legacy_keyword_routing: bool = False,
+) -> dict[str, Any]:
+    """Return a voice diagnostic without routing the live Agent by default.
+
+    The lexical implementation remains available for old reports and migration
+    fixtures only when ``legacy_keyword_routing=True``.  The production voice
+    path forwards the original utterance to the backend model.
+    """
     text = (utterance or "").strip()
     scope = (explicit_scope or "auto").strip().lower()
     if scope not in ("auto", "atmosphere", "gameplay", "visual_asset", "layout"):
         scope = "auto"
+
+    if not legacy_keyword_routing:
+        return {
+            "scope": scope if scope != "auto" else "model_decides",
+            "domainId": "model_decides",
+            "domainLabel": "模型自主选择能力",
+            "routingMode": "model_decides",
+            "modelDecides": True,
+            "keywordRouting": False,
+            "hasAtmosphere": False,
+            "hasGameplay": False,
+            "hasAsset": False,
+            "hasLayout": False,
+            "ambiguousTarget": False,
+        }
 
     has_atmo = bool(_ATMO_RE.search(text))
     has_gameplay = bool(_GAMEPLAY_RE.search(text))
@@ -110,17 +135,13 @@ def classify_voice_intent(utterance: str, explicit_scope: str = "auto") -> dict[
         else:
             scope = "gameplay"
 
-    domain_info = classify_workflow_domain(text)
-    domain_id = str(domain_info.get("domainId") or "map_level")
-    if scope == "atmosphere" or wants_forest(text):
-        domain_id = "map_level"
-    elif scope == "gameplay" and domain_id == "auto":
-        domain_id = "gameplay_system"
-
     return {
         "scope": scope,
-        "domainId": domain_id,
-        "domainLabel": (DOMAIN_BY_ID.get(domain_id) or {}).get("label", "场景与玩法"),
+        "domainId": "model_decides",
+        "domainLabel": "模型自主选择能力",
+        "routingMode": "model_decides",
+        "modelDecides": True,
+        "keywordRouting": False,
         "hasAtmosphere": has_atmo,
         "hasGameplay": has_gameplay,
         "hasAsset": has_asset,
@@ -248,7 +269,7 @@ def _check_light_patch(patch, *, local):
     return patch
 
 
-async def plan_options(planner, *, utterance, kind, context="", current=None, avoid_titles=None):
+async def plan_options(planner, *, utterance, kind, context="", current=None, avoid_titles=None, infer_kind=True):
     from ..agent.editor_tasks import _response
     detail = ""
     if kind == "forest":
@@ -262,18 +283,38 @@ async def plan_options(planner, *, utterance, kind, context="", current=None, av
                   "globalShadows（布尔值）及数值字段和范围" + str(_LIGHT_RANGES))
     prompt = ('请根据用户原话独立设计三个不同方案，严格输出 JSON {"options":[...]}，按 A、B、C 顺序。'
               '每项包括 title（不同的简短标题）、tagline（简短描述）、swatches（3 个 #RRGGBB 颜色）、'
-              'specSummary（具体制作要求）。禁止套用现成方案或包含代码。' + detail + '\n'
+              'specSummary（具体制作要求），可选 steps（只有你已经决定拆解时才提供，每项至少有 title）。禁止套用现成方案或包含代码。' + detail + '\n'
               + json.dumps({"task":"propose", "instruction":utterance, "kind":kind, "context":context,
                             "current":current, "avoidTitles":avoid_titles or []}, ensure_ascii=False, allow_nan=False))
     raw = _response(await planner(prompt)).get("options")
     if not isinstance(raw, list) or len(raw) != 3:
         raise ValueError("未生成三个可选方案。")
+    # In the AI-native path the model chooses the proposal family through its
+    # structured response.  The host only validates the returned shape.  This
+    # is deliberately based on response fields, never on user-word matching.
+    inferred_kind = kind if kind in ("forest", "object", "atmosphere") else "generic"
+    raw_is_forest = all(
+        isinstance(item, dict) and all(item.get(k) is not None for k in ("treeCount", "spacing", "glowing"))
+        for item in raw
+    )
+    if raw_is_forest and (inferred_kind in ("atmosphere", "model_decides") or infer_kind):
+        # Structured model output is stronger evidence than an automatic scope
+        # hint.  The host still validates all bounds below.
+        inferred_kind = "forest"
+    elif infer_kind and inferred_kind == "generic":
+        if all(isinstance(item, dict) and all(item.get(k) is not None for k in ("treeCount", "spacing", "glowing")) for item in raw):
+            inferred_kind = "forest"
+        elif all(isinstance(item, dict) and isinstance(item.get("lightingPatch"), dict) for item in raw):
+            inferred_kind = "atmosphere"
+        elif all(isinstance(item, dict) and isinstance(item.get("objectPatch"), dict) for item in raw):
+            inferred_kind = "object"
+
     options = []
     titles = set()
     for key, item in zip("ABC", raw):
         if not isinstance(item, dict) or item.get("key", key) != key:
             raise ValueError("方案编号不匹配。")
-        opt = {"key":key, "category":"layout" if kind == "forest" else kind, "canLivePreview":False}
+        opt = {"key":key, "category":"layout" if inferred_kind == "forest" else inferred_kind, "canLivePreview":False}
         for field, limit in (("title", 40), ("tagline", 140), ("specSummary", 600)):
             value = item.get(field)
             if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit:
@@ -288,16 +329,35 @@ async def plan_options(planner, *, utterance, kind, context="", current=None, av
             raise ValueError("配色无效。")
         opt["swatches"] = swatches
         opt["highlights"] = [opt["tagline"]]
-        if kind == "forest":
+        raw_steps = item.get("steps")
+        if raw_steps is not None:
+            if not isinstance(raw_steps, list):
+                raise ValueError("模型步骤格式无效。")
+            model_steps: list[dict[str, Any]] = []
+            for idx, step in enumerate(raw_steps[:12], start=1):
+                if not isinstance(step, dict):
+                    raise ValueError("模型步骤格式无效。")
+                title = str(step.get("title") or "").strip()
+                if not title:
+                    raise ValueError("模型步骤缺少标题。")
+                model_steps.append({
+                    "id": str(step.get("id") or f"model-step-{idx}").strip()[:80],
+                    "title": title[:120],
+                    "status": str(step.get("status") or "pending").strip(),
+                    **({"note": str(step["note"])[:400]} if step.get("note") else {}),
+                    **({"verifyKind": str(step["verifyKind"])[:32]} if step.get("verifyKind") else {}),
+                })
+            opt["steps"] = model_steps
+        if inferred_kind == "forest":
             n, spacing, glow = (item.get(k) for k in ("treeCount", "spacing", "glowing"))
             if (type(n) is not int or not 1 <= n <= 60 or type(spacing) not in (int, float)
                     or not 3 <= spacing <= 24 or type(glow) is not bool):
                 raise ValueError("种植参数不完整。")
             opt.update(treeCount=n, spacing=spacing, glowing=glow,
                        deltas=[f"最多 {n} 棵", f"间距至少 {spacing} 格", "中心 80 × 80 格"])
-        elif kind in ("object", "atmosphere"):
-            field = "objectPatch" if kind == "object" else "lightingPatch"
-            opt[field] = _check_light_patch(item.get(field), local=kind == "object")
+        elif inferred_kind in ("object", "atmosphere"):
+            field = "objectPatch" if inferred_kind == "object" else "lightingPatch"
+            opt[field] = _check_light_patch(item.get(field), local=inferred_kind == "object")
             opt["canLivePreview"] = True
         options.append(opt)
     return options
@@ -308,36 +368,55 @@ async def build_voice_proposal(
     context_summary: str = "", current_lighting: dict[str, Any] | None = None,
     source_client: str = "voice", avoid_titles: list[str] | None = None,
 ) -> dict[str, Any]:
-    diag = classify_voice_intent(utterance, explicit_scope=scope)
-    eff_scope = diag["scope"]
-    forest = wants_forest(utterance)
-    brain_mode = "forest" if forest else "editor_agent"
-    options = await plan_options(planner, utterance=utterance, kind="forest" if forest else eff_scope,
-                                 context=context_summary, current=current_lighting if eff_scope == "atmosphere" else None,
-                                 avoid_titles=avoid_titles)
+    # Do not call the legacy lexical diagnostic in the production proposal
+    # path.  The planner receives the original utterance and decides the
+    # proposal family from its own understanding.
+    diag = {"domainLabel": "模型自主选择能力"}
+    # An explicit scope is retained as a user hint.  Automatic scope selection
+    # is intentionally neutral and never drives the proposal family.
+    requested_scope = str(scope or "auto").strip().lower()
+    eff_scope = requested_scope if requested_scope != "auto" else "model_decides"
+    # The voice layer may present a proposal, but it must not turn a word match
+    # into a creative mode.  The planner receives the original utterance and a
+    # neutral capability context and decides whether the result is a forest,
+    # asset, lighting, gameplay, or a composed request.
+    model_ctx = build_model_decides_context(user_hint=scope if scope and scope != "auto" else "")
+    brain_mode = "model_decides"
+    # An explicit user scope remains a validation hint for the proposal card.
+    # Automatic scope keeps the generic model-owned response path.
+    planning_kind = requested_scope if requested_scope in ("forest", "object", "atmosphere") else "model_decides"
+    infer_kind = requested_scope == "auto" or requested_scope in ("atmosphere", "forest", "object")
+    options = await plan_options(planner, utterance=utterance, kind=planning_kind,
+                                 context=json.dumps({"modelContext": model_ctx, "userContext": context_summary}, ensure_ascii=False),
+                                 current=current_lighting,
+                                 avoid_titles=avoid_titles,
+                                 infer_kind=infer_kind)
 
     proposal_id = f"vp_{uuid.uuid4().hex[:8]}"
     now = int(time.time())
 
     # Concise spoken summary (<= 75 chars)
     labels_spoken = "、".join(f"{o['key']} {o['title']}" for o in options[:5])
-    if brain_mode == "forest":
-        spoken = f"地图中心 80 × 80 格，{labels_spoken}。选择后会实际种树，可整批撤销。"
-    elif eff_scope == "atmosphere":
-        spoken = sanitize_spoken_summary(
-            f"配了三套实机光影并铺在画布底部：{labels_spoken}。告诉我字母就能立刻切到实机试看。"
-        )
-    else:
-        spoken = sanitize_spoken_summary(
-            f"整理了 {len(options)} 个不同方向铺在画布底部：{labels_spoken}。你可以直接选字母，或者说换一批。"
-        )
+    # ``brainMode`` is kept as a legacy presentation field.  The routing
+    # contract is carried separately and remains model-owned.
+    selected_kind = str((options[0] if options else {}).get("category") or "generic")
+    if selected_kind == "layout":
+        brain_mode = "forest"
+    elif selected_kind in ("object", "atmosphere"):
+        brain_mode = selected_kind
+    spoken = sanitize_spoken_summary(
+        f"模型根据你的原话整理了 {len(options)} 个可选方向：{labels_spoken}。你可以直接选字母，或者继续补充要求。"
+    )
 
     return {
         "id": proposal_id,
         "utterance": utterance,
         "scope": eff_scope,
-        "domainId": diag["domainId"],
+        "domainId": "model_decides",
         "domainLabel": diag["domainLabel"],
+        "routingMode": "model_decides",
+        "modelDecides": True,
+        "keywordRouting": False,
         "brainMode": brain_mode,
         "sourceClient": source_client,
         "status": "open",  # open | previewing | generating_images | committed | dismissed
@@ -461,7 +540,11 @@ def compile_proposal_to_spec(
     instruction_lines.append("使用后台模型原创制作。仅在用户明确要求时写入实机或启动测试。")
 
     full_instruction = "\n".join(instruction_lines)
-    steps = decompose_feature_steps(f"{chosen.get('title', '')}：{base_spec}")
+    # The proposal model owns decomposition. Preserve model-authored steps when
+    # present and leave the list empty when it did not provide them. The host
+    # must not infer a fixed map/model/gameplay pipeline from the wording.
+    raw_steps = chosen.get("steps")
+    steps = [dict(item) for item in raw_steps if isinstance(item, dict)] if isinstance(raw_steps, list) else []
     return {
         "proposalId": proposal.get("id", ""),
         "choiceKey": chosen.get("key", "A"),
@@ -473,6 +556,7 @@ def compile_proposal_to_spec(
         if chosen.get("lightingPatch")
         else None,
         "steps": steps,
+        "planningMode": "model_decides",
         "spokenSummary": sanitize_spoken_summary(
             f"已拍板方案 {chosen.get('key', 'A')}「{chosen.get('title', '')}」，准备开始落地制作。"
         ),

@@ -428,6 +428,17 @@ _TEXT = {
 _WEB_TEXT = _TEXT | {".mjs", ".cjs", ".svg", ".glsl", ".vert", ".frag"}
 
 
+_WEB_CREATE_EXTENSIONS = frozenset({
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".css", ".json",
+    ".svg", ".glsl", ".vert", ".frag", ".txt", ".md",
+})
+_SCRIPT_CREATE_EXTENSIONS = frozenset({".lua", ".luau", ".txt"})
+
+
+def create_extensions(ctx):
+    return _WEB_CREATE_EXTENSIONS if _web_project(ctx) else _SCRIPT_CREATE_EXTENSIONS
+
+
 def _web_project(ctx):
     return str(ctx.get("engineKind") or "roblox").strip().lower() in ("web", "mini_wx", "mini_tt")
 
@@ -807,24 +818,8 @@ def _write(name, args, ctx, pending, stack):
     text_types = _text_types(ctx)
     limit = _WEB_FILE_LIMIT if _web_project(ctx) else _LIMIT
     if create:
+        _require(suffix in create_extensions(ctx), "Unsupported project file")
         if _web_project(ctx):
-            allowed_create = {
-                ".js",
-                ".mjs",
-                ".cjs",
-                ".ts",
-                ".tsx",
-                ".html",
-                ".css",
-                ".json",
-                ".svg",
-                ".glsl",
-                ".vert",
-                ".frag",
-                ".txt",
-                ".md",
-            }
-            _require(suffix in allowed_create, "Unsupported project file")
             _require(args["content"].strip(), "Provide explicit file content")
             _validate(args["content"], max_bytes=limit)
             if len(parts) > 1:
@@ -834,8 +829,6 @@ def _write(name, args, ctx, pending, stack):
                     _require(not _is_reparse_or_link(cur_dir), "Symlink directory not allowed")
                     if not cur_dir.exists():
                         cur_dir.mkdir(exist_ok=True)
-        else:
-            _require(suffix in {".lua", ".luau", ".txt"}, "Unsupported project file")
     else:
         _require(suffix in text_types, "Unsupported project file")
     directory = _directory(stack, root, parts[:-1], data)
@@ -1615,12 +1608,7 @@ def _stage_manifest_digest(items: list[dict]) -> str:
 def _stage_allowed_ext(op: str, filename: str, ctx: dict) -> bool:
     suffix = Path(filename).suffix.lower()
     if op == "create":
-        if _web_project(ctx):
-            return suffix in {
-                ".js", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".css",
-                ".json", ".svg", ".glsl", ".vert", ".frag", ".txt", ".md",
-            }
-        return suffix in {".lua", ".luau", ".txt"}
+        return suffix in create_extensions(ctx)
     return suffix in _text_types(ctx)
 
 

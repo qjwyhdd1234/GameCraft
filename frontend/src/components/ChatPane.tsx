@@ -80,6 +80,11 @@ import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
   projectId: string;
+  platformLabel?: string;
+  onManageProjects?: () => void;
+  onNewWebProject?: (text: string) => Promise<void>;
+  webDraft?: { projectId: string; text: string } | null;
+  onDraftConsumed?: () => void;
   widthPercent: number;
   pinnedWidthPx?: number | null;
   rightCollapsed?: boolean;
@@ -93,8 +98,8 @@ interface Props {
   effort: EffortLevel;
   mode: AgentMode;
   speed: WorkflowSpeed;
-  workflowDomain: WorkflowDomainId;
-  lastDetectedDomain?: { id: WorkflowDomainId; label: string; shortLabel: string; icon: string } | null;
+  /** Legacy test/client field. It is ignored by the live composer. */
+  workflowDomain?: WorkflowDomainId;
   attachedPicks: AttachedPickDraft[];
   mentionedFiles: string[];
   sending: boolean;
@@ -131,7 +136,8 @@ interface Props {
   onChangeEffort: (e: EffortLevel) => void;
   onChangeMode: (m: AgentMode) => void;
   onChangeSpeed: (s: WorkflowSpeed) => void;
-  onChangeWorkflowDomain: (d: WorkflowDomainId) => void;
+  /** Legacy test/client callback. The live composer does not invoke it. */
+  onChangeWorkflowDomain?: (d: WorkflowDomainId) => void;
   onRemovePick: (pickId: string) => void;
   onAddMentionFile: (path: string) => void;
   onRemoveMentionFile: (path: string) => void;
@@ -200,18 +206,6 @@ const MODE_OPTIONS: Array<{ value: AgentMode; label: string; sub: string }> = [
   { value: "agent", label: "Agent", sub: "可执行 Studio / 建模 / 改代码工具" },
   { value: "plan", label: "Plan", sub: "只读规划，先出方案不直接修改" },
   { value: "ask", label: "Ask", sub: "纯只读分析问答，零副作用" },
-];
-
-const WORKFLOW_DOMAIN_OPTIONS: Array<{ value: WorkflowDomainId; label: string; sub: string }> = [
-  { value: "auto", label: "自动工种", sub: "按指令自动识别并切入专属工作流与规则" },
-  { value: "character_outfit", label: "角色服饰", sub: "人物/怪物/盔甲/Cloth Sim：分部件母版锁定精雕" },
-  { value: "scene_prop_foliage", label: "场景建模", sub: "建筑套件/道具/树木山石：Sculta 硬表面 vs Blender 植被" },
-  { value: "map_level", label: "地图构建", sub: "光影氛围、地形起伏、批量贴地与悬空白模体检" },
-  { value: "gameplay_system", label: "玩法系统", sub: "服务端权威、静态 0 错、防外挂压测与 Playtest" },
-  { value: "ui_hud", label: "UI 交互", sub: "纯 Scale 响应式与 PC/手机横竖/平板四屏越界体检" },
-  { value: "animation_vfx", label: "动作特效", sub: "21-27 骨权重、步态连招、粒子与 8 帧 WebP 验收" },
-  { value: "debug_qa_opt", label: "排查质检", sub: "抓证定位、最小侵入修复与专项回归门禁" },
-  { value: "design_orchestration", label: "总控规划", sub: "跨工种大需求先拍板拆解，再分流并行推进" },
 ];
 
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
@@ -791,6 +785,11 @@ const ElapsedTimer = React.memo(function ElapsedTimer({ active }: { active: bool
 
 export const ChatPane: React.FC<Props> = ({
   projectId,
+  platformLabel,
+  onManageProjects,
+  onNewWebProject,
+  webDraft,
+  onDraftConsumed,
   widthPercent,
   pinnedWidthPx = null,
   rightCollapsed = false,
@@ -803,8 +802,6 @@ export const ChatPane: React.FC<Props> = ({
   effort,
   mode,
   speed,
-  workflowDomain,
-  lastDetectedDomain,
   attachedPicks,
   mentionedFiles,
   sending,
@@ -829,7 +826,6 @@ export const ChatPane: React.FC<Props> = ({
   onChangeEffort,
   onChangeMode,
   onChangeSpeed,
-  onChangeWorkflowDomain,
   onRemovePick,
   onAddMentionFile,
   onRemoveMentionFile,
@@ -864,6 +860,14 @@ export const ChatPane: React.FC<Props> = ({
   onToast,
 }) => {
   const [input, setInput] = useState("");
+  const [creatingWeb, setCreatingWeb] = useState(false);
+  const [webChoice, setWebChoice] = useState<{ project: string; session: string; text: string } | null>(null);
+  const offerWeb = (text: string) => {
+    if (!activeSession || activeSession.project_id !== projectId || sending || creatingWeb) return;
+    setWebChoice({ project: projectId, session: activeSession.id, text });
+  };
+  useEffect(() => setWebChoice(null), [projectId, activeSession?.id, sending]);
+  const choice = webChoice?.project === projectId && webChoice.session === activeSession?.id ? webChoice : null;
   // Multiple activations can reach the same handler before React commits the clear.
   const draftConsumed = useRef(false);
   useLayoutEffect(() => {
@@ -1125,6 +1129,14 @@ export const ChatPane: React.FC<Props> = ({
       else window.localStorage.removeItem(key);
     } catch {}
   }, [input, activeSession?.id]);
+
+  useEffect(() => {
+    if (!webDraft || webDraft.projectId !== projectId || activeSession?.project_id !== projectId) return;
+    setInput(webDraft.text);
+    setHistCursor(-1);
+    onDraftConsumed?.();
+    textareaRef.current?.focus();
+  }, [webDraft, projectId, activeSession?.id]);
 
   // Close inline snapshot lightbox on Escape
   useEffect(() => {
@@ -2279,6 +2291,12 @@ export const ChatPane: React.FC<Props> = ({
                         </button>}
                       </>
                     )}
+                    {!sending && !isUndone && receiptStatus === "blocked" && prevUser && receipt?.mutated === false && mutationStatus !== "unknown" && (
+                      <button type="button" className="btn btn-sm" disabled={Boolean(input.trim())}
+                        onClick={() => { setInput(prevUser.content); textareaRef.current?.focus(); }}>
+                        <Pencil size={11} /> 载入原指令
+                      </button>
+                    )}
                     {!sending && !isUndone && receiptStatus === "failed" && prevUser && (
                       <button
                         type="button"
@@ -2462,6 +2480,15 @@ export const ChatPane: React.FC<Props> = ({
                 </div>
               )}
 
+              {m.meta?.workflow?.suggestedEngine && !sending && (
+                <div className="gc-engine-suggestion">
+                  {m.meta.workflow.suggestedEngine === "web" && onNewWebProject && prevUserByIdx[idx]?.session_id === activeSession?.id && (
+                    <button className="btn btn-sm btn-primary" type="button" disabled={creatingWeb}
+                      onClick={() => offerWeb(prevUserByIdx[idx]?.content || "")}>转到新 Web 工程</button>
+                  )}
+                  <button className="btn btn-sm" type="button" onClick={onManageProjects}>切换已有工程</button>
+                </div>
+              )}
               {!isPureMcpSync && (() => {
                 const receipt = receiptForDisplay(m);
                 const wf = m.meta?.workflow;
@@ -3667,6 +3694,31 @@ export const ChatPane: React.FC<Props> = ({
           );
         })()}
 
+        {platformLabel && (
+          <div className="gc-engine-bar">
+            <button type="button" title="管理与切换工程" disabled={sending || creatingWeb} onClick={onManageProjects}>
+              <FolderOpen size={12} />{platformLabel}<ChevronDown size={11} />
+            </button>
+            {onNewWebProject && !sending && !choice && (
+              <button type="button" disabled={creatingWeb || !activeSession || activeSession.project_id !== projectId}
+                onClick={() => offerWeb(input.trim() ? input : "")}><Plus size={12} />新建 Web 游戏</button>
+            )}
+          </div>
+        )}
+        {choice && onNewWebProject && !sending && (
+          <div className="gc-web-transfer" role="group" aria-label="创建独立 Web 工程">
+            <span>{choice.text ? "仅复制这条指令到新工程的输入框，确认后再发送。" : "创建空白 Web 工程，原工程和对话保留。"}</span>
+            {choice.text && <div title={choice.text}>{choice.text}</div>}
+            <div className="gc-engine-suggestion">
+              <button type="button" className="btn btn-sm btn-primary" disabled={creatingWeb} onClick={async () => {
+                setCreatingWeb(true);
+                try { await onNewWebProject(choice.text); }
+                finally { setCreatingWeb(false); setWebChoice(null); }
+              }}>{choice.text ? "新建并带上指令" : "新建空白工程"}</button>
+              <button type="button" className="btn btn-sm" disabled={creatingWeb} onClick={() => setWebChoice(null)}>取消</button>
+            </div>
+          </div>
+        )}
         <div
           className={`composer-shell ${showChatDropOverlay ? "drag-over" : ""} ${sending ? "is-thinking" : ""}`}
         >
@@ -3718,6 +3770,7 @@ export const ChatPane: React.FC<Props> = ({
           <textarea
             ref={textareaRef}
             className="composer-input"
+            disabled={creatingWeb}
             placeholder={
               sending
                 ? "AI 执行中… 直接输入并按 Enter 实时插话纠偏…"
@@ -3850,29 +3903,14 @@ export const ChatPane: React.FC<Props> = ({
                   }
                 />
               )}
-              <PopoverMenu
-                value={workflowDomain}
-                options={
-                  workflowDomain === "auto" && lastDetectedDomain
-                    ? WORKFLOW_DOMAIN_OPTIONS.map((opt) =>
-                        opt.value === "auto"
-                          ? { ...opt, label: `自动 · ${lastDetectedDomain.shortLabel}` }
-                          : opt
-                      )
-                    : WORKFLOW_DOMAIN_OPTIONS
-                }
-                onChange={onChangeWorkflowDomain}
-                direction="up"
-                bordered={workflowDomain !== "auto"}
-                prefixIcon={<Wand2 size={11} color={workflowDomain !== "auto" ? "var(--accent)" : "var(--ink-3)"} />}
-                title={
-                  workflowDomain === "auto"
-                    ? lastDetectedDomain
-                      ? `自动识别工种（最近：${lastDetectedDomain.label}）· 点击可手动锁定专属工作流`
-                      : "自动识别工种工作流 · 点击可手动锁定（角色服饰 / 场景建模 / 地图 / 玩法 / UI / 动作 / 排错）"
-                    : "已手动锁定专属工种工作流 · 点击可切换或恢复自动"
-                }
-              />
+              <span
+                className="composer-model-routing"
+                title="模型根据用户目标、实时观察和工具契约自主选择能力与顺序，宿主只负责权限、工程范围、事务和验证"
+                aria-label="模型自主选择能力"
+              >
+                <Wand2 size={11} color="var(--ink-3)" />
+                <span>模型自主选择</span>
+              </span>
               <button
                 type="button"
                 className={`btn btn-ghost btn-icon sm composer-snap-btn ${activeSnapshot ? "has-snap" : ""}`}

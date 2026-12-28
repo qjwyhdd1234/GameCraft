@@ -385,8 +385,16 @@ def build_stage_plan(
     wants_concept_art: bool | None = None,
     wants_angle_expand: bool | None = None,
     is_minor_tweak: bool | None = None,
+    legacy_keyword_routing: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build a crisp, domain-tailored multi-stage plan using the 8-domain workflow router."""
+    """Legacy explicit workflow planner kept for old reports and fixtures.
+
+    The live Agent does not call this compatibility helper.  New code that
+    needs a plan for the live model must call ``build_model_decides_stage_plan``
+    so no lexical domain router can silently enter production execution.
+    """
+    if not legacy_keyword_routing:
+        return build_model_decides_stage_plan()
     dom_info = domain_info or classify_workflow_domain(
         user_text,
         has_reference=has_reference,
@@ -402,6 +410,18 @@ def build_stage_plan(
         wants_angle_expand=wants_angle_expand,
         is_minor_tweak=is_minor_tweak,
     )
+
+
+def build_model_decides_stage_plan() -> list[dict[str, Any]]:
+    """Return a neutral plan marker for model-owned decomposition."""
+    return [{
+        "id": "model_decides",
+        "title": "模型自主规划",
+        "description": "由模型根据用户目标、实时观察和工具回执决定能力组合与执行顺序。",
+        "owner": "model",
+        "status": "available",
+        "verification": "每个写入后由宿主回读验证，冲突和撤销由宿主保护。",
+    }]
 
 
 def _run_git(project_root: Path, args: list[str], timeout: float = 8.0) -> tuple[bool, str]:

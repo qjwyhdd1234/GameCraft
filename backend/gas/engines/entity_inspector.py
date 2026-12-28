@@ -72,20 +72,32 @@ if request.op == "list" or request.op == "select" then
     if not match then return fail("对象已变化，请刷新列表") end
     sel:Set({match})
 end
-if request.op == "inspect" and request.path and request.id and request.id ~= "" then
-    local match = nil
-    for _, o in ipairs(workspace:GetDescendants()) do
-        if supported(o) and o:GetFullName() == request.path and describe(o).id == request.id then
-            if match then return fail("找到同名同标识对象，请刷新并在实机直接点选") end
-            match = o
-        end
+-- Only explicit select changes Studio Selection. The desktop inspector uses
+-- selection as a guard. The Agent can address objects without taking focus.
+local o
+local byId = type(request.id) == "string" and request.id ~= ""
+local byPath = type(request.path) == "string" and request.path ~= ""
+if request.op == "inspect" and (byId or (request.byIdentity and byPath))
+    or (request.op == "write" and request.byIdentity) then
+    if request.op == "write" and not (byId and byPath) then
+        return fail("写入需要完整路径与实例标识")
     end
-    if not match then return fail("指定句柄的对象已变化或不存在，请刷新列表") end
-    sel:Set({match})
+    for _, candidate in ipairs(workspace:GetDescendants()) do
+        if not supported(candidate) then continue end
+        if byPath and candidate:GetFullName() ~= request.path then continue end
+        if byId and describe(candidate).id ~= request.id then continue end
+        if o then return fail("目标不唯一，请从实体列表中指定准确的路径与实例标识") end
+        o = candidate
+    end
+    if not o then return fail("指定对象已变化或不存在，请刷新列表") end
+else
+    o=selected()
 end
-local o=selected()
 if not o then return fail("请在实机画面或 Studio 中单选一个角色、模型、灯光或部件") end
 local info=describe(o)
+if o:IsA("BasePart") or o:IsA("Light") then
+    info.color = "#" .. o.Color:ToHex()
+end
 if request.path and info.path ~= request.path then return fail("当前选择已变化，请重新点选") end
 if request.op=="bind" then
     if info.id~=request.id or info.className~=request.className or info.objectId~="" then

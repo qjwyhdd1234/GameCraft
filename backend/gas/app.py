@@ -11,6 +11,7 @@ import plistlib
 import os
 import subprocess
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -183,6 +184,10 @@ from .engines.visual_parser import (
 # ---------------------------------------------------------------------------
 # Request Schemas
 # ---------------------------------------------------------------------------
+
+class NewWebProjectReq(BaseModel):
+    expectedProjectId: str = Field(min_length=1, max_length=256)
+
 
 class ProjectAddReq(BaseModel):
     root: str
@@ -1455,6 +1460,18 @@ def create_app(
                 pass
         return cfg_store.mask_for_ui(updated)
 
+    @app.post("/api/projects/new-web")
+    async def create_web_workspace(req: NewWebProjectReq):
+        if getattr(orchestrator, "running", None):
+            raise HTTPException(status_code=409, detail="请先等待当前任务结束或停止任务。")
+        try:
+            updated = cfg_store.new_web_project(req.expectedProjectId)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="创建工程目录失败，请检查磁盘空间和目录权限。") from exc
+        return _project_registered(req.expectedProjectId, updated)
+
     @app.post("/api/projects")
     async def add_project(req: ProjectAddReq):
         prev_cfg = cfg_store.load()
@@ -1463,6 +1480,9 @@ def create_app(
             updated = cfg_store.add_project(req.root, req.name, req.kind)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        return _project_registered(prev_active_pid, updated)
+
+    def _project_registered(prev_active_pid: str, updated: dict[str, Any]):
         new_active_pid = str(updated.get("activeProjectId") or "").strip()
         if prev_active_pid and prev_active_pid != new_active_pid:
             try:
@@ -2223,10 +2243,10 @@ def create_app(
         return {"ok": True, "imported": len(imported), "config": cfg_store.mask_for_ui(updated)}
 
     @app.get("/api/workflow/domains")
-    async def get_workflow_domains():
+    async def get_workflow_domains(include_legacy: bool = False):
         from .agent.domain_workflows import list_workflow_domains
 
-        return {"ok": True, "domains": list_workflow_domains()}
+        return {"ok": True, "domains": list_workflow_domains(include_legacy=bool(include_legacy))}
 
     @app.get("/api/knowledge")
     async def get_knowledge():
@@ -3405,9 +3425,13 @@ def create_app(
                 detail={"code": "UNVERIFIED", "error": "sessionId is required."},
             )
         try:
-            sess = db.get_session(req_sid)
-        except Exception:
-            sess = None
+            # Desktop startup supplies no db override. Use the same store as the runtime.
+            sess = store_db.get_session(req_sid)
+        except sqlite3.Error as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "UNVERIFIED", "error": "暂时无法核对会话归属，未执行对账恢复。"},
+            ) from exc
         if not sess or str(sess.get("project_id") or "").strip() != active_pid:
             raise HTTPException(
                 status_code=403,
