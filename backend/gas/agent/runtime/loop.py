@@ -2995,7 +2995,7 @@ async def run(agent, req):
         # Include only live, bound capabilities. No domain or object-specific routes.
         base = dict(
             history=history,
-            engineKind=ctx["engineKind"],
+            engineKind=ctx.get("engineKind") or ctx.get("engine_kind") or "roblox",
             mode=ctx["mode"],
             origin=ctx["origin"],
             previewOnly=bool(ctx.get("previewOnly")),
@@ -3863,7 +3863,7 @@ async def run(agent, req):
                     await _drain_and_consume_steers()
                     continue
                 exit_kind = d.kind
-                if d.suggestedEngine and d.suggestedEngine != ctx["engineKind"]:
+                if d.suggestedEngine and d.suggestedEngine != (ctx.get("engineKind") or ctx.get("engine_kind") or "roblox"):
                     ctx["suggestedEngine"] = d.suggestedEngine
                 outcome = d.outcome
                 reply = d.message.strip()
