@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import native_tool_schema as schema
+
 import asyncio
 import json
 import uuid
@@ -63,6 +65,8 @@ class GeminiProviderAdapter:
         self.model_id = model_id
         self.protocol = "gemini_native"
         self.base_url = str(base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        if self.base_url == "https://generativelanguage.googleapis.com":
+            self.base_url += "/v1beta"
         self._api_key = str(api_key or "")
         self._account_scope = account_scope
         self._verify_tls = bool(verify_tls)
@@ -81,7 +85,7 @@ class GeminiProviderAdapter:
     def _state(self, handle_id: str) -> dict[str, Any]:
         return self._session_state.setdefault(
             handle_id,
-            {"contents": [], "pending_fn_responses": [], "call_id_to_name": {}},
+            {"contents": [], "pending_fn_responses": [], "call_id_to_name": {}, "provider_ids": set()},
         )
 
     def _cancel_event(self, handle_id: str) -> asyncio.Event:
@@ -137,6 +141,7 @@ class GeminiProviderAdapter:
         st["pending_fn_responses"].append(
             {
                 "functionResponse": {
+                    **({"id": result.call_id} if result.call_id in st["provider_ids"] else {}),
                     "name": fn_name,
                     "response": safe_payload,
                 }
@@ -185,11 +190,14 @@ class GeminiProviderAdapter:
             "contents": list(st["contents"]),
         }
         proj = request.context_projection if isinstance(request.context_projection, dict) else {}
-        if proj.get("system"):
-            body["systemInstruction"] = {"parts": [{"text": str(proj["system"])}]}
+        context = schema.native_context(proj)
+        if context:
+            body["systemInstruction"] = {"parts": [{"text": context}]}
         tools = proj.get("tools")
         if isinstance(tools, list) and tools:
-            if isinstance(tools[0], dict) and "functionDeclarations" in tools[0]:
+            if "providerName" in tools[0]:
+                body["tools"] = schema.to_gemini_tools(tools)
+            elif isinstance(tools[0], dict) and "functionDeclarations" in tools[0]:
                 body["tools"] = tools
             else:
                 body["tools"] = [{"functionDeclarations": tools}]
@@ -326,6 +334,8 @@ class GeminiProviderAdapter:
                                 for part in content.get("parts") or []:
                                     if not isinstance(part, dict):
                                         continue
+                                    if part.get("thought") is True:
+                                        continue
                                     if "text" in part and part["text"]:
                                         txt = str(part["text"])
                                         model_parts.append({"text": txt})
@@ -336,7 +346,9 @@ class GeminiProviderAdapter:
                                         fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                                         cid = str(fc.get("id") or f"gem_call_{uuid.uuid4().hex[:8]}")
                                         st["call_id_to_name"][cid] = fname
-                                        model_parts.append({"functionCall": fc})
+                                        if fc.get("id"):
+                                            st["provider_ids"].add(cid)
+                                        model_parts.append(dict(part))
                                         emitted_any_tool = True
                                         stop_reason = "tool_calls"
                                         yield make_tool_call(

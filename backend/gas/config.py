@@ -348,6 +348,7 @@ def default_config(registry: dict[str, Any] | None = None) -> dict[str, Any]:
             "model": "gemini-helium-high",
             "effort": "high",
             "geminiApiKeys": [],
+            "nativeToolsEnabled": False,
             "geminiModel": "gemini-2.5-pro",
             "geminiBaseUrl": "https://generativelanguage.googleapis.com",
             "openaiBaseUrl": "https://api.openai.com/v1",

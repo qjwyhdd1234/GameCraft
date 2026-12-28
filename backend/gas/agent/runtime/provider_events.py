@@ -26,6 +26,7 @@ MODEL_EVENT_TYPES: frozenset[str] = frozenset(
 # Whitelisted user-visible status codes (never expose raw thinking/prompts/tokens).
 SAFE_STATUS_CODES: dict[str, str] = {
     "connecting": "正在连接模型",
+    "receiving": "正在接收模型输出",
     "resuming_session": "正在恢复会话",
     "analyzing": "正在分析请求",
     "reading_scene": "正在读取场景",
@@ -96,6 +97,7 @@ class ModelEvent:
     def to_dict(self) -> dict[str, Any]:
         return {
             "type": self.type,
+            "eventVersion": 1,
             "turnId": self.turn_id,
             "sessionId": self.session_id,
             "seq": int(self.seq),

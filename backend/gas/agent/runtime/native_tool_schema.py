@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from . import tools as runtime_tools
+from .provider_contracts import strip_sensitive_payload
 
 _PARAM_SPLIT_RE = re.compile(r",\s*(?![^\[\]{}()]*[\]\}\)][^\[\]{}()]*$)")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -78,8 +79,8 @@ def _infer_type_schema(type_hint: str) -> dict[str, Any]:
             if set(opts) <= {"true", "false"}:
                 return {"type": "boolean"}
             return {"type": "string", "enum": opts}
-    if low.endswith("[]"):
-        return {"type": "array"}
+    if "[]" in low:
+        return {"type": "array", "items": _infer_type_schema(hint.split("[]", 1)[0])}
     if low in ("str", "string", "hex"):
         return {"type": "string"}
     if low in ("int", "integer"):
@@ -91,7 +92,7 @@ def _infer_type_schema(type_hint: str) -> dict[str, Any]:
     if low in ("obj", "object") or hint.startswith("{"):
         return {"type": "object"}
     if low in ("arr", "array") or hint.startswith("["):
-        return {"type": "array"}
+        return {"type": "array", "items": {}}
     return {}
 
 
@@ -199,9 +200,23 @@ def build_name_reverse_map(defs: list[dict[str, Any]]) -> dict[str, str]:
         orig = str(d.get("name") or "")
         safe = str(d.get("providerName") or _sanitize_tool_name(orig))
         if orig:
-            mapping[orig] = orig
-            mapping[safe] = orig
+            for key in (orig, safe):
+                if key in mapping and mapping[key] != orig:
+                    raise ValueError("Ambiguous native tool name")
+                mapping[key] = orig
     return mapping
+
+
+def native_context(projection: dict[str, Any]) -> str:
+    """Rehydrate the bounded host view for stateless transports. Never send host handles."""
+    parts = [str(projection.get("system") or "")]
+    if projection.get("recentHistory"):
+        parts.append(json.dumps({"recentHistory": strip_sensitive_payload(projection["recentHistory"][-6:])},
+                                ensure_ascii=False, separators=(",", ":")))
+    if projection.get("memorySummary"):
+        parts.append(json.dumps({"memorySummary": strip_sensitive_payload(str(projection["memorySummary"])[:2000])},
+                                ensure_ascii=False))
+    return "\n".join(p for p in parts if p)
 
 
 def to_openai_responses_tools(defs: list[dict[str, Any]]) -> list[dict[str, Any]]:

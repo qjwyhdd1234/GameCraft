@@ -1973,6 +1973,16 @@ class WebPreviewManager:
     ) -> dict[str, Any]:
         """Read-only frame observation (D-02 / P1-02). Never takes input focus or fabricates visibility without a connected client."""
         pid = str(project_id or "").strip()
+        if instance_kind != "user_preview":
+            # Verification owns a separate, short-lived browser and evidence record.
+            # Never substitute the live user's preview for that isolated instance.
+            return {
+                "ok": False, "code": "TARGET_UNAVAILABLE", "errorCode": "TARGET_UNAVAILABLE",
+                "stage": "web.observe_frame", "instanceKind": instance_kind, "projectId": pid,
+                "pageConnected": False, "frameVisible": False, "imageAttached": False,
+                "visualReadClaimAllowed": False, "gameplayVerified": False,
+                "error": "没有可观察的对应实例。隔离验证截图请通过 web.verify 的证据读取。",
+            }
         if expected_project_id and expected_project_id != pid:
             return {
                 "ok": False,

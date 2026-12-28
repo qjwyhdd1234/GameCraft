@@ -620,6 +620,13 @@ class TurnTelemetry:
             "effortSource": self.effort_source,
             "toolMode": self.tool_mode,
             "sessionReused": self.session_reused,
+            # Legacy sessionReused is a host handle hit, not a provider cache hit.
+            "hostHandleHit": self.session_reused,
+            "transportReused": None,
+            "providerResumeAttempted": False if self.protocol == "cli_session" else None,
+            "providerResumeConfirmed": None,
+            "cacheReadTokens": _sum_optional("cached_tokens"),
+            "firstTextEmittedMs": events_ms.get("firstModelText"),
             "extraModelRoundTrips": self.extra_model_round_trips,
             "errorCategory": self.error_category,
             "stageMs": dict(self.stage_ms),

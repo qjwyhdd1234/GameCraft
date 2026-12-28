@@ -29,6 +29,7 @@ import {
   chatResult,
   createInitialModelTurnLiveState,
   markCancelStopped,
+  normalizeModelEvent,
   reduceModelRuntimeEvent,
   requestTurnCancel,
   type ChatResult,
@@ -707,7 +708,7 @@ export default function App() {
   const [voiceIntentResolution, setVoiceIntentResolution] = useState<IntentResolution | null>(null);
   const [workflowRefreshTick, setWorkflowRefreshTick] = useState(0);
   const [queuedPrompts, setQueuedPrompts] = useState<Array<{
-    text: string; sessionId: string; projectId: string; send: () => Promise<void>;
+    text: string; sessionId: string; projectId: string; send: () => Promise<boolean>;
   }>>([]);
 
   const [workers, setWorkers] = useState<WorkerTask[]>([]);
@@ -2226,7 +2227,8 @@ export default function App() {
           if (reqId && (data.type === "model_text_delta" || data.type === "model_status" || data.type === "model_tool_call")) {
             markHostAck(reqId);
           }
-          if (reqId && data.type === "model_text_delta" && (data.delta || data.text)) {
+          const event = normalizeModelEvent(data);
+          if (reqId && data.type === "model_text_delta" && (event.delta || event.text)) {
             markFirstModelText(reqId);
           }
           if (reqId && data.type === "model_tool_result") {
@@ -2888,7 +2890,7 @@ export default function App() {
   ) => {
     if (!activeSession || !config || activeSession.project_id !== activeProjectId) {
       showToast("请先选择当前工程的会话");
-      return;
+      return false;
     }
     const sessionId = activeSession.id;
     const projectId = activeProjectId;
@@ -2899,10 +2901,18 @@ export default function App() {
     const focusedPartPaths = picks.flatMap(p => p.focusedPartPaths);
     const needsModel = creatorTab && (creatorTab === "map" || STAGE_TABS.includes(creatorTab)) && agentMode === "agent";
     const snapshot = needsModel
-      ? editorAgent.current?.("agent.stage_snapshot", { editor: creatorTab }).catch(() => undefined)
+      ? Promise.resolve().then(() => editorAgent.current?.("agent.stage_snapshot", { editor: creatorTab })).catch(() => undefined)
       : undefined;
-    if (!picksOverride) setAttachedPicks([]);
-    if (!filesOverride) setMentionedFiles([]);
+    const releaseDraftReferences = () => {
+      if (!picksOverride) setAttachedPicks(prev => prev === picks ? [] : prev);
+      if (!filesOverride) setMentionedFiles(prev => prev === files ? [] : prev);
+    };
+    const queued = sendingRef.current;
+    const validSnapshot = (result: Awaited<typeof snapshot>) => {
+      if (!needsModel || (result?.ok && result.project === projectId && result.session === sessionId)) return true;
+      showToast("未发送 · " + (result?.error || "工作台尚未就绪或目标已切换，请核对后重试。"));
+      return false;
+    };
 
     // Capture the original selection, model and editor revision even for queued turns.
     const send = async () => {
@@ -2929,15 +2939,15 @@ export default function App() {
         meta: { focusedPartPaths, mentionedFiles: files },
         created_at: new Date().toISOString(),
       };
-      setMessages(prev => [...prev, optimistic]);
       const modelContext = await snapshot;
       if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current ||
-          currentRequest.current !== requestId) return;
-      if (needsModel && (!modelContext?.ok || modelContext.project !== projectId || modelContext.session !== sessionId)) {
+          currentRequest.current !== requestId) return false;
+      if (!validSnapshot(modelContext)) {
         resetLiveState();
-        showToast(modelContext?.error || "工作台尚未就绪或目标已切换，请核对后重试。");
-        return;
+        return false;
       }
+      if (!queued) releaseDraftReferences();
+      setMessages(prev => [...prev, optimistic]);
       setLiveStatus("正在等待后台接收…");
       const mc = (modelContext || {}) as Record<string, any>;
       const toStrList = (v: unknown): string[] =>
@@ -2970,13 +2980,19 @@ export default function App() {
         effort: resolveRequestEffort(config.engine.provider, config.engine.model || "", config.engine.effort),
       };
       await sendChat(payload);
+      return true;
     };
-    if (sendingRef.current) {
+    if (queued) {
+      const original = currentRequest.current;
+      const modelContext = await snapshot;
+      if (sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current ||
+          currentRequest.current !== original || !validSnapshot(modelContext)) return false;
+      releaseDraftReferences();
       setQueuedPrompts(prev => [...prev, { text, sessionId, projectId, send }]);
       showToast("当前任务执行中，已加入待发送队列");
-      return;
+      return true;
     }
-    await send();
+    return send();
   };
 
   const patchBoundReceipt = (source: OperationReceipt, change: (r: OperationReceipt) => OperationReceipt) => {
@@ -4962,6 +4978,7 @@ export default function App() {
               }}
               onStop={handleStopTurn}
               modelRuntimeState={modelRuntimeState}
+              streamRequestId={currentRequest.current ?? undefined}
               liveIntentResolution={liveIntentResolution}
               onDismissIntentResolution={() => setLiveIntentResolution(null)}
               onUndoLatestIntent={async (receipt, opts) => {

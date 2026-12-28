@@ -516,6 +516,18 @@ def resolve(agent, req):
             None,
         )
     account_scope = _pick_key(req, "account_scope", "accountScope", default=None)
+    # Opt in per installation or channel. Never forward credentials from one
+    # provider to another, or silently drop visual evidence on text-only routes.
+    native = (channel_cfg or {}).get("nativeToolsEnabled", cfg_engine.get("nativeToolsEnabled")) is True
+    native = native and not images and not (req.get("model_context") or req.get("modelContext")) and (
+        provider in ("openai_compat", "gemini_api")
+        or bool(channel_cfg and channel_cfg.get("baseUrl") and channel_cfg.get("protocol") in
+                ("openai", "openai_chat", "openai_responses", "anthropic", "anthropic_messages", "gemini", "gemini_native"))
+    )
+    if native and channel_cfg:
+        channel_cfg = dict(channel_cfg)
+        channel_cfg["protocol"] = {"openai":"openai_chat", "anthropic":"anthropic_messages",
+                                    "gemini":"gemini_native"}.get(channel_cfg["protocol"], channel_cfg["protocol"])
     binding, provider_caps = resolve_model_binding(
         eff_cfg_engine,
         provider=provider,
@@ -526,7 +538,7 @@ def resolve(agent, req):
         session_id=sid,
         channel_cfg=channel_cfg,
         account_scope=account_scope,
-        prefer_native=False,
+        prefer_native=native,
     )
     effort = binding.effort or "high"
     client = Provider(cfg_engine, provider, model, effort)

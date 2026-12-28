@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import native_tool_schema as schema
+
 import asyncio
 import json
 import time
@@ -175,6 +177,8 @@ class OpenAIProviderAdapter:
         st = self._state(session.handle_id)
         proto = session.binding.protocol or self.protocol
         tools = request.context_projection.get("tools") if isinstance(request.context_projection, dict) else None
+        catalog = bool(tools and "providerName" in tools[0])
+        context = schema.native_context(request.context_projection)
         effort = request.effort or session.binding.effort
 
         if proto == "openai_responses":
@@ -201,10 +205,12 @@ class OpenAIProviderAdapter:
             }
             if st["previous_response_id"]:
                 body["previous_response_id"] = st["previous_response_id"]
-            elif session.native_session_id:
+            elif session.native_session_id and "recentHistory" not in request.context_projection:
                 body["previous_response_id"] = session.native_session_id
+            if context:
+                body["instructions"] = context
             if isinstance(tools, list) and tools:
-                body["tools"] = tools
+                body["tools"] = schema.to_openai_responses_tools(tools) if catalog else tools
             if effort:
                 body["reasoning"] = {"effort": effort}
             if request.max_output_tokens:
@@ -232,7 +238,9 @@ class OpenAIProviderAdapter:
             "stream_options": {"include_usage": True},
         }
         if isinstance(tools, list) and tools:
-            body["tools"] = tools
+            body["tools"] = schema.to_openai_chat_tools(tools) if catalog else tools
+        if context:
+            body["messages"].insert(0, {"role": "system", "content": context})
         if request.max_output_tokens:
             body["max_tokens"] = int(request.max_output_tokens)
         return url, body

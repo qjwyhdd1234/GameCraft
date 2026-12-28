@@ -2735,6 +2735,8 @@ async def _execute_cli(
                 elif etype in ("item.delta", "response.output_text.delta") and isinstance(ev.get("delta"), str) and ev.get("delta"):
                     if ttft_sec is None:
                         ttft_sec = round(now_ev - t0, 3)
+                        if editor_only:
+                            await _emit({"type": "status", "code": "receiving"})
                 elif etype == "item.started" and itype in ("command_execution", "mcp_tool_call", "file_change"):
                     tname = str(item.get("tool") or itype)[:48]
                     detail = str(item.get("command") or item.get("path") or "")[:96]

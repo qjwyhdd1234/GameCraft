@@ -206,6 +206,7 @@ export interface RoleModelSlot {
 }
 
 export interface EngineConfig {
+  nativeToolsEnabled?: boolean;
   provider: string;
   model?: string;
   effort?: EffortLevel;

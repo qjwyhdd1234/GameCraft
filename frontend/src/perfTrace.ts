@@ -16,6 +16,7 @@ export interface PerfTurnTrace {
   sendingPaintSkipReason?: "completed_before_paint" | "response_before_paint";
   hostAckMs: number | null;
   firstModelTextMs: number | null;
+  firstVisibleStreamTextMs: number | null;
   firstToolResultMs: number | null;
   firstVisibleFrameMs: number | null;
   steerQueuedMs: number | null;
@@ -43,6 +44,7 @@ export interface PerfTraceSnapshot {
     sendToPaint: PerfIntervalSummary;
     sendToHostAck: PerfIntervalSummary;
     sendToFirstText: PerfIntervalSummary;
+    sendToFirstVisibleStreamText: PerfIntervalSummary;
     sendToFirstTool: PerfIntervalSummary;
     sendToFirstVisibleFrame: PerfIntervalSummary;
     steerQueuedToApplied: PerfIntervalSummary;
@@ -96,6 +98,7 @@ function getOrCreate(requestId: string, atMs = nowMono(), meta?: { sessionId?: s
       sendingPaintSkipped: false,
       hostAckMs: null,
       firstModelTextMs: null,
+      firstVisibleStreamTextMs: null,
       firstToolResultMs: null,
       firstVisibleFrameMs: null,
       steerQueuedMs: null,
@@ -155,6 +158,14 @@ export function markFirstModelText(requestId: string, atMs = nowMono()): void {
   const trace = tracesById.get(requestId);
   if (trace && trace.firstModelTextMs === null) {
     trace.firstModelTextMs = roundMs(atMs);
+  }
+}
+
+/** Viewport observation only. Never infer a rendered answer from transport timing. */
+export function markVisibleStreamText(requestId: string, atMs = nowMono()): void {
+  const trace = tracesById.get(requestId);
+  if (trace && trace.firstVisibleStreamTextMs === null && trace.doneMs === null) {
+    trace.firstVisibleStreamTextMs = roundMs(atMs);
   }
 }
 
@@ -269,6 +280,7 @@ export function getPerfSnapshot(): PerfTraceSnapshot {
       sendToPaint: { ...summarize(paintValues), missing: paintMissing, skipped: paintSkipped },
       sendToHostAck: summarize(diff((t) => t.hostAckMs)),
       sendToFirstText: summarize(diff((t) => t.firstModelTextMs)),
+      sendToFirstVisibleStreamText: summarize(diff((t) => t.firstVisibleStreamTextMs)),
       sendToFirstTool: summarize(diff((t) => t.firstToolResultMs)),
       sendToFirstVisibleFrame: summarize(diff((t) => t.firstVisibleFrameMs)),
       steerQueuedToApplied: summarize(steerDiffs),

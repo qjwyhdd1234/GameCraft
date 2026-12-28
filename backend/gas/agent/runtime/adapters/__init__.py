@@ -24,6 +24,10 @@ def _resolve_api_credentials(
     api_key = str(channel_cfg.get("apiKey") or channel_cfg.get("api_key") or "").strip()
     base_url = str(channel_cfg.get("baseUrl") or channel_cfg.get("base_url") or "").strip()
     pid = binding.provider_id.lower()
+    if pid.startswith("custom:"):
+        if not base_url:
+            raise ValueError("未配置当前自定义通道地址。")
+        return api_key, base_url
     if not api_key:
         if pid in ("gemini", "gemini_api", "google"):
             keys = engine_cfg.get("geminiApiKeys") or []

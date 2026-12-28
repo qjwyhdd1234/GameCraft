@@ -421,12 +421,29 @@ export function markCancelStopped(
   };
 }
 
+/** Preserve envelope identity. Never promote model arguments or arbitrary payload keys. */
+export function normalizeModelEvent(event: Record<string, unknown>): Record<string, unknown> {
+  const body = event.payload;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return event;
+  const fields = body as Record<string, unknown>;
+  const normalized = { ...event };
+  for (const key of ["providerId", "modelId", "protocol", "text", "delta", "message", "code",
+    "errorCategory", "status", "toolProgress", "cancelable", "reconnectable", "verificationState"]) {
+    if (typeof fields[key] === "string" || typeof fields[key] === "boolean") normalized[key] = fields[key];
+  }
+  if (typeof fields.name === "string") normalized.toolName = fields.name;
+  if (typeof fields.summary === "string") normalized.toolProgress = fields.summary;
+  if (typeof event.ts === "number" && event.ts >= 1e9 && event.ts < 1e11) normalized.ts = Math.round(event.ts * 1000);
+  return normalized;
+}
+
 export function reduceModelRuntimeEvent(
   state: ModelTurnLiveState,
   event: Record<string, unknown>,
   nowMs: number = Date.now()
 ): ModelTurnLiveState {
   if (!event || typeof event !== "object") return state;
+  event = normalizeModelEvent(event);
   const type = String(event.type || "");
   if (!type) return state;
 
@@ -592,7 +609,7 @@ export function reduceModelRuntimeEvent(
       const prog = pickStr(event.toolProgress) || pickStr(event.progress) || state.toolProgress;
       return {
         ...state,
-        currentTool: toolName && state.currentTool === toolName ? null : state.currentTool,
+        currentTool: !toolName || state.currentTool === toolName ? null : state.currentTool,
         toolProgress: prog,
         verificationState: nextVer,
         modelState: nextVer === "verifying" ? "verifying" : state.modelState,

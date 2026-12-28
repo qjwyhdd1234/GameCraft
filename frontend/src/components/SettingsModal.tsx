@@ -198,6 +198,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [openaiModel, setOpenaiModel] = useState(config.engine.openaiModel || "gpt-4.1");
 
   const [effort, setEffort] = useState<EffortLevel>((config.engine.effort as EffortLevel) || "high");
+  const [nativeToolsEnabled, setNativeToolsEnabled] = useState(config.engine.nativeToolsEnabled === true);
   const activeEffortSpec = useMemo(
     () => resolveModelEffortSpec(modelCatalog, config.engine.provider || "", config.engine.model || ""),
     [modelCatalog, config.engine.provider, config.engine.model]
@@ -673,6 +674,7 @@ export const SettingsModal: React.FC<Props> = ({
     try {
       const patch: Partial<EngineConfig> = {
         effort,
+        nativeToolsEnabled,
         geminiModel,
         openaiBaseUrl,
         openaiModel,
@@ -1669,6 +1671,14 @@ export const SettingsModal: React.FC<Props> = ({
                       />
                     </div>
 
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">API 原生工具与流式回复（试用）</div>
+                        <div className="setting-row-desc">限支持的 API 通道。CLI、附图和工作台快照继续使用兼容模式。关闭后下一轮生效。</div>
+                      </div>
+                      <input type="checkbox" aria-label="API 原生工具与流式回复" checked={nativeToolsEnabled}
+                        onChange={e => setNativeToolsEnabled(e.target.checked)} />
+                    </div>
                     <div className="setting-row">
                       <div>
                         <div className="setting-row-title">默认运作模式</div>

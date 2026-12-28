@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { markVisibleStreamText } from "../perfTrace";
 import {
   Activity,
   AlertTriangle,
@@ -137,10 +138,11 @@ interface Props {
   turnPhase?: TurnPhase;
   turnMeta?: { lastTool?: string; lastOutcome?: string; stopping?: boolean } | null;
   modelRuntimeState?: ModelTurnLiveState | null;
+  streamRequestId?: string;
   modelRuntimeEvents?: Array<Record<string, unknown>>;
   onCancelStateChange?: (next: ModelTurnLiveState) => void;
   queuedPrompts?: string[];
-  onQueuePrompt?: (text: string) => void;
+  onQueuePrompt?: (text: string) => void | Promise<boolean | void>;
   onSteerLive?: (text: string) => void;
   onRemoveQueued?: (index: number) => void;
   onSelectModel: (provider: string, model: string) => void;
@@ -164,7 +166,7 @@ interface Props {
     action: "capture" | "decompose" | "models" | "files" | "diff" | "workers" | "playtest" | "new" | "status" | "compact" | "checkpoint" | "journal" | "toggle_auto" | "builds" | "prompt",
     prompt?: string
   ) => void;
-  onSend: (text: string) => void;
+  onSend: (text: string) => void | Promise<boolean | void>;
   onRetryMessage?: (userMsg: ChatMessage) => void;
   onRestoreToComposer?: (userMsg: ChatMessage) => void;
   onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
@@ -830,6 +832,7 @@ export const ChatPane: React.FC<Props> = ({
   turnPhase = "idle",
   turnMeta = null,
   modelRuntimeState = null,
+  streamRequestId,
   modelRuntimeEvents,
   onCancelStateChange,
   queuedPrompts = [],
@@ -962,6 +965,22 @@ export const ChatPane: React.FC<Props> = ({
       : localModelState.cancelState !== "idle"
         ? localModelState
         : null;
+
+  const streamNode = useRef<HTMLDivElement>(null);
+  const hasStreamText = !!(liveText || effectiveModelState?.streamedText);
+  useEffect(() => {
+    const node = streamNode.current;
+    if (!streamRequestId || !sending || !hasStreamText || !node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(entries => {
+      if (document.visibilityState !== "visible" || !node.isConnected || !node.textContent?.trim()) return;
+      if (entries.some(entry => entry.isIntersecting && entry.intersectionRatio > 0)) {
+        markVisibleStreamText(streamRequestId);
+        observer.disconnect();
+      }
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [sending, hasStreamText, streamRequestId]);
 
   const handleStopWithCancelState = () => {
     setLocalModelState((prev) => {
@@ -1406,21 +1425,29 @@ export const ChatPane: React.FC<Props> = ({
       selectSlash(exactSlash);
       return;
     }
-    setInput("");
     setHistCursor(-1);
     setPopupKind("none");
-    if (sending) {
-      if (!forceQueue && onSteerLive) {
-        onSteerLive(input);
-        return;
-      }
-      if (onQueuePrompt) {
-        onQueuePrompt(input);
-        onToast("已加入待发送队列，当前轮完成后自动执行");
-      }
+    if (sending && !forceQueue && onSteerLive) {
+      setInput("");
+      onSteerLive(input);
       return;
     }
-    onSend(input);
+    if (sending && !onQueuePrompt) {
+      draftConsumed.current = false;
+      return;
+    }
+    const sent = sending ? onQueuePrompt!(input) : onSend(input);
+    if (!sent) {
+      setInput("");
+      return;
+    }
+    void sent.then((accepted) => {
+      if (accepted === false) draftConsumed.current = false;
+      else setInput(current => current === input ? "" : current);
+    }, () => {
+      draftConsumed.current = false;
+      onToast("发送状态未确认，已保留草稿。请先核对任务记录。");
+    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -3517,7 +3544,7 @@ export const ChatPane: React.FC<Props> = ({
               </div>
 
               {(liveText || effectiveModelState?.streamedText) ? (
-                <div className="dc-live-md-wrap" data-testid="model-streamed-text">
+                <div ref={streamNode} className="dc-live-md-wrap" data-testid="model-streamed-text">
                   <MarkdownRenderer
                     text={liveText || effectiveModelState?.streamedText || ""}
                     onClickFileLink={handleFileLinkClick}

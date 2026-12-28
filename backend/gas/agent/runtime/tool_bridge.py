@@ -69,16 +69,24 @@ def _result_from_dict(call: ToolCallEnvelope, raw: Any) -> ToolResultEnvelope:
     raw_code = str(raw.get("code") or raw.get("errorCode") or "").strip() or None
     err_code = None if ok else classify_runtime_error(summary, code=raw_code)
     op_id = str(raw.get("operationId") or "").strip() or None
-    undoable = bool(raw.get("undoable"))
+    # Transactions persist the private token in the host journal. Only project
+    # the capability bit, never the token itself, to a provider.
+    undoable = bool(raw.get("undoable") or (mutated and verified and raw.get("undoToken")))
     receipt_raw = raw.get("receipt") or raw.get("operationReceipt")
     receipt = strip_sensitive_payload(receipt_raw) if isinstance(receipt_raw, dict) else None
-    raw_data = raw.get("data")
-    data = strip_sensitive_payload(raw_data) if isinstance(raw_data, dict) else {}
-    # Surface top-level payload keys like project.read's `content` / `version` without leaking internal tokens.
-    if "content" in raw and "content" not in data:
-        data["content"] = strip_sensitive_payload(raw["content"])
-    if "version" in raw and "version" not in data:
-        data["version"] = raw["version"]
+    # Same bounded model projection as the JSON path. Redact before forming any excerpt.
+    from .loop import summarize
+
+    view = summarize(strip_sensitive_payload(raw))
+    data = dict(view["data"]) if isinstance(view.get("data"), dict) else {}
+    for key in (
+        "content", "version", "path", "items", "entries", "matches", "fileVersions", "files",
+        "lineCount", "byteCount", "startLine", "endLine", "eof", "nextCursor", "truncated",
+        "excerpt", "returned", "total", "hasMore", "cursor", "code", "errorCode", "hint",
+        "tools", "operations", "evidenceId", "sourceRevision", "targetRef", "scopeVersion",
+    ):
+        if key in view:
+            data.setdefault(key, view[key])
     return ToolResultEnvelope(
         call_id=call.call_id,
         ok=ok,
@@ -276,6 +284,10 @@ class ToolBridge:
                 data={"code": err_cat},
             )
 
+        if not is_read and isinstance(raw_res, dict) and raw_res.get("mutated") and exec_ctx.get("callId"):
+            # The public operation identifier must match the journal key. The
+            # provider's call ID only correlates tool calls inside its transcript.
+            raw_res = {**raw_res, "operationId": exec_ctx["callId"]}
         envelope = _result_from_dict(call, raw_res)
         if not is_read and idem_key:
             self._write_results_by_idem[idem_key] = envelope

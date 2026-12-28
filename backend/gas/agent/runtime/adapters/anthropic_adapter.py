@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .. import native_tool_schema as schema
+
 import asyncio
 import json
 import uuid
@@ -190,11 +192,14 @@ class AnthropicProviderAdapter:
             "stream": True,
         }
         proj = request.context_projection if isinstance(request.context_projection, dict) else {}
-        if proj.get("system"):
-            body["system"] = str(proj["system"])
+        context = schema.native_context(proj)
+        if context:
+            body["system"] = context
         if isinstance(proj.get("tools"), list) and proj["tools"]:
-            body["tools"] = proj["tools"]
-        return f"{self.base_url}/v1/messages", body
+            tools = proj["tools"]
+            body["tools"] = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
+        base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
+        return f"{base}/messages", body
 
     async def run_turn(
         self,
