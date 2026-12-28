@@ -1,0 +1,442 @@
+"""Anthropic Messages native SSE ProviderAdapter (Batch R3-A)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from typing import Any, AsyncIterator
+
+import httpx
+
+from ..provider_adapter import ModelSessionHandle
+from ..provider_capabilities import (
+    ProviderCapabilities,
+    ProviderDiscoveryRequest,
+    discover_provider_capabilities,
+)
+from ..provider_contracts import (
+    ModelBinding,
+    ModelRequest,
+    ToolResultEnvelope,
+    classify_runtime_error,
+)
+from ..provider_events import (
+    ModelEvent,
+    make_cancelled,
+    make_error,
+    make_session_started,
+    make_text_delta,
+    make_tool_call,
+    make_turn_completed,
+    make_turn_started,
+    make_usage,
+)
+from .http_pool import ProviderHttpPool, get_http_pool
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in (429, 500, 502, 503, 504, 529)
+
+
+def _safe_json_loads(raw: str) -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except Exception:
+        return {}
+
+
+class AnthropicProviderAdapter:
+    """Transport-only adapter for Anthropic Messages streaming API."""
+
+    def __init__(
+        self,
+        *,
+        provider_id: str = "anthropic",
+        model_id: str = "claude-sonnet-4-20250514",
+        base_url: str = "https://api.anthropic.com",
+        api_key: str = "",
+        anthropic_version: str = "2023-06-01",
+        account_scope: str | None = None,
+        verify_tls: bool = True,
+        engine_cfg: dict[str, Any] | None = None,
+        channel_cfg: dict[str, Any] | None = None,
+        api_capabilities: dict[str, Any] | None = None,
+        pool: ProviderHttpPool | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        max_retries: int = 2,
+        backoff_base: float = 0.05,
+    ) -> None:
+        self.provider_id = provider_id
+        self.model_id = model_id
+        self.protocol = "anthropic_messages"
+        self.base_url = str(base_url or "https://api.anthropic.com").rstrip("/")
+        self._api_key = str(api_key or "")
+        self._anthropic_version = str(anthropic_version or "2023-06-01")
+        self._account_scope = account_scope
+        self._verify_tls = bool(verify_tls)
+        self._engine_cfg = dict(engine_cfg or {})
+        self._channel_cfg = dict(channel_cfg or {})
+        self._api_capabilities = dict(api_capabilities) if isinstance(api_capabilities, dict) else None
+        self._pool = pool or get_http_pool()
+        self._transport = transport
+        self._max_retries = max(0, int(max_retries))
+        self._backoff_base = max(0.0, float(backoff_base))
+
+        self._session_state: dict[str, dict[str, Any]] = {}
+        self._cancel_flags: dict[str, asyncio.Event] = {}
+        self._active_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _state(self, handle_id: str) -> dict[str, Any]:
+        return self._session_state.setdefault(
+            handle_id,
+            {"messages": [], "pending_tool_results": []},
+        )
+
+    def _cancel_event(self, handle_id: str) -> asyncio.Event:
+        ev = self._cancel_flags.get(handle_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._cancel_flags[handle_id] = ev
+        return ev
+
+    async def discover(self, request: ProviderDiscoveryRequest) -> ProviderCapabilities:
+        eff_req = ProviderDiscoveryRequest(
+            provider_id=request.provider_id or self.provider_id,
+            model_id=request.model_id or self.model_id,
+            protocol=request.protocol or self.protocol,
+            engine_cfg=request.engine_cfg or self._engine_cfg,
+            channel_cfg=request.channel_cfg or self._channel_cfg,
+            api_capabilities=request.api_capabilities if request.api_capabilities is not None else self._api_capabilities,
+        )
+        return discover_provider_capabilities(eff_req)
+
+    async def open_session(self, binding: ModelBinding) -> ModelSessionHandle:
+        hid = f"ant_{uuid.uuid4().hex[:12]}"
+        handle = ModelSessionHandle(
+            handle_id=hid,
+            binding=binding,
+            project_id=str(self._channel_cfg.get("projectId") or ""),
+            gamecraft_session_id=str(binding.session_id or ""),
+            engine_kind=str(self._channel_cfg.get("engineKind") or ""),
+            native_session_id=None,
+            reused=False,
+            closed=False,
+        )
+        self._state(hid)
+        self._cancel_flags[hid] = asyncio.Event()
+        return handle
+
+    async def submit_tool_result(
+        self,
+        session: ModelSessionHandle,
+        result: ToolResultEnvelope,
+    ) -> None:
+        st = self._state(session.handle_id)
+        safe_payload = result.to_model_payload()
+        st["pending_tool_results"].append(
+            {
+                "type": "tool_result",
+                "tool_use_id": safe_payload["callId"],
+                "content": json.dumps(safe_payload, ensure_ascii=False),
+                "is_error": not safe_payload["ok"],
+            }
+        )
+        session.touch()
+
+    async def cancel(self, session: ModelSessionHandle, reason: str = "user_cancelled") -> None:
+        ev = self._cancel_event(session.handle_id)
+        ev.set()
+        task = self._active_tasks.get(session.handle_id)
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def close(self, session: ModelSessionHandle) -> None:
+        await self.cancel(session, "session_closed")
+        session.closed = True
+        self._session_state.pop(session.handle_id, None)
+        self._cancel_flags.pop(session.handle_id, None)
+        self._active_tasks.pop(session.handle_id, None)
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            "anthropic-version": self._anthropic_version,
+        }
+        if self._api_key:
+            headers["x-api-key"] = self._api_key
+        return headers
+
+    def _build_request_body(
+        self,
+        session: ModelSessionHandle,
+        request: ModelRequest,
+    ) -> tuple[str, dict[str, Any]]:
+        st = self._state(session.handle_id)
+        if st["pending_tool_results"]:
+            st["messages"].append({"role": "user", "content": list(st["pending_tool_results"])})
+            st["pending_tool_results"].clear()
+        elif request.user_text:
+            st["messages"].append({"role": "user", "content": request.user_text})
+
+        body: dict[str, Any] = {
+            "model": session.binding.model_id or self.model_id,
+            "max_tokens": int(request.max_output_tokens or 4096),
+            "messages": list(st["messages"]),
+            "stream": True,
+        }
+        proj = request.context_projection if isinstance(request.context_projection, dict) else {}
+        if proj.get("system"):
+            body["system"] = str(proj["system"])
+        if isinstance(proj.get("tools"), list) and proj["tools"]:
+            body["tools"] = proj["tools"]
+        return f"{self.base_url}/v1/messages", body
+
+    async def run_turn(
+        self,
+        session: ModelSessionHandle,
+        request: ModelRequest,
+    ) -> AsyncIterator[ModelEvent]:
+        hid = session.handle_id
+        cancel_ev = self._cancel_event(hid)
+        cancel_ev.clear()
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._active_tasks[hid] = cur_task
+
+        seq = 0
+
+        def _next_seq() -> int:
+            nonlocal seq
+            seq += 1
+            return seq
+
+        tid = request.turn_id
+        sid = request.session_id or session.gamecraft_session_id
+        st = self._state(hid)
+
+        yield make_session_started(
+            turn_id=tid,
+            session_id=sid,
+            provider_id=session.binding.provider_id or self.provider_id,
+            model_id=session.binding.model_id or self.model_id,
+            protocol=self.protocol,
+            reused=session.reused,
+            seq=_next_seq(),
+        )
+        yield make_turn_started(
+            turn_id=tid,
+            session_id=sid,
+            effort=request.effort or session.binding.effort,
+            tool_mode=request.response_mode or session.binding.tool_mode,
+            seq=_next_seq(),
+        )
+
+        url, body = self._build_request_body(session, request)
+        headers = self._build_headers()
+        emitted_any_tool = False
+        attempt = 0
+
+        try:
+            client, _reused, _acq_ms = await self._pool.acquire_client(
+                self.provider_id,
+                self.base_url,
+                account_scope=session.binding.account_scope or self._account_scope,
+                verify_tls=self._verify_tls,
+                transport=self._transport,
+            )
+            while True:
+                if cancel_ev.is_set():
+                    yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
+                    return
+                try:
+                    async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code >= 400:
+                            err_bytes = await resp.aread()
+                            err_text = err_bytes.decode("utf-8", errors="replace")[:400]
+                            if (
+                                _is_retryable_status(resp.status_code)
+                                and attempt < self._max_retries
+                                and not emitted_any_tool
+                            ):
+                                attempt += 1
+                                await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
+                                continue
+                            cat = classify_runtime_error(err_text, status_code=resp.status_code)
+                            yield make_error(
+                                turn_id=tid,
+                                session_id=sid,
+                                message=f"HTTP {resp.status_code}: {err_text}",
+                                code=cat,
+                                status_code=resp.status_code,
+                                seq=_next_seq(),
+                            )
+                            return
+
+                        active_blocks: dict[int, dict[str, Any]] = {}
+                        assistant_content: list[dict[str, Any]] = []
+                        input_tokens: int | None = None
+                        output_tokens: int | None = None
+                        cache_read_tokens: int | None = None
+                        stop_reason = "end_turn"
+                        event_name = ""
+
+                        async for line in resp.aiter_lines():
+                            if cancel_ev.is_set():
+                                yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
+                                return
+                            if not line:
+                                event_name = ""
+                                continue
+                            if line.startswith("event:"):
+                                event_name = line[6:].strip()
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            raw_data = line[5:].strip()
+                            if not raw_data:
+                                continue
+                            try:
+                                chunk = json.loads(raw_data)
+                            except Exception:
+                                continue
+                            if not isinstance(chunk, dict):
+                                continue
+
+                            etype = str(chunk.get("type") or event_name or "")
+                            if etype == "message_start":
+                                msg = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
+                                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                                if usage.get("input_tokens") is not None:
+                                    input_tokens = int(usage["input_tokens"])
+                                if usage.get("cache_read_input_tokens") is not None:
+                                    cache_read_tokens = int(usage["cache_read_input_tokens"])
+                            elif etype == "content_block_start":
+                                idx = int(chunk.get("index") or 0)
+                                cb = chunk.get("content_block") if isinstance(chunk.get("content_block"), dict) else {}
+                                btype = str(cb.get("type") or "")
+                                if btype == "tool_use":
+                                    active_blocks[idx] = {
+                                        "type": "tool_use",
+                                        "id": str(cb.get("id") or f"toolu_{uuid.uuid4().hex[:8]}"),
+                                        "name": str(cb.get("name") or ""),
+                                        "input_json": "",
+                                        "input": cb.get("input") if isinstance(cb.get("input"), dict) else {},
+                                    }
+                                elif btype == "text":
+                                    init_txt = str(cb.get("text") or "")
+                                    active_blocks[idx] = {"type": "text", "text": init_txt}
+                                    if init_txt:
+                                        yield make_text_delta(turn_id=tid, session_id=sid, text=init_txt, seq=_next_seq())
+                            elif etype == "content_block_delta":
+                                idx = int(chunk.get("index") or 0)
+                                delta = chunk.get("delta") if isinstance(chunk.get("delta"), dict) else {}
+                                dtype = str(delta.get("type") or "")
+                                if dtype == "text_delta":
+                                    txt = str(delta.get("text") or "")
+                                    if txt:
+                                        if idx in active_blocks and active_blocks[idx]["type"] == "text":
+                                            active_blocks[idx]["text"] += txt
+                                        yield make_text_delta(turn_id=tid, session_id=sid, text=txt, seq=_next_seq())
+                                elif dtype == "input_json_delta":
+                                    part_json = str(delta.get("partial_json") or "")
+                                    if idx in active_blocks and active_blocks[idx]["type"] == "tool_use":
+                                        active_blocks[idx]["input_json"] += part_json
+                            elif etype == "content_block_stop":
+                                idx = int(chunk.get("index") or 0)
+                                blk = active_blocks.pop(idx, None)
+                                if blk is None:
+                                    continue
+                                if blk["type"] == "text":
+                                    assistant_content.append({"type": "text", "text": blk["text"]})
+                                elif blk["type"] == "tool_use":
+                                    parsed_args = (
+                                        _safe_json_loads(blk["input_json"])
+                                        if blk["input_json"].strip()
+                                        else dict(blk["input"])
+                                    )
+                                    assistant_content.append(
+                                        {
+                                            "type": "tool_use",
+                                            "id": blk["id"],
+                                            "name": blk["name"],
+                                            "input": parsed_args,
+                                        }
+                                    )
+                                    emitted_any_tool = True
+                                    yield make_tool_call(
+                                        turn_id=tid,
+                                        session_id=sid,
+                                        call_id=blk["id"],
+                                        name=blk["name"],
+                                        arguments=parsed_args,
+                                        origin="model_native",
+                                        seq=_next_seq(),
+                                    )
+                            elif etype == "message_delta":
+                                delta = chunk.get("delta") if isinstance(chunk.get("delta"), dict) else {}
+                                if delta.get("stop_reason"):
+                                    stop_reason = str(delta["stop_reason"])
+                                usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else {}
+                                if usage.get("output_tokens") is not None:
+                                    output_tokens = int(usage["output_tokens"])
+                            elif etype == "error":
+                                err_obj = chunk.get("error") if isinstance(chunk.get("error"), dict) else {}
+                                msg = str(err_obj.get("message") or "Anthropic stream error")
+                                yield make_error(turn_id=tid, session_id=sid, message=msg, seq=_next_seq())
+                                return
+
+                        if assistant_content:
+                            st["messages"].append({"role": "assistant", "content": assistant_content})
+                        if input_tokens is not None or output_tokens is not None or cache_read_tokens is not None:
+                            yield make_usage(
+                                turn_id=tid,
+                                session_id=sid,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                cache_read_tokens=cache_read_tokens,
+                                seq=_next_seq(),
+                            )
+                        yield make_turn_completed(
+                            turn_id=tid,
+                            session_id=sid,
+                            stop_reason=stop_reason,
+                            seq=_next_seq(),
+                        )
+                        session.touch()
+                        return
+                except httpx.TimeoutException as exc:
+                    if attempt < self._max_retries and not emitted_any_tool:
+                        attempt += 1
+                        await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
+                        continue
+                    yield make_error(
+                        turn_id=tid,
+                        session_id=sid,
+                        message=str(exc) or "Anthropic request timed out",
+                        code="PROVIDER_TIMEOUT",
+                        seq=_next_seq(),
+                    )
+                    return
+                except httpx.RequestError as exc:
+                    if attempt < self._max_retries and not emitted_any_tool:
+                        attempt += 1
+                        await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
+                        continue
+                    yield make_error(
+                        turn_id=tid,
+                        session_id=sid,
+                        message=str(exc) or "Anthropic connection error",
+                        code="PROVIDER_UNAVAILABLE",
+                        seq=_next_seq(),
+                    )
+                    return
+        except asyncio.CancelledError:
+            yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
+            return
+        finally:
+            self._active_tasks.pop(hid, None)
