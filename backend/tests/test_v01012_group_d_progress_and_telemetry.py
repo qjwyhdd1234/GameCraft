@@ -427,7 +427,8 @@ class GroupDLoopIntegrationTests(unittest.IsolatedAsyncioTestCase):
                                 (dict(delta_args, path="intro.txt"), self.old)]:
             rejected = await operations.invoke(self.agent, "operation.history", params, self.ctx(session))
             self.assertFalse(rejected["ok"])
-            self.assertNotIn("660", str(rejected))
+            self.assertNotIn("diffPreview", str(rejected))
+            self.assertNotRegex(str(rejected), r"\b(?:660|760)\b")
         def selective(p):
             info = p["results"][-1]
             return _call("project.patch", path="game.js", baseVersion=(info.get("data") or info)["version"],
@@ -442,8 +443,12 @@ class GroupDLoopIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_text("const speed = 990;")
         stale = await operations.invoke(self.agent, "operation.history", delta_args, ctx)
         self.assertFalse(stale["ok"])
-        self.assertNotIn("660", str(stale))
-        self.assertNotIn("990", str(stale))
+        self.assertEqual(stale["errorCode"], "STALE_BATCH_VERSION_MISMATCH")
+        self.assertNotIn("diffPreview", str(stale))
+        # Version digests and operation IDs can contain these three digits.
+        # Reject actual source literals, including the staged intermediate value.
+        self.assertNotRegex(str(stale), r"\b(?:660|760|990)\b")
+        self.assertNotIn("const speed", str(stale))
 
     async def test_task_revision_preserves_history_and_rejects_invalid_batch(self) -> None:
         goals = [{"id":"g1","target":"game.js","effect":"modify","label":"速度"}]
