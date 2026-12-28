@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { CodexModelReasoningPicker } from "../CodexModelReasoningPicker";
 import type { ModelCatalogGroup } from "../../types";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 const groups: ModelCatalogGroup[] = [
   {
@@ -198,8 +201,9 @@ describe("Codex-style model and reasoning picker", () => {
     const infinityBtn = screen.getByRole("button", { name: "最高思考档位" });
 
     expect(dots).toHaveLength(4);
-    expect(fill.style.width).toBe(thumb.style.left);
     expect(dots[1].style.left).toBe(thumb.style.left);
+    expect(thumb.style.left).toMatch(/^calc\((33\.3333% \+ 5\.33333px|16px \+ \(100% - 32px\) \* 0\.33333)/);
+    expect(fill.style.width).toMatch(/^calc\((33\.3333% \+ 19\.3333px|16px \+ \(100% - 32px\) \* 0\.33333.* \+ 14px)/);
     expect(dots[0].classList.contains("filled")).toBe(true);
     expect(dots[1].classList.contains("filled")).toBe(true);
     expect(dots[2].classList.contains("filled")).toBe(false);
@@ -219,12 +223,40 @@ describe("Codex-style model and reasoning picker", () => {
         onManageProviders={vi.fn()}
       />
     );
-    expect(fill.style.width).toBe(thumb.style.left);
     expect(dots[3].style.left).toBe(thumb.style.left);
-    expect(["calc(100% - 11px)", "calc(11px + (100% - 22px) * 1)"]).toContain(thumb.style.left);
+    expect(["calc(100% - 16px)", "calc(16px + (100% - 32px) * 1)"]).toContain(thumb.style.left);
+    expect(["calc(100% - 2px)", "calc(16px + (100% - 32px) * 1 + 14px)"]).toContain(fill.style.width);
     expect(dots[3].classList.contains("filled")).toBe(true);
     expect(infinityBtn.classList.contains("active")).toBe(true);
     expect(infinityBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("hides capsule fill at index 0 when effort is none", () => {
+    const withNone = [
+      { value: "none" as const, label: "关闭", sub: "直答" },
+      { value: "low" as const, label: "低", sub: "快速" },
+      { value: "high" as const, label: "高", sub: "深度" },
+    ];
+    render(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="none"
+        effortOptions={withNone}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    const fill = dialog.querySelector(".gc-codex-picker-track-fill") as HTMLElement;
+    const dots = Array.from(dialog.querySelectorAll(".gc-codex-picker-track i")) as HTMLElement[];
+    expect(fill.classList.contains("empty")).toBe(true);
+    expect(fill.style.width).toBe("0px");
+    expect(dots[0].classList.contains("filled")).toBe(false);
   });
 
   it("groups models by vendor, supports vendor filter tabs, and folds cli_agy same-family variants", () => {
@@ -308,7 +340,8 @@ describe("Codex-style model and reasoning picker", () => {
     expect(screen.queryByRole("dialog", { name: "模型与思考程度" })).toBeNull();
   });
 
-  it("maps effort levels to calm/warm/intense/ultra intensity with particles, aurora, ratio var, and ultra hints", () => {
+  it("renders capsule particle canvas, maps intensities, and triggers 2s notice + single-shot burst + edge glow on entering ultra/persistent", () => {
+    vi.useFakeTimers();
     const fullOptions = [
       { value: "low" as const, label: "低", sub: "快速" },
       { value: "medium" as const, label: "中", sub: "均衡" },
@@ -341,26 +374,25 @@ describe("Codex-style model and reasoning picker", () => {
     fireEvent.click(trigger);
     const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
     expect(dialog.getAttribute("data-intensity")).toBe("calm");
+    expect(dialog.getAttribute("data-edge")).toBe("false");
     expect(dialog.style.getPropertyValue("--gc-ratio")).toBe("0");
 
-    const particles = dialog.querySelector(".gc-codex-picker-particles");
-    const aurora = dialog.querySelector(".gc-codex-picker-aurora");
-    expect(particles).toBeTruthy();
-    expect(particles?.getAttribute("aria-hidden")).toBe("true");
-    expect(aurora?.getAttribute("aria-hidden")).toBe("true");
-    expect(particles!.querySelectorAll(".gc-codex-star").length).toBeGreaterThanOrEqual(14);
-    expect(dialog.querySelector(".gc-codex-picker-ultra-hint")).toBeNull();
+    // 2D canvas particle stream lives inside the 30px capsule track and is aria-hidden
+    const track = dialog.querySelector(".gc-codex-picker-track") as HTMLElement;
+    const canvas = track.querySelector("canvas.gc-codex-picker-particle-canvas") as HTMLCanvasElement;
+    expect(canvas).toBeTruthy();
+    expect(canvas.getAttribute("aria-hidden")).toBe("true");
+    expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
 
-    const cases: Array<{ effort: (typeof fullOptions)[number]["value"]; intensity: string; hint?: string }> = [
+    const lowerCases: Array<{ effort: (typeof fullOptions)[number]["value"]; intensity: string }> = [
       { effort: "medium", intensity: "warm" },
       { effort: "high", intensity: "warm" },
       { effort: "xhigh", intensity: "intense" },
       { effort: "max", intensity: "intense" },
-      { effort: "ultra", intensity: "ultra", hint: "多步深度推演" },
-      { effort: "persistent", intensity: "ultra", hint: "持久自主推进" },
     ];
 
-    for (const c of cases) {
+    for (const c of lowerCases) {
       rerender(
         <CodexModelReasoningPicker
           groups={groups}
@@ -378,26 +410,109 @@ describe("Codex-style model and reasoning picker", () => {
       expect(trigger.getAttribute("data-intensity")).toBe(c.intensity);
       expect(dialog.getAttribute("data-effort")).toBe(c.effort);
       expect(dialog.getAttribute("data-intensity")).toBe(c.intensity);
-
-      const hintEl = dialog.querySelector(".gc-codex-picker-ultra-hint");
-      if (c.hint) {
-        expect(hintEl?.textContent).toContain(c.hint);
-      } else {
-        expect(hintEl).toBeNull();
-      }
+      expect(dialog.getAttribute("data-edge")).toBe("false");
+      expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
+      expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
     }
+
+    // Entering ultra triggers 2s notice, single-shot 16-particle burst, and 200ms delayed edge glow
+    rerender(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="ultra"
+        effortOptions={fullOptions}
+        onChangeEffort={onChangeEffort}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    expect(trigger.getAttribute("data-intensity")).toBe("ultra");
+    expect(dialog.getAttribute("data-intensity")).toBe("ultra");
+    expect(screen.getByText("更快消耗使用额度")).toBeTruthy();
+    const burst = dialog.querySelector(".gc-codex-picker-ultra-burst") as HTMLElement;
+    expect(burst).toBeTruthy();
+    expect(burst.getAttribute("aria-hidden")).toBe("true");
+    expect(burst.querySelectorAll(".gc-codex-burst-particle")).toHaveLength(16);
+    expect(dialog.getAttribute("data-edge")).toBe("false");
+
+    // 200ms later: purple rotating border & glow fade in
+    act(() => {
+      vi.advanceTimersByTime(210);
+    });
+    expect(dialog.getAttribute("data-edge")).toBe("true");
+
+    // 850ms later: single-shot burst cleans up
+    act(() => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
+    expect(screen.getByText("更快消耗使用额度")).toBeTruthy();
+
+    // 1900ms total: notice dismisses cleanly while glowing border stays lit
+    act(() => {
+      vi.advanceTimersByTime(1050);
+    });
+    expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
+    expect(dialog.getAttribute("data-edge")).toBe("true");
+
+    // Switching from ultra to persistent does NOT re-trigger notice or burst
+    rerender(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="persistent"
+        effortOptions={fullOptions}
+        onChangeEffort={onChangeEffort}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
+    expect(dialog.getAttribute("data-edge")).toBe("true");
 
     // Trigger echoes persistent state with infinity icon
     expect(trigger.textContent).toContain("持久");
     expect(trigger.querySelector(".gc-codex-trigger-infinity")).toBeTruthy();
 
-    // Switching to models subpanel hides FX layer cleanly
+    // Switching to models subpanel hides canvas and edge glow cleanly
     fireEvent.click(screen.getByRole("button", { name: /GPT-6\.3 Astra/ }));
-    expect(dialog.querySelector(".gc-codex-picker-particles")).toBeNull();
-    expect(dialog.querySelector(".gc-codex-picker-aurora")).toBeNull();
+    expect(dialog.querySelector("canvas.gc-codex-picker-particle-canvas")).toBeNull();
+    expect(dialog.getAttribute("data-edge")).toBe("false");
   });
 
-  it("sets data-intensity=none and omits particles/aurora for non-effort models", () => {
+  it("opens silently without notice or burst when already at ultra", () => {
+    const fullOptions = [
+      { value: "low" as const, label: "低", sub: "快速" },
+      { value: "ultra" as const, label: "极致", sub: "多步" },
+    ];
+    render(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="ultra"
+        effortOptions={fullOptions}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    expect(dialog.getAttribute("data-edge")).toBe("true");
+    expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
+  });
+
+  it("sets data-intensity=none and omits canvas, burst, notice, and edge glow for non-effort models", () => {
     render(
       <CodexModelReasoningPicker
         groups={[{ ...groups[0], models: [{ id: "plain", label: "Plain", supportsEffort: false }] }]}
@@ -418,9 +533,10 @@ describe("Codex-style model and reasoning picker", () => {
     fireEvent.click(trigger);
     const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
     expect(dialog.getAttribute("data-intensity")).toBe("none");
-    expect(dialog.querySelector(".gc-codex-picker-particles")).toBeNull();
-    expect(dialog.querySelector(".gc-codex-picker-aurora")).toBeNull();
-    expect(dialog.querySelector(".gc-codex-picker-ultra-hint")).toBeNull();
+    expect(dialog.getAttribute("data-edge")).toBe("false");
+    expect(dialog.querySelector("canvas.gc-codex-picker-particle-canvas")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-ultra-burst")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-notice")).toBeNull();
   });
 
   it("toggles persistent infinity mode back to last standard effort when clicked again", () => {

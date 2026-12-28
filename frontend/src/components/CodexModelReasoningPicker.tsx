@@ -70,36 +70,38 @@ interface PickerModelEntry {
   searchText: string;
 }
 
-interface StarParticleSpec {
+interface BurstParticle {
   id: number;
-  x: string;
-  y: string;
+  dx: string;
+  dy: string;
   size: string;
-  dur: string;
   delay: string;
-  driftX: string;
-  driftY: string;
-  tone: "white" | "blue" | "lavender" | "violet";
+  color: string;
 }
 
-const STAR_PARTICLES: StarParticleSpec[] = [
-  { id: 1, x: "9%", y: "22%", size: "2px", dur: "4.6s", delay: "-0.4s", driftX: "2px", driftY: "-12px", tone: "blue" },
-  { id: 2, x: "18%", y: "68%", size: "1.5px", dur: "5.2s", delay: "-2.1s", driftX: "-2px", driftY: "-14px", tone: "white" },
-  { id: 3, x: "26%", y: "14%", size: "2.5px", dur: "4.1s", delay: "-1.3s", driftX: "3px", driftY: "-10px", tone: "lavender" },
-  { id: 4, x: "33%", y: "44%", size: "1.5px", dur: "5.6s", delay: "-3.2s", driftX: "-1px", driftY: "-16px", tone: "violet" },
-  { id: 5, x: "42%", y: "19%", size: "2px", dur: "4.8s", delay: "-0.8s", driftX: "2px", driftY: "-11px", tone: "white" },
-  { id: 6, x: "51%", y: "74%", size: "2px", dur: "5.1s", delay: "-2.7s", driftX: "-2px", driftY: "-15px", tone: "blue" },
-  { id: 7, x: "58%", y: "12%", size: "3px", dur: "4.3s", delay: "-1.9s", driftX: "2px", driftY: "-12px", tone: "lavender" },
-  { id: 8, x: "66%", y: "36%", size: "1.5px", dur: "5.4s", delay: "-3.6s", driftX: "-3px", driftY: "-14px", tone: "white" },
-  { id: 9, x: "74%", y: "20%", size: "2px", dur: "4.5s", delay: "-1.1s", driftX: "1px", driftY: "-13px", tone: "violet" },
-  { id: 10, x: "82%", y: "62%", size: "2.5px", dur: "4.9s", delay: "-2.4s", driftX: "-2px", driftY: "-15px", tone: "lavender" },
-  { id: 11, x: "90%", y: "26%", size: "1.5px", dur: "5.3s", delay: "-0.5s", driftX: "-1px", driftY: "-12px", tone: "blue" },
-  { id: 12, x: "14%", y: "48%", size: "2px", dur: "5.0s", delay: "-3.9s", driftX: "3px", driftY: "-13px", tone: "violet" },
-  { id: 13, x: "48%", y: "30%", size: "1.5px", dur: "4.4s", delay: "-1.6s", driftX: "-2px", driftY: "-10px", tone: "blue" },
-  { id: 14, x: "63%", y: "78%", size: "2px", dur: "5.5s", delay: "-2.9s", driftX: "2px", driftY: "-16px", tone: "white" },
-  { id: 15, x: "79%", y: "46%", size: "1.5px", dur: "4.7s", delay: "-0.2s", driftX: "-1px", driftY: "-11px", tone: "lavender" },
-  { id: 16, x: "30%", y: "82%", size: "2px", dur: "5.2s", delay: "-3.4s", driftX: "2px", driftY: "-14px", tone: "violet" },
-];
+interface TrackParticle {
+  depth: 0 | 1 | 2 | 3;
+  xNorm: number; // 0..1 across filled span
+  x: number; // pixel x inside canvas
+  yNorm: number; // 0.14..0.86
+  radius: number;
+  baseAlpha: number;
+  speed: number; // px/sec leftward
+  bobAmp: number;
+  bobFreq: number;
+  phase: number;
+  twinkleFreq: number;
+  twinklePhase: number;
+  tint: "white" | "blue" | "lavender" | "orchid";
+}
+
+const SLIDER_THUMB_PX = 32;
+const SLIDER_THUMB_HALF = SLIDER_THUMB_PX / 2;
+const SLIDER_FILL_UNDERLAP_PX = 14;
+const NOTICE_DURATION_MS = 1900;
+const EDGE_DELAY_MS = 200;
+const BURST_DURATION_MS = 850;
+const PARTICLE_POOL_SIZE = 36;
 
 const EFFORT_LABELS: Partial<Record<EffortLevel, string>> = {
   none: "关闭",
@@ -113,24 +115,29 @@ const EFFORT_LABELS: Partial<Record<EffortLevel, string>> = {
   persistent: "持久",
 };
 
-const EFFORT_SUBS: Partial<Record<EffortLevel, string>> = {
-  none: "关闭思考链，最快直答",
-  minimal: "极简推理，轻量即时回复",
-  low: "快速响应，适合轻量微调",
-  medium: "速度与推理深度均衡",
-  high: "深度思考，适合复杂任务",
-  xhigh: "极高强度推理，严密推演",
-  max: "最大思考预算，处理难题",
-  ultra: "极致深度推理，多步验证",
-  persistent: "持久深度思考，适合长链路",
-};
+// 16 glowing orchid/magenta circular particles radiating 360° from the white thumb center
+const ULTRA_BURST_PARTICLES: BurstParticle[] = [
+  { id: 1, dx: "-14px", dy: "-48px", size: "5px", delay: "0ms", color: "#d946ef" },
+  { id: 2, dx: "6px", dy: "-52px", size: "3.5px", delay: "18ms", color: "#e879f9" },
+  { id: 3, dx: "24px", dy: "-38px", size: "4.5px", delay: "10ms", color: "#c084fc" },
+  { id: 4, dx: "38px", dy: "-22px", size: "6px", delay: "28ms", color: "#e879f9" },
+  { id: 5, dx: "46px", dy: "-4px", size: "3.5px", delay: "6ms", color: "#c084fc" },
+  { id: 6, dx: "42px", dy: "16px", size: "5px", delay: "22ms", color: "#d946ef" },
+  { id: 7, dx: "28px", dy: "34px", size: "4px", delay: "14ms", color: "#e879f9" },
+  { id: 8, dx: "10px", dy: "48px", size: "3px", delay: "36ms", color: "#c084fc" },
+  { id: 9, dx: "-12px", dy: "44px", size: "4.5px", delay: "12ms", color: "#d946ef" },
+  { id: 10, dx: "-28px", dy: "32px", size: "5.5px", delay: "24ms", color: "#c084fc" },
+  { id: 11, dx: "-44px", dy: "14px", size: "3.5px", delay: "8ms", color: "#e879f9" },
+  { id: 12, dx: "-52px", dy: "-8px", size: "4px", delay: "30ms", color: "#c084fc" },
+  { id: 13, dx: "-40px", dy: "-26px", size: "5px", delay: "16ms", color: "#d946ef" },
+  { id: 14, dx: "-26px", dy: "-38px", size: "3px", delay: "40ms", color: "#e879f9" },
+  { id: 15, dx: "18px", dy: "-24px", size: "3.5px", delay: "4ms", color: "#f0abfc" },
+  { id: 16, dx: "20px", dy: "22px", size: "3px", delay: "26ms", color: "#f0abfc" },
+];
 
-const ULTRA_HINTS: Partial<Record<EffortLevel, string>> = {
-  ultra: "多步深度推演 · 更快消耗额度",
-  persistent: "持久自主推进 · 持续执行长链路任务",
-};
-
-const SLIDER_THUMB_PX = 22;
+function isUltraEffort(effort: EffortLevel, hasEffort: boolean): boolean {
+  return hasEffort && (effort === "ultra" || effort === "persistent");
+}
 
 function resolveIntensity(effort: EffortLevel, hasEffort: boolean): IntensityLevel {
   if (!hasEffort) return "none";
@@ -141,33 +148,322 @@ function resolveIntensity(effort: EffortLevel, hasEffort: boolean): IntensityLev
   return "warm";
 }
 
-function mixChannel(a: number, b: number, t: number) {
-  return Math.round(a + (b - a) * t);
-}
-
-function interpolateAccentRgb(ratio: number): string {
-  const clamped = Math.max(0, Math.min(1, ratio));
-  // #4D93F8 (77,147,248) -> #9333EA (147,51,234) -> #C084FC (192,132,252)
-  if (clamped <= 0.62) {
-    const t = clamped / 0.62;
-    return `${mixChannel(77, 147, t)}, ${mixChannel(147, 51, t)}, ${mixChannel(248, 234, t)}`;
-  }
-  const t = (clamped - 0.62) / 0.38;
-  return `${mixChannel(147, 192, t)}, ${mixChannel(51, 132, t)}, ${mixChannel(234, 252, t)}`;
-}
-
 function effortLabel(option: ResolvedEffortOption | undefined, value: EffortLevel) {
   return EFFORT_LABELS[value] || option?.label || value;
 }
 
-function effortSub(option: ResolvedEffortOption | undefined, value: EffortLevel) {
-  if (EFFORT_SUBS[value]) return EFFORT_SUBS[value]!;
-  return option?.sub?.trim() || "";
+function sliderCenterCalc(ratio: number) {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  return `calc(${SLIDER_THUMB_HALF}px + (100% - ${SLIDER_THUMB_PX}px) * ${clamped})`;
 }
 
-function sliderPosCalc(ratio: number) {
+function sliderFillWidthCalc(ratio: number) {
   const clamped = Math.max(0, Math.min(1, ratio));
-  return `calc(${SLIDER_THUMB_PX / 2}px + (100% - ${SLIDER_THUMB_PX}px) * ${clamped})`;
+  return `calc(${SLIDER_THUMB_HALF}px + (100% - ${SLIDER_THUMB_PX}px) * ${clamped} + ${SLIDER_FILL_UNDERLAP_PX}px)`;
+}
+
+function createTrackParticles(): TrackParticle[] {
+  // Deterministic PRNG so layout looks balanced & artistic on every mount
+  let seed = 0x51a7c3;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+
+  const particles: TrackParticle[] = [];
+  for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
+    // 4 depth layers: 0 = farthest (smaller, dimmer, faster) -> 3 = closest (larger, brighter, slower)
+    const depth = (i % 4) as 0 | 1 | 2 | 3;
+    const radius =
+      depth === 0
+        ? 0.8 + rand() * 0.35
+        : depth === 1
+        ? 1.15 + rand() * 0.4
+        : depth === 2
+        ? 1.6 + rand() * 0.5
+        : 2.2 + rand() * 0.75;
+    const baseAlpha =
+      depth === 0
+        ? 0.3 + rand() * 0.16
+        : depth === 1
+        ? 0.44 + rand() * 0.18
+        : depth === 2
+        ? 0.6 + rand() * 0.2
+        : 0.8 + rand() * 0.18;
+    const speed =
+      depth === 0
+        ? 30 + rand() * 11
+        : depth === 1
+        ? 23 + rand() * 8
+        : depth === 2
+        ? 17 + rand() * 6
+        : 11 + rand() * 5;
+    const tintRoll = rand();
+    const tint: TrackParticle["tint"] =
+      tintRoll < 0.52 ? "white" : tintRoll < 0.72 ? "blue" : tintRoll < 0.88 ? "lavender" : "orchid";
+
+    const xNorm = (i + rand() * 0.82) / PARTICLE_POOL_SIZE;
+    particles.push({
+      depth,
+      xNorm,
+      x: -1, // initialized against live fill width on first draw
+      yNorm: 0.18 + rand() * 0.64,
+      radius,
+      baseAlpha,
+      speed,
+      bobAmp: 1.0 + rand() * 1.9,
+      bobFreq: 0.9 + rand() * 1.1,
+      phase: rand() * Math.PI * 2,
+      twinkleFreq: 1.6 + rand() * 2.2,
+      twinklePhase: rand() * Math.PI * 2,
+      tint,
+    });
+  }
+  return particles;
+}
+
+function particleColorStops(
+  tint: TrackParticle["tint"],
+  intensity: IntensityLevel,
+  alpha: number
+): [string, string, string] {
+  const aCore = Math.min(1, alpha);
+  const aMid = Math.min(1, alpha * 0.52);
+  if (intensity === "warm") {
+    if (tint === "blue") {
+      return [
+        `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
+        `rgba(186, 224, 255, ${aMid.toFixed(3)})`,
+        "rgba(96, 165, 250, 0)",
+      ];
+    }
+    return [
+      `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
+      `rgba(224, 242, 254, ${aMid.toFixed(3)})`,
+      "rgba(255, 255, 255, 0)",
+    ];
+  }
+
+  // intense / ultra mix crisp white stars with soft lavender/orchid dust
+  if (tint === "orchid") {
+    return [
+      `rgba(255, 245, 255, ${aCore.toFixed(3)})`,
+      `rgba(232, 121, 249, ${(aMid * 0.95).toFixed(3)})`,
+      "rgba(192, 132, 252, 0)",
+    ];
+  }
+  if (tint === "lavender") {
+    return [
+      `rgba(250, 245, 255, ${aCore.toFixed(3)})`,
+      `rgba(216, 180, 254, ${aMid.toFixed(3)})`,
+      "rgba(168, 85, 247, 0)",
+    ];
+  }
+  if (tint === "blue") {
+    return [
+      `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
+      `rgba(191, 219, 254, ${aMid.toFixed(3)})`,
+      "rgba(129, 140, 248, 0)",
+    ];
+  }
+  return [
+    `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
+    `rgba(243, 232, 255, ${aMid.toFixed(3)})`,
+    "rgba(255, 255, 255, 0)",
+  ];
+}
+
+function CapsuleParticleCanvas({
+  intensity,
+  ratio,
+  hideFill,
+}: {
+  intensity: IntensityLevel;
+  ratio: number;
+  hideFill: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const intensityRef = useRef(intensity);
+  const ratioRef = useRef(ratio);
+  const hideFillRef = useRef(hideFill);
+  const particlesRef = useRef<TrackParticle[] | null>(null);
+
+  intensityRef.current = intensity;
+  ratioRef.current = ratio;
+  hideFillRef.current = hideFill;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (prefersReducedMotion) return;
+
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = canvas.getContext("2d");
+    } catch {
+      ctx = null;
+    }
+    if (!ctx) return;
+
+    if (!particlesRef.current) {
+      particlesRef.current = createTrackParticles();
+    }
+    const particles = particlesRef.current;
+
+    let width = 0;
+    let height = 0;
+
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nextW = rect.width || canvas.offsetWidth || 0;
+      const nextH = rect.height || canvas.offsetHeight || 0;
+      if (nextW <= 0 || nextH <= 0) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = nextW;
+      height = nextH;
+      canvas.width = Math.round(nextW * dpr);
+      canvas.height = Math.round(nextH * dpr);
+      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+
+    resize();
+
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resize) : null;
+    observer?.observe(canvas);
+
+    let rafId = 0;
+    let lastTs = 0;
+    let elapsed = 0;
+    let smoothOpacity = intensityRef.current === "calm" || intensityRef.current === "none" ? 0 : 1;
+
+    const renderFrame = (ts: number) => {
+      const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 1 / 60;
+      lastTs = ts;
+      elapsed += dt;
+
+      if (width <= 0 || height <= 0) {
+        resize();
+      }
+
+      if (width > 0 && height > 0) {
+        ctx!.clearRect(0, 0, width, height);
+
+        const curIntensity = intensityRef.current;
+        const isCalm = curIntensity === "calm" || curIntensity === "none" || hideFillRef.current;
+        const targetOpacity = isCalm ? 0 : 1;
+        smoothOpacity += (targetOpacity - smoothOpacity) * Math.min(1, dt * 8);
+
+        const clampedRatio = Math.max(0, Math.min(1, ratioRef.current));
+        const fillRightPx = hideFillRef.current
+          ? 0
+          : Math.max(
+              0,
+              Math.min(
+                width,
+                SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * clampedRatio + SLIDER_FILL_UNDERLAP_PX
+              )
+            );
+        // Rightmost visible edge before the white thumb covers the capsule
+        const spawnMaxX = Math.max(
+          8,
+          Math.min(fillRightPx - 2, SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * clampedRatio - 2)
+        );
+
+        const activeCount =
+          curIntensity === "ultra"
+            ? 28
+            : curIntensity === "intense"
+            ? 24
+            : curIntensity === "warm"
+            ? 14
+            : 0;
+        const speedMult =
+          curIntensity === "ultra" ? 1.32 : curIntensity === "intense" ? 1.22 : 1.0;
+
+        if (smoothOpacity > 0.015 && fillRightPx > 4) {
+          ctx!.save();
+          // Strictly clip inside the filled rounded capsule [0, fillRightPx]
+          const r = Math.min(height / 2, fillRightPx / 2);
+          ctx!.beginPath();
+          ctx!.moveTo(r, 0);
+          ctx!.lineTo(Math.max(r, fillRightPx - r), 0);
+          ctx!.arcTo(fillRightPx, 0, fillRightPx, r, r);
+          ctx!.lineTo(fillRightPx, Math.max(r, height - r));
+          ctx!.arcTo(fillRightPx, height, Math.max(r, fillRightPx - r), height, r);
+          ctx!.lineTo(r, height);
+          ctx!.arcTo(0, height, 0, Math.max(r, height - r), r);
+          ctx!.lineTo(0, r);
+          ctx!.arcTo(0, 0, r, 0, r);
+          ctx!.closePath();
+          ctx!.clip();
+
+          // Render farthest depth first for natural parallax
+          for (let depth = 0; depth <= 3; depth++) {
+            for (let i = 0; i < particles.length; i++) {
+              const p = particles[i];
+              if (p.depth !== depth) continue;
+              if (i >= activeCount && targetOpacity > 0) continue;
+
+              if (p.x < 0) {
+                p.x = 6 + p.xNorm * Math.max(12, spawnMaxX - 6);
+              }
+
+              p.x -= p.speed * speedMult * dt;
+              if (p.x < -p.radius * 3 || p.x > fillRightPx + 4) {
+                // Respawn cleanly just behind the white thumb so stardust flows leftward out of it
+                p.x = Math.max(6, spawnMaxX - Math.random() * 14);
+                p.yNorm = 0.18 + Math.random() * 0.64;
+              }
+
+              const y = p.yNorm * height + Math.sin(elapsed * p.bobFreq + p.phase) * p.bobAmp;
+              // Softly fade near the left capsule edge and right thumb edge
+              const leftFade = Math.max(0, Math.min(1, p.x / 18));
+              const rightFade = Math.max(0, Math.min(1, (spawnMaxX + 4 - p.x) / 14));
+              const twinkle = 0.72 + 0.28 * Math.sin(elapsed * p.twinkleFreq + p.twinklePhase);
+              const alpha = p.baseAlpha * smoothOpacity * leftFade * rightFade * twinkle;
+              if (alpha <= 0.02) continue;
+
+              const glowRadius = p.radius * 2.35;
+              const [cCore, cMid, cOuter] = particleColorStops(p.tint, curIntensity, alpha);
+              const grad = ctx!.createRadialGradient(p.x, y, 0, p.x, y, glowRadius);
+              grad.addColorStop(0, cCore);
+              grad.addColorStop(0.38, cMid);
+              grad.addColorStop(1, cOuter);
+
+              ctx!.fillStyle = grad;
+              ctx!.beginPath();
+              ctx!.arc(p.x, y, glowRadius, 0, Math.PI * 2);
+              ctx!.fill();
+            }
+          }
+
+          ctx!.restore();
+        }
+      }
+
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+
+    rafId = window.requestAnimationFrame(renderFrame);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, []);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="gc-codex-picker-particle-canvas"
+      aria-hidden="true"
+    />
+  );
 }
 
 function cleanGroupSubtitle(name: string) {
@@ -339,11 +635,21 @@ export function CodexModelReasoningPicker({
   const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastStandardEffortRef = useRef<EffortLevel | null>(null);
+  const prevOpenRef = useRef(false);
+  const prevUltraRef = useRef(false);
+  const burstSeqRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const edgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"root" | "models">("root");
   const [query, setQuery] = useState("");
   const [activeVendorTab, setActiveVendorTab] = useState<VendorId | "all">("all");
   const [pendingEffort, setPendingEffort] = useState<EffortLevel | null>(null);
+  const [showNotice, setShowNotice] = useState(false);
+  const [edgeActive, setEdgeActive] = useState(false);
+  const [burst, setBurst] = useState<{ id: number; ratio: number } | null>(null);
   const panelId = useId();
 
   useEffect(() => {
@@ -360,9 +666,9 @@ export function CodexModelReasoningPicker({
   const isMaxEffort = hasEffort && currentIndex === effortOptions.length - 1;
   const sliderRatio = !hasEffort || effortOptions.length <= 1 ? 0.5 : currentIndex / (effortOptions.length - 1);
   const intensity = resolveIntensity(effectiveEffort, hasEffort);
+  const isUltra = isUltraEffort(effectiveEffort, hasEffort);
+  const hideFill = hasEffort && currentIndex === 0 && effectiveEffort === "none";
   const currentEffortText = effortLabel(currentOption, effectiveEffort);
-  const currentEffortSub = effortSub(currentOption, effectiveEffort);
-  const ultraHint = intensity === "ultra" ? ULTRA_HINTS[effectiveEffort] : undefined;
 
   useEffect(() => {
     if (hasEffort && effectiveEffort !== "persistent") {
@@ -370,12 +676,80 @@ export function CodexModelReasoningPicker({
     }
   }, [hasEffort, effectiveEffort]);
 
+  const clearFxTimers = useCallback(() => {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    if (edgeTimerRef.current) {
+      clearTimeout(edgeTimerRef.current);
+      edgeTimerRef.current = null;
+    }
+    if (burstTimerRef.current) {
+      clearTimeout(burstTimerRef.current);
+      burstTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearFxTimers, [clearFxTimers]);
+
+  // Orchestrate 2s "更快消耗使用额度" notice, 200ms delayed purple edge glow, and single-shot UltraBurst
+  useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    const wasUltra = prevUltraRef.current;
+    prevOpenRef.current = open;
+    prevUltraRef.current = isUltra;
+
+    if (!open || !hasEffort) {
+      clearFxTimers();
+      setShowNotice(false);
+      setEdgeActive(false);
+      setBurst(null);
+      return;
+    }
+
+    if (!wasOpen && open) {
+      // Initial open: silent state (no notice, no burst), edge stays lit if already ultra/persistent
+      clearFxTimers();
+      setShowNotice(false);
+      setBurst(null);
+      setEdgeActive(isUltra);
+      return;
+    }
+
+    if (!wasUltra && isUltra) {
+      // Switched up from a lower tier into ultra / persistent!
+      clearFxTimers();
+      setShowNotice(true);
+      burstSeqRef.current += 1;
+      setBurst({ id: burstSeqRef.current, ratio: sliderRatio });
+
+      edgeTimerRef.current = setTimeout(() => {
+        edgeTimerRef.current = null;
+        setEdgeActive(true);
+      }, EDGE_DELAY_MS);
+
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setShowNotice(false);
+      }, NOTICE_DURATION_MS);
+
+      burstTimerRef.current = setTimeout(() => {
+        burstTimerRef.current = null;
+        setBurst(null);
+      }, BURST_DURATION_MS);
+    } else if (wasUltra && !isUltra) {
+      clearFxTimers();
+      setShowNotice(false);
+      setEdgeActive(false);
+      setBurst(null);
+    }
+  }, [open, hasEffort, isUltra, sliderRatio, clearFxTimers]);
+
   const fxStyle = useMemo<CSSProperties>(() => {
     const ratioRounded = Number(sliderRatio.toFixed(4));
-    const accentRgb = interpolateAccentRgb(ratioRounded);
     return {
       ["--gc-ratio" as string]: String(ratioRounded),
-      ["--gc-accent-rgb" as string]: accentRgb,
     };
   }, [sliderRatio]);
 
@@ -441,8 +815,8 @@ export function CodexModelReasoningPicker({
 
     const place = () => {
       const rect = trigger.getBoundingClientRect();
-      const width = panel.offsetWidth || (view === "models" ? 340 : 264);
-      const height = panel.offsetHeight || 180;
+      const width = panel.offsetWidth || (view === "models" ? 340 : 324);
+      const height = panel.offsetHeight || 132;
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
       const top = Math.max(8, rect.top - height - 8);
       panel.style.left = `${left}px`;
@@ -478,7 +852,7 @@ export function CodexModelReasoningPicker({
       window.removeEventListener("scroll", place, true);
       observer?.disconnect();
     };
-  }, [open, view, activeVendorTab, query, visibleCount, ultraHint, close]);
+  }, [open, view, activeVendorTab, query, visibleCount, showNotice, close]);
 
   const chooseEffort = (next: EffortLevel) => {
     if (next !== effectiveEffort) {
@@ -528,15 +902,9 @@ export function CodexModelReasoningPicker({
     close();
   };
 
-  const firstOptionLabel = hasEffort
-    ? effortLabel(effortOptions[0], effortOptions[0].value)
-    : "";
-  const lastOptionLabel = hasEffort && maxOption
-    ? effortLabel(maxOption, maxOption.value)
-    : "";
-
   const showSectionHeaders = activeVendorTab === "all" && vendorSections.length > 0;
   const canTogglePersistent = maxOption?.value === "persistent" && effectiveEffort === "persistent";
+  const showEdgeGlow = view === "root" && hasEffort && edgeActive;
 
   return (
     <>
@@ -584,113 +952,120 @@ export function CodexModelReasoningPicker({
             className={`gc-codex-picker-popover ${view === "models" ? "models" : ""}`}
             data-effort={effectiveEffort}
             data-intensity={intensity}
+            data-edge={showEdgeGlow ? "true" : "false"}
             style={fxStyle}
             role="dialog"
             aria-label="模型与思考程度"
           >
-            {view === "root" && hasEffort && (
-              <div className="gc-codex-picker-fx-layer" aria-hidden="true">
-                <div className="gc-codex-picker-aurora" aria-hidden="true" />
-                <div className="gc-codex-picker-particles" aria-hidden="true">
-                  {STAR_PARTICLES.map((star) => (
-                    <span
-                      key={star.id}
-                      className={`gc-codex-star gc-codex-star--${star.tone}`}
-                      style={
-                        {
-                          ["--x" as string]: star.x,
-                          ["--y" as string]: star.y,
-                          ["--size" as string]: star.size,
-                          ["--dur" as string]: star.dur,
-                          ["--delay" as string]: star.delay,
-                          ["--drift-x" as string]: star.driftX,
-                          ["--drift-y" as string]: star.driftY,
-                        } as CSSProperties
-                      }
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-
             {view === "root" ? (
               <div className="gc-codex-picker-root">
-                {hasEffort && (
-                  <div className="gc-codex-picker-effort-head">
-                    <div className="gc-codex-picker-effort-label">{currentEffortText}</div>
-                    {currentEffortSub && (
-                      <div className="gc-codex-picker-effort-sub" title={currentEffortSub}>
-                        {currentEffortSub}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  className="gc-codex-picker-model-row"
-                  onClick={() => setView("models")}
-                >
-                  <VendorIcon vendor={active.vendor} size={13} />
-                  <span className="gc-codex-picker-model-row-name">{active.label}</span>
-                  <ChevronRight
-                    size={13}
-                    className="gc-codex-picker-model-row-chevron"
-                    aria-hidden="true"
-                  />
-                </button>
-
                 {hasEffort ? (
                   <>
-                    <div className="gc-codex-picker-slider-row">
-                      <div className="gc-codex-picker-slider-col">
-                        <div className="gc-codex-picker-slider-wrap">
-                          <div className="gc-codex-picker-track" aria-hidden="true">
-                            <span
-                              className="gc-codex-picker-track-fill"
-                              style={{ width: sliderPosCalc(sliderRatio) }}
-                            />
-                            {effortOptions.map((option, index) => {
-                              const dotRatio =
-                                effortOptions.length <= 1
-                                  ? 0.5
-                                  : index / (effortOptions.length - 1);
-                              const isFilled = index <= currentIndex;
-                              return (
-                                <i
-                                  key={option.value}
-                                  className={isFilled ? "filled" : ""}
-                                  style={{ left: sliderPosCalc(dotRatio) }}
-                                />
-                              );
-                            })}
-                          </div>
-                          <span
-                            className="gc-codex-picker-thumb"
+                    <div
+                      className={`gc-codex-picker-head-slot ${showNotice ? "is-notice" : ""}`}
+                    >
+                      <div
+                        className="gc-codex-picker-head-normal"
+                        aria-hidden={showNotice ? "true" : undefined}
+                      >
+                        <div className="gc-codex-picker-effort-label">{currentEffortText}</div>
+                        <button
+                          type="button"
+                          className="gc-codex-picker-model-row"
+                          tabIndex={showNotice ? -1 : 0}
+                          onClick={() => setView("models")}
+                        >
+                          <VendorIcon vendor={active.vendor} size={13} />
+                          <span className="gc-codex-picker-model-row-name">{active.label}</span>
+                          <ChevronDown
+                            size={12}
+                            className="gc-codex-picker-model-row-chevron"
                             aria-hidden="true"
-                            style={{ left: sliderPosCalc(sliderRatio) }}
                           />
-                          <input
-                            className="gc-codex-picker-range"
-                            type="range"
-                            min={0}
-                            max={Math.max(0, effortOptions.length - 1)}
-                            step={1}
-                            value={currentIndex}
-                            aria-label="推理强度"
-                            aria-valuetext={currentEffortText}
-                            onChange={(event) => {
-                              const nextOption = effortOptions[Number(event.target.value)];
-                              chooseEffort(nextOption?.value || effort);
-                            }}
-                          />
+                        </button>
+                      </div>
+
+                      {showNotice && (
+                        <div className="gc-codex-picker-notice" role="status" aria-live="polite">
+                          <span className="gc-codex-picker-notice-text">更快消耗使用额度</span>
                         </div>
-                        {effortOptions.length >= 2 && (
-                          <div className="gc-codex-picker-endpoints" aria-hidden="true">
-                            <span>{firstOptionLabel}</span>
-                            <span>{lastOptionLabel}</span>
+                      )}
+                    </div>
+
+                    <div className="gc-codex-picker-slider-row">
+                      <div className="gc-codex-picker-slider-wrap">
+                        <div className="gc-codex-picker-track" aria-hidden="true">
+                          <span
+                            className={`gc-codex-picker-track-fill ${hideFill ? "empty" : ""}`}
+                            style={{ width: hideFill ? "0px" : sliderFillWidthCalc(sliderRatio) }}
+                          />
+                          <CapsuleParticleCanvas
+                            intensity={intensity}
+                            ratio={sliderRatio}
+                            hideFill={hideFill}
+                          />
+                          {effortOptions.map((option, index) => {
+                            const dotRatio =
+                              effortOptions.length <= 1
+                                ? 0.5
+                                : index / (effortOptions.length - 1);
+                            const isFilled = index <= currentIndex && !hideFill;
+                            return (
+                              <i
+                                key={option.value}
+                                className={isFilled ? "filled" : ""}
+                                style={{ left: sliderCenterCalc(dotRatio) }}
+                              />
+                            );
+                          })}
+                        </div>
+
+                        <span
+                          className="gc-codex-picker-thumb"
+                          aria-hidden="true"
+                          style={{ left: sliderCenterCalc(sliderRatio) }}
+                        />
+
+                        {burst && (
+                          <div
+                            key={burst.id}
+                            className="gc-codex-picker-ultra-burst"
+                            data-burst-id={burst.id}
+                            style={{ left: sliderCenterCalc(burst.ratio) }}
+                            aria-hidden="true"
+                          >
+                            {ULTRA_BURST_PARTICLES.map((p) => (
+                              <span
+                                key={p.id}
+                                className="gc-codex-burst-particle"
+                                style={
+                                  {
+                                    ["--dx" as string]: p.dx,
+                                    ["--dy" as string]: p.dy,
+                                    ["--size" as string]: p.size,
+                                    ["--delay" as string]: p.delay,
+                                    color: p.color,
+                                  } as CSSProperties
+                                }
+                              />
+                            ))}
                           </div>
                         )}
+
+                        <input
+                          className="gc-codex-picker-range"
+                          type="range"
+                          min={0}
+                          max={Math.max(0, effortOptions.length - 1)}
+                          step={1}
+                          value={currentIndex}
+                          aria-label="推理强度"
+                          aria-valuetext={currentEffortText}
+                          onChange={(event) => {
+                            const nextOption = effortOptions[Number(event.target.value)];
+                            chooseEffort(nextOption?.value || effort);
+                          }}
+                        />
                       </div>
 
                       <button
@@ -705,19 +1080,27 @@ export function CodexModelReasoningPicker({
                         }
                         onClick={handleInfinityClick}
                       >
-                        <InfinityIcon size={14} strokeWidth={2.1} aria-hidden="true" />
+                        <InfinityIcon size={15} strokeWidth={2.1} aria-hidden="true" />
                       </button>
                     </div>
-
-                    {ultraHint && (
-                      <div className="gc-codex-picker-ultra-hint" role="note">
-                        <span className="gc-codex-picker-ultra-dot" aria-hidden="true" />
-                        <span>{ultraHint}</span>
-                      </div>
-                    )}
                   </>
                 ) : (
-                  <p className="gc-codex-picker-no-effort">当前模型不支持调节思考强度</p>
+                  <div className="gc-codex-picker-root-plain">
+                    <button
+                      type="button"
+                      className="gc-codex-picker-model-row"
+                      onClick={() => setView("models")}
+                    >
+                      <VendorIcon vendor={active.vendor} size={13} />
+                      <span className="gc-codex-picker-model-row-name">{active.label}</span>
+                      <ChevronRight
+                        size={13}
+                        className="gc-codex-picker-model-row-chevron"
+                        aria-hidden="true"
+                      />
+                    </button>
+                    <p className="gc-codex-picker-no-effort">当前模型不支持调节思考强度</p>
+                  </div>
                 )}
               </div>
             ) : (
