@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { CodexModelReasoningPicker } from "../CodexModelReasoningPicker";
 import type { ModelCatalogGroup } from "../../types";
 
@@ -15,6 +15,43 @@ const groups: ModelCatalogGroup[] = [
     models: [
       { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supportsEffort: true },
       { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", supportsEffort: true },
+    ],
+  },
+];
+
+const multiVendorGroups: ModelCatalogGroup[] = [
+  {
+    provider: "cli_codex",
+    name: "Codex CLI (本地代理)",
+    badge: "CLI",
+    ready: true,
+    supportsEffort: true,
+    models: [
+      {
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3 Astra",
+        supportsEffort: true,
+        effortLevels: [
+          { value: "low", label: "低" },
+          { value: "medium", label: "中" },
+          { value: "high", label: "高" },
+          { value: "xhigh", label: "极高" },
+        ],
+      },
+    ],
+  },
+  {
+    provider: "cli_agy",
+    name: "Antigravity CLI (多模型网关)",
+    badge: "AGY",
+    ready: true,
+    supportsEffort: true,
+    models: [
+      { id: "gemini-neon-low", label: "Gemini Neon (Low)", supportsEffort: true },
+      { id: "gemini-neon-medium", label: "Gemini Neon (Medium)", supportsEffort: true },
+      { id: "gemini-neon-high", label: "Gemini Neon (High)", supportsEffort: true },
+      { id: "gemini-neon-xhigh", label: "Gemini Neon (XHigh)", supportsEffort: true },
+      { id: "claude-opus-4-6", label: "Claude Opus 4.6", supportsEffort: true },
     ],
   },
 ];
@@ -47,6 +84,7 @@ describe("Codex-style model and reasoning picker", () => {
     const trigger = screen.getByRole("button", { name: "模型与思考程度" });
     expect(trigger.textContent).toContain("GPT-6.3 Astra");
     expect(trigger.textContent).toContain("高");
+    expect(trigger.querySelector("[data-vendor='openai']")).toBeTruthy();
     fireEvent.click(trigger);
 
     expect(screen.getByRole("dialog", { name: "模型与思考程度" })).toBeTruthy();
@@ -83,5 +121,190 @@ describe("Codex-style model and reasoning picker", () => {
     fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
     expect(screen.queryByRole("slider", { name: "推理强度" })).toBeNull();
     expect(screen.getAllByText("Plain").length).toBe(2);
+    expect(screen.getByText("当前模型不支持调节思考强度")).toBeTruthy();
+  });
+
+  it("renders matching vendor icon on trigger across OpenAI, Google, and Anthropic", () => {
+    const { rerender } = render(
+      <CodexModelReasoningPicker
+        groups={multiVendorGroups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="high"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "模型与思考程度" });
+    expect(trigger.querySelector("[data-vendor='openai']")).toBeTruthy();
+
+    rerender(
+      <CodexModelReasoningPicker
+        groups={multiVendorGroups}
+        provider="cli_agy"
+        model="gemini-neon-high"
+        effort="high"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    expect(trigger.querySelector("[data-vendor='google']")).toBeTruthy();
+    expect(trigger.textContent).toContain("Gemini Neon");
+    expect(trigger.textContent).not.toContain("(High)");
+
+    rerender(
+      <CodexModelReasoningPicker
+        groups={multiVendorGroups}
+        provider="cli_agy"
+        model="claude-opus-4-6"
+        effort="high"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    expect(trigger.querySelector("[data-vendor='anthropic']")).toBeTruthy();
+  });
+
+  it("aligns discrete slider fill, active dot, and thumb coordinates and marks infinity active at max", () => {
+    const { rerender } = render(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="medium"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    const fill = dialog.querySelector(".gc-codex-picker-track-fill") as HTMLElement;
+    const thumb = dialog.querySelector(".gc-codex-picker-thumb") as HTMLElement;
+    const dots = Array.from(dialog.querySelectorAll(".gc-codex-picker-track i")) as HTMLElement[];
+    const infinityBtn = screen.getByRole("button", { name: "最高思考档位" });
+
+    expect(dots).toHaveLength(4);
+    expect(fill.style.width).toBe(thumb.style.left);
+    expect(dots[1].style.left).toBe(thumb.style.left);
+    expect(dots[0].classList.contains("filled")).toBe(true);
+    expect(dots[1].classList.contains("filled")).toBe(true);
+    expect(dots[2].classList.contains("filled")).toBe(false);
+    expect(infinityBtn.classList.contains("active")).toBe(false);
+    expect(infinityBtn.getAttribute("aria-pressed")).toBe("false");
+
+    rerender(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="xhigh"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+    expect(fill.style.width).toBe(thumb.style.left);
+    expect(dots[3].style.left).toBe(thumb.style.left);
+    expect(["calc(100% - 11px)", "calc(11px + (100% - 22px) * 1)"]).toContain(thumb.style.left);
+    expect(dots[3].classList.contains("filled")).toBe(true);
+    expect(infinityBtn.classList.contains("active")).toBe(true);
+    expect(infinityBtn.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("groups models by vendor, supports vendor filter tabs, and folds cli_agy same-family variants", () => {
+    const onSelectModel = vi.fn();
+    render(
+      <CodexModelReasoningPicker
+        groups={multiVendorGroups}
+        provider="cli_agy"
+        model="gemini-neon-medium"
+        effort="xhigh"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={onSelectModel}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
+    fireEvent.click(screen.getByRole("button", { name: /Gemini Neon/ }));
+
+    // Vendor sections follow VENDOR_ORDER: OpenAI -> Google -> Anthropic
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    const sectionHeads = Array.from(dialog.querySelectorAll(".gc-codex-picker-section-head")).map(
+      (el) => el.textContent?.replace(/\d+$/, "").trim()
+    );
+    expect(sectionHeads).toEqual(["OpenAI", "Google", "Anthropic"]);
+
+    // Vendor tabs appear with folded counts (1 OpenAI + 1 folded Google family + 1 Anthropic = 3)
+    const tablist = screen.getByRole("tablist", { name: "按厂家筛选" });
+    expect(within(tablist).getByRole("tab", { name: /全部/ }).textContent).toContain("3");
+    expect(within(tablist).getByRole("tab", { name: /Google/ }).textContent).toContain("1");
+
+    // cli_agy family variants are folded into a single row and marked checked if any sibling is active
+    const radios = screen.getAllByRole("menuitemradio");
+    expect(radios).toHaveLength(3);
+    const geminiRow = screen.getByRole("menuitemradio", { name: "Gemini Neon" });
+    expect(geminiRow.getAttribute("aria-checked")).toBe("true");
+    expect(geminiRow.textContent).toContain("4 档思考");
+    expect(geminiRow.textContent).toContain("Antigravity CLI");
+    expect(geminiRow.textContent).not.toContain("(多模型网关)");
+
+    // Filter to Google hides redundant section header and narrows list
+    fireEvent.click(within(tablist).getByRole("tab", { name: /Google/ }));
+    expect(dialog.querySelectorAll(".gc-codex-picker-section-head")).toHaveLength(0);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(1);
+
+    // Selecting folded family picks the variant matching current effort ("xhigh")
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Gemini Neon" }));
+    expect(onSelectModel).toHaveBeenCalledWith("cli_agy", "gemini-neon-xhigh");
+    expect(screen.queryByRole("dialog", { name: "模型与思考程度" })).toBeNull();
+  });
+
+  it("closes globally on Escape key from anywhere in the document", () => {
+    render(
+      <CodexModelReasoningPicker
+        groups={multiVendorGroups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="high"
+        effortOptions={options}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "模型与思考程度" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("dialog", { name: "模型与思考程度" })).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "模型与思考程度" })).toBeNull();
+
+    // Also closes from inside models subpanel search input
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: /GPT-6\.3 Astra/ }));
+    const search = screen.getByPlaceholderText(/搜索 OpenAI/);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "模型与思考程度" })).toBeNull();
   });
 });
