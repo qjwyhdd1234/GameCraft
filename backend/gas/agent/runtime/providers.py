@@ -13,6 +13,7 @@ from .. import models as m
 from ..runtime_policy import AgentRuntimePolicy
 from . import context_budget as cb, evidence as ev_mod
 from .contracts import Binding
+from .provider_contracts import classify_runtime_error
 
 
 CLI_CLEANUP_SEC = 4
@@ -35,6 +36,10 @@ class PlanningFailure(RuntimeError):
         super().__init__(message)
         self.attempt = attempt
         self.diagnostic = diagnostic if diagnostic is not None else classify_planning_failure(attempt, message)
+        self.error_category = classify_runtime_error(
+            message,
+            code=str((self.diagnostic or {}).get("kind") or "") or None,
+        )
 
 
 def classify_planning_failure(attempt: dict[str, Any] | None, message: str = "") -> dict[str, Any]:
@@ -252,6 +257,10 @@ class Provider:
         image_specs: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
         attempt_id: str | None = None,
         evidence_ids: list[str | None] | tuple[str | None, ...] | None = None,
+        emit=None,
+        cli_conversation_id: str | None = None,
+        micro_fast: bool = False,
+        cancel_event=None,
     ):
         b = self.binding
         eff_attempt = str(attempt_id).strip() if attempt_id else f"att_{uuid.uuid4().hex[:12]}"
@@ -471,6 +480,8 @@ class Provider:
             send_images = tuple(send_paths)
 
             if b.provider.startswith("cli_"):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("cancelled before cli turn")
                 req_measurement = self._measure_outbound_request(
                     system,
                     prompt,
@@ -478,6 +489,22 @@ class Provider:
                     image_count=len(send_images),
                     adapter_kind="cli",
                 )
+                cli_kwargs: dict[str, Any] = dict(
+                    engine_cfg=self.engine,
+                    model=b.model,
+                    effort=b.effort,
+                    mode="ask",
+                    attached_images=list(send_images),
+                    editor_only=True,
+                    timeout=self.planning_seconds(),
+                )
+                eff_conv_id = str(cli_conversation_id or "").strip()
+                if eff_conv_id and _supports_kwarg(m.run_local_cli_turn, "cli_conversation_id"):
+                    cli_kwargs["cli_conversation_id"] = eff_conv_id
+                if callable(emit) and _supports_kwarg(m.run_local_cli_turn, "emit"):
+                    cli_kwargs["emit"] = emit
+                if micro_fast and _supports_kwarg(m.run_local_cli_turn, "micro_fast"):
+                    cli_kwargs["micro_fast"] = True
                 # Never point a planning subprocess at the game or grant write access.
                 try:
                     with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
@@ -485,17 +512,13 @@ class Provider:
                             b.provider,
                             system + "\n" + prompt,
                             Path(folder),
-                            engine_cfg=self.engine,
-                            model=b.model,
-                            effort=b.effort,
-                            mode="ask",
-                            attached_images=list(send_images),
-                            editor_only=True,
-                            timeout=self.planning_seconds(),
+                            **cli_kwargs,
                         )
                 except BaseException as exc:
                     setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
                     setattr(exc, "request_measurement", req_measurement)
+                    if not getattr(exc, "error_category", None):
+                        setattr(exc, "error_category", classify_runtime_error(exc))
                     raise
                 if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
                     err_msg = (
@@ -537,6 +560,7 @@ class Provider:
                     r.get("usage") if isinstance(r.get("usage"), dict) else None,
                     usage_src,
                 )
+                returned_conv_id = str(r.get("cli_conversation_id") or eff_conv_id or "").strip()
                 return dict(
                     r,
                     attemptId=eff_attempt,
@@ -544,6 +568,8 @@ class Provider:
                     usage_source=usage_src,
                     usage_normalized=usage_norm,
                     requestMeasurement=req_measurement,
+                    cli_conversation_id=returned_conv_id,
+                    session_reused=bool(eff_conv_id and r.get("session_reused", True)),
                 )
 
             req_measurement = self._measure_outbound_request(
@@ -554,11 +580,15 @@ class Provider:
                 adapter_kind="api",
             )
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError("cancelled before api turn")
                 async with asyncio.timeout(160):
                     res = await self._api(system, prompt, send_images)
             except BaseException as exc:
                 setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
                 setattr(exc, "request_measurement", req_measurement)
+                if not getattr(exc, "error_category", None):
+                    setattr(exc, "error_category", classify_runtime_error(exc))
                 raise
             receipt = _make_receipt(request_succeeded=True)
             return dict(

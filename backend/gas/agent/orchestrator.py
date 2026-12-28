@@ -20,6 +20,7 @@ from .runtime.journal import Journal
 from .runtime.providers import Provider
 
 from .rules import RulesStore
+from .runtime.model_session import ModelSessionManager
 from .runtime_policy import ReadOnlyToolCache, RuntimePolicyStore
 from .telemetry import AgentUsageLedger
 from .tools import _safe_project_path
@@ -772,6 +773,7 @@ class AgentOrchestrator:
         self.running = {}
         self.write_lock = asyncio.Lock()
         self.journal = Journal(db)
+        self.model_sessions = ModelSessionManager(db=self.db)
 
     async def plan_editor_task(self, session_id, prompt, **overrides):
         """Compatibility for read-only structured requests, with the same pinned provider."""

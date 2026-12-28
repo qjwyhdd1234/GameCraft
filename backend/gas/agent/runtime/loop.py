@@ -11,10 +11,12 @@ from pathlib import Path
 from .. import models as models_mod
 from ..telemetry import TurnMetricsAccumulator
 from . import (
+    adapters as adapters_mod,
     context_budget,
     delivery,
     editors as editors_mod,
     intake,
+    native_tool_schema,
     observation_summary,
     playtest,
     providers as providers_mod,
@@ -24,6 +26,15 @@ from . import (
     tools,
     transactions,
 )
+from .provider_adapter import ModelSessionHandle
+from .provider_contracts import (
+    ModelBinding,
+    ModelRequest,
+    ToolCallEnvelope,
+    classify_runtime_error,
+)
+from . import provider_events as pe_mod
+from .tool_bridge import ToolBridge
 from .telemetry import TurnTelemetry
 from .contracts import (
     Decision,
@@ -1688,6 +1699,392 @@ async def _decide_with_progress(request, status, step, started, deadline, verifi
         await asyncio.gather(ticker, return_exceptions=True)
 
 
+class _CompatSessionOpener:
+    """Minimal ProviderAdapter opener used by ModelSessionManager on the compat JSON/CLI path."""
+
+    async def open_session(self, binding: ModelBinding) -> ModelSessionHandle:
+        return ModelSessionHandle(
+            handle_id=uid("msess"),
+            binding=binding,
+            project_id="",
+            gamecraft_session_id="",
+            engine_kind="",
+        )
+
+    async def close(self, session: ModelSessionHandle) -> None:
+        session.closed = True
+
+
+def _binding_from_ctx(ctx: dict, fallback_binding) -> ModelBinding:
+    raw = ctx.get("modelBinding")
+    if isinstance(raw, dict):
+        proto = str(raw.get("protocol") or "json_compat")
+        tm = str(raw.get("toolMode") or raw.get("tool_mode") or "compat_json")
+        return ModelBinding(
+            provider_id=str(raw.get("providerId") or raw.get("provider_id") or fallback_binding.provider),
+            model_id=str(raw.get("modelId") or raw.get("model_id") or fallback_binding.model),
+            protocol=proto,
+            account_scope=raw.get("accountScope") or raw.get("account_scope"),
+            effort=raw.get("effort") or fallback_binding.effort,
+            session_id=raw.get("sessionId") or raw.get("session_id") or ctx.get("sessionId"),
+            capability_revision=str(raw.get("capabilityRevision") or raw.get("capability_revision") or "r1"),
+            tool_mode=tm,
+            speed=raw.get("speed"),
+            effort_source=str(raw.get("effortSource") or raw.get("effort_source") or "default"),
+        )
+    from ..runtime_policy import resolve_protocol_for_provider
+
+    proto = resolve_protocol_for_provider(str(fallback_binding.provider or ""), prefer_native=False)
+    return ModelBinding(
+        provider_id=str(fallback_binding.provider or ""),
+        model_id=str(fallback_binding.model or ""),
+        protocol=proto,
+        effort=str(fallback_binding.effort or "medium"),
+        session_id=ctx.get("sessionId"),
+        tool_mode="compat_json",
+    )
+
+
+async def _run_native_adapter_loop(
+    *,
+    agent,
+    ctx: dict,
+    req: dict,
+    adapter,
+    model_binding: ModelBinding,
+    session_handle: ModelSessionHandle,
+    session_reused: bool,
+    model_sessions,
+    policy,
+    turn_tel: TurnTelemetry,
+    acc,
+    emit,
+    status,
+    cancel_event,
+    history: list[dict],
+    events: list[dict],
+    verified_writes: list[dict],
+    unresolved_failures: list[dict],
+    start: float,
+) -> dict:
+    """Provider-agnostic native tool-calling loop strictly gated through ToolBridge."""
+    pid = str(ctx.get("projectId") or "")
+    sid = str(ctx.get("sessionId") or "")
+    rid = str(ctx.get("runId") or "")
+    bridge = ToolBridge(max_parallel_reads=4)
+    tool_defs = native_tool_schema.build_catalog_tool_definitions(ctx)
+    tool_catalog_ref = native_tool_schema.compute_tool_catalog_ref(tool_defs)
+    ev_seq = 0
+    model_total_sec = 0.0
+    tool_total_sec = 0.0
+    valid = 0
+    exit_kind = "budget"
+    state = ""
+    reply = ""
+    outcome = ""
+    error_reason = ""
+    first_text_emitted = False
+
+    def _next_seq() -> int:
+        nonlocal ev_seq
+        ev_seq += 1
+        return ev_seq
+
+    async def _emit_me(ev) -> None:
+        await emit(ev.to_dict())
+
+    await _emit_me(
+        pe_mod.make_session_started(
+            turn_id=rid,
+            session_id=sid,
+            provider_id=model_binding.provider_id,
+            model_id=model_binding.model_id,
+            protocol=model_binding.protocol,
+            reused=session_reused,
+            seq=_next_seq(),
+        )
+    )
+    await _emit_me(
+        pe_mod.make_turn_started(
+            turn_id=rid,
+            session_id=sid,
+            effort=model_binding.effort,
+            tool_mode="native",
+            seq=_next_seq(),
+        )
+    )
+
+    # Compact projection: recent history summary + tool catalog ref (no raw skill/memory dumps).
+    ctx_proj = {
+        "historyCount": len(history),
+        "recentHistory": history[-6:],
+        "mode": ctx.get("mode", "agent"),
+        "readOnly": intake.read_only(ctx),
+        "toolCount": len(tool_defs),
+        "tools": tool_defs,
+    }
+    if ctx.get("memorySummary"):
+        ctx_proj["memorySummary"] = str(ctx.get("memorySummary"))[:2000]
+
+    for step in range(1, policy.max_steps_per_turn + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                await adapter.cancel(session_handle, "user_cancelled")
+            except Exception:
+                pass
+            await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+            turn_tel.record_error_category("CANCELLED")
+            exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
+            break
+
+        model_req = ModelRequest(
+            turn_id=rid,
+            project_id=pid,
+            session_id=sid,
+            user_text=str(req.get("user_text") or "") if step == 1 else "",
+            engine_kind=str(ctx.get("engineKind") or "roblox"),
+            project_root=str(ctx.get("projectRoot") or ""),
+            scope_epoch=str(ctx.get("scopeEpoch") or ""),
+            source_revision=str(ctx.get("sourceRevision") or ""),
+            context_projection=ctx_proj,
+            tool_catalog_ref=tool_catalog_ref,
+            attachments=[],
+            response_mode="native",
+            effort=model_binding.effort,
+            max_output_tokens=int(getattr(policy, "output_reserve_tokens", 8192) or 8192),
+            continuation=step > 1,
+        )
+
+        pending_calls: list[ToolCallEnvelope] = []
+        text_chunks: list[str] = []
+        turn_error: dict | None = None
+        turn_cancelled = False
+        m_start = time.perf_counter()
+        m_mono = time.monotonic()
+        try:
+            async for ev in adapter.run_turn(session_handle, model_req):
+                if cancel_event is not None and cancel_event.is_set():
+                    turn_cancelled = True
+                    try:
+                        await adapter.cancel(session_handle, "user_cancelled")
+                    except Exception:
+                        pass
+                    break
+                await _emit_me(ev)
+                if ev.type == "model_text_delta":
+                    chunk = str(ev.payload.get("text") or "")
+                    if chunk:
+                        text_chunks.append(chunk)
+                        if not first_text_emitted:
+                            first_text_emitted = True
+                            turn_tel.mark_event("firstModelText")
+                            turn_tel.mark_first_useful()
+                            turn_tel.mark_first_user_visible("text")
+                elif ev.type == "model_status":
+                    lbl = str(ev.payload.get("message") or "").strip()
+                    if lbl:
+                        await status(lbl)
+                elif ev.type == "model_tool_call":
+                    call_id = str(ev.payload.get("callId") or ev.payload.get("call_id") or uid("call"))
+                    t_name = str(ev.payload.get("name") or "").strip()
+                    t_args = ev.payload.get("arguments")
+                    idem_key = f"{rid}:{call_id}:{t_name}"
+                    pending_calls.append(
+                        ToolCallEnvelope(
+                            call_id=call_id,
+                            provider_call_id=str(ev.payload.get("providerCallId") or call_id),
+                            name=t_name,
+                            arguments=t_args if isinstance(t_args, dict) else {},
+                            project_id=pid,
+                            session_id=sid,
+                            scope_epoch=str(ctx.get("scopeEpoch") or ""),
+                            source_revision=str(ctx.get("sourceRevision") or ""),
+                            idempotency_key=idem_key,
+                            origin=str(ev.payload.get("origin") or "model_native"),
+                        )
+                    )
+                elif ev.type == "model_usage":
+                    inp = ev.payload.get("inputTokens")
+                    out_t = ev.payload.get("outputTokens")
+                    cache_t = ev.payload.get("cacheReadTokens")
+                    acc.add_usage(
+                        {"prompt_tokens": inp, "completion_tokens": out_t, "cached_tokens": cache_t},
+                        source=model_binding.protocol,
+                        model=model_binding.model_id,
+                        attempt_id=f"{rid}_s{step}",
+                    )
+                    turn_tel.record_provider(
+                        provider=model_binding.provider_id,
+                        model=model_binding.model_id,
+                        started_at=m_start,
+                        ended_at=time.perf_counter(),
+                        prompt_tokens=inp,
+                        completion_tokens=out_t,
+                        cached_tokens=cache_t,
+                        usage_source=model_binding.protocol,
+                        provider_reported=any(v is not None for v in (inp, out_t, cache_t)),
+                        attempt_id=f"{rid}_s{step}",
+                        decision_step=step,
+                        ok=True,
+                    )
+                elif ev.type == "model_error":
+                    turn_error = dict(ev.payload)
+                    break
+                elif ev.type == "model_cancelled":
+                    turn_cancelled = True
+                    break
+                elif ev.type == "model_turn_completed":
+                    break
+        except asyncio.CancelledError:
+            turn_cancelled = True
+            try:
+                await adapter.cancel(session_handle, "user_cancelled")
+            except Exception:
+                pass
+        except BaseException as exc:
+            err_cat = getattr(exc, "error_category", None) or classify_runtime_error(exc)
+            err_msg = str(exc)[:400] or type(exc).__name__
+            turn_error = {"errorCategory": err_cat, "message": err_msg}
+            await _emit_me(
+                pe_mod.make_error(turn_id=rid, session_id=sid, message=err_msg, code=err_cat, seq=_next_seq())
+            )
+        finally:
+            model_total_sec += time.monotonic() - m_mono
+
+        if model_sessions is not None and session_handle.native_session_id:
+            model_sessions.record_native_session(session_handle, session_handle.native_session_id)
+
+        if turn_cancelled:
+            await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+            turn_tel.record_error_category("CANCELLED")
+            exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
+            break
+
+        if turn_error is not None:
+            err_cat = str(turn_error.get("errorCategory") or classify_runtime_error(str(turn_error.get("message") or "")))
+            err_msg = str(turn_error.get("message") or "模型调用失败")[:450]
+            turn_tel.record_error_category(err_cat)
+            if model_sessions is not None:
+                if err_cat == "PROVIDER_AUTH":
+                    model_sessions.handle_auth_failure(sid, err_msg, project_id=pid)
+                elif err_cat in ("SESSION_INVALID", "CONTEXT_EXPIRED"):
+                    model_sessions.invalidate(sid, err_msg, project_id=pid)
+            exit_kind, state, reply, error_reason = "error", "blocked", err_msg, err_msg
+            turn_tel.mark_first_user_visible("error")
+            break
+
+        valid += 1
+        if pending_calls:
+            for ce in pending_calls:
+                await emit({"type": "tool_start", "id": f"{rid}_{step}_{ce.call_id}", "tool": ce.name, "detail": tools.LABELS.get(ce.name, ce.name)})
+            t_mono = time.monotonic()
+            t_perf = time.perf_counter()
+            res_envs = await bridge.execute_batch(
+                agent,
+                ctx,
+                pending_calls,
+                step=step,
+                cancel_event=cancel_event,
+            )
+            t_end_perf = time.perf_counter()
+            tool_total_sec += time.monotonic() - t_mono
+            for ce, re_env in zip(pending_calls, res_envs):
+                eff = infer_operation_effect(ce.name, ce.arguments)
+                tgt = infer_operation_target(ce.name, ce.arguments, re_env.data)
+                turn_tel.record_tool(
+                    tool=ce.name,
+                    effect=eff,
+                    started_at=t_perf,
+                    ended_at=t_end_perf,
+                    ok=re_env.ok,
+                    call_id=ce.call_id,
+                )
+                ev_item = dict(
+                    tool=ce.name,
+                    ok=re_env.ok,
+                    summary=re_env.summary[:460],
+                    verified=re_env.verified,
+                    mutated=re_env.mutated,
+                    callId=ce.call_id,
+                    target=tgt,
+                    effect=eff,
+                )
+                events.append(ev_item)
+                agent.journal.event(rid, "tool", ev_item)
+                await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
+                await _emit_me(
+                    pe_mod.make_tool_result(
+                        turn_id=rid,
+                        session_id=sid,
+                        call_id=ce.call_id,
+                        ok=re_env.ok,
+                        status=re_env.status,
+                        summary=re_env.summary,
+                        error_code=re_env.error_code,
+                        operation_id=re_env.operation_id,
+                        undoable=re_env.undoable,
+                        seq=_next_seq(),
+                    )
+                )
+                if re_env.mutated and re_env.verified:
+                    verified_writes.append(
+                        dict(
+                            id=ce.call_id,
+                            callId=ce.call_id,
+                            projectId=pid,
+                            tool=ce.name,
+                            target=tgt,
+                            effect=eff,
+                            undoToken="host_managed" if re_env.undoable else None,
+                            runId=rid,
+                        )
+                    )
+                    turn_tel.mark_milestone("write")
+                elif not re_env.ok:
+                    unresolved_failures.append(
+                        dict(
+                            tool=ce.name,
+                            target=tgt,
+                            errorCode=re_env.error_code or "TOOL_EXECUTION_FAILED",
+                            effect=eff,
+                            status=re_env.status,
+                            mutated=re_env.mutated,
+                            projectId=pid,
+                            summary=re_env.summary,
+                            reason=re_env.summary,
+                            callId=ce.call_id,
+                            runId=rid,
+                        )
+                    )
+                await adapter.submit_tool_result(session_handle, re_env)
+            if cancel_event is not None and cancel_event.is_set():
+                await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+                turn_tel.record_error_category("CANCELLED")
+                exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
+                break
+            continue
+
+        reply = "".join(text_chunks).strip()
+        exit_kind = "finish"
+        outcome = "completed" if verified_writes else "answer"
+        break
+    else:
+        exit_kind = "budget"
+        reply = "已达到本轮决策步数上限，停止新增操作。"
+        error_reason = reply
+
+    return {
+        "exit_kind": exit_kind,
+        "state": state,
+        "reply": reply,
+        "outcome": outcome,
+        "error_reason": error_reason,
+        "valid": valid,
+        "model_total_sec": model_total_sec,
+        "tool_total_sec": tool_total_sec,
+    }
+
+
 async def decide(client, prompt, acc, ctx, agent):
     prompt_breakdown = ctx.pop("_currentPromptBreakdown", None)
     attempt = uid("attempt")
@@ -1764,7 +2161,7 @@ async def decide(client, prompt, acc, ctx, agent):
     agent.journal.event(ctx["runId"], "model.request", req_meta)
     start = time.monotonic()
     ask_kwargs: dict = {}
-    if image_specs:
+    if image_specs or ctx.get("_cliConversationId") or ctx.get("_cancelEvent") is not None or callable(ctx.get("_cliEmitBridge")):
         try:
             import inspect
 
@@ -1776,12 +2173,20 @@ async def decide(client, prompt, acc, ctx, agent):
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
-            if accepts_var_kw or "image_specs" in sig.parameters:
-                ask_kwargs["image_specs"] = image_specs
-            if accepts_var_kw or "attempt_id" in sig.parameters:
-                ask_kwargs["attempt_id"] = attempt
-            if accepts_var_kw or "evidence_ids" in sig.parameters:
-                ask_kwargs["evidence_ids"] = evidence_ids
+            if image_specs:
+                if accepts_var_kw or "image_specs" in sig.parameters:
+                    ask_kwargs["image_specs"] = image_specs
+                if accepts_var_kw or "attempt_id" in sig.parameters:
+                    ask_kwargs["attempt_id"] = attempt
+                if accepts_var_kw or "evidence_ids" in sig.parameters:
+                    ask_kwargs["evidence_ids"] = evidence_ids
+            cli_cid = str(ctx.get("_cliConversationId") or "").strip()
+            if cli_cid and (accepts_var_kw or "cli_conversation_id" in sig.parameters):
+                ask_kwargs["cli_conversation_id"] = cli_cid
+            if ctx.get("_cancelEvent") is not None and (accepts_var_kw or "cancel_event" in sig.parameters):
+                ask_kwargs["cancel_event"] = ctx["_cancelEvent"]
+            if callable(ctx.get("_cliEmitBridge")) and (accepts_var_kw or "emit" in sig.parameters):
+                ask_kwargs["emit"] = ctx["_cliEmitBridge"]
         except (TypeError, ValueError):
             pass
     t_tel_start = time.perf_counter()
@@ -1895,6 +2300,14 @@ async def decide(client, prompt, acc, ctx, agent):
             reported_model=result.get("reported_model"),
             attempt_id=attempt,
         )
+    if isinstance(result, dict):
+        new_cli_cid = str(result.get("cli_conversation_id") or "").strip()
+        if new_cli_cid:
+            ctx["_cliConversationId"] = new_cli_cid
+            ms_mgr = ctx.get("_modelSessionManager")
+            ms_handle = ctx.get("_modelSessionHandle")
+            if ms_mgr is not None and ms_handle is not None:
+                ms_mgr.record_native_session(ms_handle, new_cli_cid)
     agent.journal.event(
         ctx["runId"],
         "model.response",
@@ -2102,6 +2515,8 @@ async def run(agent, req):
                 "provider_override",
                 "model_override",
                 "effort_override",
+                "speed",
+                "tool_mode",
                 "feature_build",
                 "preview_only",
             )
@@ -3258,7 +3673,106 @@ async def run(agent, req):
                 ctx["instruction"] = "\n".join([req["user_text"], *edits])
                 ctx["pendingSteerNoteIds"] = [_steer_note_id(n) for n in pending_steer_notes]
 
-        for step in range(1, policy.max_steps_per_turn + 1):
+        model_binding_obj = _binding_from_ctx(ctx, binding)
+        provider_caps_dict = ctx.get("providerCapabilities") if isinstance(ctx.get("providerCapabilities"), dict) else {}
+        model_sessions = getattr(agent, "model_sessions", None)
+        cancel_event = req.get("cancel_event") or req.get("cancelEvent") or ctx.get("cancelEvent")
+        if cancel_event is not None:
+            ctx["_cancelEvent"] = cancel_event
+        injected_adapter = req.get("provider_adapter") or req.get("providerAdapter") or ctx.get("providerAdapter")
+        req_tool_mode = str(req.get("tool_mode") or req.get("toolMode") or model_binding_obj.tool_mode or "").strip().lower()
+        use_native_loop = bool(
+            injected_adapter is not None
+            or (req_tool_mode == "native" and provider_caps_dict.get("nativeToolCalls"))
+        )
+        session_handle = None
+        session_reused = False
+        if use_native_loop:
+            active_adapter = injected_adapter
+            if active_adapter is None:
+                active_adapter = adapters_mod.create_provider_adapter(
+                    model_binding_obj,
+                    engine_cfg=agent.config_store.load().get("engine") or {},
+                    fallback_provider=client,
+                )
+            if model_sessions is not None:
+                session_handle, session_reused = await model_sessions.acquire(
+                    active_adapter,
+                    model_binding_obj,
+                    project_id=pid,
+                    session_id=sid,
+                    engine_kind=str(ctx.get("engineKind") or "roblox"),
+                    scope_epoch=str(ctx.get("scopeEpoch") or ""),
+                )
+            else:
+                session_handle = await active_adapter.open_session(model_binding_obj)
+            turn_tel.record_model_binding(model_binding_obj, provider_caps_dict, session_reused=session_reused)
+            native_out = await _run_native_adapter_loop(
+                agent=agent,
+                ctx=ctx,
+                req=req,
+                adapter=active_adapter,
+                model_binding=model_binding_obj,
+                session_handle=session_handle,
+                session_reused=session_reused,
+                model_sessions=model_sessions,
+                policy=policy,
+                turn_tel=turn_tel,
+                acc=acc,
+                emit=emit,
+                status=status,
+                cancel_event=cancel_event,
+                history=history,
+                events=events,
+                verified_writes=verified_writes,
+                unresolved_failures=unresolved_failures,
+                start=start,
+            )
+            exit_kind = native_out["exit_kind"]
+            state = native_out["state"]
+            reply = native_out["reply"]
+            outcome = native_out["outcome"]
+            error_reason = native_out["error_reason"]
+            valid = native_out["valid"]
+            model_total_sec = native_out["model_total_sec"]
+            tool_total_sec = native_out["tool_total_sec"]
+            loop_steps = range(0)
+        else:
+            if model_sessions is not None:
+                session_handle, session_reused = await model_sessions.acquire(
+                    _CompatSessionOpener(),
+                    model_binding_obj,
+                    project_id=pid,
+                    session_id=sid,
+                    engine_kind=str(ctx.get("engineKind") or "roblox"),
+                    scope_epoch=str(ctx.get("scopeEpoch") or ""),
+                )
+                ctx["_modelSessionManager"] = model_sessions
+                ctx["_modelSessionHandle"] = session_handle
+                if session_handle.native_session_id:
+                    ctx["_cliConversationId"] = session_handle.native_session_id
+            turn_tel.record_model_binding(model_binding_obj, provider_caps_dict, session_reused=session_reused)
+            await emit(
+                pe_mod.make_session_started(
+                    turn_id=rid,
+                    session_id=sid,
+                    provider_id=model_binding_obj.provider_id,
+                    model_id=model_binding_obj.model_id,
+                    protocol=model_binding_obj.protocol,
+                    reused=session_reused,
+                ).to_dict()
+            )
+            await emit(
+                pe_mod.make_turn_started(
+                    turn_id=rid,
+                    session_id=sid,
+                    effort=model_binding_obj.effort,
+                    tool_mode=model_binding_obj.tool_mode,
+                ).to_dict()
+            )
+            loop_steps = range(1, policy.max_steps_per_turn + 1)
+
+        for step in loop_steps:
             await _drain_and_consume_steers()
             if vp_stream is not None and hasattr(vp_stream, "get_highlight_snapshot"):
                 cur_hl, cur_hl_ver, ev_obj = vp_stream.get_highlight_snapshot()
@@ -4584,21 +5098,30 @@ async def run(agent, req):
                     reply = summary
                     break
         else:
-            exit_kind = "budget"
-            budget_report, reply = _build_budget_report(
-                stop_reason="step_budget",
-                step=policy.max_steps_per_turn,
-                policy=policy,
-                tokens_used=int(acc.finalize().get("totalTokens") or 0),
-                elapsed_sec=time.monotonic() - start,
-                events=events,
-                unresolved_failures=unresolved_failures,
-                goals=turn_goals,
-                verified_writes=verified_writes,
-            )
-            error_reason = reply
+            if not use_native_loop:
+                exit_kind = "budget"
+                budget_report, reply = _build_budget_report(
+                    stop_reason="step_budget",
+                    step=policy.max_steps_per_turn,
+                    policy=policy,
+                    tokens_used=int(acc.finalize().get("totalTokens") or 0),
+                    elapsed_sec=time.monotonic() - start,
+                    events=events,
+                    unresolved_failures=unresolved_failures,
+                    goals=turn_goals,
+                    verified_writes=verified_writes,
+                )
+                error_reason = reply
     except (TimeoutError, providers_mod.PlanningFailure) as exc:
         timed_out = isinstance(exc, TimeoutError) or exc.diagnostic.get("kind") == "timeout"
+        err_cat = "PROVIDER_TIMEOUT" if timed_out else (getattr(exc, "error_category", None) or classify_runtime_error(exc))
+        turn_tel.record_error_category(err_cat)
+        ms_mgr = ctx.get("_modelSessionManager")
+        if ms_mgr is not None:
+            if err_cat == "PROVIDER_AUTH":
+                ms_mgr.handle_auth_failure(sid, str(exc)[:200], project_id=pid)
+            elif err_cat in ("SESSION_INVALID", "CONTEXT_EXPIRED"):
+                ms_mgr.invalidate(sid, str(exc)[:200], project_id=pid)
         exit_kind, state = ("timeout" if timed_out else "error"), "blocked"
         if timed_out:
             wait_note = "本轮等待超时，已停止后续操作。"
@@ -4610,14 +5133,26 @@ async def run(agent, req):
         else:
             reply = str(exc)[:490] or type(exc).__name__
         error_reason = reply
+        await emit(pe_mod.make_error(turn_id=rid, session_id=sid, message=reply, code=err_cat).to_dict())
         turn_tel.mark_first_user_visible("error")
     except asyncio.CancelledError:
+        turn_tel.record_error_category("CANCELLED")
+        await emit(pe_mod.make_cancelled(turn_id=rid, session_id=sid).to_dict())
         exit_kind, state = "cancelled", "cancelled"
         reply = "已停止后续操作。"
     except Exception as exc:
+        err_cat = getattr(exc, "error_category", None) or classify_runtime_error(exc)
+        turn_tel.record_error_category(err_cat)
+        ms_mgr = ctx.get("_modelSessionManager")
+        if ms_mgr is not None:
+            if err_cat == "PROVIDER_AUTH":
+                ms_mgr.handle_auth_failure(sid, str(exc)[:200], project_id=pid)
+            elif err_cat in ("SESSION_INVALID", "CONTEXT_EXPIRED"):
+                ms_mgr.invalidate(sid, str(exc)[:200], project_id=pid)
         exit_kind, state = "error", "blocked"
         reply = str(exc)[:490] or type(exc).__name__
         error_reason = reply
+        await emit(pe_mod.make_error(turn_id=rid, session_id=sid, message=reply, code=err_cat).to_dict())
         turn_tel.mark_first_user_visible("error")
     finally:
         agent.running.pop(sid, None)
