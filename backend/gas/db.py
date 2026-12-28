@@ -135,6 +135,22 @@ class StudioDB:
             scols = {row[1] for row in con.execute("PRAGMA table_info(sessions)").fetchall()}
             if "gemini_web_url" not in scols:
                 con.execute("ALTER TABLE sessions ADD COLUMN gemini_web_url TEXT NOT NULL DEFAULT ''")
+            # Non-breaking R4 migration: provider-agnostic persistent model session metadata
+            _model_session_cols = (
+                ("provider_id", "TEXT DEFAULT ''"),
+                ("model_id", "TEXT DEFAULT ''"),
+                ("protocol", "TEXT DEFAULT ''"),
+                ("effort", "TEXT DEFAULT ''"),
+                ("binding_fingerprint", "TEXT DEFAULT ''"),
+                ("capability_revision", "TEXT DEFAULT ''"),
+                ("native_session_id", "TEXT DEFAULT ''"),
+                ("last_resumed_at", "TEXT DEFAULT ''"),
+                ("session_status", "TEXT DEFAULT 'active'"),
+                ("invalidated_reason", "TEXT DEFAULT ''"),
+            )
+            for col_name, col_def in _model_session_cols:
+                if col_name not in scols:
+                    con.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
             con.commit()
 
     # -- Sessions --
@@ -203,6 +219,85 @@ class StudioDB:
             con.execute("UPDATE snapshots SET session_id = '' WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             con.commit()
+
+    def get_model_session_meta(self, session_id: str) -> dict[str, Any] | None:
+        """Read persistent model session binding metadata for one GameCraft session."""
+        with closing(self._connect()) as con:
+            row = con.execute(
+                """
+                SELECT id, project_id, provider_id, model_id, protocol, effort,
+                       binding_fingerprint, capability_revision, native_session_id,
+                       cli_conversation_id, last_resumed_at, session_status,
+                       invalidated_reason, updated_at
+                FROM sessions WHERE id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["session_id"] = d.pop("id")
+        return d
+
+    def update_model_session_meta(self, session_id: str, **fields: Any) -> dict[str, Any] | None:
+        """Update persistent model session metadata columns without touching legacy fields unless requested."""
+        allowed = {
+            "provider_id": "provider_id",
+            "providerId": "provider_id",
+            "model_id": "model_id",
+            "modelId": "model_id",
+            "protocol": "protocol",
+            "effort": "effort",
+            "binding_fingerprint": "binding_fingerprint",
+            "bindingFingerprint": "binding_fingerprint",
+            "capability_revision": "capability_revision",
+            "capabilityRevision": "capability_revision",
+            "native_session_id": "native_session_id",
+            "nativeSessionId": "native_session_id",
+            "cli_conversation_id": "cli_conversation_id",
+            "cliConversationId": "cli_conversation_id",
+            "last_resumed_at": "last_resumed_at",
+            "lastResumedAt": "last_resumed_at",
+            "session_status": "session_status",
+            "sessionStatus": "session_status",
+            "invalidated_reason": "invalidated_reason",
+            "invalidatedReason": "invalidated_reason",
+        }
+        updates: dict[str, str] = {}
+        for k, v in fields.items():
+            col = allowed.get(k)
+            if col is None:
+                continue
+            updates[col] = "" if v is None else str(v)
+        if not updates:
+            return self.get_model_session_meta(session_id)
+        set_clauses = [f"{col} = ?" for col in updates]
+        values: list[Any] = list(updates.values())
+        set_clauses.append("updated_at = ?")
+        values.append(_now_iso())
+        values.append(session_id)
+        with closing(self._connect()) as con:
+            con.execute(f"UPDATE sessions SET {', '.join(set_clauses)} WHERE id = ?", values)
+            con.commit()
+        return self.get_model_session_meta(session_id)
+
+    def invalidate_model_session(
+        self,
+        session_id: str,
+        reason: str,
+        *,
+        status: str = "invalidated",
+    ) -> dict[str, Any] | None:
+        """Mark persistent model session unusable and clear resumable native_session_id/fingerprint."""
+        clean_status = str(status or "invalidated").strip() or "invalidated"
+        clean_reason = str(reason or "").strip()[:240]
+        return self.update_model_session_meta(
+            session_id,
+            native_session_id="",
+            binding_fingerprint="",
+            session_status=clean_status,
+            invalidated_reason=clean_reason,
+        )
 
     # -- Messages --
     def add_message(
