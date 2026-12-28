@@ -64,6 +64,16 @@ function renderLiveChatPane(extra?: Partial<React.ComponentProps<typeof ChatPane
 describe("Inline activity in the conversation", () => {
   afterEach(() => { cleanup(); vi.useRealTimers(); });
 
+  it("presents Web tool activity without exposing implementation ids", () => {
+    renderLiveChatPane({ streamRequestId: "r", modelRuntimeState: createInitialModelTurnLiveState(),
+      liveTools: [{ id: "x", tool: "web.build", status: "ok", detail: "web_build · web_12345", summary: "web_12345" },
+                  { id: "y", tool: "web_observe_frame", status: "running" }] });
+    fireEvent.click(screen.getByRole("button", {name: "正在执行"}));
+    expect(screen.getByTestId("activity-steps").textContent).toContain("构建游戏");
+    expect(screen.getByTestId("activity-steps").textContent).toContain("查看游戏画面");
+    expect(document.body.textContent).not.toMatch(/web[._]/);
+  });
+
   it("opens one current-turn disclosure through thinking, concurrent tools and new model text", () => {
     const base=createInitialModelTurnLiveState();
     const view=renderLiveChatPane({streamRequestId:"r1",modelRuntimeState:base});
@@ -225,6 +235,17 @@ describe("Batch R5-UI: Standard model_* streaming event & cancel state machine",
       strategy: "confirm_high_risk", pendingOperationId: "new", operationReceipt: { ...receipt, status: "awaiting_approval" },
     }, onConfirmPendingIntent: vi.fn() });
     expect(screen.getAllByText("核验成功")).toHaveLength(2);
+  });
+
+  it("keeps a single high-risk approval with no generic bypass on the same message", () => {
+    const receipt = {operationId:"op",turnId:"turn",projectId:"proj_stream",sessionId:"sess_stream",
+      status:"awaiting_approval",mutated:false,pendingOperationId:"pending",pendingApproval:{id:"pending",state:"pending"}};
+    renderLiveChatPane({sending:false, onConfirmPendingIntent:vi.fn(), messages:[{
+      id:"a",role:"assistant",session_id:"sess_stream",content:"请确认这次操作。",created_at:"",
+      tool_events:[],pick_ids:[],meta:{operationReceipt:receipt}
+    }],liveIntentResolution:{strategy:"confirm_high_risk",pendingOperationId:"pending",operationReceipt:receipt}});
+    expect(screen.getByTestId("intent-btn-confirm-high-risk")).toBeTruthy();
+    expect(screen.queryByTestId("receipt-btn-approve")).toBeNull();
   });
 
   it("does not turn the host's initial neutral intent or private notes into a chat message", () => {

@@ -95,7 +95,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
   const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [runtimeState, setRuntimeState] = useState<RuntimeReadiness>("idle");
   const [runtimeError, setRuntimeError] = useState<string>("");
-  const [appChangeNote, setAppChangeNote] = useState<string>("");
+  const [appChangeNote, setAppChangeNote] = useState("");
   const [exportChoiceOpen, setExportChoiceOpen] = useState<boolean>(false);
   const [pinnedPreview, setPinnedPreview] = useState<{
     url: string;
@@ -331,7 +331,9 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
           })
         ) {
           lastAppliedChangeSeqRef.current = data.evidence.inputSeq;
-          setAppChangeNote(`${data.evidence.kind}:${data.evidence.target} (${String(data.evidence.before)} -> ${String(data.evidence.after)})`);
+          const { before, after } = data.evidence;
+          const note = String(before).slice(0, 64) + " -> " + String(after).slice(0, 64);
+          setAppChangeNote(/\b(?:web_|user_preview)/i.test(note) ? "" : note);
           setRuntimeState((prev) => (prev === "error" ? "error" : "app_changed"));
         }
       }
@@ -545,7 +547,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
       const res = await api.exportWebProject(projectId, artifactId);
       if (res?.state) onStateChange(res.state);
       if (res?.ok) {
-        onToast(`已导出可独立运行游戏包：${res?.export?.exportZipPath || ""}`);
+        onToast(`游戏包已导出，可在导出文件夹中查看`);
       } else {
         onToast(res?.export?.error || "导出 Web 游戏包失败");
       }
@@ -595,12 +597,11 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     }
   };
 
-  const shortRev = (rev?: string) => (rev ? rev.slice(0, 8) : "—");
   const ownerLabel =
     inputOwner === "user"
-      ? `用户试玩 (#${inputEpoch})`
+      ? `用户试玩`
       : inputOwner === "ai"
-      ? `AI 控制 (#${inputEpoch})`
+      ? `AI 控制`
       : "未接管";
 
   const statusText = !running
@@ -634,39 +635,22 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
     : "";
 
   return (
-    <div className="web-preview-pane" data-testid="web-game-preview-pane">
+    <div className="web-preview-pane" data-testid="web-game-preview-pane"
+      data-client-ack={effectiveLastClientAckSeq} data-input-epoch={inputEpoch}>
       {/* Top Status & Control Bar */}
       <div className="web-preview-header">
         <div className="web-preview-status-group">
           <span
             className={`web-status-pill ${statusClass}`}
             data-testid="web-runtime-status"
-            title={appChangeNote || statusText}
+            title={runtimeState === "app_changed" && appChangeNote ? appChangeNote : statusText}
           >
             <span className="web-status-dot" />
             {statusText}
           </span>
-          {webState?.artifactId && (
-            <span className="web-meta-chip" title={`Artifact: ${webState.artifactId}`}>
-              {webState.artifactId}
-            </span>
-          )}
-          <span
-            className="web-meta-chip"
-            data-testid="web-instance-kind"
-            title="当前为用户交互预览实例，与独立验证实例隔离"
-          >
-            user_preview · gen {webState?.lifecycleGen || 0}
-          </span>
-          <span
-            className="web-meta-chip"
-            title={`运行修订: ${webState?.sourceRevision || "无"} / 当前源码: ${webState?.currentSourceRevision || "无"}`}
-          >
-            rev {shortRev(running ? webState?.sourceRevision : webState?.currentSourceRevision)}
-          </span>
-          <span className={`web-owner-chip owner-${effectiveFocusOwner}`} data-testid="web-focus-owner">
-            <Hand size={11} /> {effectiveUserTakenOver ? `用户接管 (#${inputEpoch})` : ownerLabel}
-          </span>
+          {running && (effectiveUserTakenOver || inputOwner === "ai") && <span className={`web-owner-chip owner-${effectiveFocusOwner}`} data-testid="web-focus-owner">
+            <Hand size={11} /> {effectiveUserTakenOver ? `用户接管` : ownerLabel}
+          </span>}
           {running && (
             <span
               className="web-meta-chip"
@@ -678,15 +662,6 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
                 : effectivePageConnected === false
                   ? "未连接页面"
                   : "等待页面连接"}
-            </span>
-          )}
-          {effectiveLastClientAckSeq !== undefined && (
-            <span
-              className="web-meta-chip"
-              data-testid="web-client-ack-badge"
-              title="最近一次真实客户端确认派发的输入序号"
-            >
-              ACK #{effectiveLastClientAckSeq}
             </span>
           )}
           {hasNewBuildDuringTakeover ? (
@@ -748,6 +723,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
             </button>
           )}
 
+          {running && <>
           <button
             type="button"
             className="btn btn-ghost sm"
@@ -755,7 +731,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
             disabled={Boolean(busyAction) || !projectId}
             title="从最新源码重新构建不可变快照并刷新预览"
           >
-            <RefreshCw size={12} className={busyAction === "reload" ? "spin" : ""} /> 重建刷新
+            <RefreshCw size={12} className={busyAction === "reload" ? "spin" : ""} /> 刷新试玩
           </button>
 
           <button
@@ -778,6 +754,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
           >
             <ExternalLink size={12} /> 独立窗口
           </button>
+          </>}
 
           <button
             type="button"
@@ -789,24 +766,10 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
             <Download size={12} /> 导出 ZIP
           </button>
 
-          <button
-            type="button"
-            className="btn btn-ghost sm"
-            onClick={handleOpenExportDir}
-            disabled={!projectId}
-            title="在文件管理器中打开导出目录"
-          >
-            <FolderOpen size={12} /> 目录
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost sm"
-            onClick={() => void releaseUserControl(true)}
-            title="释放游戏焦点并返回左侧对话输入框"
-          >
+          {isUserControl && <button type="button" className="btn btn-ghost sm"
+            onClick={() => void releaseUserControl(true)}>
             <MessageSquare size={12} /> 返回对话
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -821,7 +784,7 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
               onClick={() => void doExport(webState.artifactId)}
               disabled={Boolean(busyAction)}
             >
-              导出正在试玩的版本 ({webState.artifactId})
+              导出正在试玩的版本
             </button>
             <button
               type="button"
@@ -913,46 +876,28 @@ export const WebGamePreviewPane: React.FC<WebGamePreviewPaneProps> = ({
             <h3>{projectName || "Web 游戏项目"}</h3>
             <p>
               {webState?.hasIndexHtml
-                ? `已检测到 ${webState.fileCount || 0} 个工程文件，点击下方按钮立即构建并在隔离沙盒中试玩。`
-                : "当前项目尚未生成 index.html，可先在左侧对话让 AI 创建或修改游戏，再一键试玩。"}
+                ? "游戏文件已就绪。点击「运行试玩」查看效果。"
+                : "在左侧描述游戏。生成后，就能在这里试玩。"}
             </p>
-            <div className="web-empty-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleStart}
-                disabled={Boolean(busyAction) || !projectId}
-              >
-                <Play size={14} /> {busyAction === "start" ? "正在构建启动..." : "构建并开始试玩"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => void releaseUserControl(true)}
-              >
-                <MessageSquare size={14} /> 返回对话继续开发
-              </button>
-            </div>
           </div>
         )}
       </div>
 
       {/* Footer Info Bar */}
-      <div className="web-preview-footer">
+      {(running || webState?.lastExportZipPath) && <div className="web-preview-footer">
         <span>
-          隔离沙盒预览 · {running ? webState?.url : "未占用本地端口"}
+          {running ? "按 Esc 返回对话" : ""}
         </span>
         {webState?.lastExportZipPath && (
           <button
             type="button"
             className="web-export-link"
             onClick={handleOpenExportDir}
-            title={webState.lastExportZipPath}
           >
-            最近导出：{webState.lastExportZipPath.split(/[\\/]/).pop()}
+            <FolderOpen size={12} /> 打开导出文件夹
           </button>
         )}
-      </div>
+      </div>}
     </div>
   );
 };

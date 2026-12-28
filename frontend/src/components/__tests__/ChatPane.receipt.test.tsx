@@ -94,6 +94,89 @@ describe("ChatPane message & receipt separation", () => {
     expect(onSend.mock.calls).toEqual([[text], [text]]);
   });
 
+  const turn = (fields: Partial<OperationReceipt>, content = "模型的原文。"): ChatMessage => ({
+    id: "m", session_id: "sess_1", role: "assistant", content,
+    created_at: "2026-12-23T00:00:00Z", pick_ids: [], tool_events: [],
+    meta: { operationReceipt: {
+      operationId: "op", turnId: "run", projectId: "proj_1", sessionId: "sess_1",
+      status: "committed", mutated: true, mutationStatus: "verified", ...fields,
+    } },
+  });
+
+  it.each([
+    ["cancelled", "verified", "已停止", "已保留修改"],
+    ["interrupted", "verified", "任务中断", "已保留修改"],
+    ["failed", "verified", "已保留修改", "执行失败"],
+    ["cancelled", "unknown", "修改结果待核对", "已停止"],
+    ["blocked", "unknown", "修改结果待核对", "后续步骤受阻"],
+  ])("distinguishes %s from the %s write outcome", (status, mutationStatus, label, detail) => {
+    renderChatPane([turn({status, mutationStatus})]);
+    expect(screen.getByTestId("receipt-status-badge").textContent).toBe(label);
+    expect(screen.getByTestId("execution-summary").textContent).toContain(detail);
+    expect(screen.getByTestId("execution-summary").textContent).not.toContain("已完成");
+    expect(screen.getByTestId("receipt-status-badge").closest("[data-receipt-status]")?.getAttribute("data-receipt-status")).toBe(status);
+  });
+
+  it("distinguishes verified writes from missing playtest evidence without parsing the reply", () => {
+    const msg = turn({status: "partial", codeWriteVerified: true, playtestVerified: false,
+      hostVerification: { conflictWithModelReply: true }, missingEvidenceDetails: [{ missingKinds: ["playtest"] }]},
+      "我已经全部完成了。");
+    renderChatPane([msg]);
+    expect(screen.getByTestId("assistant-model-reply").textContent).toBe(msg.content);
+    const summary = screen.getByTestId("execution-summary");
+    expect(summary.textContent).toContain("写入已核验");
+    expect(summary.textContent).toContain("试玩待验证");
+    expect(summary.textContent).toContain("回复与核验结果不一致");
+    expect(summary.querySelector("details")?.open).toBe(false);
+    expect(screen.getByTestId("receipt-status-badge").closest("summary")).toBeTruthy();
+  });
+
+  it("does not invent a playtest requirement or repeat a raw workflow status", () => {
+    const msg = turn({codeWriteVerified: true, playtestVerified: false, hostSummary: "仅改了标题。"});
+    msg.meta!.workflow = {status:"completed"};
+    renderChatPane([msg]);
+    expect(screen.queryByText(/试玩待验证|任务完成/)).toBeNull();
+    expect(screen.getAllByText("已完成修改")).toHaveLength(1);
+    const details = screen.getByTestId("receipt-host-summary").closest("details")!;
+    expect(details.open).toBe(false);
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
+    expect(details.closest("[data-workflow-status]")?.getAttribute("data-workflow-status")).toBe("completed");
+  });
+
+  it("keeps ordinary Q&A clean even when the reply discusses execution errors", () => {
+    renderChatPane([turn({status:"answered", readOnly:true, mutated:false, mutationStatus:"none",
+      goalCoverage:"unlisted", hostSummary:"只读问答"}, "执行出错是什么意思？")]);
+    expect(screen.queryByTestId("execution-summary")).toBeNull();
+    expect(screen.queryByText("检查代理 / 切换模型")).toBeNull();
+  });
+
+  it("keeps a verified playtest distinct from a write and hides obsolete evidence after undo", () => {
+    const msg = turn({playtestVerified:true, codeWriteVerified:true});
+    renderChatPane([msg]);
+    expect(screen.getByTestId("execution-summary").textContent).toContain("试玩已验证");
+    cleanup();
+    renderChatPane([turn({status:"undone", mutationStatus:"undone", playtestVerified:true, codeWriteVerified:true})]);
+    expect(screen.queryByText("试玩已验证")).toBeNull();
+    expect(screen.queryByText("写入已核验")).toBeNull();
+  });
+
+  it("does not echo a truncated reason already in the reply, even in older messages", () => {
+    const reason = "预览窗口没有启动";
+    const msg = turn({status:"blocked", mutated:false, mutationStatus:"none", goalCoverage:"incomplete", reason},
+      "这次" + reason + "，请确认窗口可用。");
+    renderChatPane([msg]);
+    expect(screen.queryByTestId("receipt-reason")).toBeNull();
+    expect(screen.getByTestId("receipt-status-badge").textContent).toBe("暂时无法继续");
+  });
+
+  it("does not merge an earlier failure into this turn's verified write", () => {
+    renderChatPane([turn({status:"partial", codeWriteVerified:true, hostVerification:{priorTurnFailureCount:1}})]);
+    const summary = screen.getByTestId("execution-summary");
+    expect(summary.querySelector("summary")?.textContent).toBe("写入已核验前序问题待处理");
+    expect(summary.closest("[data-receipt-status]")?.getAttribute("data-receipt-status")).toBe("partial");
+  });
+
   const conflictMessage = (diag: NonNullable<OperationReceipt["conflictDiagnostics"]>): ChatMessage => ({
     id: "conflict", session_id: "sess_1", role: "assistant", content: "已提交两项修改。",
     created_at: "2026-12-23T00:00:00Z", pick_ids: [], tool_events: [],
@@ -228,7 +311,7 @@ describe("ChatPane message & receipt separation", () => {
     expect(screen.getByTestId("message-receipt-card")).toBeTruthy();
     expect(screen.getByTestId("receipt-host-summary").textContent).toContain("已回读核对项目文件 welcome.txt。");
     expect(screen.getByTestId("receipt-mutation-badge").textContent).toBe("已核验");
-    expect(screen.getByTestId("receipt-coverage-badge").textContent).toBe("已登记目标全满足");
+    expect(screen.getByTestId("receipt-coverage-badge").textContent).toBe("目标已满足");
 
     fireEvent.click(screen.getByTestId("receipt-btn-undo"));
     expect(onUndo).toHaveBeenCalledTimes(1);
@@ -382,7 +465,7 @@ describe("ChatPane message & receipt separation", () => {
     expect(onConfirm).toHaveBeenCalledWith("pend_ap_1", "cancel", []);
   });
 
-  it("P1-01: shows 已核验变更 instead of 任务完成 when goalCoverage is unlisted", () => {
+  it("shows a compact change summary and hides the internal unlisted-goals field", () => {
     const msg: ChatMessage = {
       id: "m_unlisted",
       session_id: "sess_1",
@@ -419,9 +502,43 @@ describe("ChatPane message & receipt separation", () => {
 
     renderChatPane([msg], { onUndoLatestIntent: vi.fn() });
 
-    expect(screen.getByTestId("receipt-status-badge").textContent).toBe("已核验变更");
-    expect(screen.getByTestId("receipt-status-badge").textContent).not.toBe("任务完成");
+    expect(screen.getByTestId("receipt-status-badge").textContent).toBe("已完成修改");
+    expect(screen.queryByTestId("receipt-coverage-badge")).toBeNull();
     expect(screen.getByTestId("receipt-host-summary").textContent).toContain("已核验 1 项修改：a.txt");
+  });
+
+  it("keeps the completed change visible when a later step is blocked", () => {
+    const msg: ChatMessage = {
+      id: "m_partial_preserved",
+      session_id: "sess_1",
+      role: "assistant",
+      content: "第一步修改已写入，后续试玩未启动。",
+      tool_events: [],
+      pick_ids: [],
+      created_at: "2026-12-23T00:00:00Z",
+      meta: {
+        operationReceipt: {
+          operationId: "op_partial_preserved",
+          turnId: "run_partial_preserved",
+          projectId: "proj_1",
+          sessionId: "sess_1",
+          status: "blocked",
+          mutated: true,
+          mutationStatus: "partial",
+          undoKind: "runtime",
+          undoToken: "run_partial_preserved",
+          hostSummary: "已写入第一步修改。",
+          reason: "试玩环境未就绪",
+        },
+        workflow: { status: "blocked", mutated: true },
+      },
+    };
+
+    renderChatPane([msg], { onUndoLatestIntent: vi.fn() });
+
+    expect(screen.getByTestId("receipt-status-badge").textContent).toBe("已保留修改");
+    expect(screen.getByTestId("receipt-host-summary").textContent).toContain("第一步修改");
+    expect(screen.getByTestId("receipt-reason").textContent).toContain("试玩环境未就绪");
   });
 
   it("P1-04: renders role=system message as system notification card instead of assistant bubble", () => {
@@ -497,7 +614,7 @@ describe("ChatPane message & receipt separation", () => {
 
     expect(screen.getByTestId("receipt-status-badge").textContent).toBe("已撤回");
     expect(screen.getByTestId("receipt-mutation-badge").textContent).toBe("已撤销");
-    expect(screen.getByTestId("receipt-coverage-badge").textContent).toBe("已撤销");
+    expect(screen.getByTestId("receipt-coverage-badge").textContent).toBe("目标已撤回");
     expect(screen.getByTestId("receipt-host-summary").textContent).toContain("已核对撤回本轮改动。");
     expect(screen.queryByTestId("receipt-btn-undo")).toBeNull();
   });

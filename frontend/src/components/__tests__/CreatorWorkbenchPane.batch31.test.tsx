@@ -350,7 +350,7 @@ describe("Batch 3.1 Frontend Integration (Preflight / Layer Badges / Field Locks
       />
     );
 
-    await screen.findByText(/草稿 draft_hist @ v2/);
+    await waitFor(() => expect(screen.getByTestId("wb-draft-ref").getAttribute("data-version")).toBe("v2"));
     expect(screen.getByTestId("mock-stage").getAttribute("data-count")).toBe("2");
 
     // Request historical v1 explicitly -> opens read-only historical preview, active stage stays on v2 (2 parts)
@@ -374,7 +374,9 @@ describe("Batch 3.1 Frontend Integration (Preflight / Layer Badges / Field Locks
     const panel = await screen.findByTestId("wb-historical-preview-panel");
     expect(panel.textContent).toContain("v1");
     expect(panel.textContent).toContain("当前最新：v2");
-    expect(screen.getByTestId("wb-draft-ref").textContent).toContain("draft_hist @ v2");
+    expect(screen.getByTestId("wb-draft-ref").getAttribute("data-draft-id")).toBe("draft_hist");
+    expect(screen.getByTestId("wb-draft-ref").getAttribute("data-version")).toBe("v2");
+    expect(screen.getByTestId("wb-draft-ref").textContent).not.toContain("draft_hist");
     expect(screen.getByTestId("mock-stage").getAttribute("data-count")).toBe("2");
     expect(onDraftHandled).toHaveBeenLastCalledWith(
       expect.objectContaining({ draftId: "draft_hist", draftVersionId: "v1" }),
@@ -404,7 +406,9 @@ describe("Batch 3.1 Frontend Integration (Preflight / Layer Badges / Field Locks
       expect(body.draftId).toBe("draft_hist");
       expect(body.draftVersionId).toBe("v1");
     });
-    expect(screen.getByTestId("wb-draft-ref").textContent).toContain("draft_hist @ v2");
+    expect(screen.getByTestId("wb-draft-ref").getAttribute("data-draft-id")).toBe("draft_hist");
+    expect(screen.getByTestId("wb-draft-ref").getAttribute("data-version")).toBe("v2");
+    expect(screen.getByTestId("wb-draft-ref").textContent).not.toContain("draft_hist");
   });
 
   it("E1-01: hard-rejects missing historical versionId and keeps current model", async () => {

@@ -454,7 +454,8 @@ describe("WebGamePreviewPane", () => {
 
     expect(screen.getByTestId("web-stale-badge").textContent).toContain("当前预览落后一次修改");
     expect(screen.getByTestId("web-build-error-banner").textContent).toContain("当前仍显示旧画面");
-    expect(screen.getByTestId("web-instance-kind").textContent).toContain("user_preview");
+    const pane = screen.getByTestId("web-game-preview-pane");
+    expect(pane.textContent).not.toMatch(/user_preview|rev_old_|rev_new_|build_001|ACK #/);
   });
 
   it("toggles takeover and release controls cleanly between none and user", async () => {
@@ -545,6 +546,7 @@ describe("WebGamePreviewPane", () => {
 
     expect(screen.queryByTestId("web-no-client-banner")).toBeNull();
     expect(screen.getByTestId("web-page-conn-status").textContent).toBe("页面已连接");
-    expect(screen.getByTestId("web-client-ack-badge").textContent).toBe("ACK #7");
+    expect(screen.getByTestId("web-game-preview-pane").getAttribute("data-client-ack")).toBe("7");
+    expect(screen.queryByText("ACK #7")).toBeNull();
   });
 });

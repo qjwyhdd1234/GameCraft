@@ -49,8 +49,6 @@ describe("Phase 2 Track A-03 Host Lifecycle & Staleness Strip", () => {
     expect(summary.exportIsHistorical).toBe(true);
     expect(summary.verifiedTargets).toEqual(["src/player.js"]);
 
-    const onOpenDiff = vi.fn();
-    const onOpenEvidence = vi.fn();
     const onLocateArtifact = vi.fn();
     const onUndo = vi.fn();
 
@@ -58,8 +56,6 @@ describe("Phase 2 Track A-03 Host Lifecycle & Staleness Strip", () => {
       <HostLifecycleStrip
         summary={summary}
         canUndo={true}
-        onOpenDiff={onOpenDiff}
-        onOpenEvidence={onOpenEvidence}
         onLocateArtifact={onLocateArtifact}
         onUndo={onUndo}
       />
@@ -69,13 +65,12 @@ describe("Phase 2 Track A-03 Host Lifecycle & Staleness Strip", () => {
     expect(screen.getByTestId("hl-warn-export-historical").textContent).toBe("导出的是历史版本");
     expect(screen.getByTestId("hl-badge-verified").textContent).toContain("1 项");
 
-    fireEvent.click(screen.getByTestId("hl-btn-diff"));
-    fireEvent.click(screen.getByTestId("hl-btn-evidence"));
+    expect(screen.queryByText("查看差异")).toBeNull();
+    expect(screen.queryByText("打开证据")).toBeNull();
+    expect(screen.getByTestId("host-lifecycle-strip").textContent).not.toContain("rev_");
     fireEvent.click(screen.getByTestId("hl-btn-locate-export"));
     fireEvent.click(screen.getByTestId("hl-btn-undo"));
 
-    expect(onOpenDiff).toHaveBeenCalledTimes(1);
-    expect(onOpenEvidence).toHaveBeenCalledTimes(1);
     expect(onLocateArtifact).toHaveBeenCalledTimes(1);
     expect(onUndo).toHaveBeenCalledTimes(1);
   });

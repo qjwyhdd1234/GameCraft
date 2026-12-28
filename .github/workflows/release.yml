@@ -104,6 +104,7 @@ jobs:
 
       - name: Build native GameCraft.app, .dmg and .zip
         run: |
+          rm -rf dist build
           chmod +x macos/build_mac_app.sh
           bash macos/build_mac_app.sh
           VER="$(python3 -c 'import json; print(json.load(open("version.json", encoding="utf-8"))["version"])')"
@@ -208,6 +209,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Clean self-hosted macOS build outputs
+        if: always()
+        run: rm -rf dist build
+
   build-windows-x64:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -272,8 +277,31 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "models/mobilesam" | Out-Null
-          Invoke-WebRequest -Uri "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx" -OutFile "models/mobilesam/mobile_sam_image_encoder.onnx"
-          Invoke-WebRequest -Uri "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_multi.onnx" -OutFile "models/mobilesam/sam_mask_decoder_multi.onnx"
+          $files = @("mobile_sam_image_encoder.onnx", "sam_mask_decoder_multi.onnx")
+          foreach ($fname in $files) {
+            $dst = "models/mobilesam/$fname"
+            $urls = @(
+              "https://huggingface.co/Acly/MobileSAM/resolve/main/$fname",
+              "https://hf-mirror.com/Acly/MobileSAM/resolve/main/$fname"
+            )
+            $ok = $false
+            foreach ($u in $urls) {
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                  Invoke-WebRequest -Uri $u -OutFile $dst -TimeoutSec 120
+                  if ((Test-Path -LiteralPath $dst) -and ((Get-Item -LiteralPath $dst).Length -gt 0)) {
+                    $ok = $true
+                    break
+                  }
+                } catch {
+                  Write-Warning "Download attempt $attempt failed for ${u}: $_"
+                  Start-Sleep -Seconds 3
+                }
+              }
+              if ($ok) { break }
+            }
+            if (-not $ok) { throw "Failed to download MobileSAM weight: $fname" }
+          }
 
       - name: Build Windows GameCraft.exe & zip
         shell: pwsh
@@ -304,6 +332,7 @@ jobs:
             "--collect-submodules", "mcp.shared",
             "--collect-submodules", "uvicorn",
             "--collect-submodules", "websockets",
+            "--collect-submodules", "gas.agent.runtime",
             "--hidden-import", "socksio",
             "--hidden-import", "multipart",
             "--hidden-import", "cv2",
@@ -327,6 +356,7 @@ jobs:
             "--hidden-import", "gas.engines.map_editor",
             "--hidden-import", "gas.engines.playable_template",
             "--hidden-import", "gas.engines.asset_vfx_workbench",
+            "--hidden-import", "gas.engines.canvas_assets",
             "--hidden-import", "gas.engines.multi_engine_adapter",
             "--hidden-import", "gas.engines.adaptive_builder",
             "--hidden-import", "gas.engines.intent_resolution",

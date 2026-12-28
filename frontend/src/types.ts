@@ -794,6 +794,10 @@ export interface MessageMeta {
     critic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string; reason?: string };
     criticDisplayStatus?: "skipped" | "passed" | "warn" | string;
     visualReviewed?: boolean;
+    codeWriteVerified?: boolean;
+    playtestVerified?: boolean;
+    missingEvidenceDetails?: MissingEvidence[];
+    hostVerification?: HostVerification;
     hostSummary?: string;
     hostReceipt?: HostReceipt | null;
     mutationStatus?: string;
@@ -1065,7 +1069,19 @@ export interface FileReadResult {
   content: string;
 }
 
+export interface CanvasCreation {
+  kind: "model" | "vfx";
+  id: string;
+  version: string;
+  name: string;
+  count: number;
+  date?: string;
+}
+
 export interface GenexBoardItem {
+  creation?: CanvasCreation;
+  revision?: string;
+  coverRevision?: string;
   path: string;
   name: string;
   group: string;
@@ -1105,6 +1121,7 @@ export interface GenexState {
   };
   designItems: GenexBoardItem[];
   assetItems: GenexBoardItem[];
+  creations?: CanvasCreation[];
   proofs: Array<{ name: string; path: string }>;
 }
 
@@ -1486,6 +1503,24 @@ export interface LiveSteerEntry {
   appliedAtMs?: number;
 }
 
+export interface MissingEvidence {
+  missingKinds?: string[];
+  errorCode?: string;
+  reason?: string;
+  target?: string;
+}
+
+export interface HostVerification {
+  missingEvidenceDetails?: MissingEvidence[];
+  unfinishedItems?: MissingEvidence[];
+  conflictWithModelReply?: boolean;
+  priorTurnFailureCount?: number;
+  blockingFailuresCount?: number;
+  staleEvidenceCount?: number;
+  codeWriteVerified?: boolean;
+  playtestVerified?: boolean;
+}
+
 export interface OperationReceipt {
   operationId: string;
   turnId: string;
@@ -1501,7 +1536,10 @@ export interface OperationReceipt {
   conversationStatus?: string;
   undoable?: boolean;
   readOnly?: boolean;
+  codeWriteVerified?: boolean;
   playtestVerified?: boolean;
+  missingEvidenceDetails?: MissingEvidence[];
+  hostVerification?: HostVerification;
   allGoalsVerified?: boolean;
   verifiedCount?: number;
   verifiedTargets?: string[];
@@ -1876,7 +1914,8 @@ export interface ProjectMemorySettingsResponse {
 }
 
 // Phase 3 Track H1/C2/F2: Four-platform viewport kind & real Toon/Cel material contract
-export type ProjectViewportKind = "roblox" | "web" | "mini_wx" | "mini_tt" | "unsupported";
+export type GameEngine = "roblox" | "web" | "mini_wx" | "mini_tt";
+export type ProjectViewportKind = GameEngine | "unsupported";
 
 export type StageRenderMode = "shaded" | "toon" | "clay" | "wireframe" | "normals";
 

@@ -114,6 +114,39 @@ export function statusLabel(status: string, opts?: StatusLabelOptions) {
   return labels[status] || status;
 }
 
+// Conversation labels never change the receipt used for approval, undo or diagnostics.
+export function executionStatusLabel(status: string, opts: StatusLabelOptions = {}) {
+  const { mutationStatus, goalCoverage, mutated, allGoalsVerified } = opts;
+  if (status === "undone" || mutationStatus === "undone" || goalCoverage === "undone") return "已撤回";
+  if (status === "unknown" || mutationStatus === "unknown") return "修改结果待核对";
+  if (status === "cancelled" || status === "interrupted") {
+    return status === "cancelled" ? "已停止" : "任务中断";
+  }
+  if (status === "blocked" || status === "failed") {
+    if (mutated === true) return "已保留修改";
+    return status === "blocked" ? "暂时无法继续" : "执行失败";
+  }
+  if (status === "partial") return mutated === true ? "已保留部分修改" : "仍有步骤未完成";
+  if (status === "needs_clarification") return "等你补充信息";
+  if (status === "waiting_user" || status === "awaiting_confirmation") return "等你确认";
+  if (status === "completed" || status === "committed" || status === "verified") {
+    if (goalCoverage === "incomplete" || mutationStatus === "partial") return "仍有步骤未完成";
+    if (status === "verified") return "已核对";
+    if (mutated === true) return "已完成修改";
+    if (goalCoverage === "unlisted" || allGoalsVerified === false) return "已答复";
+    return status === "committed" ? "已提交" : "已完成";
+  }
+  return statusLabel(status, opts);
+}
+
+export function goalCoverageDisplayLabel(coverage?: string | null) {
+  if (!coverage || coverage === "unlisted") return "";
+  if (coverage === "satisfied") return "目标已满足";
+  if (coverage === "incomplete") return "仍有目标未完成";
+  if (coverage === "undone") return "目标已撤回";
+  return goalCoverageLabel(coverage);
+}
+
 export function mutationStatusLabel(status?: string | null) {
   if (!status) return "";
   return mutationLabels[status] || status;

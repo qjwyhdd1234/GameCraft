@@ -338,7 +338,7 @@ describe("IntentResolutionBanner", () => {
     expect(onConfirmPending).toHaveBeenCalledWith("ap_42", "cancel", []);
   });
 
-  it("P1-01 & P1-05: shows 已核验变更 for unlisted goals and 已撤回 without undo for undone receipts", () => {
+  it("shows a compact change label for unlisted goals and 已撤回 without undo for undone receipts", () => {
     const unlisted: IntentResolution = {
       ok: true,
       strategy: "runtime",
@@ -366,7 +366,7 @@ describe("IntentResolutionBanner", () => {
     const { rerender } = render(
       <IntentResolutionBanner resolution={unlisted} variant="chat" onUndo={vi.fn()} />,
     );
-    expect(screen.getByText("已核验变更")).toBeTruthy();
+    expect(screen.getByText("已完成修改")).toBeTruthy();
     expect(screen.queryByText("任务完成")).toBeNull();
     expect(screen.getByText(/已核验 1 项修改：a.txt/)).toBeTruthy();
 

@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 import uuid
 
@@ -88,6 +88,7 @@ from .engines.cc_switch import (
     find_cc_switch_db,
     resolve_cc_switch_provider,
 )
+from .engines.canvas_assets import canvas_files
 from .engines.desktop_uia import WindowsUiaController
 from .engines.git_diff import inspect_workspace_git_diff
 from .engines.live_tuning import (
@@ -189,6 +190,14 @@ class NewWebProjectReq(BaseModel):
     expectedProjectId: str = Field(min_length=1, max_length=256)
 
 
+GameEngine = Literal["roblox", "web", "mini_wx", "mini_tt"]
+
+
+class NewGameProjectReq(NewWebProjectReq):
+    kind: GameEngine
+    name: str = Field(default="", max_length=80)
+
+
 class ProjectAddReq(BaseModel):
     root: str
     name: str | None = None
@@ -196,6 +205,7 @@ class ProjectAddReq(BaseModel):
 
 
 class SessionCreateReq(BaseModel):
+    expectedKind: GameEngine | None = None
     project_id: str | None = None
     title: str = "新对话"
     provider: str | None = None
@@ -1464,10 +1474,14 @@ def create_app(
 
     @app.post("/api/projects/new-web")
     async def create_web_workspace(req: NewWebProjectReq):
+        return await create_game_workspace(NewGameProjectReq(expectedProjectId=req.expectedProjectId, kind="web"))
+
+    @app.post("/api/projects/new-game")
+    async def create_game_workspace(req: NewGameProjectReq):
         if getattr(orchestrator, "running", None):
             raise HTTPException(status_code=409, detail="请先等待当前任务结束或停止任务。")
         try:
-            updated = cfg_store.new_web_project(req.expectedProjectId)
+            updated = cfg_store.new_game_project(req.expectedProjectId, req.kind, req.name)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         except OSError as exc:
@@ -2517,6 +2531,14 @@ def create_app(
     async def create_session(req: SessionCreateReq):
         cfg = cfg_store.load()
         pid = req.project_id or cfg["activeProjectId"]
+        if req.expectedKind is not None:
+            active = next((p for p in cfg["projects"] if p.get("id") == pid), None)
+            if not req.project_id or pid != cfg["activeProjectId"] or not active or (
+                str(active.get("kind") or "roblox").strip().lower() != req.expectedKind
+            ):
+                raise HTTPException(status_code=409, detail="工程或引擎已切换，请重新选择。")
+            if getattr(orchestrator, "running", None):
+                raise HTTPException(status_code=409, detail="请等待当前任务结束。")
         provider = req.provider or cfg["engine"].get("provider") or "cli_agy"
         return store_db.create_session(pid, title=req.title, provider=provider)
 
@@ -5156,13 +5178,13 @@ def create_app(
         return items
 
     @app.get("/api/genex/state")
-    async def genex_state(project_id: str | None = None):
+    def genex_state(project_id: str | None = None):
         proj = cfg_store.get_project(project_id)
+        if not proj:
+            raise HTTPException(status_code=404, detail="工程不存在")
         root = Path(proj["root"])
 
         design_exts = {".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".glb", ".gltf", ".svg", ".md"}
-        asset_exts = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".glb", ".gltf", ".fbx", ".obj", ".blend", ".html", ".wav", ".mp3", ".ogg"}
-
         # 1. Design items (all subfolder depths, newest first, generous 2000 cap so older concept art is never cut off)
         design_items: list[dict[str, Any]] = []
         design_root = root / "docs" / "design"
@@ -5203,45 +5225,24 @@ def create_app(
             raw_design.sort(key=lambda x: x[0], reverse=True)
             design_items = _attach_3d_previews([d for _, d in raw_design[:2000]], img_paths, "docs/design")
 
-        # 2. Asset items (newest first, generous 2000 cap so older assets remain accessible)
-        asset_items: list[dict[str, Any]] = []
-        asset_root = root / "assets"
-        if asset_root.is_dir():
-            img_paths = set()
-            raw_assets: list[tuple[float, dict[str, Any]]] = []
-            for p in asset_root.rglob("*"):
-                if not p.is_file() or p.name.startswith("."):
-                    continue
-                ext = p.suffix.lower()
-                if ext not in asset_exts:
-                    continue
-                rel = p.relative_to(asset_root)
-                if any(part.startswith(".") for part in rel.parts):
-                    continue
-                rel_posix = f"assets/{rel.as_posix()}"
-                if ext in {".png", ".jpg", ".jpeg", ".webp"}:
-                    img_paths.add(rel_posix)
-                group = "/".join(rel.parts[:-1]) if len(rel.parts) > 1 else "root"
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                raw_assets.append(
-                    (
-                        st.st_mtime,
-                        {
-                            "path": rel_posix,
-                            "name": p.name,
-                            "group": group,
-                            "ext": ext,
-                            "bytes": st.st_size,
-                            "mtime": int(st.st_mtime),
-                            "contentClass": classify_visual_asset(rel_posix, title=p.name),
-                        },
-                    )
-                )
-            raw_assets.sort(key=lambda x: x[0], reverse=True)
-            asset_items = _attach_3d_previews([a for _, a in raw_assets[:2000]], img_paths, "assets")
+        # 2. File cards and editor handles have different access paths.
+        asset_items = canvas_files(root)
+        creations = []
+        pid = str(proj["id"])
+        if pid == _active_workbench_project_id():
+            creations = asset_workbench.canvas_entries(pid) + vfx_workbench.canvas_entries(pid)
+            creations.sort(key=lambda item: item.get("date") or "", reverse=True)
+            by_path = {f["path"]: f for f in asset_items}
+            standalone = []
+            for creation in creations:
+                path = creation.pop("modelPath", None)
+                card = by_path.get(path) if isinstance(path, str) else None
+                if card and card["ext"] == ".glb" and "creation" not in card:
+                    card["creation"] = creation
+                    card["name"] = creation["name"]
+                else:
+                    standalone.append(creation)
+            creations = standalone[:2000]
 
         # 3. Board state (.genex-board.json)
         board: dict[str, Any] = {"v": 1, "places": {}, "picks": {}, "asset_picks": {}, "notes": [], "stickies": [], "choices": []}
@@ -5289,6 +5290,7 @@ def create_app(
             "builds": builds,
             "designItems": design_items,
             "assetItems": asset_items,
+            "creations": creations,
             "proofs": proofs,
         }
 
@@ -6489,6 +6491,15 @@ def create_app(
             ),
         }
 
+    @app.get("/api/workbench/assets/{draft_id}/canvas-geometry")
+    def api_canvas_geometry(draft_id: str, project_id: str, version_id: str):
+        if not project_id or project_id != _active_workbench_project_id():
+            raise HTTPException(status_code=409, detail="当前工程已切换。")
+        geometry = asset_workbench.canvas_geometry(project_id, draft_id, version_id)
+        if geometry is None or project_id != _active_workbench_project_id():
+            return Response(status_code=204)
+        return JSONResponse(geometry, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/workbench/assets/{draft_id}/draft")
     async def api_workbench_get_draft(draft_id: str):
         denied = _guard_workbench_draft(draft_id, allow_shared_read=True)
@@ -6553,6 +6564,7 @@ def create_app(
             loaded_target=payload.get("loadedTarget") if isinstance(payload.get("loadedTarget"), dict) else None,
             project_id=active_pid or req_pid or None,
         )
+        await _broadcast_event({"type": "canvas_updated", "projectId": active_pid})
         return {"ok": True, "draft": draft}
 
     @app.post("/api/workbench/assets/replace-in-place")
@@ -6693,6 +6705,7 @@ def create_app(
         resp = _workbench_result_response(preset)
         if isinstance(resp, JSONResponse):
             return resp
+        await _broadcast_event({"type": "canvas_updated", "projectId": active_pid})
         return {"ok": True, "preset": preset}
 
     @app.post("/api/workbench/vfx/{vfx_id}/preview")

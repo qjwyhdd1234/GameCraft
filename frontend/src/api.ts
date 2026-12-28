@@ -1,3 +1,4 @@
+import type { GameEngine } from "./types";
 export type { TurnDeliverable, MessageMeta, ChatMessage } from "./types";
 
 import type {
@@ -261,6 +262,8 @@ export const api = {
   getConfig: () => req<AppConfig>("/api/config"),
   patchConfig: (patch: Record<string, any>) =>
     req<AppConfig>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
+  newGameProject: (expectedProjectId: string, kind: GameEngine, name: string) =>
+    req<AppConfig>("/api/projects/new-game", { method: "POST", body: JSON.stringify({ expectedProjectId, kind, name }) }),
   newWebProject: (expectedProjectId: string) =>
     req<AppConfig>("/api/projects/new-web", { method: "POST", body: JSON.stringify({ expectedProjectId }) }),
   addProject: (root: string, name?: string, kind = "roblox") =>
@@ -317,8 +320,8 @@ export const api = {
 
   listSessions: (projectId?: string) =>
     req<{ sessions: Session[] }>(`/api/sessions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
-  createSession: (projectId: string, title = "新对话", provider?: string) =>
-    req<Session>("/api/sessions", { method: "POST", body: JSON.stringify({ project_id: projectId, title, provider }) }),
+  createSession: (projectId: string, title = "新对话", provider?: string, expectedKind?: GameEngine) =>
+    req<Session>("/api/sessions", { method: "POST", body: JSON.stringify({ project_id: projectId, title, provider, expectedKind }) }),
   updateSession: (sessionId: string, patch: { title?: string; provider?: string; gemini_web_url?: string }) =>
     req<Session>(`/api/sessions/${sessionId}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteSession: (sessionId: string) => req<{ ok: boolean }>(`/api/sessions/${sessionId}`, { method: "DELETE" }),

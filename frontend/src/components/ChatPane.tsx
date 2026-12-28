@@ -17,7 +17,6 @@ import {
   GitBranch,
   History,
   ImagePlus,
-  ListChecks,
   Loader2,
   Maximize2,
   Pencil,
@@ -81,13 +80,13 @@ import type {
 import {
   canUndoReceipt,
   createInitialModelTurnLiveState,
-  goalCoverageLabel,
+  executionStatusLabel,
+  goalCoverageDisplayLabel,
   mutationStatusLabel,
   receiptTierInfo,
   reduceModelRuntimeEvent,
   requestTurnCancel,
   sanitizeModelStreamDelta,
-  statusLabel,
 } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
@@ -95,8 +94,11 @@ interface Props {
   projectId: string;
   platformLabel?: string;
   onManageProjects?: () => void;
-  onNewWebProject?: (text: string) => Promise<void>;
-  webDraft?: { projectId: string; text: string } | null;
+  onChooseEngine?: (text?: string) => void;
+  assetCount?: number;
+  onOpenAssets?: () => void;
+  canCaptureStudio?: boolean;
+  transferDraft?: { projectId: string; sessionId: string; text: string } | null;
   onDraftConsumed?: () => void;
   widthPercent: number;
   pinnedWidthPx?: number | null;
@@ -163,7 +165,6 @@ interface Props {
   onOpenSnapshot: (snap: Snapshot) => void;
   activeSnapshot?: Snapshot | null;
   onAttachSnapshot?: (snap: Snapshot) => void;
-  onOpenMapWizard?: () => void;
   onQuickAction: (
     action: "capture" | "decompose" | "models" | "files" | "diff" | "workers" | "playtest" | "new" | "status" | "compact" | "checkpoint" | "journal" | "toggle_auto" | "builds" | "prompt",
     prompt?: string
@@ -225,9 +226,34 @@ const MODE_OPTIONS: Array<{ value: AgentMode; label: string; sub: string }> = [
   { value: "ask", label: "Ask", sub: "纯只读分析问答，零副作用" },
 ];
 
+// Presentation only. The Agent receives the original tool name, parameters and receipt.
+const webActions: Record<string, string> = {
+  inspect: "检查游戏工程", initialize: "准备游戏工程", build: "构建游戏", preview: "更新试玩画面",
+  status: "检查试玩状态", logs: "读取运行日志", observe_frame: "查看游戏画面",
+  input: "测试游戏操作", verify: "验证游戏操作", export: "导出游戏包",
+};
+function toolCaption(item: { tool: string; detail?: string }) {
+  const detail = item.detail?.trim();
+  if (/^web[._]/i.test(item.tool)) return describeToolAction(item.tool).label;
+  return detail && detail !== item.tool && !/\b(?:web[._]|user_preview\b)/i.test(detail)
+    ? detail : describeToolAction(item.tool).label;
+}
+
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
   const t = (rawTool || "").trim();
   const low = t.toLowerCase().replace(/^dreamcraft_/, "gamecraft_");
+  const labels: Record<string, string> = {
+    "project.read": "读取项目文件", "project.read_range": "读取文件片段", "project.read_many": "读取项目文件",
+    "project.create": "创建文件", "project.patch": "编辑文件", "project.replace_file": "更新文件",
+    "project.list": "查看项目目录", "project.search": "搜索项目文件",
+    "effect.create": "制作特效", "effect.patch_layer": "调整特效图层", "effect.preview": "预览特效",
+    "model.create": "制作模型", "model.patch": "调整模型", "scene.overview": "查看场景",
+  };
+  if (Object.prototype.hasOwnProperty.call(labels, low)) return {label: labels[low], icon:<Box size={11} />};
+  if (low.startsWith("web.") || low.startsWith("web_")) {
+    const action = low.slice(4);
+    return { label: Object.prototype.hasOwnProperty.call(webActions, action) ? webActions[action] : "处理游戏工程", icon: <Box size={11} /> };
+  }
   if (low === "gamecraft_get_session_brief") return { label: "读取项目与记忆", icon: <FolderOpen size={11} /> };
   if (low === "gamecraft_list_files") return { label: "浏览项目目录", icon: <FolderOpen size={11} /> };
   if (low === "gamecraft_read_file") return { label: "读取文件", icon: <FileCode2 size={11} /> };
@@ -275,8 +301,8 @@ function describeToolAction(rawTool: string): { label: string; icon: React.React
   if (low.startsWith("finish_gate:")) return { label: "硬验收门禁", icon: <ShieldCheck size={11} /> };
   if (low.startsWith("visual_critic:")) return { label: "冷眼视觉评审", icon: <Sparkles size={11} /> };
   if (low.startsWith("build_")) return { label: "同步构建进度", icon: <Wand2 size={11} /> };
-  if (low.startsWith("studio_")) return { label: t.replace(/^studio_/, "Studio · "), icon: <Zap size={11} /> };
-  return { label: t || "执行操作", icon: <Terminal size={11} /> };
+  if (low.startsWith("studio_")) return { label: "操作 Studio", icon: <Zap size={11} /> };
+  return { label: /^[a-z0-9]+[._]/i.test(t) ? "执行操作" : t || "执行操作", icon: <Terminal size={11} /> };
 }
 
 function summarizeToolOutput(raw?: string): string {
@@ -287,7 +313,7 @@ function summarizeToolOutput(raw?: string): string {
       const obj = JSON.parse(s);
       if (typeof obj?.error === "string" && obj.error.trim()) return obj.error.trim().slice(0, 140);
       if (typeof obj?.summary === "string" && obj.summary.trim()) return obj.summary.trim().slice(0, 140);
-      if (typeof obj?.result === "string" && obj.result.trim()) return obj.result.trim().slice(0, 140);
+      if (typeof obj?.result === "string" && obj.result.trim() && !/\b(web[._]|user_preview\b)/i.test(obj.result)) return obj.result.trim().slice(0, 140);
       if (obj?.saved === true) return "已保存";
       if (obj?.visionAttached === true) {
         const cnt = typeof obj?.object_count === "number" ? ` · ${obj.object_count} 对象` : "";
@@ -300,6 +326,7 @@ function summarizeToolOutput(raw?: string): string {
       // fall through
     }
   }
+  if (/\b(web[._]|user_preview\b)/i.test(s)) return "";
   return s.length > 140 ? `${s.slice(0, 140)}…` : s;
 }
 
@@ -315,8 +342,8 @@ function fmtDuration(sec: number | undefined | null): string {
   const v = Number(sec ?? 0);
   if (!Number.isFinite(v) || v < 0) return "0s";
   if (v < 60) return `${v.toFixed(v < 10 ? 1 : 0)}s`;
-  const m = Math.floor(v / 60);
-  const s = Math.round(v % 60);
+  const m = Math.floor(Math.round(v) / 60);
+  const s = Math.round(v) % 60;
   return `${m}m ${s}s`;
 }
 
@@ -531,7 +558,7 @@ function actionCaption(group: (LiveToolItem | ToolEventItem)[]) {
   if (group.length > 1) {
     return failed ? group.length + " 项操作，" + failed + " 项未通过" : "已完成 " + group.length + " 项操作";
   }
-  const label = item.detail || describeToolAction(item.tool).label;
+  const label = toolCaption(item);
   if (failed) return label + "未通过";
   switch (item.tool) {
     case "project.read": case "project.read_range": case "project.read_many": return "已读取项目文件";
@@ -568,7 +595,7 @@ function TurnActivity({ label, state, actions, model }: {
         const status = a.status === "running" ? "进行中" : a.status === "ok" ? "完成" : "未通过";
         const summary = a.summary && summarizeToolOutput(sanitizeModelStreamDelta(a.summary));
         rows.push(<li key={"action-" + (a.id || cursor)} className={"gc-step-" + a.status}>
-          <div><strong>{sanitizeModelStreamDelta(a.detail || describeToolAction(a.tool).label)}</strong>
+          <div><strong>{sanitizeModelStreamDelta(toolCaption(a))}</strong>
             <small>{status}{a.duration_sec != null && " · " + fmtDuration(a.duration_sec)}</small></div>
           {summary && <p>{summary}</p>}
         </li>);
@@ -614,7 +641,7 @@ function ModelUpdates({ notes, actions = [], live = false }: {
         {group.map((item, i) => {
           const state = "status" in item ? item.status : item.ok ? "ok" : "err";
           return <div key={i}>
-            <span>{state === "running" ? "进行中" : state === "ok" ? "完成" : "未通过"} · {item.detail || describeToolAction(item.tool).label}</span>
+            <span>{state === "running" ? "进行中" : state === "ok" ? "完成" : "未通过"} · {toolCaption(item)}</span>
             {item.summary && <span>{sanitizeModelStreamDelta(summarizeToolOutput(item.summary))}</span>}
           </div>;
         })}
@@ -637,11 +664,34 @@ function ModelUpdates({ notes, actions = [], live = false }: {
   );
 }
 
+function TurnHistory({ message, sync }: { message: ChatMessage; sync?: boolean }) {
+  const notes = message.meta?.modelCommentary;
+  const events = message.tool_events ?? [];
+  const seconds = (message.meta?.metrics ?? message.meta?.workflow?.metrics)?.durationSec;
+  const duration = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? "用时 " + fmtDuration(seconds) : "";
+  if (!notes?.length) {
+    return events.length ? <ToolTimeline events={events} duration={duration} titlePrefix={sync ? "Gemini 网页同步" : ""} /> : null;
+  }
+  if (!message.content.trim() && !events.length) return <ModelUpdates notes={notes} />;
+  return (
+    <details className="gc-turn-history">
+      <summary>
+        <span>{events.length ? "执行了 " + events.length + " 项操作" : "查看过程"}</span>
+        {duration && <span>{duration}</span>}
+        <ChevronRight size={14} aria-hidden />
+      </summary>
+      <ModelUpdates notes={notes} actions={events} />
+    </details>
+  );
+}
+
 function ToolTimeline({
   events,
   defaultOpen = false,
   titlePrefix = "",
+  duration,
 }: {
+  duration?: string;
   events: ToolEventItem[];
   defaultOpen?: boolean;
   titlePrefix?: string;
@@ -665,7 +715,9 @@ function ToolTimeline({
       <button type="button" className="ag-activity-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
         <SquareTerminal size={15} aria-hidden="true" />
         <span>{titlePrefix && titlePrefix + " · "}{actionCaption(events)}</span>
-        {open && totalToolSec > 0 && <span className="ag-activity-meta mono">{fmtDuration(totalToolSec)}</span>}
+        {duration && <span className="ag-activity-meta">{duration}</span>}
+        {open && totalToolSec > 0 && <span className="ag-activity-meta">工具合计 {fmtDuration(totalToolSec)}</span>}
+        {open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
       </button>
       <div className={`tool-timeline-collapse ${open ? "open" : ""}`}>
         <div>
@@ -774,7 +826,7 @@ function extractChangedFiles(events?: ToolEventItem[]): string[] {
   const out: string[] = [];
   for (const te of events) {
     const low = (te.tool || "").trim().toLowerCase().replace(/^dreamcraft_/, "gamecraft_");
-    if (!WRITE_TOOLS.has(low)) continue;
+    if (!te.ok || !WRITE_TOOLS.has(low)) continue;
     const raw = (te.detail || "").trim();
     if (!raw) continue;
     // Strip leading Chinese/English verb prefixes if present
@@ -886,8 +938,11 @@ export const ChatPane: React.FC<Props> = ({
   projectId,
   platformLabel,
   onManageProjects,
-  onNewWebProject,
-  webDraft,
+  onChooseEngine,
+  assetCount = 0,
+  onOpenAssets,
+  canCaptureStudio = true,
+  transferDraft,
   onDraftConsumed,
   widthPercent,
   pinnedWidthPx = null,
@@ -931,7 +986,6 @@ export const ChatPane: React.FC<Props> = ({
   onOpenSnapshot,
   activeSnapshot = null,
   onAttachSnapshot,
-  onOpenMapWizard,
   onQuickAction,
   onSend,
   onRetryMessage,
@@ -957,14 +1011,6 @@ export const ChatPane: React.FC<Props> = ({
   onToast,
 }) => {
   const [input, setInput] = useState("");
-  const [creatingWeb, setCreatingWeb] = useState(false);
-  const [webChoice, setWebChoice] = useState<{ project: string; session: string; text: string } | null>(null);
-  const offerWeb = (text: string) => {
-    if (!activeSession || activeSession.project_id !== projectId || sending || creatingWeb) return;
-    setWebChoice({ project: projectId, session: activeSession.id, text });
-  };
-  useEffect(() => setWebChoice(null), [projectId, activeSession?.id, sending]);
-  const choice = webChoice?.project === projectId && webChoice.session === activeSession?.id ? webChoice : null;
   // Multiple activations can reach the same handler before React commits the clear.
   const draftConsumed = useRef(false);
   useLayoutEffect(() => {
@@ -1287,8 +1333,6 @@ export const ChatPane: React.FC<Props> = ({
     () => messages.filter((m) => m.role === "user" && m.content.trim()).map((m) => m.content),
     [messages]
   );
-  const isMacPlatform = useMemo(() => /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent), []);
-  const modKeyLabel = isMacPlatform ? "⌘" : "Ctrl+";
 
   // Per-session draft persistence + bottom-lock reset whenever switching sessions
   useEffect(() => {
@@ -1316,12 +1360,12 @@ export const ChatPane: React.FC<Props> = ({
   }, [input, activeSession?.id]);
 
   useEffect(() => {
-    if (!webDraft || webDraft.projectId !== projectId || activeSession?.project_id !== projectId) return;
-    setInput(webDraft.text);
+    if (!transferDraft || transferDraft.sessionId !== activeSession?.id || transferDraft.projectId !== projectId || activeSession?.project_id !== projectId) return;
+    setInput(transferDraft.text);
     setHistCursor(-1);
     onDraftConsumed?.();
     textareaRef.current?.focus();
-  }, [webDraft, projectId, activeSession?.id]);
+  }, [transferDraft, projectId, activeSession?.id]);
 
   // Close inline snapshot lightbox on Escape
   useEffect(() => {
@@ -1432,10 +1476,12 @@ export const ChatPane: React.FC<Props> = ({
     };
   }, []);
 
+  const availableCommands = useMemo(() => canCaptureStudio ? SLASH_COMMANDS :
+    SLASH_COMMANDS.filter(c => !["capture", "playtest", "decompose", "status"].includes(c.action)), [canCaptureStudio]);
   const filteredSlash = useMemo(() => {
     if (popupKind !== "slash") return [];
-    return SLASH_COMMANDS.filter((c) => `${c.cmd} ${c.desc}`.toLowerCase().includes(popupQuery));
-  }, [popupKind, popupQuery]);
+    return availableCommands.filter((c) => `${c.cmd} ${c.desc}`.toLowerCase().includes(popupQuery));
+  }, [popupKind, popupQuery, availableCommands]);
 
   const effortSpec = useMemo(
     () => resolveModelEffortSpec(modelCatalog, provider, model),
@@ -1522,9 +1568,9 @@ export const ChatPane: React.FC<Props> = ({
 
   const submit = (forceQueue = false) => {
     const trimmed = input.trim();
-    if (!trimmed || draftConsumed.current) return;
+    if (!trimmed || draftConsumed.current || (!activeSession && onChooseEngine)) return;
     draftConsumed.current = true;
-    const exactSlash = SLASH_COMMANDS.find((c) => c.cmd === trimmed);
+    const exactSlash = availableCommands.find((c) => c.cmd === trimmed);
     if (exactSlash) {
       selectSlash(exactSlash);
       return;
@@ -1715,9 +1761,9 @@ export const ChatPane: React.FC<Props> = ({
   }, [messages]);
 
   // The composer owns stop/steering while the model speaks. Keep approvals,
-  // failures and undo controls visible, but never repeat a verified receipt.
+  // failures and undo controls visible, but never repeat a matching terminal receipt.
   const latestMessage = messages.at(-1);
-  const inlineReceipt = latestMessage?.role === "assistant" && latestMessage.meta?.modelCommentary?.length
+  const inlineReceipt = latestMessage && latestMessage.role !== "user"
     ? receiptForDisplay(latestMessage) : null;
   const bannerReceipt = liveIntentResolution?.operationReceipt;
   const redundantBanner = !liveIntentResolution?.pendingOperationId &&
@@ -1729,13 +1775,18 @@ export const ChatPane: React.FC<Props> = ({
         !bannerReceipt.conflictDiagnostics && !liveIntentResolution.spokenPlan) ||
       (sending && !bannerReceipt && liveIntentResolution?.strategy === "execute_with_checkpoint" &&
         !liveIntentResolution.spokenPlan && !liveIntentResolution.systemHint) ||
-      (liveIntentResolution?.strategy === "runtime" && !!inlineReceipt?.operationId &&
+      ((liveIntentResolution?.strategy === "runtime" || liveIntentResolution?.strategy === "agent_direct") &&
+        !liveIntentResolution.extractedConstraints?.length && !!inlineReceipt?.operationId &&
         bannerReceipt?.operationId === inlineReceipt.operationId &&
         bannerReceipt.turnId === inlineReceipt.turnId && bannerReceipt.projectId === inlineReceipt.projectId &&
         bannerReceipt.sessionId === inlineReceipt.sessionId && !bannerReceipt.pendingApproval &&
         !bannerReceipt.pendingOperationId && !bannerReceipt.conflictDiagnostics &&
-        bannerReceipt.status === inlineReceipt.status && ["committed", "completed"].includes(bannerReceipt.status) &&
-        bannerReceipt.mutationStatus === "verified" && inlineReceipt.mutationStatus === "verified")
+        bannerReceipt.status === inlineReceipt.status &&
+        ["committed", "completed", "partial", "blocked", "failed", "cancelled", "undone", "unknown", "interrupted"].includes(bannerReceipt.status) &&
+        bannerReceipt.mutationStatus === inlineReceipt.mutationStatus && bannerReceipt.mutated === inlineReceipt.mutated &&
+        bannerReceipt.goalCoverage === inlineReceipt.goalCoverage && bannerReceipt.hostSummary === inlineReceipt.hostSummary &&
+        bannerReceipt.reason === inlineReceipt.reason && bannerReceipt.undoable === inlineReceipt.undoable &&
+        (!canUndoReceipt(bannerReceipt) || canUndoReceipt(inlineReceipt)))
     );
 
   // Send a new request through the selected model. Never replay a tool call or an approval.
@@ -1951,6 +2002,340 @@ export const ChatPane: React.FC<Props> = ({
     toastRef.current(`已复制文件路径：${base}`);
   }, []);
 
+  // The same host evidence is displayed for a model reply and a standalone system notice.
+  function renderReceipt(m: ChatMessage, idx: number) {
+    const system = m.role === "system";
+    const prevUser = prevUserByIdx[idx];
+    const receipt = receiptForDisplay(m);
+    const wf = m.meta?.workflow;
+    const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
+    const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
+    const goalCoverage = receipt?.goalCoverage || wf?.goalCoverage || "";
+    const allGoalsVerified =
+      typeof receipt?.allGoalsVerified === "boolean"
+        ? receipt.allGoalsVerified
+        : wf?.allGoalsVerified;
+    const verifiedCount =
+      typeof receipt?.verifiedCount === "number"
+        ? receipt.verifiedCount
+        : wf?.verifiedCount;
+    const verifiedTargets = Array.isArray(receipt?.verifiedTargets)
+      ? receipt!.verifiedTargets.filter(Boolean)
+      : Array.isArray(wf?.verifiedTargets)
+      ? wf!.verifiedTargets.filter(Boolean)
+      : [];
+    const systemError = (m.meta?.systemError || (typeof wf?.error === "string" ? wf.error : "") || "").trim();
+    const receiptStatus = String(receipt?.status || wf?.status || (systemError || m.id.startsWith("err_") ? "failed" : ""));
+    const isUndone =
+      receiptStatus === "undone" ||
+      mutationStatus === "undone" ||
+      goalCoverage === "undone";
+    const statusOpts = {
+      goalCoverage,
+      mutationStatus,
+      mutated: receipt?.mutated ?? wf?.mutated,
+      allGoalsVerified,
+    };
+    const fallbackSummary =
+      !isUndone && typeof verifiedCount === "number" && verifiedCount > 0
+        ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
+        : "";
+    const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
+    const conflictDiagnostics = receipt?.conflictDiagnostics === null ? null : receipt?.conflictDiagnostics ?? wf?.conflictDiagnostics ?? null;
+    const hostItems = Array.isArray(hostReceipt?.items) ? hostReceipt!.items.filter((it) => it && String(it.summary || "").trim()) : [];
+    const reasonText = (receipt?.reason || "").trim();
+    const pendingApprovalObj = receipt?.pendingApproval ?? wf?.pendingApproval ?? null;
+    const pendingOpId = String(
+      receipt?.pendingOperationId ||
+        (pendingApprovalObj && typeof pendingApprovalObj.id === "string" ? pendingApprovalObj.id : "") ||
+        ""
+    ).trim();
+    const savedDraftDeliv: TurnDeliverable | null =
+      m.meta?.deliverable ??
+      receipt?.deliverable ??
+      (receipt?.draftId
+        ? {
+            type: "model_3d",
+            name: "已保存模型草稿",
+            status: receipt.previewBound === false ? "saved_unbound" : "ready",
+            draftId: receipt.draftId,
+            draftVersionId: receipt.draftVersionId ?? undefined,
+            draftSaved: receipt.draftSaved ?? true,
+            previewBound: receipt.previewBound,
+            canvasVisible: receipt.canvasVisible,
+            placedInStudio: receipt.placedInStudio,
+            bindError: receipt.bindError,
+            recoveryAvailable: receipt.recoveryAvailable ?? true,
+            turnId: receipt.turnId,
+            sessionId: receipt.sessionId,
+            projectId: receipt.projectId,
+            operationId: receipt.operationId,
+            targetPanel: "modeling_editor",
+          }
+        : null);
+    const isSavedUnbound = Boolean(
+      savedDraftDeliv?.draftId &&
+        (savedDraftDeliv.status === "saved_unbound" ||
+          (savedDraftDeliv.draftSaved !== false &&
+            (savedDraftDeliv.previewBound === false || receipt?.previewBound === false)))
+    );
+    const showSavedRecoveryInReceipt = Boolean(!isUndone && isSavedUnbound && (system || !m.meta?.deliverable));
+    const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
+    const approvalState =
+      pendingApprovalObj && typeof pendingApprovalObj.state === "string"
+        ? pendingApprovalObj.state
+        : "pending";
+    const livePendingId = liveIntentResolution?.pendingOperationId ?? bannerReceipt?.pendingOperationId ??
+      bannerReceipt?.pendingApproval?.id;
+    const approvalInBanner = !!pendingOpId && pendingOpId === livePendingId &&
+      (["confirm_high_risk", "confirm_constraint_conflict", "awaiting_approval"].includes(liveIntentResolution?.strategy ?? "") ||
+        bannerReceipt?.status === "awaiting_approval") &&
+      (!bannerReceipt?.status || ["awaiting_approval", "awaiting_confirmation"].includes(bannerReceipt.status)) &&
+      (!bannerReceipt?.pendingApproval?.state || bannerReceipt.pendingApproval.state === "pending") &&
+      !liveIntentResolution?.confirmedByUser;
+    const isWaitingApproval = !isUndone && !approvalInBanner &&
+      Boolean(pendingOpId) &&
+      Boolean(onConfirmPendingIntent) &&
+      approvalState === "pending" &&
+      (receiptStatus === "awaiting_approval" ||
+        receiptStatus === "awaiting_confirmation" ||
+        receiptStatus === "waiting_user");
+    const verification = receipt?.hostVerification ?? wf?.hostVerification;
+    const missing = receipt?.missingEvidenceDetails ?? wf?.missingEvidenceDetails ?? verification?.missingEvidenceDetails;
+    const kinds = new Set(Array.isArray(missing) ? missing.flatMap(item => item?.missingKinds ?? []) : []);
+    const writeVerified = receipt?.codeWriteVerified ?? wf?.codeWriteVerified ?? verification?.codeWriteVerified;
+    const played = receipt?.playtestVerified ?? wf?.playtestVerified ?? verification?.playtestVerified;
+    const uncertain = receiptStatus === "unknown" || mutationStatus === "unknown";
+    const stopped = receiptStatus === "cancelled" || receiptStatus === "interrupted";
+    const failed = receiptStatus === "blocked" || receiptStatus === "failed";
+    const warning = !isUndone && (failed || uncertain || isSavedUnbound || receiptStatus === "partial" ||
+      goalCoverage === "incomplete" || mutationStatus === "partial" || verification?.conflictWithModelReply ||
+      kinds.size > 0 || (verification?.blockingFailuresCount ?? 0) > 0);
+    const content = m.content.trim();
+    const reason = systemError || (warning || stopped || isWaitingApproval || system ? reasonText : "");
+    // A provider can return the same text (or a truncated copy) in both fields.
+    // Only deduplicate the display. Status and available actions come from the receipt.
+    const note = isUndone ? (system && !receipt?.recoverySource ? content : "") :
+      system ? reason || content : content.includes(reason) ? "" : reason;
+    const summary = hostSummary !== content || system ? hostSummary : "";
+    const plainReply = !receiptStatus || receiptStatus === "answered" ||
+      (["completed", "verified"].includes(receiptStatus) && receipt?.readOnly === true);
+    if (!system && (content || !summary) && plainReply && !warning && !note && !conflictDiagnostics &&
+      !verification?.priorTurnFailureCount && !verification?.staleEvidenceCount &&
+      !statusOpts.mutated && !isUndone && !canShowUndo && !isWaitingApproval && !receipt?.visualComparison &&
+      !receipt?.partialUndo && !writeVerified && !played && !receipt?.draftSaved && !receipt?.placedInStudio &&
+      (!mutationStatus || mutationStatus === "none") && (!goalCoverage || goalCoverage === "unlisted")) return null;
+
+    const tier = isUndone ? null : receiptTierInfo(receipt, receiptStatus);
+    const mutation = mutationStatusLabel(mutationStatus);
+    const coverage = goalCoverageDisplayLabel(goalCoverage);
+    const conflict = !isUndone && conflictDiagnostics;
+    const pendingEvidence = kinds.size > 0 || (verification?.staleEvidenceCount ?? 0) > 0;
+    const verifiedWithPending = receiptStatus === "partial" && mutationStatus === "verified" &&
+      writeVerified === true && statusOpts.mutated === true && (pendingEvidence || (verification?.priorTurnFailureCount ?? 0) > 0);
+    const status = conflict
+      ? conflict.userDecision === "applied" ? "已局部恢复"
+        : conflict.userDecision === "keep_current" ? "已保留人工修改" : "撤回遇到冲突"
+      : receipt?.partialUndo && !isUndone && !uncertain ? "已撤回部分修改"
+      : verifiedWithPending ? "写入已核验"
+      : executionStatusLabel(receiptStatus, statusOpts);
+    const facts: string[] = [];
+    if (!isUndone && !conflict && !receipt?.partialUndo) {
+      if (uncertain && stopped) facts.push(receiptStatus === "cancelled" ? "已停止" : "任务中断");
+      if (failed && (statusOpts.mutated || uncertain)) facts.push(receiptStatus === "blocked" ? "后续步骤受阻" : "执行失败");
+      if (!uncertain && stopped && statusOpts.mutated) facts.push("已保留修改");
+      if (!uncertain && writeVerified && !verifiedWithPending) facts.push("写入已核验");
+      if (kinds.has("playtest")) facts.push("试玩待验证");
+      else if (played === true) facts.push("试玩已验证");
+      if (kinds.has("write")) facts.push(writeVerified ? "其余修改待核验" : "写入待核验");
+      else if (kinds.has("readback")) facts.push("回读待核验");
+      if (kinds.has("build_artifact")) facts.push("构建待验证");
+      if (kinds.has("export_artifact")) facts.push("导出待验证");
+      if (kinds.has("reverify") || (verification?.staleEvidenceCount ?? 0) > 0) facts.push("需重新核验");
+      if ((verification?.priorTurnFailureCount ?? 0) > 0) facts.push("前序问题待处理");
+      if (verification?.conflictWithModelReply) facts.push("回复与核验结果不一致");
+    }
+    if (verifiedWithPending && !facts.length) facts.push("仍有步骤待核对");
+    const showSummary = Boolean(summary && (system || !content) && (!note || note === summary));
+    const undoItems = canShowUndo ? (receipt?.recoveries ?? []).filter(item =>
+      item.kind === "undo" && item.operationId && item.operationId !== conflictDiagnostics?.operationId &&
+      item.undoable !== false && !item.undone) : [];
+    const hasDetails = Boolean(tier || mutation || coverage || (summary && !showSummary && summary !== note) ||
+      (!isUndone && hostItems.length > 0) || undoItems.length);
+    const headline = (
+      <>
+        {warning && !conflict && <AlertTriangle size={14} aria-hidden />}
+        <span data-testid={system ? "system-status-badge" : "receipt-status-badge"}>{status || "执行记录"}</span>
+        {facts.map(fact => <span key={fact} className="gc-result-fact">{fact}</span>)}
+      </>
+    );
+    return (
+      <div className={"gc-result" + (warning ? " is-warning" : "")}
+        data-testid={!system && !hasDetails ? "message-receipt-card" : undefined}
+        data-receipt-status={receiptStatus} data-workflow-status={wf?.status}>
+        {showSummary && <div data-testid="receipt-host-summary">{summary}</div>}
+        {note && !(showSummary && note === summary) && <div data-testid={system ? "system-message-detail" : "receipt-reason"}>{note}</div>}
+        <div className="gc-result-row" data-testid={system ? "system-execution-summary" : "execution-summary"}>
+          {hasDetails ? (
+            <details className="gc-result-details">
+              <summary title="查看执行详情">{headline}<ChevronRight size={14} aria-hidden /></summary>
+              <div className="gc-result-body" data-testid={system ? "system-receipt-details" : "message-receipt-card"}
+                data-receipt-status={receiptStatus}>
+                {(tier || mutation || coverage) && <div className="gc-result-tags">
+                  {tier && <span data-testid="receipt-tier-badge" data-tier={tier.key}>{tier.label}</span>}
+                  {mutation && <span data-testid="receipt-mutation-badge">{mutation}</span>}
+                  {coverage && <span data-testid="receipt-coverage-badge">{coverage}</span>}
+                </div>}
+                {summary && !showSummary && summary !== note && <div data-testid="receipt-host-summary">{summary}</div>}
+                {!isUndone && hostItems.length > 0 && <ul>
+                  {hostItems.map((item, i) => <li key={item.callId || i}>{item.summary}</li>)}
+                </ul>}
+                {receipt && undoItems.length > 0 && <div className="gc-result-actions">
+                  {undoItems.map(item => (
+                    <button type="button" key={item.operationId} className="btn btn-sm btn-ghost"
+                      data-testid={"receipt-btn-undo-op-" + item.operationId}
+                      onClick={() => onUndoLatestIntent?.(receipt, { scope: "operation", operationId: item.operationId })}>
+                      <RotateCcw size={12} /> 撤回 {item.target || (item.tool && describeToolAction(item.tool).label) || "此项"}
+                    </button>
+                  ))}
+                </div>}
+              </div>
+            </details>
+          ) : (status || facts.length > 0) && <div className="gc-result-label">{headline}</div>}
+          {canShowUndo && receipt && !conflictDiagnostics && <button type="button" className="btn btn-ghost btn-sm"
+            data-testid="receipt-btn-undo" onClick={() => onUndoLatestIntent?.(receipt)}>
+            <RotateCcw size={12} /> 撤回
+          </button>}
+        </div>
+        {receipt && conflict && <ConflictRecoveryCard receipt={receipt} diagnostics={conflict}
+          onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />}
+        {showSavedRecoveryInReceipt && <span data-testid="receipt-saved-unbound-badge">草稿已保存，画布连接失败</span>}
+        <div className="gc-result-actions">
+          {showSavedRecoveryInReceipt && savedDraftDeliv && <>
+            <button type="button" className="btn btn-sm" data-testid="receipt-btn-open-draft"
+              onClick={() => onOpenSavedDraft ? onOpenSavedDraft(savedDraftDeliv) : onOpenDeliverableWorkbench?.(savedDraftDeliv)}>
+              打开草稿
+            </button>
+            <button type="button" className="btn btn-sm" data-testid="receipt-btn-retry-display"
+              onClick={() => onRetryDeliverableDisplay ? onRetryDeliverableDisplay(savedDraftDeliv) : onOpenSavedDraft?.(savedDraftDeliv)}>
+              重试显示
+            </button>
+          </>}
+          {isWaitingApproval && <>
+            <button type="button" className="btn btn-primary btn-sm" data-testid="receipt-btn-approve"
+              onClick={() => onConfirmPendingIntent?.(pendingOpId, "confirm", [])}>确认执行</button>
+            <button type="button" className="btn btn-sm" data-testid="receipt-btn-reject"
+              onClick={() => onConfirmPendingIntent?.(pendingOpId, "cancel", [])}>取消</button>
+          </>}
+          {system && !sending && !isUndone && receiptStatus === "blocked" && prevUser && receipt?.mutated === false && mutationStatus !== "unknown" && (
+            <button type="button" className="btn btn-sm" disabled={Boolean(input.trim())}
+              onClick={() => { setInput(prevUser.content); textareaRef.current?.focus(); }}>
+              <Pencil size={11} /> 载入原指令
+            </button>
+          )}
+          {!sending && !isUndone && receiptStatus === "failed" && prevUser && !uncertain &&
+            (statusOpts.mutated === false || (!receipt && !wf && !m.tool_events?.length)) && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
+            >
+              <RotateCcw size={11} /> {prevUser.picks?.length ? "一键重试（含原图轮廓）" : "一键重试"}
+            </button>
+          )}
+          {!sending && !isUndone && receiptStatus === "failed" && (
+            <button type="button" className="btn btn-sm" onClick={onManageProviders}>
+              <SlidersHorizontal size={11} /> 检查代理 / 切换模型
+            </button>
+          )}
+        </div>
+        {!isUndone && receipt?.visualComparison && (() => {
+          const vc = receipt.visualComparison;
+          const vcBeforeUrl = receipt.beforeImageUrl || vc.beforeImageUrl || null;
+          const vcAfterUrl = receipt.afterImageUrl || vc.afterImageUrl || null;
+          const vcOpMatches = !vc.operationId || !receipt.operationId || vc.operationId === receipt.operationId;
+          const vcOpId = vc.operationId || receipt.operationId;
+          const vcReason =
+            vc.reason ||
+            vc.comparabilityReason ||
+            (Array.isArray(vc.comparabilityReasons) && vc.comparabilityReasons.length > 0
+              ? vc.comparabilityReasons.join("；")
+              : "");
+          if (vc.comparable === true && vcOpMatches && vcBeforeUrl && vcAfterUrl) {
+            return (
+              <div
+                data-testid="receipt-visual-compare"
+                style={{
+                  display: "grid",
+                  gap: 6,
+                  padding: "6px 8px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(56, 189, 248, 0.28)",
+                  background: "var(--surface)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
+                  <span style={{ color: "var(--ink-2)", fontWeight: 600 }}>视觉前后对比（同机位可比）</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <img src={vcBeforeUrl} alt="修改前" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
+                  <img src={vcAfterUrl} alt="修改后" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    data-testid="receipt-compare-accept"
+                    onClick={() => onToast("已接受本次视觉修改")}
+                  >
+                    接受
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    data-testid="receipt-compare-continue"
+                    onClick={() => onSend(`继续基于操作 ${vcOpId} 优化视觉效果`)}
+                  >
+                    继续
+                  </button>
+                  {canShowUndo && !conflictDiagnostics && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      data-testid="receipt-compare-undo"
+                      onClick={() => onUndoLatestIntent?.(receipt, { scope: "operation", operationId: vcOpId })}
+                    >
+                      撤回此操作
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          }
+          if (vc.comparable === false || !vcOpMatches) {
+            return (
+              <div
+                role="status"
+                data-testid="receipt-visual-compare-blocked"
+                style={{
+                  padding: "5px 8px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  color: "var(--gc-warning)",
+                  fontSize: 11,
+                }}
+              >
+                前后画面不可直接对比：{!vcOpMatches ? "视觉对比证据与当前操作编号不一致" : (vcReason || "机位、代次或帧时序不一致")}
+              </div>
+            );
+          }
+          return null;
+        })()}
+      </div>
+    );
+  }
+
   const modeLabel = mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask";
   const showChatDropOverlay = dragOver || Boolean(pointerDropItem);
 
@@ -2067,43 +2452,9 @@ export const ChatPane: React.FC<Props> = ({
         {messages.length === 0 && !sending && (
           <div className="welcome-wrap minimal">
             <img src="/icon.png" alt="GameCraft" className="welcome-hero-icon" />
-            <div className="welcome-title">今天想先打磨哪部分？</div>
+            <div className="welcome-title">{activeSession ? "你想做一款什么游戏？" : "选择引擎，开始创作"}</div>
             <div className="welcome-sub">
-              直接发指令，或拖入画布素材 · <code className="mono">{modKeyLabel}V</code> 贴图 · <code className="mono">@</code> 引代码 · <code className="mono">/</code> 快捷命令
-            </div>
-            <div className="welcome-grid-cards">
-              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("capture")}>
-                <span className="welcome-card-ico cyan"><Camera size={14} /></span>
-                <div className="welcome-card-body">
-                  <strong>抓取实机画面</strong>
-                  <span>投影 3D 坐标热区，指哪改哪</span>
-                </div>
-              </button>
-              <button
-                type="button"
-                className="welcome-glass-card"
-                onClick={() => (onOpenMapWizard ? onOpenMapWizard() : onQuickAction("capture"))}
-              >
-                <span className="welcome-card-ico purple"><Sparkles size={14} /></span>
-                <div className="welcome-card-body">
-                  <strong>按效果图建图</strong>
-                  <span>四视角构图拆解与分阶段还原</span>
-                </div>
-              </button>
-              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("playtest")}>
-                <span className="welcome-card-ico green"><Play size={14} /></span>
-                <div className="welcome-card-body">
-                  <strong>Playtest 玩法验收</strong>
-                  <span>真机试跑、录动图并抓报错</span>
-                </div>
-              </button>
-              <button type="button" className="welcome-glass-card" onClick={() => onQuickAction("builds")}>
-                <span className="welcome-card-ico amber"><ListChecks size={14} /></span>
-                <div className="welcome-card-body">
-                  <strong>继续构建清单</strong>
-                  <span>查看里程碑进度与断点续建</span>
-                </div>
-              </button>
+              {activeSession ? "说说你的想法，或拖入一张参考图。生成的素材会出现在画布里。" : "新建工程，或回到已有工程继续开发。"}
             </div>
           </div>
         )}
@@ -2275,277 +2626,19 @@ export const ChatPane: React.FC<Props> = ({
                 </div>
               </div>
             );
-          })() : m.role === "system" ? (() => {
-            const receipt = receiptForDisplay(m);
-            const wf = m.meta?.workflow;
-            const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
-            const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
-            const goalCoverage = receipt?.goalCoverage || wf?.goalCoverage || "";
-            const allGoalsVerified =
-              typeof receipt?.allGoalsVerified === "boolean"
-                ? receipt.allGoalsVerified
-                : wf?.allGoalsVerified;
-            const receiptStatus = String(receipt?.status || wf?.status || "failed");
-            const isUndone =
-              receiptStatus === "undone" ||
-              mutationStatus === "undone" ||
-              goalCoverage === "undone";
-            const statusOpts = {
-              goalCoverage,
-              mutationStatus,
-              mutated: receipt?.mutated ?? wf?.mutated,
-              allGoalsVerified,
-            };
-            const verifiedCount =
-              typeof receipt?.verifiedCount === "number"
-                ? receipt.verifiedCount
-                : wf?.verifiedCount;
-            const verifiedTargets = Array.isArray(receipt?.verifiedTargets)
-              ? receipt!.verifiedTargets.filter(Boolean)
-              : Array.isArray(wf?.verifiedTargets)
-              ? wf!.verifiedTargets.filter(Boolean)
-              : [];
-            const fallbackSummary =
-              !isUndone && typeof verifiedCount === "number" && verifiedCount > 0
-                ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
-                : "";
-            const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
-            const conflictDiagnostics = receipt?.conflictDiagnostics === null ? null : receipt?.conflictDiagnostics ?? wf?.conflictDiagnostics ?? null;
-            const sysText = (
-              m.meta?.systemError ||
-              (typeof wf?.error === "string" ? wf.error : "") ||
-              receipt?.reason ||
-              m.content ||
-              ""
-            ).trim();
-            const savedDraftDeliv: TurnDeliverable | null =
-              m.meta?.deliverable ??
-              receipt?.deliverable ??
-              (receipt?.draftId
-                ? {
-                    type: "model_3d",
-                    name: "已保存模型草稿",
-                    status: receipt.previewBound === false ? "saved_unbound" : "ready",
-                    draftId: receipt.draftId,
-                    draftVersionId: receipt.draftVersionId ?? undefined,
-                    draftSaved: receipt.draftSaved ?? true,
-                    previewBound: receipt.previewBound,
-                    canvasVisible: receipt.canvasVisible,
-                    placedInStudio: receipt.placedInStudio,
-                    bindError: receipt.bindError,
-                    recoveryAvailable: receipt.recoveryAvailable ?? true,
-                    turnId: receipt.turnId,
-                    sessionId: receipt.sessionId,
-                    projectId: receipt.projectId,
-                    operationId: receipt.operationId,
-                    targetPanel: "modeling_editor",
-                  }
-                : null);
-            const isSavedUnbound = Boolean(
-              savedDraftDeliv?.draftId &&
-                (savedDraftDeliv.status === "saved_unbound" ||
-                  (savedDraftDeliv.draftSaved !== false &&
-                    (savedDraftDeliv.previewBound === false || receipt?.previewBound === false)))
-            );
-            const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
-            const mutLabel = mutationStatusLabel(mutationStatus);
-            const covLabel = goalCoverageLabel(goalCoverage);
-            const tier = !isUndone ? receiptTierInfo(receipt, receiptStatus) : null;
-            const isWarn = (!!conflictDiagnostics && !["keep_current", "applied"].includes(conflictDiagnostics.userDecision || "")) || receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound;
-            const neutralNotice = isUndone || receiptStatus === "cancelled" || receiptStatus === "completed" || receiptStatus === "committed";
-            const toneClass = neutralNotice ? "is-neutral" : isWarn ? "is-warn" : "is-danger";
-            const prevUser = prevUserByIdx[idx];
-            return (
-              <React.Fragment key={entryKey}>
-              <ModelUpdates notes={m.meta?.modelCommentary} actions={m.tool_events} />
+          })() : m.role === "system" ? (
+            <React.Fragment key={entryKey}>
+              <TurnHistory message={m} />
               <div
-                key={entryKey}
-                ref={(el) => {
-                  msgNodeMapRef.current[entryKey] = el;
-                }}
+                ref={(el) => { msgNodeMapRef.current[entryKey] = el; }}
                 data-testid="system-message-card"
-                data-receipt-status={receiptStatus}
-                className={`msg-block system ag-system-msg gc-receipt-card ${toneClass} ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
+                data-receipt-status={receiptForDisplay(m)?.status || m.meta?.workflow?.status}
+                className={"msg-block system ag-system-msg " + (flashedAnchorKey === entryKey ? "dc-jump-flash" : "")}
               >
-                <div className="gc-receipt-head">
-                  <span className="gc-receipt-kind">
-                    系统通知
-                  </span>
-                  <span
-                    data-testid="system-status-badge"
-                    className={`gc-receipt-status ${toneClass}`}
-                  >
-                    {!isUndone && conflictDiagnostics
-                      ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
-                        : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
-                      : statusLabel(receiptStatus, statusOpts)}
-                  </span>
-                  {tier && (
-                    <span data-testid="receipt-tier-badge" data-tier={tier.key} className="gc-receipt-badge">
-                      {tier.label}
-                    </span>
-                  )}
-                  {isSavedUnbound && (
-                    <span
-                      data-testid="receipt-saved-unbound-badge"
-                      className="gc-receipt-badge is-warn"
-                    >
-                      草稿已保存，画布连接失败
-                    </span>
-                  )}
-                  {mutLabel && (
-                    <span data-testid="receipt-mutation-badge" className="gc-receipt-badge">
-                      {mutLabel}
-                    </span>
-                  )}
-                  {covLabel && (
-                    <span data-testid="receipt-coverage-badge" className="gc-receipt-badge muted">
-                      {covLabel}
-                    </span>
-                  )}
-                </div>
-                {hostSummary && (
-                  <div data-testid="receipt-host-summary" className="gc-receipt-summary">
-                    {hostSummary}
-                  </div>
-                )}
-                {receipt && conflictDiagnostics && (
-                  <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
-                )}
-                {sysText && sysText !== hostSummary && !(isUndone && receipt?.recoverySource) && (
-                  <div data-testid="system-message-detail" className={`gc-receipt-detail ${neutralNotice ? "is-neutral" : "is-danger"}`}>
-                    {sysText}
-                  </div>
-                )}
-                {!m.meta?.modelCommentary?.length && m.tool_events && m.tool_events.length > 0 && (
-                  <ToolTimeline events={m.tool_events} defaultOpen={false} />
-                )}
-                {(canShowUndo || isSavedUnbound || (!sending && (prevUser || receiptStatus === "failed"))) && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
-                    {isSavedUnbound && savedDraftDeliv && (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="receipt-btn-open-draft"
-                          onClick={() => (onOpenSavedDraft ? onOpenSavedDraft(savedDraftDeliv) : onOpenDeliverableWorkbench?.(savedDraftDeliv))}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                            padding: "3px 9px",
-                            borderRadius: 6,
-                            border: "1px solid rgba(245, 158, 11, 0.5)",
-                            background: "rgba(245, 158, 11, 0.18)",
-                            color: "#fef3c7",
-                            fontSize: 11,
-                            fontWeight: 600,
-                            cursor: "pointer",
-                          }}
-                        >
-                          打开已保存草稿
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="receipt-btn-retry-display"
-                          onClick={() => (onRetryDeliverableDisplay ? onRetryDeliverableDisplay(savedDraftDeliv) : onOpenSavedDraft?.(savedDraftDeliv))}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                            padding: "3px 9px",
-                            borderRadius: 6,
-                            border: "1px solid rgba(255, 255, 255, 0.18)",
-                            background: "rgba(255, 255, 255, 0.07)",
-                            color: "var(--ink, #e5e7eb)",
-                            fontSize: 11,
-                            fontWeight: 500,
-                            cursor: "pointer",
-                          }}
-                        >
-                          重试显示
-                        </button>
-                      </>
-                    )}
-                    {canShowUndo && receipt && (
-                      <>
-                        {(receipt.recoveries || [])
-                          .filter((item) => item.kind === "undo" && item.operationId && item.operationId !== conflictDiagnostics?.operationId && item.undoable !== false && !item.undone)
-                          .map((item) => (
-                            <button
-                              key={item.operationId}
-                              type="button"
-                              data-testid={`receipt-btn-undo-op-${item.operationId}`}
-                              onClick={() =>
-                                onUndoLatestIntent?.(receipt, {
-                                  scope: "operation",
-                                  operationId: item.operationId,
-                                })
-                              }
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(255, 255, 255, 0.16)",
-                                background: "rgba(255, 255, 255, 0.05)",
-                                color: "var(--ink, #e5e7eb)",
-                                fontSize: 11,
-                                fontWeight: 500,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
-                            </button>
-                          ))}
-                        {!conflictDiagnostics && <button
-                          type="button"
-                          data-testid="receipt-btn-undo"
-                          onClick={() => onUndoLatestIntent?.(receipt)}
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                            padding: "3px 9px",
-                            borderRadius: 6,
-                            border: "1px solid rgba(255, 255, 255, 0.18)",
-                            background: "rgba(255, 255, 255, 0.07)",
-                            color: "var(--ink, #e5e7eb)",
-                            fontSize: 11,
-                            fontWeight: 500,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <RotateCcw size={11} /> 一键撤回
-                        </button>}
-                      </>
-                    )}
-                    {!sending && !isUndone && receiptStatus === "blocked" && prevUser && receipt?.mutated === false && mutationStatus !== "unknown" && (
-                      <button type="button" className="btn btn-sm" disabled={Boolean(input.trim())}
-                        onClick={() => { setInput(prevUser.content); textareaRef.current?.focus(); }}>
-                        <Pencil size={11} /> 载入原指令
-                      </button>
-                    )}
-                    {!sending && !isUndone && receiptStatus === "failed" && prevUser && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
-                      >
-                        <RotateCcw size={11} /> 一键重试
-                      </button>
-                    )}
-                    {!sending && !isUndone && receiptStatus === "failed" && (
-                      <button type="button" className="btn btn-sm" onClick={onManageProviders}>
-                        <SlidersHorizontal size={11} /> 检查代理 / 切换模型
-                      </button>
-                    )}
-                  </div>
-                )}
+                {renderReceipt(m, idx)}
               </div>
-              </React.Fragment>
-            );
-          })() : (
+            </React.Fragment>
+          ) : (
             <div
               key={entryKey}
               ref={(el) => {
@@ -2553,7 +2646,7 @@ export const ChatPane: React.FC<Props> = ({
               }}
               className={`msg-block assistant ag-assistant-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
             >
-              <ModelUpdates notes={m.meta?.modelCommentary} actions={m.tool_events} />
+              <TurnHistory message={m} sync={isPureMcpSync} />
 
               {m.meta?.deliverable && (() => {
                 const d = m.meta.deliverable!;
@@ -2615,9 +2708,9 @@ export const ChatPane: React.FC<Props> = ({
                               可编辑模型草稿
                             </span>
                           )}
-                          <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                          {canCaptureStudio && <span className="gc-asset-chip" style={{ fontSize: 10 }}>
                             {d.placedInStudio ? "已投放 Studio" : "未投放 Studio"}
-                          </span>
+                          </span>}
                           {criticSkipped && (
                             <span className="gc-asset-chip" data-testid="critic-skipped-badge" style={{ fontSize: 10 }}>
                               独立评审跳过
@@ -2682,7 +2775,7 @@ export const ChatPane: React.FC<Props> = ({
                       >
                         导出
                       </button>
-                      {!isInvalid && !d.placedInStudio && (
+                      {canCaptureStudio && !isInvalid && !d.placedInStudio && (
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -2696,14 +2789,6 @@ export const ChatPane: React.FC<Props> = ({
                 );
               })()}
 
-              {!m.meta?.modelCommentary?.length && m.tool_events && m.tool_events.length > 0 && (
-                <ToolTimeline
-                  events={m.tool_events}
-                  titlePrefix={isPureMcpSync ? "Gemini 网页同步" : ""}
-                  defaultOpen={false}
-                />
-              )}
-
               {!isPureMcpSync && m.content.trim().length > 0 && (
                 <div className="ag-model-reply" data-testid="assistant-model-reply">
                   <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
@@ -2712,461 +2797,14 @@ export const ChatPane: React.FC<Props> = ({
 
               {m.meta?.workflow?.suggestedEngine && !sending && (
                 <div className="gc-engine-suggestion">
-                  {m.meta.workflow.suggestedEngine === "web" && onNewWebProject && prevUserByIdx[idx]?.session_id === activeSession?.id && (
-                    <button className="btn btn-sm btn-primary" type="button" disabled={creatingWeb}
-                      onClick={() => offerWeb(prevUserByIdx[idx]?.content || "")}>转到新 Web 工程</button>
+                  {onChooseEngine && prevUserByIdx[idx]?.session_id === activeSession?.id && (
+                    <button className="btn btn-sm btn-primary" type="button"
+                      onClick={() => onChooseEngine(prevUserByIdx[idx]?.content || "")}>选择引擎并带上指令</button>
                   )}
                   <button className="btn btn-sm" type="button" onClick={onManageProjects}>切换已有工程</button>
                 </div>
               )}
-              {!isPureMcpSync && (() => {
-                const receipt = receiptForDisplay(m);
-                const wf = m.meta?.workflow;
-                const hostReceipt = wf?.hostReceipt ?? receipt?.hostReceipt ?? null;
-                const mutationStatus = receipt?.mutationStatus || wf?.mutationStatus || "";
-                const goalCoverage = receipt?.goalCoverage || wf?.goalCoverage || "";
-                const allGoalsVerified =
-                  typeof receipt?.allGoalsVerified === "boolean"
-                    ? receipt.allGoalsVerified
-                    : wf?.allGoalsVerified;
-                const verifiedCount =
-                  typeof receipt?.verifiedCount === "number"
-                    ? receipt.verifiedCount
-                    : wf?.verifiedCount;
-                const verifiedTargets = Array.isArray(receipt?.verifiedTargets)
-                  ? receipt!.verifiedTargets.filter(Boolean)
-                  : Array.isArray(wf?.verifiedTargets)
-                  ? wf!.verifiedTargets.filter(Boolean)
-                  : [];
-                const systemError = (m.meta?.systemError || (typeof wf?.error === "string" ? wf.error : "") || "").trim();
-                const receiptStatus = String(receipt?.status || wf?.status || "");
-                const isUndone =
-                  receiptStatus === "undone" ||
-                  mutationStatus === "undone" ||
-                  goalCoverage === "undone";
-                const statusOpts = {
-                  goalCoverage,
-                  mutationStatus,
-                  mutated: receipt?.mutated ?? wf?.mutated,
-                  allGoalsVerified,
-                };
-                const fallbackSummary =
-                  !isUndone && typeof verifiedCount === "number" && verifiedCount > 0
-                    ? `已核验 ${verifiedCount} 项修改${verifiedTargets.length ? `：${verifiedTargets.join("、")}` : ""}`
-                    : "";
-                const hostSummary = (receipt?.hostSummary || wf?.hostSummary || hostReceipt?.summary || fallbackSummary || "").trim();
-                const conflictDiagnostics = receipt?.conflictDiagnostics === null ? null : receipt?.conflictDiagnostics ?? wf?.conflictDiagnostics ?? null;
-                const hostItems = Array.isArray(hostReceipt?.items) ? hostReceipt!.items.filter((it) => it && String(it.summary || "").trim()) : [];
-                const reasonText = (receipt?.reason || "").trim();
-                const pendingApprovalObj = receipt?.pendingApproval ?? wf?.pendingApproval ?? null;
-                const pendingOpId = String(
-                  receipt?.pendingOperationId ||
-                    (pendingApprovalObj && typeof pendingApprovalObj.id === "string" ? pendingApprovalObj.id : "") ||
-                    ""
-                ).trim();
-                const savedDraftDeliv: TurnDeliverable | null =
-                  m.meta?.deliverable ??
-                  receipt?.deliverable ??
-                  (receipt?.draftId
-                    ? {
-                        type: "model_3d",
-                        name: "已保存模型草稿",
-                        status: receipt.previewBound === false ? "saved_unbound" : "ready",
-                        draftId: receipt.draftId,
-                        draftVersionId: receipt.draftVersionId ?? undefined,
-                        draftSaved: receipt.draftSaved ?? true,
-                        previewBound: receipt.previewBound,
-                        canvasVisible: receipt.canvasVisible,
-                        placedInStudio: receipt.placedInStudio,
-                        bindError: receipt.bindError,
-                        recoveryAvailable: receipt.recoveryAvailable ?? true,
-                        turnId: receipt.turnId,
-                        sessionId: receipt.sessionId,
-                        projectId: receipt.projectId,
-                        operationId: receipt.operationId,
-                        targetPanel: "modeling_editor",
-                      }
-                    : null);
-                const isSavedUnbound = Boolean(
-                  savedDraftDeliv?.draftId &&
-                    (savedDraftDeliv.status === "saved_unbound" ||
-                      (savedDraftDeliv.draftSaved !== false &&
-                        (savedDraftDeliv.previewBound === false || receipt?.previewBound === false)))
-                );
-                const showSavedRecoveryInReceipt = Boolean(isSavedUnbound && !m.meta?.deliverable);
-                const canShowUndo = !isUndone && Boolean(onUndoLatestIntent) && canUndoReceipt(receipt);
-                const approvalState =
-                  pendingApprovalObj && typeof pendingApprovalObj.state === "string"
-                    ? pendingApprovalObj.state
-                    : "pending";
-                const isWaitingApproval =
-                  Boolean(pendingOpId) &&
-                  Boolean(onConfirmPendingIntent) &&
-                  approvalState === "pending" &&
-                  (receiptStatus === "awaiting_approval" ||
-                    receiptStatus === "awaiting_confirmation" ||
-                    receiptStatus === "waiting_user");
-                const showReason = Boolean(
-                  systemError ||
-                    (reasonText &&
-                      reasonText !== m.content.trim() &&
-                      ["failed", "blocked", "partial", "unknown", "cancelled"].includes(receiptStatus))
-                );
-                const hasModelText = m.content.trim().length > 0;
-                const showReceiptCard = Boolean(
-                  conflictDiagnostics || !hasModelText ||
-                    hostSummary ||
-                    hostItems.length > 0 ||
-                    showReason ||
-                    canShowUndo ||
-                    showSavedRecoveryInReceipt ||
-                    isWaitingApproval ||
-                    (receipt && receipt.mutated === true) ||
-                    (mutationStatus && mutationStatus !== "none") ||
-                    (goalCoverage && goalCoverage !== "unlisted") ||
-                    [
-                      "partial",
-                      "unknown",
-                      "cancelled",
-                      "blocked",
-                      "failed",
-                      "waiting_user",
-                      "awaiting_confirmation",
-                      "awaiting_approval",
-                      "undone",
-                      "already_running",
-                    ].includes(receiptStatus)
-                );
-                if (!showReceiptCard) return null;
-                const isDanger = !isUndone && (receiptStatus === "failed" || receiptStatus === "blocked" || Boolean(systemError)) && receiptStatus !== "already_running";
-                const isWarn = !isUndone && ((!!conflictDiagnostics && !["keep_current", "applied"].includes(conflictDiagnostics.userDecision || "")) || receiptStatus === "partial" || receiptStatus === "unknown" || isSavedUnbound);
-                const isWait =
-                  !isUndone &&
-                  (receiptStatus === "waiting_user" ||
-                    receiptStatus === "awaiting_confirmation" ||
-                    receiptStatus === "awaiting_approval" ||
-                    receiptStatus === "needs_clarification" || receiptStatus === "already_running");
-                const toneClass = isDanger
-                  ? "is-danger"
-                  : isWarn
-                  ? "is-warn"
-                  : isWait
-                  ? "is-wait"
-                  : isUndone
-                  ? "is-neutral"
-                  : "is-ok";
-                const mutLabel = mutationStatusLabel(mutationStatus);
-                const covLabel = goalCoverageLabel(goalCoverage);
-                const tier = !isUndone ? receiptTierInfo(receipt, receiptStatus) : null;
-                const card = (
-                  <div
-                    data-testid="message-receipt-card"
-                    data-receipt-status={receiptStatus || "none"}
-                    className={`gc-receipt-card ${toneClass}`}
-                    style={{ marginTop: hasModelText ? 8 : 0 }}
-                  >
-                    <div className="gc-receipt-head">
-                      <span className="gc-receipt-kind">
-                        系统回执
-                      </span>
-                      {receiptStatus && (
-                        <span
-                          data-testid="receipt-status-badge"
-                          className={`gc-receipt-status ${toneClass}`}
-                        >
-                          {!isUndone && conflictDiagnostics
-                            ? conflictDiagnostics.userDecision === "applied" ? "已局部恢复"
-                              : conflictDiagnostics.userDecision === "keep_current" ? "已保留" : "撤回遇到冲突"
-                            : statusLabel(receiptStatus, statusOpts)}
-                        </span>
-                      )}
-                      {tier && (
-                        <span data-testid="receipt-tier-badge" data-tier={tier.key} className="gc-receipt-badge">
-                          {tier.label}
-                        </span>
-                      )}
-                      {isSavedUnbound && (
-                        <span data-testid="receipt-saved-unbound-badge" className="gc-receipt-badge is-warn">
-                          草稿已保存，画布连接失败
-                        </span>
-                      )}
-                      {mutLabel && (
-                        <span data-testid="receipt-mutation-badge" className="gc-receipt-badge">
-                          {mutLabel}
-                        </span>
-                      )}
-                      {covLabel && (
-                        <span data-testid="receipt-coverage-badge" className="gc-receipt-badge muted">
-                          {covLabel}
-                        </span>
-                      )}
-                    </div>
-                    {hostSummary && (
-                      <div data-testid="receipt-host-summary" className="gc-receipt-summary">
-                        {hostSummary}
-                      </div>
-                    )}
-                    {receipt && conflictDiagnostics && (
-                      <ConflictRecoveryCard receipt={receipt} diagnostics={conflictDiagnostics} onRecover={onRecoverConflict} readOnly={sending || mode !== "agent"} />
-                    )}
-                    {!isUndone && hostItems.length > 0 && (
-                      <ul className="gc-receipt-items">
-                        {hostItems.map((it, itemIdx) => (
-                          <li key={it.callId || itemIdx}>
-                            {it.tool ? <span className="mono" style={{ opacity: 0.8 }}>{it.tool}: </span> : null}
-                            {it.summary}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {showReason && (
-                      <div data-testid="receipt-reason" className={`gc-receipt-detail ${isDanger ? "is-danger" : "is-neutral"}`}>
-                        {systemError || reasonText}
-                      </div>
-                    )}
-                    {receipt?.visualComparison && (() => {
-                      const vc = receipt.visualComparison;
-                      const vcBeforeUrl = receipt.beforeImageUrl || vc.beforeImageUrl || null;
-                      const vcAfterUrl = receipt.afterImageUrl || vc.afterImageUrl || null;
-                      const vcOpMatches = !vc.operationId || !receipt.operationId || vc.operationId === receipt.operationId;
-                      const vcOpId = vc.operationId || receipt.operationId;
-                      const vcReason =
-                        vc.reason ||
-                        vc.comparabilityReason ||
-                        (Array.isArray(vc.comparabilityReasons) && vc.comparabilityReasons.length > 0
-                          ? vc.comparabilityReasons.join("；")
-                          : "");
-                      if (vc.comparable === true && vcOpMatches && vcBeforeUrl && vcAfterUrl) {
-                        return (
-                          <div
-                            data-testid="receipt-visual-compare"
-                            style={{
-                              display: "grid",
-                              gap: 6,
-                              padding: "6px 8px",
-                              borderRadius: 8,
-                              border: "1px solid rgba(56, 189, 248, 0.28)",
-                              background: "rgba(15, 23, 42, 0.45)",
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>
-                              <span style={{ color: "#7dd3fc", fontWeight: 600 }}>视觉前后对比（同机位可比）</span>
-                            </div>
-                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                              <img src={vcBeforeUrl} alt="修改前" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
-                              <img src={vcAfterUrl} alt="修改后" style={{ width: "100%", borderRadius: 6, objectFit: "cover", maxHeight: 120 }} />
-                            </div>
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                data-testid="receipt-compare-accept"
-                                onClick={() => onToast("已接受本次视觉修改")}
-                              >
-                                接受
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                data-testid="receipt-compare-continue"
-                                onClick={() => onSend(`继续基于操作 ${vcOpId} 优化视觉效果`)}
-                              >
-                                继续
-                              </button>
-                              {canShowUndo && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  data-testid="receipt-compare-undo"
-                                  onClick={() => onUndoLatestIntent?.(receipt, { scope: "operation", operationId: vcOpId })}
-                                >
-                                  撤回此操作
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      }
-                      if (vc.comparable === false || !vcOpMatches) {
-                        return (
-                          <div
-                            role="status"
-                            data-testid="receipt-visual-compare-blocked"
-                            style={{
-                              padding: "5px 8px",
-                              borderRadius: 6,
-                              border: "1px solid rgba(245, 158, 11, 0.35)",
-                              background: "rgba(245, 158, 11, 0.08)",
-                              color: "#fde68a",
-                              fontSize: 11,
-                            }}
-                          >
-                            前后画面不可直接对比：{!vcOpMatches ? "视觉对比证据与当前操作编号不一致" : (vcReason || "机位、代次或帧时序不一致")}
-                          </div>
-                        );
-                      }
-                      return null;
-                    })()}
-                    {(canShowUndo || isWaitingApproval || showSavedRecoveryInReceipt) && (
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
-                        {showSavedRecoveryInReceipt && savedDraftDeliv && (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="receipt-btn-open-draft"
-                              onClick={() => (onOpenSavedDraft ? onOpenSavedDraft(savedDraftDeliv) : onOpenDeliverableWorkbench?.(savedDraftDeliv))}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(245, 158, 11, 0.5)",
-                                background: "rgba(245, 158, 11, 0.18)",
-                                color: "#fef3c7",
-                                fontSize: 11,
-                                fontWeight: 600,
-                                cursor: "pointer",
-                              }}
-                            >
-                              打开已保存草稿
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="receipt-btn-retry-display"
-                              onClick={() => (onRetryDeliverableDisplay ? onRetryDeliverableDisplay(savedDraftDeliv) : onOpenSavedDraft?.(savedDraftDeliv))}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(255, 255, 255, 0.18)",
-                                background: "rgba(255, 255, 255, 0.07)",
-                                color: "var(--ink, #e5e7eb)",
-                                fontSize: 11,
-                                fontWeight: 500,
-                                cursor: "pointer",
-                              }}
-                            >
-                              重试显示
-                            </button>
-                          </>
-                        )}
-                        {isWaitingApproval && (
-                          <>
-                            <button
-                              type="button"
-                              data-testid="receipt-btn-approve"
-                              onClick={() => onConfirmPendingIntent?.(pendingOpId, "confirm", [])}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(56, 189, 248, 0.5)",
-                                background: "rgba(56, 189, 248, 0.2)",
-                                color: "#e0f2fe",
-                                fontSize: 11,
-                                fontWeight: 600,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <Check size={11} /> 批准执行
-                            </button>
-                            <button
-                              type="button"
-                              data-testid="receipt-btn-reject"
-                              onClick={() => onConfirmPendingIntent?.(pendingOpId, "cancel", [])}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(255, 255, 255, 0.14)",
-                                background: "transparent",
-                                color: "var(--ink-3, #9ca3af)",
-                                fontSize: 11,
-                                fontWeight: 500,
-                                cursor: "pointer",
-                              }}
-                            >
-                              取消
-                            </button>
-                          </>
-                        )}
-                        {canShowUndo && receipt && (
-                          <>
-                            {(receipt.recoveries || [])
-                              .filter((item) => item.kind === "undo" && item.operationId && item.operationId !== conflictDiagnostics?.operationId && item.undoable !== false && !item.undone)
-                              .map((item) => (
-                                <button
-                                  key={item.operationId}
-                                  type="button"
-                                  data-testid={`receipt-btn-undo-op-${item.operationId}`}
-                                  onClick={() =>
-                                    onUndoLatestIntent?.(receipt, {
-                                      scope: "operation",
-                                      operationId: item.operationId,
-                                    })
-                                  }
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    padding: "3px 9px",
-                                    borderRadius: 6,
-                                    border: "1px solid rgba(255, 255, 255, 0.16)",
-                                    background: "rgba(255, 255, 255, 0.05)",
-                                    color: "var(--ink, #e5e7eb)",
-                                    fontSize: 11,
-                                    fontWeight: 500,
-                                    cursor: "pointer",
-                                  }}
-                                >
-                                  <RotateCcw size={11} /> 撤回 {item.target || item.tool || item.operationId}
-                                </button>
-                              ))}
-                            {!conflictDiagnostics && <button
-                              type="button"
-                              data-testid="receipt-btn-undo"
-                              onClick={() => onUndoLatestIntent?.(receipt)}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 4,
-                                padding: "3px 9px",
-                                borderRadius: 6,
-                                border: "1px solid rgba(255, 255, 255, 0.18)",
-                                background: "rgba(255, 255, 255, 0.07)",
-                                color: "var(--ink, #e5e7eb)",
-                                fontSize: 11,
-                                fontWeight: 500,
-                                cursor: "pointer",
-                              }}
-                            >
-                              <RotateCcw size={11} /> 一键撤回
-                            </button>}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-                if (hasModelText && !!m.meta?.modelCommentary?.length && toneClass === "is-ok" &&
-                    !conflictDiagnostics && !showReason && !receipt?.pendingApproval && !isWaitingApproval &&
-                    !receipt?.visualComparison && !isSavedUnbound && mutationStatus === "verified" &&
-                    ["completed", "committed"].includes(receiptStatus)) {
-                  return <details className="gc-inline-actions">
-                    <summary>{canShowUndo ? "查看修改与撤销" : "查看修改"}</summary>
-                    {card}
-                  </details>;
-                }
-                return card;
-              })()}
-
+              {!isPureMcpSync && renderReceipt(m, idx)}
               {m.meta?.decision && (
                 <DecisionCard
                   decision={m.meta.decision}
@@ -3180,32 +2818,6 @@ export const ChatPane: React.FC<Props> = ({
                   }}
                 />
               )}
-
-              {(m.id.startsWith("err_") || m.content.startsWith("执行出错") || Boolean(m.meta?.systemError)) &&
-                !sending && (() => {
-                  const prevUser = prevUserByIdx[idx];
-                  return (
-                    <div className="msg-error-bar">
-                      {prevUser && (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => (onRetryMessage ? onRetryMessage(prevUser) : onSend(prevUser.content))}
-                        >
-                          <RotateCcw size={11} />{" "}
-                          {prevUser.picks && prevUser.picks.length > 0 ? "一键重试（含原图轮廓）" : "一键重试"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={onManageProviders}
-                      >
-                        <SlidersHorizontal size={11} /> 检查代理 / 切换模型
-                      </button>
-                    </div>
-                  );
-                })()}
 
               {m.snapshot && (
                 <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>
@@ -3314,23 +2926,11 @@ export const ChatPane: React.FC<Props> = ({
 
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
-                  {m.meta?.workflow?.status && m.meta.workflow.status !== "answered" && (
-                    <span className="ag-tel-item" title={m.meta.workflow.runId}>
-                      {statusLabel(m.meta.workflow.status, {
-                        goalCoverage: m.meta.operationReceipt?.goalCoverage ?? m.meta.workflow.goalCoverage,
-                        mutationStatus: m.meta.operationReceipt?.mutationStatus ?? m.meta.workflow.mutationStatus,
-                        mutated: m.meta.operationReceipt?.mutated ?? m.meta.workflow.mutated,
-                        allGoalsVerified: m.meta.operationReceipt?.allGoalsVerified ?? m.meta.workflow.allGoalsVerified,
-                      })}
-                    </span>
-                  )}
                   {m.meta?.metrics || m.meta?.workflow?.metrics ? (
-                    m.meta.modelCommentary?.length || m.meta.workflow?.status === "answered" || m.meta.operationReceipt?.status === "answered" ? (
-                      <details className="gc-inline-actions">
-                        <summary>模型与用量</summary>
-                        <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
-                      </details>
-                    ) : <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
+                    <details className="gc-inline-actions gc-usage">
+                      <summary>模型与用量</summary>
+                      <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
+                    </details>
                   ) : (
                     <span className="ag-tel-item mono">{m.created_at?.slice(11, 16)}</span>
                   )}
@@ -3358,7 +2958,10 @@ export const ChatPane: React.FC<Props> = ({
                   )}
                   {(() => {
                     const prevUser = prevUserByIdx[idx];
-                    if (!prevUser) return null;
+                    const result = receiptForDisplay(m);
+                    if (!prevUser || result?.conflictDiagnostics ||
+                      (result?.status ?? m.meta?.workflow?.status) === "unknown" ||
+                      (result?.mutationStatus ?? m.meta?.workflow?.mutationStatus) === "unknown") return null;
                     const hasPicks = Boolean(prevUser.picks && prevUser.picks.length > 0);
                     return (
                       <button
@@ -3382,6 +2985,9 @@ export const ChatPane: React.FC<Props> = ({
                 !sending &&
                 !isPureMcpSync &&
                 !m.meta?.decision &&
+                (receiptForDisplay(m)?.mutationStatus ?? m.meta?.workflow?.mutationStatus) === "verified" &&
+                ["committed", "completed", "verified"].includes(receiptForDisplay(m)?.status ?? m.meta?.workflow?.status ?? "") &&
+                !receiptForDisplay(m)?.conflictDiagnostics &&
                 !dismissedDecisionIds[m.id] &&
                 ((m.tool_events && m.tool_events.length > 0) || Boolean(m.snapshot)) && (() => {
                   const cpEv = [...(m.tool_events || [])].reverse().find((e) => e.checkpoint_id);
@@ -3408,7 +3014,7 @@ export const ChatPane: React.FC<Props> = ({
                       >
                         <Pencil size={11} /> 继续微调
                       </button>
-                      {cpId && onUndoCheckpoint && (
+                      {cpId && onUndoCheckpoint && !canUndoReceipt(receiptForDisplay(m)) && (
                         <button
                           type="button"
                           className="decision-btn undo"
@@ -3672,27 +3278,17 @@ export const ChatPane: React.FC<Props> = ({
 
         {platformLabel && (
           <div className="gc-engine-bar">
-            <button type="button" title="管理与切换工程" disabled={sending || creatingWeb} onClick={onManageProjects}>
+            <button type="button" title="管理与切换工程" disabled={sending} onClick={onManageProjects}>
               <FolderOpen size={12} />{platformLabel}<ChevronDown size={11} />
             </button>
-            {onNewWebProject && !sending && !choice && (
-              <button type="button" disabled={creatingWeb || !activeSession || activeSession.project_id !== projectId}
-                onClick={() => offerWeb(input.trim() ? input : "")}><Plus size={12} />新建 Web 游戏</button>
+            {activeSession && assetCount > 0 && onOpenAssets && (
+              <button type="button" title="查看当前工程的素材" onClick={onOpenAssets}>
+                <ImagePlus size={12} />画布素材 · {assetCount}
+              </button>
             )}
-          </div>
-        )}
-        {choice && onNewWebProject && !sending && (
-          <div className="gc-web-transfer" role="group" aria-label="创建独立 Web 工程">
-            <span>{choice.text ? "仅复制这条指令到新工程的输入框，确认后再发送。" : "创建空白 Web 工程，原工程和对话保留。"}</span>
-            {choice.text && <div title={choice.text}>{choice.text}</div>}
-            <div className="gc-engine-suggestion">
-              <button type="button" className="btn btn-sm btn-primary" disabled={creatingWeb} onClick={async () => {
-                setCreatingWeb(true);
-                try { await onNewWebProject(choice.text); }
-                finally { setCreatingWeb(false); setWebChoice(null); }
-              }}>{choice.text ? "新建并带上指令" : "新建空白工程"}</button>
-              <button type="button" className="btn btn-sm" disabled={creatingWeb} onClick={() => setWebChoice(null)}>取消</button>
-            </div>
+            {!activeSession && onChooseEngine && (
+              <button type="button" onClick={() => onChooseEngine()}>选择游戏引擎</button>
+            )}
           </div>
         )}
         <div
@@ -3746,7 +3342,7 @@ export const ChatPane: React.FC<Props> = ({
           <textarea
             ref={textareaRef}
             className="composer-input"
-            disabled={creatingWeb}
+            disabled={!activeSession && !!onChooseEngine}
             placeholder={
               sending
                 ? "补充要求，按 Enter 发送…"
@@ -3867,15 +3463,7 @@ export const ChatPane: React.FC<Props> = ({
                 onManageProviders={onManageProviders}
                 onSwitchToGeminiWeb={onSwitchToGeminiWeb}
               />
-              <span
-                className="composer-model-routing"
-                title="模型根据用户目标、实时观察和工具契约自主选择能力与顺序，宿主只负责权限、工程范围、事务和验证"
-                aria-label="模型自主选择能力"
-              >
-                <Wand2 size={11} color="var(--ink-3)" />
-                <span>模型自主选择</span>
-              </span>
-              <button
+              {canCaptureStudio && <button
                 type="button"
                 className={`btn btn-ghost btn-icon sm composer-snap-btn ${activeSnapshot ? "has-snap" : ""}`}
                 title={
@@ -3893,7 +3481,7 @@ export const ChatPane: React.FC<Props> = ({
                 }}
               >
                 <Camera size={13} />
-              </button>
+              </button>}
               <button
                 type="button"
                 className="btn btn-ghost btn-icon sm"

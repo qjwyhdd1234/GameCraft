@@ -1468,6 +1468,37 @@ class AssetWorkbenchManager:
             self._save()
             return _draft_with_preflight(draft)
 
+    def canvas_entries(self, project_id: str) -> List[Dict[str, Any]]:
+        """Return just the handles and display fields for this project's saved models."""
+        with self._lock:
+            return [
+                {"kind": "model", "id": d["draftId"], "version": d["versionId"],
+                 "name": d.get("name") or "模型草稿", "count": len(d.get("parts") or []),
+                 "date": d.get("updatedAt") or d.get("createdAt"),
+                 "modelPath": (d.get("meshSource") or {}).get("glbPath")}
+                for d in self._state.get("drafts", {}).values()
+                if project_id and d.get("projectId") == project_id and d.get("draftId")
+                and d.get("versionId") and not (d.get("isShared") or d.get("shared"))
+            ]
+
+    def canvas_geometry(self, project_id: str, draft_id: str, version_id: str) -> Optional[Dict[str, Any]]:
+        """Only visible model cards request geometry. Never serialize full histories or mesh proxies."""
+        with self._lock:
+            d = self._state.get("drafts", {}).get(draft_id)
+            if (not project_id or not version_id or not d or d.get("projectId") != project_id
+                    or d.get("shared") or d.get("isShared") or d.get("versionId") != version_id
+                    or d.get("meshSource")):
+                return None
+            parts = d.get("parts")
+            if not isinstance(parts, list) or not 0 < len(parts) <= 256:
+                return None
+            fields = ("pos", "size", "rot", "shape", "color", "transparency")
+            if not all(isinstance(p, dict) for p in parts):
+                return None
+            return {"draftId": draft_id, "versionId": version_id, "projectId": project_id,
+                    "scaleXYZ": copy.deepcopy(d.get("scaleXYZ")), "tintHex": d.get("tintHex") or "",
+                    "parts": [{k: copy.deepcopy(p[k]) for k in fields if k in p} for p in parts]}
+
     def list_drafts(
         self,
         *,
@@ -4538,6 +4569,17 @@ class VfxWorkbenchManager:
             }
         return None
 
+    def canvas_entries(self, project_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {"kind": "vfx", "id": d["vfxId"], "version": d["versionId"],
+                 "name": d.get("name") or "特效", "count": len(d.get("layers") or []),
+                 "date": d.get("updatedAt") or d.get("createdAt")}
+                for d in self._state.get("presets", {}).values()
+                if project_id and d.get("projectId") == project_id and d.get("vfxId")
+                and d.get("versionId") and not (d.get("isShared") or d.get("shared"))
+            ]
+
     def list_presets(
         self,
         *,
@@ -5654,6 +5696,7 @@ class VfxWorkbenchManager:
         return {
             "ok": True,
             "vfxId": vfx_id,
+            "versionId": preset.get("versionId"),
             "durationSec": dur,
             "fps": tl.get("fps", 30),
             "sampleCount": n,

@@ -533,7 +533,19 @@ class ConfigStore:
         return fallback[0] if fallback else None
 
     def new_web_project(self, expected_project_id: str) -> dict[str, Any]:
-        """User-initiated creation only. Never import/retype an existing directory."""
+        return self.new_game_project(expected_project_id, "web")
+
+    def new_game_project(self, expected_project_id: str, kind: str, name: str = "") -> dict[str, Any]:
+        """Only an explicit selection may create a separate, initially empty workspace."""
+        engines = {
+            "web": ("Web", "Web 游戏"),
+            "roblox": ("Roblox", "Roblox 游戏"),
+            "mini_wx": ("WeChat", "微信小游戏"),
+            "mini_tt": ("Douyin", "抖音小游戏"),
+        }
+        if kind not in engines:
+            raise ValueError("请选择已支持的游戏引擎。")
+        prefix, title = engines[kind]
         with self._lock:
             current = self.load()
             if not expected_project_id or current.get("activeProjectId") != expected_project_id:
@@ -545,18 +557,18 @@ class ConfigStore:
                 else self.path.parent / "projects"
             )
             if base.is_symlink():
-                raise ValueError("默认目录是符号链接，请在工作区手动导入独立 Web 目录。")
+                raise ValueError("默认目录是符号链接，请在工作区手动导入独立工程目录。")
             base = base.resolve()
             if any(
                 base.is_relative_to(Path(p["root"]).expanduser().resolve())
                 for p in current.get("projects", []) if p.get("root")
             ):
-                raise ValueError("默认目录位于已有工程中，请在工作区导入独立 Web 目录。")
+                raise ValueError("默认目录位于已有工程中，请在工作区导入独立工程目录。")
             base.mkdir(parents=True, exist_ok=True)
-            root = base / ("Web-" + uuid.uuid4().hex[:12])
+            root = base / (prefix + "-" + uuid.uuid4().hex[:12])
             root.mkdir(mode=0o700)
             try:
-                return self.add_project(str(root), "Web 游戏 · " + root.name[-6:], "web")
+                return self.add_project(str(root), name.strip() or f"{title} · {root.name[-6:]}", kind)
             except Exception:
                 try:
                     root.rmdir()  # Never remove a nonempty directory.

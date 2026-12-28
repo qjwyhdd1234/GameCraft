@@ -12,7 +12,6 @@ import {
   Hand,
   Maximize,
   Minus,
-  Music,
   Plus,
   RefreshCw,
   Send,
@@ -25,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { CreationCard } from "./CreationCard";
 import {
   isPointNearChatPane,
   isPointOverChatPane,
@@ -37,13 +37,16 @@ import {
 } from "../dragBridge";
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import { PopoverMenu } from "./PopoverMenu";
-import type { GenexBoardData, GenexBoardItem, GenexSticky } from "../types";
+import type { CanvasCreation, GenexBoardData, GenexBoardItem, GenexSticky } from "../types";
 
 interface Props {
+  creations?: CanvasCreation[];
+  onOpenDraft?: (draft: CanvasCreation) => void;
   kind: "design" | "asset";
   projectId: string;
   items: GenexBoardItem[];
   board: GenexBoardData;
+  studioEnabled?: boolean;
   onSwitchKind?: (next: "design" | "asset" | "tuner") => void;
   onPatchBoard: (patch: Record<string, any>) => Promise<void>;
   onSendBoardFeedback: (promptText: string) => void;
@@ -62,9 +65,9 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-const IMG_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
+const IMG_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"]);
 const MODEL_EXTS = new Set([".glb", ".gltf", ".fbx", ".obj", ".blend"]);
-const AUDIO_EXTS = new Set([".wav", ".mp3", ".ogg"]);
+const AUDIO_EXTS = new Set([".wav", ".mp3", ".ogg", ".m4a"]);
 
 const CARD_W = 256;
 const CARD_H_DESIGN = 250;
@@ -112,14 +115,15 @@ const FadeThumb: React.FC<{ src: string; alt: string }> = React.memo(({ src, alt
 
 function buildGroupedLayout(
   items: GenexBoardItem[],
-  opts: { cols?: number; cardW?: number; cardH?: number; gapX?: number; gapY?: number; startY?: number } = {}
+  opts: { compact?: boolean; cols?: number; cardW?: number; cardH?: number; gapX?: number; gapY?: number; startY?: number } = {}
 ) {
   const { cols = 4, cardW = CARD_W, cardH = CARD_H_DESIGN, gapX = 24, gapY = 26, startY = 44 } = opts;
   const byGroup = new Map<string, GenexBoardItem[]>();
   for (const it of items) {
-    const arr = byGroup.get(it.group) || [];
+    const key = opts.compact ? "all" : it.group;
+    const arr = byGroup.get(key) || [];
     arr.push(it);
-    byGroup.set(it.group, arr);
+    byGroup.set(key, arr);
   }
   const posMap = new Map<string, { x: number; y: number }>();
   const stepX = cardW + gapX;
@@ -168,8 +172,11 @@ function isConceptEffectItem(it: GenexBoardItem): boolean {
 export const BoardCanvasPane: React.FC<Props> = ({
   kind,
   projectId,
-  items,
+  items: files,
+  creations,
+  onOpenDraft,
   board,
+  studioEnabled = true,
   onSwitchKind,
   onPatchBoard,
   onSendBoardFeedback,
@@ -182,13 +189,25 @@ export const BoardCanvasPane: React.FC<Props> = ({
   onMentionFile,
   onToast,
 }) => {
+  const items = useMemo(() => {
+    if (kind !== "asset" || !creations?.length) return files;
+    // Board-only keys never go through file drag, mention, preview or modification APIs.
+    const drafts = creations.map((creation): GenexBoardItem => ({
+      path: "creation:" + creation.kind + ":" + creation.id,
+      name: creation.name,
+      group: creation.kind === "model" ? "建模草稿" : "特效作品",
+      ext: creation.kind === "model" ? ".draft" : ".effect",
+      bytes: 0, mtime: Date.parse(creation.date || "") / 1000 || 0, creation,
+    }));
+    return [...drafts, ...files].sort((a,b) => (b.mtime || 0) - (a.mtime || 0));
+  }, [kind, creations, files]);
   const [tool, setTool] = useState<"move" | "sticky">("move");
   const [groupFilter, setGroupFilter] = useState("__all__");
   const [designCategory, setDesignCategory] = useState<"all" | "concept" | "image" | "html">("all");
-  const [assetCategory, setAssetCategory] = useState<"all" | "3d" | "image" | "audio" | "html">("all");
+  const [assetCategory, setAssetCategory] = useState<"all" | "3d" | "image" | "audio" | "html" | "vfx">("all");
   const [search, setSearch] = useState("");
   const [activeHtmlItem, setActiveHtmlItem] = useState<GenexBoardItem | null>(null);
-  const [lightboxIdx, setLightboxIdx] = useState<number>(-1);
+  const [lightboxPath, setLightboxPath] = useState("");
   const [lightboxClosing, setLightboxClosing] = useState(false);
   const lightboxCloseTimerRef = useRef<number | null>(null);
 
@@ -197,7 +216,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     setLightboxClosing(true);
     lightboxCloseTimerRef.current = window.setTimeout(() => {
       lightboxCloseTimerRef.current = null;
-      setLightboxIdx(-1);
+      setLightboxPath("");
       setLightboxClosing(false);
     }, 255);
   };
@@ -452,7 +471,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     setDraggingCardPath(null);
     setDraggingStickyId(null);
     setPanning(false);
-    setLightboxIdx(-1);
+    setLightboxPath("");
   }, [kind, projectId]);
 
   useEffect(() => {
@@ -514,7 +533,8 @@ export const BoardCanvasPane: React.FC<Props> = ({
         if (designCategory === "html" && it.ext !== ".html" && it.ext !== ".htm") return false;
       }
       if (kind === "asset" && assetCategory !== "all") {
-        if (assetCategory === "3d" && !MODEL_EXTS.has(it.ext)) return false;
+        if (assetCategory === "3d" && !MODEL_EXTS.has(it.ext) && it.creation?.kind !== "model") return false;
+        if (assetCategory === "vfx" && it.creation?.kind !== "vfx") return false;
         if (assetCategory === "image" && !IMG_EXTS.has(it.ext)) return false;
         if (assetCategory === "audio" && !AUDIO_EXTS.has(it.ext)) return false;
         if (assetCategory === "html" && it.ext !== ".html" && it.ext !== ".htm") return false;
@@ -527,9 +547,10 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const effectiveLimit = isFiltered ? Math.max(canvasLimit, 1200) : canvasLimit;
   const visibleItems = useMemo(() => filteredItems.slice(0, effectiveLimit), [filteredItems, effectiveLimit]);
 
+  const assetCols = Math.max(1, Math.min(5, Math.floor((vpSize.w - 24) / ((CARD_W + GAP_X) * 0.88))));
   const autoPosMap = useMemo(() => {
     if (isFiltered) {
-      return buildGroupedLayout(visibleItems, { cols: 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26, startY: 44 });
+      return buildGroupedLayout(visibleItems, { compact: kind === "asset", cols: kind === "asset" ? assetCols : 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26, startY: 44 });
     }
     const saved = board.places || {};
     let maxSavedY = -Infinity;
@@ -543,8 +564,8 @@ export const BoardCanvasPane: React.FC<Props> = ({
       }
     }
     const startY = maxSavedY > -Infinity ? maxSavedY + cardH + 76 : 44;
-    return buildGroupedLayout(unplaced, { cols: 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26, startY });
-  }, [visibleItems, cardH, isFiltered, board.places]);
+    return buildGroupedLayout(unplaced, { compact: kind === "asset", cols: kind === "asset" ? assetCols : 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26, startY });
+  }, [visibleItems, cardH, isFiltered, board.places, assetCols, kind]);
 
   const getPos = (it: GenexBoardItem) => {
     if (isFiltered) {
@@ -554,7 +575,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   };
 
   const groupHeaders = useMemo(
-    () => computeGroupHeaders(visibleItems, getPos),
+    () => kind === "asset" ? [] : computeGroupHeaders(visibleItems, getPos),
     [visibleItems, localPlaces, board.places, autoPosMap]
   );
 
@@ -616,7 +637,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
     const scale = 0.88;
     const target = {
       x: Math.round(28 - firstPos.x * scale),
-      y: Math.round(44 - (firstPos.y - 28) * scale),
+      y: Math.round((kind === "asset" ? 28 : 68) - firstPos.y * scale),
       scale,
     };
     if (instant) {
@@ -661,6 +682,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
 
   // Lightbox strictly navigates image items (never passes .glb/.html/.wav to <img>)
   const lightboxImages = useMemo(() => filteredItems.filter((it) => IMG_EXTS.has(it.ext)), [filteredItems]);
+  const lightboxIdx = lightboxImages.findIndex(it => it.path === lightboxPath);
   const lightboxItem = lightboxIdx >= 0 ? lightboxImages[lightboxIdx] || null : null;
   useEffect(() => {
     setLightboxLoaded(false);
@@ -676,12 +698,12 @@ export const BoardCanvasPane: React.FC<Props> = ({
     setLightboxClosing(false);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeLightbox();
-      else if (e.key === "ArrowLeft") setLightboxIdx((i) => Math.max(0, i - 1));
-      else if (e.key === "ArrowRight") setLightboxIdx((i) => Math.min(lightboxImages.length - 1, i + 1));
+      else if (e.key === "ArrowLeft") setLightboxPath(lightboxImages[Math.max(0, lightboxIdx - 1)].path);
+      else if (e.key === "ArrowRight") setLightboxPath(lightboxImages[Math.min(lightboxImages.length - 1, lightboxIdx + 1)].path);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [lightboxIdx, lightboxImages.length]);
+  }, [lightboxIdx, lightboxImages]);
 
   // Native non-passive wheel listener with smooth rAF damped cursor-centered zoom
   useEffect(() => {
@@ -720,7 +742,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
   };
 
   const handleTidyGroup = () => {
-    const fresh = buildGroupedLayout(visibleItems, { cols: 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26 });
+    const fresh = buildGroupedLayout(visibleItems, { compact: kind === "asset", cols: kind === "asset" ? assetCols : 4, cardW: CARD_W, cardH, gapX: 24, gapY: 26 });
     const batch: Record<string, { x: number; y: number }> = {};
     for (const it of visibleItems) {
       const pt = fresh.get(it.path);
@@ -777,15 +799,14 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const handleOpenItem = (item: GenexBoardItem, _indexInFiltered: number) => {
     if (item.ext === ".html" || item.ext === ".htm") {
       setActiveHtmlItem(item);
-    } else if (item.ext === ".glb") {
+    } else if (item.ext === ".glb" || item.ext === ".gltf") {
       onOpenModelPath(item.path);
     } else if (IMG_EXTS.has(item.ext)) {
       // Auto-decompose terrain_map / modeling / concept_art immediately upon zooming/opening!
-      if (item.contentClass?.autoDecompose) {
+      if (kind === "design" && item.contentClass?.autoDecompose) {
         onImportImageToSpatial(item.path, item.name);
       } else {
-        const imgIdx = lightboxImages.findIndex((x) => x.path === item.path);
-        setLightboxIdx(imgIdx >= 0 ? imgIdx : 0);
+        setLightboxPath(item.path);
       }
     } else {
       onOpenFilePath(item.path);
@@ -982,16 +1003,16 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const renderCardMedia = (item: GenexBoardItem, allowLiveHtml: boolean) => {
     const is3d = MODEL_EXTS.has(item.ext);
     const imgSrc = IMG_EXTS.has(item.ext)
-      ? api.thumbUrl(item.path, projectId, 460)
+      ? api.thumbUrl(item.path, projectId, 460) + "&v=" + (item.revision || item.mtime || "")
       : item.previewImage
-        ? api.thumbUrl(item.previewImage, projectId, 460)
+        ? api.thumbUrl(item.previewImage, projectId, 460) + "&v=" + (item.coverRevision || item.mtime || "")
         : null;
 
     if (imgSrc) {
       return (
         <>
           <FadeThumb src={imgSrc} alt={item.name} />
-          {item.contentClass && (
+          {kind === "design" && item.contentClass && (
             <span className={`class-badge ${item.contentClass.autoDecompose ? "auto" : ""}`}>
               {item.contentClass.label}
             </span>
@@ -1032,7 +1053,9 @@ export const BoardCanvasPane: React.FC<Props> = ({
     if (AUDIO_EXTS.has(item.ext)) {
       return (
         <div style={{ textAlign: "center", color: "var(--ink-2)", display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
-          <Music size={24} color="var(--purple)" />
+          <audio controls preload="none" aria-label={item.name} style={{ width: 226 }}
+            onClick={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}
+            src={api.rawFileUrl(item.path, projectId) + "&v=" + item.revision} />
           <span style={{ fontSize: 11 }}>{item.ext.toUpperCase()} 音频</span>
         </div>
       );
@@ -1046,10 +1069,12 @@ export const BoardCanvasPane: React.FC<Props> = ({
   };
 
   const renderCard = (item: GenexBoardItem, indexInFiltered: number, pos?: { x: number; y: number }) => {
+    if (item.creation && (item.ext === ".draft" || item.ext === ".effect")) {
+      return <CreationCard projectId={projectId} key={item.path + ":" + item.creation.version} entry={item.creation} pos={pos} onOpenDraft={onOpenDraft} />;
+    }
     const entry = picksMap[item.path];
     const pk = entry?.pick || "";
     const is3d = MODEL_EXTS.has(item.ext);
-    const isImg = IMG_EXTS.has(item.ext);
     const cleanName = item.name.replace(/^(00-)+/, "");
 
     const isDragging = draggingCardPath === item.path;
@@ -1094,7 +1119,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
               handleOpenItem(item, indexInFiltered);
             }}
           >
-            {is3d ? "3D预览" : "放大"}
+            {is3d ? "3D预览" : AUDIO_EXTS.has(item.ext) ? "查看文件" : "放大"}
           </button>
         </div>
 
@@ -1114,7 +1139,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
 
         {kind === "asset" && (
           <div style={{ padding: "3px 8px 0", fontSize: 10.5, color: "var(--ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", background: "var(--bg-surface)" }}>
-            {item.group} · {(item.bytes / 1024).toFixed(0)} KB
+            {item.group === "root" ? "项目素材" : item.group} · {item.bytes < 1024 ? item.bytes + " B" : (item.bytes / 1024).toFixed(0) + " KB"}
           </div>
         )}
 
@@ -1134,67 +1159,12 @@ export const BoardCanvasPane: React.FC<Props> = ({
             >
               <ThumbsDown size={10} /> 不要
             </button>
-            {isImg && (
-              <button
-                type="button"
-                className="pick-mini"
-                title={item.contentClass?.autoDecompose ? "放大并自动拆解可选部位" : "打开并点击拆解可选部位"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onImportImageToSpatial(item.path, item.name);
-                }}
-              >
-                <Crosshair size={10} /> 拆解
-              </button>
-            )}
-            {isImg && onSetReferenceImage && (
-              <button
-                type="button"
-                className="pick-mini"
-                title="设为目标效果图（用于并排/叠图对比和 5 步建图向导）"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSetReferenceImage(item.path, item.name);
-                }}
-              >
-                🎯 效果图
-              </button>
-            )}
-            {isImg && onSendToGeminiWeb && (
-              <button
-                type="button"
-                className="pick-mini"
-                title="一键把这张图片自动贴进左侧 Gemini 对话框（也可直接拖到左侧松开）"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSendToGeminiWeb({
-                    imagePath: item.path,
-                    note: `请查看画布图片「${item.name}」`,
-                    copyMode: "image",
-                    autoPaste: true,
-                  });
-                }}
-              >
-                <Sparkles size={10} /> 发Gemini
-              </button>
-            )}
-            {onSwitchKind && (
-              <button
-                type="button"
-                className="pick-mini"
-                title="切到画布实时调参台，边看实机边调参数"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSwitchKind("tuner");
-                }}
-              >
-                <SlidersHorizontal size={10} /> 调参
-              </button>
-            )}
             {pk && (
               <span className={`told-dot ${entry?.told ? "sent" : ""}`}>{entry?.told ? "已发" : "未发"}</span>
             )}
           </div>
+          {item.creation && onOpenDraft && <button type="button" className="pick-mini"
+            onClick={() => onOpenDraft(item.creation!)}>编辑模型</button>}
           <button
             type="button"
             className="pick-mini"
@@ -1262,15 +1232,15 @@ export const BoardCanvasPane: React.FC<Props> = ({
                 className={kind === "asset" ? "active" : ""}
                 onClick={() => onSwitchKind("asset")}
               >
-                素材 & 3D
+                素材
               </button>
-              <button
+              {studioEnabled && <button
                 type="button"
                 onClick={() => onSwitchKind("tuner")}
                 title="直接在画布内查看实机、3D 建模与动效，并实时微调玩法数值、光影、模型与 UI（快捷键 Ctrl+Shift+T）"
               >
                 <SlidersHorizontal size={11} style={{ marginRight: 3 }} /> 实时调参
-              </button>
+              </button>}
             </div>
           )}
 
@@ -1310,6 +1280,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
               <button className={assetCategory === "all" ? "active" : ""} onClick={() => setAssetCategory("all")}>全部</button>
               <button className={assetCategory === "3d" ? "active" : ""} onClick={() => setAssetCategory("3d")}>3D</button>
               <button className={assetCategory === "image" ? "active" : ""} onClick={() => setAssetCategory("image")}>图片</button>
+              {creations?.some(c => c.kind === "vfx") && <button className={assetCategory === "vfx" ? "active" : ""} onClick={() => setAssetCategory("vfx")}>特效</button>}
               <button className={assetCategory === "audio" ? "active" : ""} onClick={() => setAssetCategory("audio")}>音频</button>
             </div>
           )}
@@ -1319,7 +1290,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
           <input
             className="input"
             style={{ width: 150, minWidth: 88, maxWidth: "100%", height: 26, fontSize: 11.5 }}
-            placeholder="搜索文件名…"
+            placeholder="搜索名称…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -1431,7 +1402,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
 
         {visibleItems.length === 0 && (
           <div className="empty-state" style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
-            <div>没有符合条件的内容</div>
+            <div>{kind === "asset" && !items.length ? "生成的模型、特效、图片和音频会出现在这里" : "没有符合条件的内容"}</div>
           </div>
         )}
 
@@ -1594,12 +1565,12 @@ export const BoardCanvasPane: React.FC<Props> = ({
             </div>
 
             {lightboxIdx > 0 && (
-              <button className="lightbox-nav prev" onClick={() => setLightboxIdx((i) => Math.max(0, i - 1))} title="上一张 (←)">
+              <button className="lightbox-nav prev" onClick={() => setLightboxPath(lightboxImages[Math.max(0, lightboxIdx - 1)].path)} title="上一张 (←)">
                 <ChevronLeft size={20} />
               </button>
             )}
             {lightboxIdx < lightboxImages.length - 1 && (
-              <button className="lightbox-nav next" onClick={() => setLightboxIdx((i) => Math.min(lightboxImages.length - 1, i + 1))} title="下一张 (→)">
+              <button className="lightbox-nav next" onClick={() => setLightboxPath(lightboxImages[Math.min(lightboxImages.length - 1, lightboxIdx + 1)].path)} title="下一张 (→)">
                 <ChevronRight size={20} />
               </button>
             )}
@@ -1610,7 +1581,7 @@ export const BoardCanvasPane: React.FC<Props> = ({
               )}
               <img
                 key={lightboxItem.path}
-                src={api.rawFileUrl(lightboxItem.path, projectId)}
+                src={api.rawFileUrl(lightboxItem.path, projectId) + "&v=" + (lightboxItem.revision || lightboxItem.mtime || "")}
                 alt={lightboxItem.name}
                 decoding="async" className={`lightbox-img ${lightboxZoomed ? "zoomed" : ""}`}
                 onLoad={() => setLightboxLoaded(true)}

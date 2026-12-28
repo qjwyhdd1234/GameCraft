@@ -202,6 +202,7 @@ fi
   --collect-submodules mcp.shared \
   --collect-submodules uvicorn \
   --collect-submodules websockets \
+  --collect-submodules gas.agent.runtime \
   --hidden-import socksio \
   --hidden-import objc \
   --hidden-import Foundation \
@@ -230,6 +231,7 @@ fi
   --hidden-import gas.engines.map_editor \
   --hidden-import gas.engines.playable_template \
   --hidden-import gas.engines.asset_vfx_workbench \
+  --hidden-import gas.engines.canvas_assets \
   --hidden-import gas.engines.multi_engine_adapter \
   --hidden-import gas.engines.adaptive_builder \
   --hidden-import gas.engines.intent_resolution \
@@ -292,12 +294,27 @@ mkdir -p "$DMG_STAGE"
 cp -R "$APP_PATH" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-hdiutil create \
-  -volname "GameCraft" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH"
+DMG_OK=0
+for attempt in 1 2 3; do
+  rm -f "$DMG_PATH"
+  sync
+  if hdiutil create \
+    -volname "GameCraft" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"; then
+    DMG_OK=1
+    break
+  fi
+  echo "  [警告] hdiutil create 第 ${attempt} 次失败，等待后重试..."
+  sleep 3
+done
+if [[ "$DMG_OK" -ne 1 ]]; then
+  echo "[错误] hdiutil create 连续 3 次失败，终止打包。"
+  rm -rf "$DMG_STAGE"
+  exit 1
+fi
 
 rm -rf "$DMG_STAGE"
 

@@ -5,15 +5,18 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
 const frontend = path.resolve(__dirname, '..');
-const bundle = require('esbuild').buildSync({
+const { outputFiles } = require('esbuild').buildSync({
   stdin: { resolveDir: frontend, loader: 'jsx', contents: `
     import { createRoot } from 'react-dom/client';
     import App from './src/App';
     createRoot(document.getElementById('root')).render(<App />);
   ` },
-  bundle: true, write: false, jsx: 'automatic',
+  // Give component CSS imports an in-memory output next to the test entry.
+  outfile: 'navigation.js', bundle: true, write: false, jsx: 'automatic',
   define: { 'process.env.NODE_ENV': '"production"' },
-}).outputFiles[0].text;
+});
+const bundle = outputFiles.find(file => file.path.endsWith('.js')).text;
+const styles = outputFiles.filter(file => file.path.endsWith('.css'));
 
 function fixtures() {
   localStorage.setItem('gamecraft_onboarding_done_v1', '1');
@@ -87,6 +90,7 @@ async function run() {
       : route.abort());
     await page.goto('https://fixture.invalid/');
     await page.evaluate(fixtures);
+    for (const css of styles) await page.addStyleTag({ content: css.text });
     for (const file of ['styles.css', 'creator-tools.css']) {
       await page.addStyleTag({ content: fs.readFileSync(path.join(frontend, 'src', file), 'utf8') });
     }

@@ -1,0 +1,42 @@
+.gc-engine-dialog {
+  margin: auto; padding: 0; width: min(620px, calc(100vw - 32px)); max-height: calc(100vh - 36px);
+  background: var(--bg-panel); color: var(--ink); border: 1px solid var(--border-strong);
+  border-radius: 20px; box-shadow: 0 20px 70px #0004; overflow: auto; -webkit-app-region: no-drag;
+}
+.gc-engine-dialog::backdrop { background: rgba(7, 10, 17, .54); }
+.gc-engine-dialog form { padding: 24px; }
+.gc-engine-dialog header, .gc-engine-dialog footer { display: flex; align-items: center; gap: 10px; }
+.gc-engine-dialog header { justify-content: space-between; }
+.gc-engine-dialog header button { color: var(--ink-2); background: transparent; border: none; padding: 6px; }
+.gc-engine-dialog footer { justify-content: flex-end; margin-top: 18px; }
+.gc-engine-dialog h2 { margin: 0; font-size: 20px; font-weight: 620; }
+.gc-engine-dialog h3 { margin: 20px 0 9px; font-size: 13px; font-weight: 550; color: var(--ink-2); }
+.gc-engine-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.gc-engine-dialog .gc-engine-option {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 15px; text-align: left;
+  border: 1px solid var(--border-strong); background: var(--bg-surface); border-radius: 12px; color: var(--ink);
+}
+.gc-engine-dialog button:not(:disabled) { cursor: pointer; }
+.gc-engine-dialog .gc-engine-option:hover { background: var(--bg-hover); }
+.gc-engine-dialog .gc-engine-option[aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); }
+.gc-engine-option svg { flex: none; color: var(--accent); }
+.gc-engine-option span { min-width: 0; flex: 1; }
+.gc-engine-option strong { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; }
+.gc-engine-dialog p, .gc-engine-option small { display: block; line-height: 1.6; font-size: 12px; color: var(--ink-2); margin: 4px 0 0; }
+.gc-engine-dialog p { margin-top: 15px; }
+.gc-engine-dialog [role=alert] { font-size: 13px; margin-top: 8px; color: var(--danger, #db6557); }
+.gc-engine-dialog input { box-sizing: border-box; width: 100%; font: inherit; color: inherit; margin-top: 12px; border-radius: 9px; padding: 10px 12px; background: var(--bg-surface); border: 1px solid var(--border-strong); }
+.gc-engine-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 560px) {
+  .gc-engine-grid { grid-template-columns: 1fr; }
+  .gc-engine-dialog form { padding: 16px; }
+}
+
+@media (max-height: 700px) {
+  .gc-engine-dialog form { padding: 14px 20px; }
+  .gc-engine-dialog h3 { margin: 10px 0 6px; }
+  .gc-engine-dialog .gc-engine-option { padding: 9px 12px; }
+  .gc-engine-grid { gap: 6px; }
+  .gc-engine-dialog input, .gc-engine-dialog p, .gc-engine-dialog footer { margin-top: 8px; }
+  .gc-engine-dialog footer { position: sticky; bottom: 0; padding: 6px 0; background: var(--bg-panel); }
+}

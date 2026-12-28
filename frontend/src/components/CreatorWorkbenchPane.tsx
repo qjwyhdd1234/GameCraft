@@ -26,6 +26,10 @@ export const viewActions = new Set([
   "entity_jump", "gizmo",
 ]);
 
+const PART_LABELS: Record<string, string> = {
+  block: "方块", box: "方块", sphere: "球体", ball: "球体", cylinder: "圆柱", cone: "圆锥", wedge: "楔形",
+};
+
 export type WorkbenchScopeLabel = "本地草案" | "素材版本" | "单个实例" | "多个实例" | "实机全局";
 export type LifecycleStage = "generated" | "previewed" | "applied" | "verified" | "saved";
 
@@ -384,6 +388,8 @@ export const CreatorWorkbenchPane: React.FC<{
   live: boolean;
   splitLive?: boolean;
   onToggleSplitLive?: () => void;
+  studioEnabled?: boolean;
+  leaveGuardRef?: React.RefObject<(() => string) | null>;
   onLive: () => void;
   onTabChange: (tab: WorkbenchTab) => void;
   onSendCommand?: (text: string) => Promise<string>;
@@ -399,7 +405,7 @@ export const CreatorWorkbenchPane: React.FC<{
   onDraftHandled?: (request: TurnDeliverable, result?: DraftOpenResult) => void;
   commandEvent?: { seq: number; action: string; payload: Record<string, any> } | null;
   onClose: () => void;
-}> = ({ tab, project, session, pick, connected, live, splitLive, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, modelChat, modelProgress, canvasOnly, onReturnToEditor, onToggleChat, draftRequest, onDraftHandled, onClose, agentRef, workbenchActionRef, agentJob }) => {
+}> = ({ tab, project, session, pick, connected, live, splitLive, studioEnabled = true, leaveGuardRef, onToggleSplitLive, onLive, onTabChange, onSendCommand, commandEvent, modelChat, modelProgress, canvasOnly, onReturnToEditor, onToggleChat, draftRequest, onDraftHandled, onClose, agentRef, workbenchActionRef, agentJob }) => {
   const [statusMsg, setStatusMsg] = useState("");
   const [localStageCmd, setLocalStageCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const [lastJson, setLastJson] = useState("");
@@ -573,6 +579,14 @@ export const CreatorWorkbenchPane: React.FC<{
   const manualOverlayRef = useRef<ManualPartOverlay>(emptyManualOverlay());
   const parametricBasePartsRef = useRef<StagePart[] | null>(null);
   const [persistingDraft, setPersistingDraft] = useState(false);
+  // Switching chats remounts every editor, including any hidden model tab.
+  React.useImperativeHandle(leaveGuardRef, () => () => {
+    if (loadingModel || readingDraft || persistingDraft || actionInFlightRef.current.size)
+      return "编辑器正在读写，请稍后再新建对话。";
+    if (stageDirtyRef.current) return "建模编辑器里还有未保存的修改。请先保存，再新建对话。";
+    if (entityDirty) return "角色配置还有未应用的修改。请先应用或重置，再新建对话。";
+    return "";
+  }, [loadingModel, readingDraft, persistingDraft, entityDirty]);
   const overlaySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelUndoStackRef = useRef<ModelUndoSnapshot[]>(modelUndoStack);
   const modelRedoStackRef = useRef<ModelUndoSnapshot[]>(modelRedoStack);
@@ -2254,29 +2268,31 @@ export const CreatorWorkbenchPane: React.FC<{
       <header className="gc-wb-topbar">
         <div className="gc-wb-brand"><Boxes size={16} /><strong>创作工作台</strong></div>
         <nav className="gc-wb-primary-tabs" aria-label="核心编辑器">
-          <button type="button" aria-pressed={tab === "map"} onClick={() => onTabChange("map")}><MapIcon size={13} /><span>地图编辑器</span></button>
+          {studioEnabled && <button type="button" aria-pressed={tab === "map"} onClick={() => onTabChange("map")}><MapIcon size={13} /><span>地图编辑器</span></button>}
           <button type="button" aria-pressed={tab === "workbench"} onClick={() => onTabChange("workbench")}><Boxes size={13} /><span>建模编辑器</span></button>
           <button type="button" aria-pressed={tab === "vfx"} onClick={() => onTabChange("vfx")}><Sparkles size={13} /><span>特效编辑器</span></button>
-          <button type="button" aria-pressed={tab === "entity"} onClick={() => onTabChange("entity")}><UserRound size={13} /><span>实体角色配置器</span></button>
-          <div className="gc-wb-more-wrap">
-            <button type="button" aria-pressed={["playable", "multi", "m4"].includes(tab)} onClick={() => setMoreOpen((v) => !v)}>
-              <span>{moreTabs.find(([k]) => k === tab)?.[1] || "更多"}</span><ChevronDown size={12} />
-            </button>
-            {moreOpen && (
-              <div className="gc-wb-more-menu">
-                {moreTabs.map(([k, lbl]) => (
-                  <button key={k} type="button" aria-pressed={tab === k} onClick={() => { onTabChange(k); setMoreOpen(false); }}>{lbl}</button>
-                ))}
-              </div>
-            )}
-          </div>
+          {studioEnabled && <>
+            <button type="button" aria-pressed={tab === "entity"} onClick={() => onTabChange("entity")}><UserRound size={13} /><span>实体角色配置器</span></button>
+            <div className="gc-wb-more-wrap">
+              <button type="button" aria-pressed={["playable", "multi", "m4"].includes(tab)} onClick={() => setMoreOpen((v) => !v)}>
+                <span>{moreTabs.find(([k]) => k === tab)?.[1] || "更多"}</span><ChevronDown size={12} />
+              </button>
+              {moreOpen && (
+                <div className="gc-wb-more-menu">
+                  {moreTabs.map(([k, lbl]) => (
+                    <button key={k} type="button" aria-pressed={tab === k} onClick={() => { onTabChange(k); setMoreOpen(false); }}>{lbl}</button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </>}
         </nav>
         <div className="gc-wb-actions">
           {(isStageTab || tab === "map") && onToggleChat &&
             <button type="button" aria-pressed={modelChat} onClick={onToggleChat}>{modelChat ? "收起对话" : "展开对话"}</button>}
           <button type="button" aria-pressed={showManualPanels} onClick={() => { if (canvasOnly) { onReturnToEditor?.(); setShowManualPanels(true); } else setShowManualPanels(v => !v); }} title="展开/收起手动面板"><PanelLeft size={13} /><span>{canvasOnly ? "返回编辑器" : "手动面板"}</span></button>
           <button type="button" aria-pressed={showCmdBar} onClick={() => setShowCmdBar((v) => !v)} title="展开/收起手动指令输入框"><Keyboard size={13} /><span>手动指令</span></button>
-          {isStageTab && onToggleSplitLive ? (
+          {studioEnabled && (isStageTab && onToggleSplitLive ? (
             <button type="button" aria-pressed={Boolean(splitLive)} onClick={onToggleSplitLive}>
               <i className={connected ? "gc-dot ready" : "gc-dot"} /><span>{splitLive ? "仅看渲染舞台" : "实机对比"}</span>
             </button>
@@ -2284,53 +2300,55 @@ export const CreatorWorkbenchPane: React.FC<{
             <button type="button" onClick={onLive}>
               <i className={connected ? "gc-dot ready" : "gc-dot"} /><span>{connected ? (live ? "实机地图" : "查看实机") : "连接实机"}</span>
             </button>
-          )}
+          ))}
           <button type="button" aria-label="刷新工作台" onClick={refreshAll}><RefreshCw size={13} /></button>
           <button type="button" aria-label="关闭工作台" onClick={onClose}><X size={15} /></button>
         </div>
       </header>
-      <div className="gc-row" style={{ padding: "6px 12px", gap: 6, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.08))", alignItems: "center" }} aria-label="非强制线性创作流入口">
-        <span style={{ fontSize: 11, opacity: 0.72 }}>创作入口：</span>
-        {([
-          ["concept_first", "效果图先行", "map"],
-          ["direct_3d_map", "直出 3D 地图", "map"],
-          ["standalone_prop_asset", "单件部件", "workbench"],
-          ["standalone_character", "角色模型", "workbench"],
-          ["local_refinement", "局部精修", "workbench"],
-        ] as const).map(([modeId, label, targetTab]) => (
-          <button
-            key={modeId}
-            type="button"
-            className={activeFlowMode === modeId ? "btn btn-primary sm" : "btn btn-ghost sm"}
-            aria-pressed={activeFlowMode === modeId}
-            onClick={async () => {
-              setActiveFlowMode(modeId);
-              onTabChange(targetTab);
-              await runAction(`切换创作入口：${label}`, () => apiJson("/api/workbench/flow/start", { method: "POST", body: JSON.stringify({ entryMode: modeId }) }));
-            }}
-          >{label}</button>
-        ))}
-      </div>
+      {studioEnabled && <>
+        <div className="gc-row" style={{ padding: "6px 12px", gap: 6, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.08))", alignItems: "center" }} aria-label="非强制线性创作流入口">
+          <span style={{ fontSize: 11, opacity: 0.72 }}>创作入口：</span>
+          {([
+            ["concept_first", "效果图先行", "map"],
+            ["direct_3d_map", "直出 3D 地图", "map"],
+            ["standalone_prop_asset", "单件部件", "workbench"],
+            ["standalone_character", "角色模型", "workbench"],
+            ["local_refinement", "局部精修", "workbench"],
+          ] as const).map(([modeId, label, targetTab]) => (
+            <button
+              key={modeId}
+              type="button"
+              className={activeFlowMode === modeId ? "btn btn-primary sm" : "btn btn-ghost sm"}
+              aria-pressed={activeFlowMode === modeId}
+              onClick={async () => {
+                setActiveFlowMode(modeId);
+                onTabChange(targetTab);
+                await runAction(`切换创作入口：${label}`, () => apiJson("/api/workbench/flow/start", { method: "POST", body: JSON.stringify({ entryMode: modeId }) }));
+              }}
+            >{label}</button>
+          ))}
+        </div>
+      </>}
       <div className="gc-row" style={{ padding: "4px 12px", gap: 8, flexWrap: "wrap", borderBottom: "1px solid var(--border-subtle, rgba(255,255,255,0.06))", alignItems: "center", fontSize: 11 }} aria-label="目标作用域与状态提示">
-        <span className="gc-asset-chip" data-testid="wb-scope-badge">作用域：{currentScope}</span>
+        <span className="gc-asset-chip" data-testid="wb-scope-badge">编辑范围 · {currentScope}</span>
         <span className="gc-asset-chip" data-testid="wb-lifecycle-badge">状态：{tab === "workbench" && modelProgress ? "制作中" : tab === "workbench" && !stageParts.length ? "待创建" : LIFECYCLE_LABELS[lifecycleState]}</span>
         <span className="gc-asset-chip" data-testid="wb-layer-badges">
-          {editingCtx.source === "draft" && !stageDirty ? "本地草稿已保存" : "本地草稿未保存"}
+          <span data-testid={editingCtx.activeDraftId ? "wb-draft-ref" : undefined}
+            data-draft-id={editingCtx.activeDraftId || undefined} data-version={editingCtx.draftVersionId || undefined}>
+            {editingCtx.source === "draft" && !stageDirty ? "本地草稿已保存" : "本地草稿未保存"}
+          </span>
           {" · "}
           {stagePreviewFailed ? "3D 预览未就绪" : rendered.current === stageParts && stageParts.length > 0 ? "3D 预览已渲染" : "3D 预览待渲染"}
-          {" · "}
-          {tab === "vfx"
-            ? (Object.values(vfxBindings).some((b) => b.status !== "detached") ? "已挂接 Studio" : "未挂接 Studio")
-            : (lifecycleState === "applied" || lifecycleState === "verified" ? "已入场 Studio" : "未入场 Studio")}
-          {" · "}
-          {studioDirtyAfterWrite ? "工程未保存" : studioSavedConfirmed ? "工程已保存" : "工程状态待核"}
+          {studioEnabled && <>
+            {" · "}
+            {tab === "vfx"
+              ? (Object.values(vfxBindings).some((b) => b.status !== "detached") ? "已挂接 Studio" : "未挂接 Studio")
+              : (lifecycleState === "applied" || lifecycleState === "verified" ? "已入场 Studio" : "未入场 Studio")}
+            {" · "}
+            {studioDirtyAfterWrite ? "工程未保存" : studioSavedConfirmed ? "工程已保存" : "工程状态待核"}
+          </>}
         </span>
-        {editingCtx.activeDraftId && (
-          <span style={{ opacity: 0.78 }} data-testid="wb-draft-ref">
-            草稿 {editingCtx.activeDraftId}{editingCtx.draftVersionId ? ` @ ${editingCtx.draftVersionId}` : ""}{stageDirty ? "（有未保存修改）" : ""}
-          </span>
-        )}
-        {studioDirtyAfterWrite && (
+        {studioEnabled && studioDirtyAfterWrite && (
           <span style={{ color: "var(--warning, #fbbf24)" }} data-testid="wb-studio-save-hint">
             Studio 已改动但工程尚未保存，请在 Studio 中按 Ctrl+S 保存后复核
           </span>
@@ -2377,7 +2395,7 @@ export const CreatorWorkbenchPane: React.FC<{
           <div style={{ opacity: 0.82, fontSize: 11 }}>
             只读预览与当前编辑态分离，不会覆盖或回滚当前版本及未保存手改。
           </div>
-          {historicalPreview.studioPlacementPreflight?.compatible === false && (
+          {studioEnabled && historicalPreview.studioPlacementPreflight?.compatible === false && (
             <div style={{ color: "#fde68a", fontSize: 11 }} data-testid="wb-history-preflight-warning">
               入场预检提示：{historicalPreview.studioPlacementPreflight.reason || "该历史版本暂不满足直接入场 Studio 条件"}
             </div>
@@ -2413,27 +2431,29 @@ export const CreatorWorkbenchPane: React.FC<{
             >
               另存为新版本
             </button>
-            <button
-              type="button"
-              className="btn btn-ghost sm"
-              data-testid="wb-history-confirm-place"
-              disabled={historicalPreview.studioPlacementPreflight?.compatible === false || isActionBusy("history-confirm-place")}
-              onClick={() => void runLockedAction("history-confirm-place", async () => {
-                await runAction("确认将历史版本放入 Studio", () =>
-                  apiJson("/api/workbench/flow/promote-to-map", {
-                    method: "POST",
-                    body: JSON.stringify({
-                      draftId: historicalPreview.draftId,
-                      draftVersionId: historicalPreview.versionId,
-                      mode: "place",
-                      position: [0, 0, 0],
-                    }),
-                  })
-                );
-              })}
-            >
-              确认放入 Studio
-            </button>
+            {studioEnabled && <>
+              <button
+                type="button"
+                className="btn btn-ghost sm"
+                data-testid="wb-history-confirm-place"
+                disabled={historicalPreview.studioPlacementPreflight?.compatible === false || isActionBusy("history-confirm-place")}
+                onClick={() => void runLockedAction("history-confirm-place", async () => {
+                  await runAction("确认将历史版本放入 Studio", () =>
+                    apiJson("/api/workbench/flow/promote-to-map", {
+                      method: "POST",
+                      body: JSON.stringify({
+                        draftId: historicalPreview.draftId,
+                        draftVersionId: historicalPreview.versionId,
+                        mode: "place",
+                        position: [0, 0, 0],
+                      }),
+                    })
+                  );
+                })}
+              >
+                确认放入 Studio
+              </button>
+            </>}
             <button
               type="button"
               className="btn btn-ghost sm"
@@ -2644,9 +2664,11 @@ export const CreatorWorkbenchPane: React.FC<{
           {showManualPanels && (
             <section className="gc-panel-col">
               <h4>部件大纲与资产</h4>
-              <div className="gc-row">
-                <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
-              </div>
+              {studioEnabled && <>
+                <div className="gc-row">
+                  <button className="btn btn-primary sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取 Studio 选中</button>
+                </div>
+              </>}
               <div className="gc-row" style={{ flexWrap: "wrap", gap: 4, marginTop: 6 }} aria-label="部件快速编辑工具栏">
                 <select aria-label="新增部件形状" value={newPartShape} onChange={(e) => setNewPartShape(e.target.value as any)} style={{ fontSize: 11 }}>
                   <option value="block">方块</option>
@@ -2680,7 +2702,7 @@ export const CreatorWorkbenchPane: React.FC<{
               <div className="gc-tree-list">
                 {stageParts.map((pt) => (
                   <button key={pt.name} type="button" className="gc-tree-item" aria-pressed={selectedPartName === pt.name} onClick={() => setSelectedPartNameSync((cur) => cur === pt.name ? "" : pt.name)}>
-                    <span className="gc-swatch" style={{ background: pt.color }} /><span>{pt.name}</span><small>{pt.shape}</small>
+                    <span className="gc-swatch" style={{ background: pt.color }} /><span>{pt.name}</span><small>{PART_LABELS[pt.shape || "block"] || "部件"}</small>
                   </button>
                 ))}
               </div>
@@ -2705,7 +2727,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   curTint && (!curSel || curSel === p.name) ? { ...p, color: curTint } : p
                 );
                 const dims = computePartsDimensions(effectiveParts, curScale);
-                const res = await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: selectedModelSubcat || "prop", dimensions: dims, scaleXYZ: curScale, tintHex: curTint, parts: effectiveParts, loadedTarget, vfxSockets: stageSockets }) }));
+                const res = await runAction("新建模型草稿", () => apiJson("/api/workbench/assets/draft", { method: "POST", body: JSON.stringify({ projectId: project, name: loadedTarget?.name || stageTitle.split(" ")[0] || "CustomAsset", category: selectedModelSubcat || "prop", dimensions: dims, scaleXYZ: curScale, tintHex: curTint, parts: effectiveParts, loadedTarget, vfxSockets: stageSockets }) }));
                 if (res?.ok && res.draft?.draftId) {
                   clearParametricOverlay();
                   setLegacyDraftIdSync("");
@@ -2717,7 +2739,7 @@ export const CreatorWorkbenchPane: React.FC<{
               }}>保存为草稿{stageDirty ? " *" : ""}</button>
               {stageDirty && (
                 <div className="gc-notice" style={{ fontSize: 11, marginTop: 4 }} data-testid="stage-dirty-indicator">
-                  有未保存的本地修改 · 投放、写回或导出前将自动保存为新草稿版本
+                  {studioEnabled ? "有未保存的本地修改 · 投放、写回或导出前将自动保存为新草稿版本" : "有未保存的修改，请保存为草稿。"}
                 </div>
               )}
             </section>
@@ -2736,7 +2758,7 @@ export const CreatorWorkbenchPane: React.FC<{
               setStagePartsSync(previous.before); setSelectedPartNameSync(previous.selection); setTintHexSync(previous.tint);
               setPreviousSync(null); setStatusMsg("已撤销上次 Agent 预览修改");
             }}>撤销 Agent 预览修改</button>}
-            {tab === "workbench" && activeDraftPreflight && !activeDraftPreflight.compatible && (
+            {studioEnabled && tab === "workbench" && activeDraftPreflight && !activeDraftPreflight.compatible && (
               <div
                 role="alert"
                 data-testid="wb-placement-preflight-alert"
@@ -2864,90 +2886,92 @@ export const CreatorWorkbenchPane: React.FC<{
               ) : (
                 <div style={{ fontSize: 11, color: "var(--ink-2)", marginBottom: 8 }}>提示：点击左侧部件大纲或 3D 舞台中的部件，即可精修单个部件的位置、尺寸、旋转、形状与材质。</div>
               )}
-              <h4>造型精修（先试测，再替换）</h4>
+              <h4>{studioEnabled ? "造型精修（先试测，再替换）" : "造型精修"}</h4>
               <label className="gc-slider-row"><span>宽度 X ({scaleXYZ[0].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[0]} onChange={(e) => { setScaleXYZSync([Number(e.target.value), scaleXYZ[1], scaleXYZ[2]]); setStageDirtySync(true); }} /></label>
               <label className="gc-slider-row"><span>高度 Y ({scaleXYZ[1].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[1]} onChange={(e) => { setScaleXYZSync([scaleXYZ[0], Number(e.target.value), scaleXYZ[2]]); setStageDirtySync(true); }} /></label>
               <label className="gc-slider-row"><span>纵深 Z ({scaleXYZ[2].toFixed(2)})</span><input type="range" min={0.4} max={2.2} step={0.05} value={scaleXYZ[2]} onChange={(e) => { setScaleXYZSync([scaleXYZ[0], scaleXYZ[1], Number(e.target.value)]); setStageDirtySync(true); }} /></label>
               <label className="gc-slider-row"><span>部件/整体染色</span><input type="color" value={tintHex || "#52b788"} onChange={(e) => { setTintHexSync(e.target.value); setStageDirtySync(true); }} /><button type="button" onClick={() => { setTintHexSync(""); setStageDirtySync(true); }}>还原</button></label>
-              <h4>同步回 Studio 实机</h4>
-              <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="Studio 物件 ID（可逗号分隔）" />
-              <select value={replaceScope} onChange={(e) => setReplaceScope(e.target.value as any)}>
-                <option value="instance_only">仅替换当前物件</option>
-                <option value="selected_references">替换选中同类</option>
-              </select>
-              <div className="gc-row">
-                {(() => {
-                  const targetKey = loadedTarget ? (loadedTarget.objectId || loadedTarget.path) : "";
-                  const activeReplacementId = targetKey ? (targetReplacements[targetKey] || "") : "";
-                  const blockedReadOnly = loadingModel || Boolean(loadError) || Boolean(loadedTarget?.truncated) || Boolean(loadedTarget?.hasDuplicateNames);
-                  return (
-                    <>
-                      <button className="btn btn-primary sm" disabled={blockedReadOnly || isActionBusy("apply-stage-parts") || isActionBusy("replace-in-place") || editingCtx.projectId !== project || (!(loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") && (!(editingCtx.source === "draft" && editingCtx.activeDraftId) || !selectedIds.length))} onClick={async () => {
-                        if (loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") {
-                          await runLockedAction("apply-stage-parts", async () => {
-                          const res = await runAction("多部件原位写回实机", () => apiJson("/api/workbench/assets/apply-stage-parts", {
-                            method: "POST",
-                            body: JSON.stringify({
-                              targetObjectId: loadedTarget.objectId || selectedIds[0] || "",
-                              targetPath: loadedTarget.path || "",
-                              parts: stageParts,
-                              sockets: stageSockets,
-                              scaleXYZ,
-                              tintHex,
-                              selectedPartName,
-                              scope: "instance_only",
-                              registerToLibrary: true,
-                              assetName: loadedTarget.name || stageTitle,
-                              baselineVersionId: loadedTarget.baselineVersionId || undefined,
-                              expectedStudioId: loadedTarget.studioId || undefined,
-                            }),
-                          }));
-                          if (res?.ok && res.replacementId && targetKey) {
-                            setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
+              {studioEnabled && <>
+                <h4>同步回 Studio 实机</h4>
+                <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="Studio 物件 ID（可逗号分隔）" />
+                <select value={replaceScope} onChange={(e) => setReplaceScope(e.target.value as any)}>
+                  <option value="instance_only">仅替换当前物件</option>
+                  <option value="selected_references">替换选中同类</option>
+                </select>
+                <div className="gc-row">
+                  {(() => {
+                    const targetKey = loadedTarget ? (loadedTarget.objectId || loadedTarget.path) : "";
+                    const activeReplacementId = targetKey ? (targetReplacements[targetKey] || "") : "";
+                    const blockedReadOnly = loadingModel || Boolean(loadError) || Boolean(loadedTarget?.truncated) || Boolean(loadedTarget?.hasDuplicateNames);
+                    return (
+                      <>
+                        <button className="btn btn-primary sm" disabled={blockedReadOnly || isActionBusy("apply-stage-parts") || isActionBusy("replace-in-place") || editingCtx.projectId !== project || (!(loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") && (!(editingCtx.source === "draft" && editingCtx.activeDraftId) || !selectedIds.length))} onClick={async () => {
+                          if (loadedTarget && editingCtx.source === "studio" && replaceScope === "instance_only") {
+                            await runLockedAction("apply-stage-parts", async () => {
+                            const res = await runAction("多部件原位写回实机", () => apiJson("/api/workbench/assets/apply-stage-parts", {
+                              method: "POST",
+                              body: JSON.stringify({
+                                targetObjectId: loadedTarget.objectId || selectedIds[0] || "",
+                                targetPath: loadedTarget.path || "",
+                                parts: stageParts,
+                                sockets: stageSockets,
+                                scaleXYZ,
+                                tintHex,
+                                selectedPartName,
+                                scope: "instance_only",
+                                registerToLibrary: true,
+                                assetName: loadedTarget.name || stageTitle,
+                                baselineVersionId: loadedTarget.baselineVersionId || undefined,
+                                expectedStudioId: loadedTarget.studioId || undefined,
+                              }),
+                            }));
+                            if (res?.ok && res.replacementId && targetKey) {
+                              setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
+                            }
+                            if (res?.ok && res.baselineVersionId) {
+                              setLoadedTarget((prev) => prev ? {
+                                ...prev,
+                                baselineVersionId: String(res.baselineVersionId),
+                                studioId: res.studioId ? String(res.studioId) : prev.studioId,
+                              } : prev);
+                            }
+                            });
+                          } else {
+                            await runLockedAction("replace-in-place", async () => {
+                            const res = await runAction("原地替换回实机", () => apiJson("/api/workbench/assets/replace-in-place", {
+                              method: "POST",
+                              body: JSON.stringify({
+                                targetObjectIds: selectedIds,
+                                draftId: editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "",
+                                scope: replaceScope,
+                                registerToLibrary: true,
+                                expectedStudioId: loadedTarget?.studioId || undefined,
+                              }),
+                            }));
+                            if (res?.ok && res.replacementId && targetKey) {
+                              setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
+                            }
+                            });
                           }
-                          if (res?.ok && res.baselineVersionId) {
-                            setLoadedTarget((prev) => prev ? {
-                              ...prev,
-                              baselineVersionId: String(res.baselineVersionId),
-                              studioId: res.studioId ? String(res.studioId) : prev.studioId,
-                            } : prev);
+                        }}>应用并替换回实机</button>
+                        <button className="btn btn-ghost sm" disabled={loadingModel || (Boolean(loadedTarget) && !activeReplacementId)} onClick={async () => {
+                          const body = loadedTarget
+                            ? { replacementId: activeReplacementId, targetObjectId: loadedTarget.objectId || "", targetPath: loadedTarget.path || "" }
+                            : {};
+                          const res = await runAction("回滚上一版", () => apiJson("/api/workbench/assets/rollback", { method: "POST", body: JSON.stringify(body) }));
+                          if (res?.ok && targetKey) {
+                            setTargetReplacements((prev) => {
+                              const next = { ...prev };
+                              delete next[targetKey];
+                              return next;
+                            });
                           }
-                          });
-                        } else {
-                          await runLockedAction("replace-in-place", async () => {
-                          const res = await runAction("原地替换回实机", () => apiJson("/api/workbench/assets/replace-in-place", {
-                            method: "POST",
-                            body: JSON.stringify({
-                              targetObjectIds: selectedIds,
-                              draftId: editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "",
-                              scope: replaceScope,
-                              registerToLibrary: true,
-                              expectedStudioId: loadedTarget?.studioId || undefined,
-                            }),
-                          }));
-                          if (res?.ok && res.replacementId && targetKey) {
-                            setTargetReplacements((prev) => ({ ...prev, [targetKey]: String(res.replacementId) }));
-                          }
-                          });
-                        }
-                      }}>应用并替换回实机</button>
-                      <button className="btn btn-ghost sm" disabled={loadingModel || (Boolean(loadedTarget) && !activeReplacementId)} onClick={async () => {
-                        const body = loadedTarget
-                          ? { replacementId: activeReplacementId, targetObjectId: loadedTarget.objectId || "", targetPath: loadedTarget.path || "" }
-                          : {};
-                        const res = await runAction("回滚上一版", () => apiJson("/api/workbench/assets/rollback", { method: "POST", body: JSON.stringify(body) }));
-                        if (res?.ok && targetKey) {
-                          setTargetReplacements((prev) => {
-                            const next = { ...prev };
-                            delete next[targetKey];
-                            return next;
-                          });
-                        }
-                      }}>回滚</button>
-                    </>
-                  );
-                })()}
-              </div>
+                        }}>回滚</button>
+                      </>
+                    );
+                  })()}
+                </div>
+              </>}
               <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
                 <h4>模型分类与版本</h4>
                 <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
@@ -2961,26 +2985,28 @@ export const CreatorWorkbenchPane: React.FC<{
                   const activeDraftId = editingCtx.source === "draft" ? (editingCtx.activeDraftId || "") : "";
                   return (
                     <div className="gc-row" style={{ flexWrap: "wrap", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary sm"
-                        disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("register-draft")}
-                        onClick={() => void runLockedAction("register-draft", async () => {
-                          const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "保存模型修改为新草稿版本" });
-                          if (!saved.ok) return;
-                          const res = await runAction("模型入库并前往地图", () => apiJson("/api/workbench/flow/promote-to-map", {
-                            method: "POST",
-                            body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "register" }),
-                          }));
-                          if (res?.ok && res.assetId) {
-                            setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
-                            setPlacements([]);
-                            setScatterPlanId("");
-                            setScatterAssetVersions(null);
-                            onTabChange("map");
-                          }
-                        })}
-                      >入库并前往地图</button>
+                      {studioEnabled && <>
+                        <button
+                          type="button"
+                          className="btn btn-primary sm"
+                          disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("register-draft")}
+                          onClick={() => void runLockedAction("register-draft", async () => {
+                            const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "保存模型修改为新草稿版本" });
+                            if (!saved.ok) return;
+                            const res = await runAction("模型入库并前往地图", () => apiJson("/api/workbench/flow/promote-to-map", {
+                              method: "POST",
+                              body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "register" }),
+                            }));
+                            if (res?.ok && res.assetId) {
+                              setLayout((prev) => ({ ...prev, assetIds: [String(res.assetId)] }));
+                              setPlacements([]);
+                              setScatterPlanId("");
+                              setScatterAssetVersions(null);
+                              onTabChange("map");
+                            }
+                          })}
+                        >入库并前往地图</button>
+                      </>}
                       <button className="btn btn-ghost sm" disabled={!activeDraftId || persistingDraft} onClick={async () => {
                         if (stageDirtyRef.current) {
                           await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "保存版本快照", versionLabel: `snapshot_${selectedModelSubcat}` });
@@ -2998,33 +3024,35 @@ export const CreatorWorkbenchPane: React.FC<{
                         if (!saved.ok) return;
                         await runAction("导出往返资产包", () => apiJson(`/api/workbench/assets/${saved.draftId}/export`));
                       })}>导出往返包</button>
-                      <button className="btn btn-primary sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-place")} onClick={() => void runLockedAction("promote-place", async () => {
-                        const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "投放前保存本地修改为新草稿版本" });
-                        if (!saved.ok) return;
-                        await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "place", position: [0, 0, 0] }) }));
-                      })}>入库投放地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-scatter")} onClick={() => void runLockedAction("promote-scatter", async () => {
-                        const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "撒播前保存本地修改为新草稿版本" });
-                        if (!saved.ok) return;
-                        await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
-                      })}>撒播进地图</button>
-                      <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("writeback")} onClick={() => void runLockedAction("writeback", async () => {
-                        const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "写回前保存本地修改为新草稿版本" });
-                        if (!saved.ok) return;
-                        const wbScope = replaceScope === "instance_only" ? "single" : "selected_references";
-                        const idemKey = `wb_${saved.draftId}_${saved.draftVersionId || "cur"}_${selectedIds.join(",") || "auto"}`;
-                        const res = await runAction("精修原位写回地图", () => apiJson("/api/workbench/flow/writeback", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, projectId: project, scope: wbScope, idempotencyKey: idemKey, ...(selectedIds.length ? { targetObjectIds: selectedIds } : {}) }) }));
-                        if (res?.ok && res.replacementId) {
-                          const oid = String((Array.isArray(res.targetObjectIds) && res.targetObjectIds[0]) || selectedIds[0] || "");
-                          if (oid) setLastWritebackInfo({ objectId: oid, replacementId: String(res.replacementId) });
-                        }
-                      })}>写回地图</button>
-                      {lastWritebackInfo && (
-                        <button className="btn btn-ghost sm" disabled={isActionBusy("undo-instance-edit")} onClick={() => void runLockedAction("undo-instance-edit", async () => {
-                          const res = await runAction("撤销实例修改", () => apiJson("/api/workbench/flow/undo-instance-edit", { method: "POST", body: JSON.stringify({ objectId: lastWritebackInfo.objectId, replacementId: lastWritebackInfo.replacementId, expectedStudioId: loadedTarget?.studioId || undefined, projectId: project }) }));
-                          if (res?.ok) setLastWritebackInfo(null);
-                        })}>撤销实例修改</button>
-                      )}
+                      {studioEnabled && <>
+                        <button className="btn btn-primary sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-place")} onClick={() => void runLockedAction("promote-place", async () => {
+                          const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "投放前保存本地修改为新草稿版本" });
+                          if (!saved.ok) return;
+                          await runAction("入库并投放地图", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "place", position: [0, 0, 0] }) }));
+                        })}>入库投放地图</button>
+                        <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("promote-scatter")} onClick={() => void runLockedAction("promote-scatter", async () => {
+                          const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "撒播前保存本地修改为新草稿版本" });
+                          if (!saved.ok) return;
+                          await runAction("入库并撒播成林", () => apiJson("/api/workbench/flow/promote-to-map", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, mode: "scatter", maxItems: 8, minSpacing: 6 }) }));
+                        })}>撒播进地图</button>
+                        <button className="btn btn-ghost sm" disabled={!activeDraftId || readingDraft || loadingModel || persistingDraft || isActionBusy("writeback")} onClick={() => void runLockedAction("writeback", async () => {
+                          const saved = await persistDirtyDraftIfNeeded(activeDraftId, { actionLabel: "写回前保存本地修改为新草稿版本" });
+                          if (!saved.ok) return;
+                          const wbScope = replaceScope === "instance_only" ? "single" : "selected_references";
+                          const idemKey = `wb_${saved.draftId}_${saved.draftVersionId || "cur"}_${selectedIds.join(",") || "auto"}`;
+                          const res = await runAction("精修原位写回地图", () => apiJson("/api/workbench/flow/writeback", { method: "POST", body: JSON.stringify({ draftId: saved.draftId, draftVersionId: saved.draftVersionId || undefined, projectId: project, scope: wbScope, idempotencyKey: idemKey, ...(selectedIds.length ? { targetObjectIds: selectedIds } : {}) }) }));
+                          if (res?.ok && res.replacementId) {
+                            const oid = String((Array.isArray(res.targetObjectIds) && res.targetObjectIds[0]) || selectedIds[0] || "");
+                            if (oid) setLastWritebackInfo({ objectId: oid, replacementId: String(res.replacementId) });
+                          }
+                        })}>写回地图</button>
+                        {lastWritebackInfo && (
+                          <button className="btn btn-ghost sm" disabled={isActionBusy("undo-instance-edit")} onClick={() => void runLockedAction("undo-instance-edit", async () => {
+                            const res = await runAction("撤销实例修改", () => apiJson("/api/workbench/flow/undo-instance-edit", { method: "POST", body: JSON.stringify({ objectId: lastWritebackInfo.objectId, replacementId: lastWritebackInfo.replacementId, expectedStudioId: loadedTarget?.studioId || undefined, projectId: project }) }));
+                            if (res?.ok) setLastWritebackInfo(null);
+                          })}>撤销实例修改</button>
+                        )}
+                      </>}
                       <button className="btn btn-ghost sm" disabled={!activeDraftId} onClick={async () => {
                         const res = await runAction("资产质量审计", () => apiJson(`/api/workbench/assets/${activeDraftId}/audit`));
                         if (res?.score !== undefined) setAssetAudit(res);
@@ -3080,144 +3108,148 @@ export const CreatorWorkbenchPane: React.FC<{
                       setSelectedVfxPresetId(data.preset.vfxId);
                     }
                   })}>保存当前特效</button>
-                <h4>挂载已保存的特效到 Studio</h4>
+                <h4>{studioEnabled ? "挂载已保存的特效到 Studio" : "已保存的特效"}</h4>
                 <div className="gc-row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
                   <select aria-label="已保存的特效" value={selectedVfxPresetId} onChange={(e) => setSelectedVfxPresetId(e.target.value)} style={{ flex: 1 }}>
                     <option value="">选择特效作品</option>
                     {vfxPresets.map((p: any) => <option key={p.vfxId} value={p.vfxId}>{p.name || p.vfxId}</option>)}
                   </select>
-                  <select aria-label="特效挂载作用域" value={vfxAttachScope} onChange={(e) => setVfxAttachScope(e.target.value as "instance_only" | "draft_all")}>
-                    <option value="instance_only">仅当前实例（不影响同类）</option>
-                    <option value="draft_all">同步草稿关联全部实例</option>
-                  </select>
+                  {studioEnabled && <>
+                    <select aria-label="特效挂载作用域" value={vfxAttachScope} onChange={(e) => setVfxAttachScope(e.target.value as "instance_only" | "draft_all")}>
+                      <option value="instance_only">仅当前实例（不影响同类）</option>
+                      <option value="draft_all">同步草稿关联全部实例</option>
+                    </select>
+                  </>}
                 </div>
-                <div className="gc-row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
-                  <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="输入目标物件 ID（如 house_a）" style={{ flex: 1 }} />
-                  <input aria-label="特效挂点名称" value={vfxSocketName} onChange={(e) => setVfxSocketName(e.target.value)} placeholder="挂点名" style={{ width: 120 }} />
-                </div>
-                <button
-                  className="btn btn-primary sm"
-                  disabled={!selectedVfxPresetId || selectedIds.length !== 1 || isActionBusy("vfx-attach")}
-                  onClick={() => void runLockedAction("vfx-attach", async () => {
-                    const oid = selectedIds[0];
-                    const sock = vfxSocketName.trim() || "Socket_VFX";
-                    const flowDraftId = editingCtxRef.current.source === "draft" ? (editingCtxRef.current.activeDraftId || "") : "";
-                    const targetList = vfxAttachScope === "instance_only" ? [oid] : selectedIds;
-                    const res = await runAction("挂载特效到实机挂点", () =>
-                      apiJson("/api/workbench/flow/attach-vfx", {
-                        method: "POST",
-                        body: JSON.stringify({
-                          vfxId: selectedVfxPresetId,
-                          draftId: flowDraftId,
-                          socketName: sock,
-                          propagateToMap: true,
-                          scope: vfxAttachScope,
-                          targetObjectIds: targetList,
-                          syncDraftSocket: vfxAttachScope === "draft_all",
-                          projectId: project,
-                          expectedStudioId: loadedTarget?.studioId || undefined,
-                        }),
-                      })
-                    );
-                    if (res?.ok) {
-                      const boundIds: string[] = Array.isArray(res.completedObjectIds) && res.completedObjectIds.length
-                        ? res.completedObjectIds.map(String)
-                        : Array.isArray(res.syncedMapObjectIds) && res.syncedMapObjectIds.length
-                          ? res.syncedMapObjectIds.map(String)
-                          : [String(res.attachedObjectId || oid)];
-                      const nextStatus: VfxBindingRecord["status"] = res.playing === false ? "stopped" : "playing";
-                      setVfxBindings((prev) => {
-                        const copy = { ...prev };
-                        for (const id of boundIds) {
-                          copy[id] = {
-                            objectId: id,
-                            vfxId: selectedVfxPresetId,
-                            socketName: sock,
-                            scope: vfxAttachScope,
-                            status: nextStatus,
-                            verified: Boolean(res.readbackVerified ?? res.verified ?? false),
-                            updatedAt: new Date().toISOString(),
-                          };
-                        }
-                        return copy;
-                      });
-                    }
-                  })}
-                >应用并挂载到实机</button>
-                {Object.keys(vfxBindings).length > 0 && (
-                  <div style={{ marginTop: 8, display: "grid", gap: 4 }} aria-label="实机特效绑定列表" data-testid="vfx-binding-list">
-                    <div style={{ fontSize: 11, opacity: 0.78 }}>已回执绑定（{Object.keys(vfxBindings).length}）：</div>
-                    {Object.values(vfxBindings).map((b) => (
-                      <div key={b.objectId} className="gc-asset-chip" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11, flexWrap: "wrap" }}>
-                        <span>{b.objectId} · {b.vfxId}@{b.socketName} · {b.status === "playing" ? "播放中" : b.status === "stopped" ? "已停用" : b.status === "detached" ? "已解绑" : "已绑定"}{b.verified ? "（已回读）" : "（待回读）"}</span>
-                        {b.status !== "detached" && (
-                          <span className="gc-row" style={{ gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn btn-ghost sm"
-                              disabled={isActionBusy(`vfx-toggle:${b.objectId}`)}
-                              onClick={() => void runLockedAction(`vfx-toggle:${b.objectId}`, async () => {
-                                const nextEnabled = b.status === "stopped";
-                                const res = await runAction(nextEnabled ? "启用实机特效" : "停用实机特效", () =>
-                                  apiJson(`/api/workbench/vfx/${encodeURIComponent(b.vfxId)}/enabled`, {
-                                    method: "POST",
-                                    body: JSON.stringify({
-                                      targetObjectId: b.objectId,
-                                      socketName: b.socketName,
-                                      enabled: nextEnabled,
-                                      projectId: project,
-                                      expectedStudioId: loadedTarget?.studioId || undefined,
-                                    }),
-                                  })
-                                );
-                                if (res?.ok) {
-                                  setVfxBindings((prev) => ({
-                                    ...prev,
-                                    [b.objectId]: {
-                                      ...b,
-                                      status: res.playbackState === "stopped" || res.enabled === false ? "stopped" : "playing",
-                                      verified: Boolean(res.readbackVerified ?? res.verified ?? false),
-                                      updatedAt: new Date().toISOString(),
-                                    },
-                                  }));
-                                }
-                              })}
-                            >{b.status === "stopped" ? "播放" : "停用"}</button>
-                            <button
-                              type="button"
-                              className="btn btn-ghost sm"
-                              disabled={isActionBusy(`vfx-detach:${b.objectId}`)}
-                              onClick={() => void runLockedAction(`vfx-detach:${b.objectId}`, async () => {
-                                const res = await runAction("解绑实机特效", () =>
-                                  apiJson(`/api/workbench/vfx/${encodeURIComponent(b.vfxId)}/detach`, {
-                                    method: "POST",
-                                    body: JSON.stringify({
-                                      targetObjectId: b.objectId,
-                                      socketName: b.socketName,
-                                      projectId: project,
-                                      expectedStudioId: loadedTarget?.studioId || undefined,
-                                    }),
-                                  })
-                                );
-                                if (res?.ok) {
-                                  setVfxBindings((prev) => ({
-                                    ...prev,
-                                    [b.objectId]: {
-                                      ...b,
-                                      status: "detached",
-                                      verified: Boolean(res.readbackVerified ?? res.verified ?? false),
-                                      updatedAt: new Date().toISOString(),
-                                    },
-                                  }));
-                                }
-                              })}
-                            >解绑</button>
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                {studioEnabled && <>
+                  <div className="gc-row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                    <input aria-label="目标物件 ID" value={targetIds} onChange={(e) => setTargetIds(e.target.value)} placeholder="输入目标物件 ID（如 house_a）" style={{ flex: 1 }} />
+                    <input aria-label="特效挂点名称" value={vfxSocketName} onChange={(e) => setVfxSocketName(e.target.value)} placeholder="挂点名" style={{ width: 120 }} />
                   </div>
-                )}
+                  <button
+                    className="btn btn-primary sm"
+                    disabled={!selectedVfxPresetId || selectedIds.length !== 1 || isActionBusy("vfx-attach")}
+                    onClick={() => void runLockedAction("vfx-attach", async () => {
+                      const oid = selectedIds[0];
+                      const sock = vfxSocketName.trim() || "Socket_VFX";
+                      const flowDraftId = editingCtxRef.current.source === "draft" ? (editingCtxRef.current.activeDraftId || "") : "";
+                      const targetList = vfxAttachScope === "instance_only" ? [oid] : selectedIds;
+                      const res = await runAction("挂载特效到实机挂点", () =>
+                        apiJson("/api/workbench/flow/attach-vfx", {
+                          method: "POST",
+                          body: JSON.stringify({
+                            vfxId: selectedVfxPresetId,
+                            draftId: flowDraftId,
+                            socketName: sock,
+                            propagateToMap: true,
+                            scope: vfxAttachScope,
+                            targetObjectIds: targetList,
+                            syncDraftSocket: vfxAttachScope === "draft_all",
+                            projectId: project,
+                            expectedStudioId: loadedTarget?.studioId || undefined,
+                          }),
+                        })
+                      );
+                      if (res?.ok) {
+                        const boundIds: string[] = Array.isArray(res.completedObjectIds) && res.completedObjectIds.length
+                          ? res.completedObjectIds.map(String)
+                          : Array.isArray(res.syncedMapObjectIds) && res.syncedMapObjectIds.length
+                            ? res.syncedMapObjectIds.map(String)
+                            : [String(res.attachedObjectId || oid)];
+                        const nextStatus: VfxBindingRecord["status"] = res.playing === false ? "stopped" : "playing";
+                        setVfxBindings((prev) => {
+                          const copy = { ...prev };
+                          for (const id of boundIds) {
+                            copy[id] = {
+                              objectId: id,
+                              vfxId: selectedVfxPresetId,
+                              socketName: sock,
+                              scope: vfxAttachScope,
+                              status: nextStatus,
+                              verified: Boolean(res.readbackVerified ?? res.verified ?? false),
+                              updatedAt: new Date().toISOString(),
+                            };
+                          }
+                          return copy;
+                        });
+                      }
+                    })}
+                  >应用并挂载到实机</button>
+                  {Object.keys(vfxBindings).length > 0 && (
+                    <div style={{ marginTop: 8, display: "grid", gap: 4 }} aria-label="实机特效绑定列表" data-testid="vfx-binding-list">
+                      <div style={{ fontSize: 11, opacity: 0.78 }}>已回执绑定（{Object.keys(vfxBindings).length}）：</div>
+                      {Object.values(vfxBindings).map((b) => (
+                        <div key={b.objectId} className="gc-asset-chip" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11, flexWrap: "wrap" }}>
+                          <span>{b.objectId} · {b.vfxId}@{b.socketName} · {b.status === "playing" ? "播放中" : b.status === "stopped" ? "已停用" : b.status === "detached" ? "已解绑" : "已绑定"}{b.verified ? "（已回读）" : "（待回读）"}</span>
+                          {b.status !== "detached" && (
+                            <span className="gc-row" style={{ gap: 4 }}>
+                              <button
+                                type="button"
+                                className="btn btn-ghost sm"
+                                disabled={isActionBusy(`vfx-toggle:${b.objectId}`)}
+                                onClick={() => void runLockedAction(`vfx-toggle:${b.objectId}`, async () => {
+                                  const nextEnabled = b.status === "stopped";
+                                  const res = await runAction(nextEnabled ? "启用实机特效" : "停用实机特效", () =>
+                                    apiJson(`/api/workbench/vfx/${encodeURIComponent(b.vfxId)}/enabled`, {
+                                      method: "POST",
+                                      body: JSON.stringify({
+                                        targetObjectId: b.objectId,
+                                        socketName: b.socketName,
+                                        enabled: nextEnabled,
+                                        projectId: project,
+                                        expectedStudioId: loadedTarget?.studioId || undefined,
+                                      }),
+                                    })
+                                  );
+                                  if (res?.ok) {
+                                    setVfxBindings((prev) => ({
+                                      ...prev,
+                                      [b.objectId]: {
+                                        ...b,
+                                        status: res.playbackState === "stopped" || res.enabled === false ? "stopped" : "playing",
+                                        verified: Boolean(res.readbackVerified ?? res.verified ?? false),
+                                        updatedAt: new Date().toISOString(),
+                                      },
+                                    }));
+                                  }
+                                })}
+                              >{b.status === "stopped" ? "播放" : "停用"}</button>
+                              <button
+                                type="button"
+                                className="btn btn-ghost sm"
+                                disabled={isActionBusy(`vfx-detach:${b.objectId}`)}
+                                onClick={() => void runLockedAction(`vfx-detach:${b.objectId}`, async () => {
+                                  const res = await runAction("解绑实机特效", () =>
+                                    apiJson(`/api/workbench/vfx/${encodeURIComponent(b.vfxId)}/detach`, {
+                                      method: "POST",
+                                      body: JSON.stringify({
+                                        targetObjectId: b.objectId,
+                                        socketName: b.socketName,
+                                        projectId: project,
+                                        expectedStudioId: loadedTarget?.studioId || undefined,
+                                      }),
+                                    })
+                                  );
+                                  if (res?.ok) {
+                                    setVfxBindings((prev) => ({
+                                      ...prev,
+                                      [b.objectId]: {
+                                        ...b,
+                                        status: "detached",
+                                        verified: Boolean(res.readbackVerified ?? res.verified ?? false),
+                                        updatedAt: new Date().toISOString(),
+                                      },
+                                    }));
+                                  }
+                                })}
+                              >解绑</button>
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>}
                 <fieldset disabled={!selectedVfxPresetId} style={{ marginTop: 12, border: 0, padding: 0 }}>
                   <h4>已选作品 · 时间轴 / 事件联动 / 性能预算</h4>
                   {vfxCatalog?.subcategories && (
@@ -3284,7 +3316,7 @@ export const CreatorWorkbenchPane: React.FC<{
             <span className="gc-badge-pill">{entityDirty > 0 ? `试测草稿中（${entityDirty} 项待应用，尚未改实机）` : "实时 3D 数值试测舞台"}</span>
             <div className="gc-row">
               <button type="button" className="btn btn-primary sm" onClick={() => setEntityJumpTick((n) => n + 1)}>试跳预览</button>
-              <button type="button" className="btn btn-ghost sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取实机造型</button>
+              {studioEnabled && <button type="button" className="btn btn-ghost sm" onClick={() => pullStudioSnapshot("", "", true)}>拉取实机造型</button>}
             </div>
           </div>
           {tab === "entity" && <RenderStage3D mode="entity" title={`实体试测 · ${entityStage.name}`} entity={entityStage} onRendered={() => { renderedDraft.current = entityStage; }} jumpTrigger={entityJumpTick} stageCommand={localStageCmd ?? (commandEvent && viewActions.has(commandEvent.action) ? commandEvent : null)} onFrameCaptured={handleStageFrame} />}

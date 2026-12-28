@@ -247,7 +247,7 @@ export function estimatePartTriangles(p: StagePart): number {
   return 12;
 }
 
-function makeGeom(p: StagePart): THREE.BufferGeometry {
+export function makeGeom(p: StagePart): THREE.BufferGeometry {
   if (p.shape === "ball" || p.shape === "sphere") return new THREE.SphereGeometry(0.5, 22, 16);
   if (p.shape === "cylinder") return new THREE.CylinderGeometry(0.5, 0.5, 1, 20);
   if (p.shape === "cone") return new THREE.ConeGeometry(0.5, 1, 20);

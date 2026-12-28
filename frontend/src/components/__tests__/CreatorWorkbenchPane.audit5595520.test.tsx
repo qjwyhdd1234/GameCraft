@@ -93,6 +93,23 @@ describe("CreatorWorkbenchPane 5595520 Re-Audit Behavioral Baseline (P0-01 / P2-
     pick={null} connected={true} live={false} onLive={()=>{}} onTabChange={()=>{}}
     agentRef={React.createRef()} onClose={()=>{}} draftRequest={id ? {draftId:id} as any : null} />;
 
+  it("opens local drafts outside Roblox without presenting Studio write or pull controls", async () => {
+    const leaveGuardRef = React.createRef<() => string>();
+    render(React.cloneElement(pane("tree-1"), { studioEnabled: false, leaveGuardRef }));
+    await screen.findByText("SavedTree");
+    expect(screen.getByTestId("wb-draft-ref").getAttribute("data-draft-id")).toBe("tree-1");
+    expect(screen.getByTestId("wb-draft-ref").textContent).toBe("本地草稿已保存");
+    expect(screen.getByRole("button", { name: "保存为草稿" })).toBeTruthy();
+    expect(leaveGuardRef.current?.()).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "+ 部件" }));
+    expect(leaveGuardRef.current?.()).toContain("未保存");
+    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+    expect(leaveGuardRef.current?.()).toBe("");
+    for (const name of ["拉取 Studio 选中", "实机对比", "入库并前往地图", "入库投放地图", "撒播进地图", "写回地图"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+  });
+
   it("switches between saved models without submitting a stale tree draft", async () => {
     const {rerender} = render(pane("tree-1"));
     await screen.findByText("SavedTree");

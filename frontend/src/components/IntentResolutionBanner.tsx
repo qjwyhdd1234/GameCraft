@@ -1,6 +1,12 @@
 import React from "react";
 import { AlertTriangle, Check, RotateCcw, ShieldAlert, Sparkles, Target, X } from "lucide-react";
-import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, statusLabel } from "../runtimeChat";
+import {
+  canUndoReceipt,
+  executionStatusLabel,
+  goalCoverageDisplayLabel,
+  mutationStatusLabel,
+  statusLabel,
+} from "../runtimeChat";
 import type { IntentResolution, OperationReceipt } from "../types";
 
 export function canUndoIntentResolution(resolution: Partial<IntentResolution> | null | undefined): boolean {
@@ -80,9 +86,12 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
     receiptStatus === "undone" ||
     receipt?.mutationStatus === "undone" ||
     receipt?.goalCoverage === "undone";
-  const uncertain = Boolean(recovery) || receiptStatus === "unknown" || receiptStatus === "partial";
+  const inProgress = ["queued", "running", "executing", "already_running"].includes(receiptStatus);
+  const uncertain = Boolean(recovery) || receiptStatus === "unknown" || receipt?.mutationStatus === "unknown" ||
+    receiptStatus === "partial" || receiptStatus === "interrupted" ||
+    (["committed", "completed"].includes(receiptStatus) && (receipt?.goalCoverage === "incomplete" || receipt?.mutationStatus === "partial"));
   const mutLabel = mutationStatusLabel(receipt?.mutationStatus);
-  const covLabel = goalCoverageLabel(receipt?.goalCoverage);
+  const covLabel = goalCoverageDisplayLabel(receipt?.goalCoverage);
   const verifiedTargets = Array.isArray(receipt?.verifiedTargets) ? receipt!.verifiedTargets.filter(Boolean) : [];
   const verifiedSummary =
     typeof receipt?.verifiedCount === "number" && receipt.verifiedCount > 0 && !isUndone
@@ -112,7 +121,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         accent: "var(--amber)",
         badgeBg: "rgba(245, 158, 11, 0.15)",
         label: recovery ? (recovery.userDecision === "keep_current" ? "已保留当前版本"
-          : recovery.userDecision === "applied" ? "已局部恢复" : "撤回遇到冲突") : statusLabel(receiptStatus, statusOpts),
+          : recovery.userDecision === "applied" ? "已局部恢复" : "撤回遇到冲突") : executionStatusLabel(receiptStatus, statusOpts),
         icon: <AlertTriangle size={13} />,
       }
     : receiptStatus === "cancelled"
@@ -130,7 +139,8 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(239, 68, 68, 0.32)",
         accent: "#f87171",
         badgeBg: "rgba(239, 68, 68, 0.18)",
-        label: receipt?.mutated ? `${statusLabel(receiptStatus, statusOpts)} · 已有修改` : statusLabel(receiptStatus, statusOpts),
+        label: executionStatusLabel(receiptStatus, statusOpts) +
+          (receipt?.mutated ? (receiptStatus === "blocked" ? " · 后续步骤受阻" : " · 执行失败") : ""),
         icon: <AlertTriangle size={13} />,
       }
     : isConflict
@@ -160,13 +170,13 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         label: "待指定目标",
         icon: <Target size={13} />,
       }
-    : isWaitingState
+    : isWaitingState || inProgress
     ? {
         bg: "rgba(56, 189, 248, 0.10)",
         border: "rgba(56, 189, 248, 0.34)",
         accent: "#38bdf8",
         badgeBg: "rgba(56, 189, 248, 0.18)",
-        label: showUndo ? `${statusLabel(receiptStatus, statusOpts)} · 已有可撤回修改` : statusLabel(receiptStatus, statusOpts),
+        label: showUndo ? `${executionStatusLabel(receiptStatus, statusOpts)} · 可撤回` : executionStatusLabel(receiptStatus, statusOpts),
         icon: <Target size={13} />,
       }
     : isCreative
@@ -183,10 +193,10 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         border: "rgba(34, 197, 94, 0.3)",
         accent: "#4ade80",
         badgeBg: "rgba(34, 197, 94, 0.18)",
-        label: runtime ? statusLabel(receiptStatus || "执行中", statusOpts) : isLocalPreview
+        label: runtime ? executionStatusLabel(receiptStatus || "执行中", statusOpts) : isLocalPreview
           ? showUndo ? "本地预览 · 可撤销" : "本地预览"
           : showUndo ? "检查点执行 · 可撤销" : "检查点执行",
-        icon: <Check size={13} />,
+        icon: inProgress ? null : <Check size={13} />,
       };
 
   const compact = variant === "island";
@@ -214,11 +224,11 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
         display: "flex",
         flexDirection: "column",
         gap: compact ? 6 : 7,
-        padding: compact ? "8px 10px" : "8px 11px",
+        padding: compact ? "8px 10px" : "5px 2px",
         marginBottom: compact ? 6 : 8,
         borderRadius: 10,
-        background: tone.bg,
-        border: `1px solid ${tone.border}`,
+        background: compact ? tone.bg : "transparent",
+        border: compact ? "1px solid " + tone.border : "none",
         color: "var(--ink, #e5e7eb)",
         fontSize: compact ? 11.5 : 12,
         lineHeight: 1.45,
@@ -231,13 +241,13 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
               display: "inline-flex",
               alignItems: "center",
               gap: 4,
-              padding: "2px 7px",
+              padding: compact ? "2px 7px" : 0,
               borderRadius: 999,
-              background: tone.badgeBg,
-              color: tone.accent,
+              background: compact ? tone.badgeBg : "transparent",
+              color: compact ? tone.accent : "var(--ink-2)",
               fontWeight: 600,
               fontSize: 11,
-              flexShrink: 0,
+              flexShrink: compact ? 0 : 1,
             }}
           >
             {tone.icon}
@@ -330,7 +340,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                   borderRadius: 6,
                   border: "1px solid rgba(245, 158, 11, 0.5)",
                   background: "rgba(245, 158, 11, 0.22)",
-                  color: "#fef3c7",
+                  color: compact ? "#fef3c7" : "var(--ink)",
                   fontSize: 11,
                   fontWeight: 600,
                   cursor: "pointer",
@@ -401,7 +411,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                   borderRadius: 6,
                   border: "1px solid rgba(239, 68, 68, 0.55)",
                   background: "rgba(239, 68, 68, 0.24)",
-                  color: "#fee2e2",
+                  color: compact ? "#fee2e2" : "var(--ink)",
                   fontSize: 11,
                   fontWeight: 600,
                   cursor: "pointer",
@@ -450,7 +460,7 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                   borderRadius: 6,
                   border: "1px solid rgba(56, 189, 248, 0.5)",
                   background: "rgba(56, 189, 248, 0.2)",
-                  color: "#e0f2fe",
+                  color: compact ? "#e0f2fe" : "var(--ink)",
                   fontSize: 11,
                   fontWeight: 600,
                   cursor: "pointer",

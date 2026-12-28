@@ -2,6 +2,6 @@
   "version": "0.10.13",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-28",
-  "notes": "GameCraft v0.10.13：完善跨会话任务隔离与三方冲突局部恢复（中文警告卡、预览差异与可撤销补偿）；新增在途并发请求保护（REQUEST_IN_FLIGHT）与发送防抖；修复画布实时预览 v2 ACK 校验、画面可见后中途改口（supersededBySteer）与上下文预算生效；补齐 Roblox Studio 非选中只读回读、跨模型接手与中断恢复，以及 Web 3D 创作交接和超预算安全收口。"
+  "publishedAt": "2026-12-29",
+  "notes": "GameCraft v0.10.13：新增新建游戏显式引擎选择（Web / Roblox / 微信小游戏 / 抖音小游戏）与只读项目素材画布发现；全新 Codex 风格厂家分组模型选择器与动态思考强度滑块；升级运行时 ProviderAdapter/ToolBridge/ModelSession 持久连接复用与标准化流式状态机；完善跨会话任务隔离、三方冲突局部恢复、在途请求防抖及双端 CI 打包可靠性。"
 }

@@ -1,3 +1,4 @@
+import { EngineChoiceDialog, type EngineChoice } from "./components/EngineChoiceDialog";
 import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -336,14 +337,13 @@ export const MiniGameViewportPanel: React.FC<{
 
 export const HostLifecycleStrip: React.FC<{
   summary: HostLifecycleSummary;
-  onOpenDiff?: () => void;
-  onOpenEvidence?: () => void;
   onLocateArtifact?: () => void;
   onUndo?: () => void;
   canUndo?: boolean;
-}> = ({ summary, onOpenDiff, onOpenEvidence, onLocateArtifact, onUndo, canUndo }) => {
+}> = ({ summary, onLocateArtifact, onUndo, canUndo }) => {
   const hasWarning = summary.previewBehindByEdit || summary.exportIsHistorical || summary.externalStale || summary.phase === "partial_cancelled";
   const busy = Boolean(summary.inFlightAction);
+  if (!hasWarning && !summary.verifiedTargets.length && !(onLocateArtifact && summary.lastExportPath) && !(canUndo && onUndo)) return null;
   return (
     <div
       className={`gc-host-lifecycle-strip ${hasWarning ? "has-warning" : ""}`}
@@ -352,21 +352,6 @@ export const HostLifecycleStrip: React.FC<{
       aria-label="宿主执行与产物状态"
     >
       <div className="gc-host-lifecycle-badges">
-        {summary.sourceRevision && (
-          <span className="gc-hl-badge" data-testid="hl-badge-local">
-            本地修改 {summary.sourceRevision.slice(0, 8)}
-          </span>
-        )}
-        {summary.builtRevision && (
-          <span className="gc-hl-badge is-ok" data-testid="hl-badge-built">
-            已构建 {summary.builtRevision.slice(0, 8)}
-          </span>
-        )}
-        {summary.previewRevision && (
-          <span className={`gc-hl-badge ${summary.previewBehindByEdit ? "is-warn" : "is-ok"}`} data-testid="hl-badge-preview">
-            预览就绪 {summary.previewRevision.slice(0, 8)}
-          </span>
-        )}
         {summary.verifiedTargets.length > 0 && (
           <span className="gc-hl-badge is-ok" data-testid="hl-badge-verified">
             已验证 {summary.verifiedTargets.length} 项
@@ -394,16 +379,6 @@ export const HostLifecycleStrip: React.FC<{
         )}
       </div>
       <div className="gc-host-lifecycle-actions">
-        {onOpenDiff && (
-          <button type="button" className="btn btn-ghost sm" data-testid="hl-btn-diff" onClick={onOpenDiff}>
-            查看差异
-          </button>
-        )}
-        {onOpenEvidence && (
-          <button type="button" className="btn btn-ghost sm" data-testid="hl-btn-evidence" onClick={onOpenEvidence}>
-            打开证据
-          </button>
-        )}
         {onLocateArtifact && summary.lastExportPath && (
           <button
             type="button"
@@ -412,7 +387,7 @@ export const HostLifecycleStrip: React.FC<{
             disabled={busy}
             onClick={onLocateArtifact}
           >
-            定位产物
+            打开导出文件夹
           </button>
         )}
         {onUndo && canUndo && (
@@ -464,7 +439,7 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>("spatial");
   const rightTabRef = useRef<RightTab>("spatial");
   rightTabRef.current = rightTab;
-  const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("design");
+  const [canvasKind, setCanvasKind] = useState<"design" | "asset" | "tuner">("asset");
   const [drawerTab, setDrawerTab] = useState<DrawerTab>(null);
   const [projectMemoryEnabled, setProjectMemoryEnabled] = useState<boolean>(false);
   const [projectMemoryScopeMode, setProjectMemoryScopeMode] = useState<ProjectMemoryScopeMode>("on_demand");
@@ -625,6 +600,7 @@ export default function App() {
   const [creatorSplitLive, setCreatorSplitLive] = useState(false);
   const [workbenchCmd, setWorkbenchCmd] = useState<{ seq: number; action: string; payload: Record<string, any> } | null>(null);
   const editorAgent = useRef<StageAgent | null>(null);
+  const editorLeaveGuard = useRef<(() => string) | null>(null);
   const workbenchActionRef = useRef<((action: string, payload: Record<string, any>) => Promise<Record<string, any>>) | null>(null);
   const restoreCheckpointWithLegacyConfirm = async (cpId: string, restorePlace = false) => {
     try {
@@ -753,8 +729,12 @@ export default function App() {
 
   const activeProjectId = config?.activeProjectId || "";
   const activeProjectIdRef = useRef(activeProjectId);
-  const newWebBusy = useRef(false);
-  const [webDraft, setWebDraft] = useState<{ projectId: string; text: string } | null>(null);
+  const engineBusy = useRef(false);
+  const [choosing, setChoosing] = useState<{ pid: string; prompt: string } | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [choiceError, setChoiceError] = useState("");
+  const sessionLoad = useRef(0);
+  const [transferDraft, setTransferDraft] = useState<{ projectId: string; sessionId: string; text: string } | null>(null);
   activeProjectIdRef.current = activeProjectId;
   const activeProjectObj = config?.projects?.find((p) => p.id === activeProjectId) || null;
   const platformMeta = resolvePlatformViewportMeta(activeProjectObj?.kind);
@@ -1039,13 +1019,17 @@ export default function App() {
               setSnapshots((prev) => [snap, ...prev.filter((s) => s.id !== snap.id)]);
               setActiveSnapshot(snap);
             }
+          } else if (ev.type === "canvas_updated" && ev.projectId) {
+            scheduleCanvasRefresh(ev.projectId);
           } else if (ev.type === "model_updated") {
             if (!ev.projectId || ev.projectId === activeProjectIdRef.current) {
               setModelReloadTick((n) => n + 1);
+              scheduleCanvasRefresh(activeProjectIdRef.current);
             }
           } else if (ev.type === "web_preview_updated") {
             const evPid = String(ev.projectId || ev.state?.projectId || "");
             if (evPid && evPid === activeProjectIdRef.current) {
+              if (ev.reason === "source_changed") scheduleCanvasRefresh(evPid);
               if (ev.state) {
                 commitWebPreviewState(evPid, ev.state, true);
               }
@@ -1192,6 +1176,8 @@ export default function App() {
           throw new Error("未找到指定历史版本，请从版本记录查看");
         }
       }
+      if ((d.sessionId && d.sessionId !== activeSessionIdRef.current) ||
+          (d.projectId && d.projectId !== activeProjectIdRef.current)) throw Error("当前工程或对话已切换。");
       const resolvedVersionId = d.draftVersionId || saved.versionId;
       const req: TurnDeliverable = {
         ...d,
@@ -1711,13 +1697,44 @@ export default function App() {
     } catch {}
   };
 
-  const refreshGenex = async (pid = activeProjectId) => {
-    if (!pid) return;
+  const canvasRequest = useRef(0);
+  const canvasRefresh = useRef<number | null>(null);
+  const refreshGenex = async (pid = activeProjectId, assetsOnly = false) => {
+    if (!pid || pid !== activeProjectIdRef.current) return;
+    const request = ++canvasRequest.current;
     try {
       const st = await api.getGenexState(pid);
-      if (activeProjectIdRef.current !== pid) return;
-      setGenexState(st);
-    } catch {}
+      if (activeProjectIdRef.current !== pid || request !== canvasRequest.current || (st.project && st.project.id !== pid)) return;
+      setGenexState(prev => assetsOnly && prev?.project?.id === pid
+        ? { ...prev, assetItems: st.assetItems, creations: st.creations, designItems: st.designItems }
+        : st);
+    } catch {
+      if (pid === activeProjectIdRef.current && request === canvasRequest.current && !assetsOnly)
+        showToast("读取画布失败，请稍后重新打开画布。", "warn");
+    }
+  };
+
+  // Coalesce writes in a burst. Never refresh once per token or per render frame.
+  const scheduleCanvasRefresh = (pid: string) => {
+    if (!pid || pid !== activeProjectIdRef.current || canvasRefresh.current !== null) return;
+    canvasRefresh.current = window.setTimeout(() => {
+      canvasRefresh.current = null;
+      void refreshGenex(pid, true);
+    }, 450);
+  };
+  useEffect(() => () => {
+    canvasRequest.current++;
+    if (canvasRefresh.current !== null) window.clearTimeout(canvasRefresh.current);
+    canvasRefresh.current = null;
+  }, [activeProjectId]);
+  useEffect(() => {
+    if (rightTab === "canvas" && !creatorTab && !drawerTab) scheduleCanvasRefresh(activeProjectId);
+  }, [rightTab, creatorTab, drawerTab, activeProjectId]);
+
+  const openCanvasAssets = () => {
+    if (creatorTab) return;
+    navigateWorkbench("assets");
+    scheduleCanvasRefresh(activeProjectId);
   };
 
   const refreshCatalog = async (force = false) => {
@@ -1738,12 +1755,72 @@ export default function App() {
     } catch {}
   };
 
-  const handleCreateSession = async () => {
-    if (!activeProjectId) return;
-    const created = await api.createSession(activeProjectId, "新对话", config?.engine.provider);
-    setSessions((prev) => [created, ...prev]);
-    setActiveSession(created);
-    setMaximizeWorkbench(false);
+  const chooseEngine = (prompt = "") => {
+    if (engineBusy.current || !activeProjectIdRef.current) return;
+    if (sendingRef.current) {
+      showToast("请等当前任务结束或停止后再新建对话", "warn");
+      return;
+    }
+    setCmdOpen(false);
+    setChoiceError("");
+    setChoosing({ pid: activeProjectIdRef.current, prompt });
+  };
+  const handleCreateSession = () => chooseEngine();
+
+  const confirmEngine = async ({ kind, name, reuse }: EngineChoice) => {
+    if (!choosing || engineBusy.current || !config || choosing.pid !== activeProjectIdRef.current) return;
+    if (sendingRef.current) return setChoiceError("请先结束当前任务。");
+    engineBusy.current = true;
+    setCreating(true);
+    setChoiceError("");
+    const current = () => choosing.pid === activeProjectIdRef.current;
+    try {
+      const reason = editorLeaveGuard.current?.();
+      if (reason) return setChoiceError(reason);
+      const next = reuse ? config : await api.newGameProject(choosing.pid, kind, name);
+      const pid = next.activeProjectId;
+      const entry = next.projects.find(p => p.id === pid);
+      if (!current() || !entry || reuse !== (pid === choosing.pid) || resolvePlatformViewportMeta(entry.kind).kind !== kind) {
+        throw Error("工程已切换，请重新选择。");
+      }
+      const created = await api.createSession(pid, "新对话", next.engine.provider, kind);
+      if (!current() || created.project_id !== pid) throw Error("工程已切换，未打开该对话。");
+      sessionLoad.current++;
+      setChoosing(null);
+      setTransferDraft(choosing.prompt ? { projectId: pid, sessionId: created.id, text: choosing.prompt } : null);
+      setAttachedPicks([]);
+      setMentionedFiles([]);
+      setMessages([]);
+      setMaximizeWorkbench(false);
+      setLeftViewMode("unified");
+      setCreatorTab(null);
+      setModelChat(false);
+      setDraftRequest(null);
+      setCreatorSplitLive(false);
+      if (!reuse) {
+        setSessions([]);
+        setActiveSession(null);
+        setConfig(next);
+        navigateWorkbench("spatial");
+      } else {
+        setSessions(prev => [created, ...prev.filter(item => item.id !== created.id)]);
+        setActiveSession(created);
+      }
+    } catch (err: any) {
+      // A project may have been created even if the session request failed.
+      // Reconcile before a retry, so we never create another folder automatically.
+      const actual = await api.getConfig().catch(() => null);
+      if (current() && actual && actual.activeProjectId !== choosing.pid) {
+        setChoosing(null);
+        setConfig(actual);
+        showToast("当前工程已变化，请确认工程后再新建对话。", "warn");
+      } else {
+        setChoiceError(err?.message || "无法新建对话，请重试。");
+      }
+    } finally {
+      engineBusy.current = false;
+      setCreating(false);
+    }
   };
 
   useEffect(() => {
@@ -1801,6 +1878,7 @@ export default function App() {
   // Global IDE Keyboard Shortcuts (Ctrl/Cmd+K, B, \, N) + Global Clipboard Screenshot Paste
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector(".gc-engine-dialog[open]")) return;
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const k = e.key.toLowerCase();
@@ -1907,16 +1985,18 @@ export default function App() {
     setAttachedPicks([]);
     setMentionedFiles([]);
     setQueuedPrompts([]);
-    api.listSessions(activeProjectId).then(async (res) => {
-      if (cancelled) return;
-      let list = res.sessions || [];
-      if (list.length === 0) {
-        const created = await api.createSession(activeProjectId, isWebProject ? "Web 游戏创作" : "空间地图与建模", config?.engine.provider);
-        if (cancelled) return;
-        list = [created];
-      }
+    const load = ++sessionLoad.current;
+    setSessions([]);
+    setCanvasKind("asset");
+    setChoosing(null);
+    api.listSessions(activeProjectId).then(res => {
+      if (cancelled || load !== sessionLoad.current) return;
+      const list = res.sessions || [];
       setSessions(list);
-      setActiveSession(list[0]);
+      setActiveSession(list[0] || null);
+      if (!list.length) chooseEngine();
+    }).catch(() => {
+      if (!cancelled && load === sessionLoad.current) showToast("无法读取工程对话，请重试。", "error");
     });
     api.listSnapshots(activeProjectId).then((res) => {
       if (cancelled) return;
@@ -2077,6 +2157,7 @@ export default function App() {
   // Clear queued prompts when switching sessions so Session A's queue never fires into Session B
   useEffect(() => {
     setQueuedPrompts([]);
+    if (activeSession?.id && transferDraft && transferDraft.sessionId !== activeSession.id) setTransferDraft(null);
   }, [activeSession?.id]);
 
   // Auto-drain queued follow-up prompts cleanly without stealing unrelated composer attachments
@@ -2178,6 +2259,7 @@ export default function App() {
     } else if (/\.(glb|gltf)$/i.test(primary)) {
       const cur = active3dModelPathRef.current;
       if (!cur || cur === primary || d.targetPanel === "modeling_editor") {
+        setCanvasKind("asset");
         setActive3dModelPath(primary);
         setModelReloadTick(t => t + 1);
         setRightTab("canvas");
@@ -2481,6 +2563,7 @@ export default function App() {
             },
           ]);
         } else if (data.type === "tool_end") {
+          if (data.mutated || (data.ok && data.effect !== "read" && data.mutated == null)) scheduleCanvasRefresh(curPid);
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markFirstToolResult(reqId);
           setTurnPhase((prev) => (prev === "stopping" ? prev : "waiting_model"));
@@ -2542,6 +2625,7 @@ export default function App() {
             inProgress: data.phase !== "final",
           });
           if (data.modelPath) {
+            scheduleCanvasRefresh(curPid);
             if (!active3dModelPathRef.current || active3dModelPathRef.current === data.modelPath) {
               setModelReloadTick((t) => t + 1);
             }
@@ -2671,6 +2755,7 @@ export default function App() {
             steps: data.builds.steps || prev.steps,
           }));
         } else if (data.type === "deliverable_ready" && data.deliverable) {
+          scheduleCanvasRefresh(curPid);
           presentDelivery(data.deliverable, sessId, curPid);
         } else if (["done", "partial", "unknown", "cancelled", "error"].includes(data.type) || data.status === "already_running") {
           if (data.type === "cancelled") {
@@ -2783,6 +2868,7 @@ export default function App() {
       return { ...base, operationReceipt: receipt, pendingOperationId: pendingId };
     });
     if (message) setMessages(prev => [...prev.filter(m => m.id !== message.id), message]);
+    scheduleCanvasRefresh(projectId);
     presentDelivery(deliverable, sessionId, projectId);
     if (liveBuild.current?.step && !deliverable) showToast("画布保留未保存的预览。");
     liveBuild.current = null;
@@ -3770,7 +3856,7 @@ export default function App() {
   const handlePatchBoard = async (patch: Record<string, any>) => {
     if (!activeProjectId) return;
     const res = await api.patchGenexBoard({ project_id: activeProjectId, ...patch });
-    if (res.ok && res.board) {
+    if (res.ok && res.board && activeProjectIdRef.current === activeProjectId) {
       setGenexState((prev) => (prev ? { ...prev, board: res.board } : prev));
     }
   };
@@ -3780,7 +3866,7 @@ export default function App() {
     const next = curStatus === "done" ? "in_progress" : "done";
     try {
       const res = await api.updateGenexBuildStep(activeProjectId, stepId, next);
-      if (res.ok && res.builds) {
+      if (res.ok && res.builds && activeProjectIdRef.current === activeProjectId) {
         setGenexState((prev) => (prev ? { ...prev, builds: res.builds } : prev));
         setBuilds((prev) => ({ ...prev, steps: res.builds.steps, summary: res.builds.summary }));
       }
@@ -4642,7 +4728,7 @@ export default function App() {
         <div className={creatorTab ? `ide-workspace-split has-creator ${modelChat && !creatorSplitLive ? "has-model-chat" : ""} ${STAGE_TABS.includes(creatorTab) && !creatorSplitLive ? "has-creator-stage" : ""}` : "ide-workspace-split"} ref={splitWrapRef}>
         {creatorTab && (
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
-            <CreatorWorkbenchPane key={JSON.stringify([activeProjectId, activeSession?.id])}
+            <CreatorWorkbenchPane studioEnabled={platformMeta.isRoblox} leaveGuardRef={editorLeaveGuard} key={JSON.stringify([activeProjectId, activeSession?.id])}
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
               connected={platformMeta.isRoblox ? studioStatus.connected : false} live={platformMeta.isRoblox && liveVisible && rightTab === "spatial" && !rightPaneCollapsed}
               splitLive={creatorSplitLive}
@@ -4688,6 +4774,7 @@ export default function App() {
                 activeSession={activeSession}
                 mcpStatus={mcpGatewayStatus}
                 overlayOpen={
+                  !!choosing ||
                   showSettings ||
                   !!creatorTab ||
                   showEvolutionConsole ||
@@ -4736,33 +4823,12 @@ export default function App() {
               projectId={activeProjectId}
               platformLabel={platformMeta.label}
               onManageProjects={() => openSettingsTab("workspaces")}
-              webDraft={webDraft}
-              onDraftConsumed={() => setWebDraft(null)}
-              onNewWebProject={isWebProject ? undefined : async (text) => {
-                if (newWebBusy.current || sendingRef.current || activeProjectId !== activeProjectIdRef.current) return;
-                newWebBusy.current = true;
-                try {
-                  const updated = await api.newWebProject(activeProjectId);
-                  const next = updated.projects.find(p => p.id === updated.activeProjectId);
-                  if (!next || next.kind !== "web" || next.id === activeProjectId) throw new Error("新工程身份未确认");
-                  if (activeProjectIdRef.current !== activeProjectId) {
-                    setConfig(await api.getConfig());
-                    showToast("工程已切换，未转入指令", "warn");
-                    return;
-                  }
-                  setWebDraft(text ? { projectId: next.id, text } : null);
-                  setConfig(updated);
-                  setCreatorTab(null);
-                  setActiveSession(null);
-                  setModelChat(false);
-                  navigateWorkbench("spatial");
-                  showToast(text ? "已进入独立 Web 工程，请检查输入框后发送" : "已新建独立 Web 工程");
-                } catch (e: any) {
-                  showToast(e?.message || "创建 Web 工程失败", "error");
-                } finally {
-                  newWebBusy.current = false;
-                }
-              }}
+              transferDraft={transferDraft}
+              onDraftConsumed={() => setTransferDraft(null)}
+              onChooseEngine={chooseEngine}
+              assetCount={genexState?.project?.id === activeProjectId ? genexState.assetItems.length + (genexState.creations?.length || 0) : 0}
+              onOpenAssets={!creatorTab ? openCanvasAssets : undefined}
+              canCaptureStudio={platformMeta.isRoblox}
               widthPercent={rightPaneCollapsed ? 100 : chatWidthPct}
               rightCollapsed={rightPaneCollapsed}
               onExpandRight={() => setRightCollapsedSmooth(false)}
@@ -4856,7 +4922,6 @@ export default function App() {
               }}
               activeSnapshot={activeSnapshot}
               onAttachSnapshot={handleAttachSnapshotToComposer}
-              onOpenMapWizard={() => setShowMapWizard(true)}
               onQuickAction={(action, prompt) => {
                 if (action === "capture") {
                   navigateWorkbench("spatial");
@@ -4965,10 +5030,6 @@ export default function App() {
                 }
               }}
               onSwitchToGeminiWeb={handleSwitchToGeminiWeb}
-              onOpenDiff={() => {
-                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
-                setDrawerTab("diff");
-              }}
               onOpenFilePath={(fp) => {
                 navigator.clipboard?.writeText(fp).catch(() => {});
                 if (rightPaneCollapsed) setRightCollapsedSmooth(false);
@@ -5086,8 +5147,6 @@ export default function App() {
               <HostLifecycleStrip
                 summary={summary}
                 canUndo={Boolean(latestReceipt && canUndoReceipt(latestReceipt))}
-                onOpenDiff={() => setDrawerTab("diff")}
-                onOpenEvidence={() => setDrawerTab(isWebProject ? "builds" : "workflow")}
                 onLocateArtifact={
                   isWebProject
                     ? () => {
@@ -5155,7 +5214,7 @@ export default function App() {
                       el?.focus();
                     }}
                     onToast={showToast}
-                    modalOpen={showSettings}
+                    modalOpen={showSettings || !!choosing}
                   />
                 ) : isMiniProject ? (
                   <MiniGameViewportPanel
@@ -5299,8 +5358,19 @@ export default function App() {
                 onSendPrompt={(prompt) => dispatchTurn(prompt)}
                 onToast={showToast}
               />
-            ) : genexState ? (
+            ) : genexState && (!genexState.project || genexState.project.id === activeProjectId) ? (
               <BoardCanvasPane
+                studioEnabled={platformMeta.isRoblox}
+                key={activeProjectId}
+                creations={genexState.creations}
+                onOpenDraft={(draft) => {
+                  if (!activeSession || activeSession.project_id !== activeProjectId || sendingRef.current) {
+                    showToast("请在当前任务结束后打开模型草稿。", "warn");
+                    return;
+                  }
+                  openChatDraft({ type: "model_3d", status: "ready", name: draft.name, draftId: draft.id,
+                    draftVersionId: draft.version, projectId: activeProjectId, sessionId: activeSession.id });
+                }}
                 kind={canvasKind}
                 projectId={activeProjectId}
                 items={canvasKind === "design" ? genexState.designItems : genexState.assetItems}
@@ -5494,6 +5564,18 @@ export default function App() {
         </main>
         </div>
       </div>
+
+      {choosing?.pid === activeProjectId && !showSplash && !showOnboarding && !showSettings && (
+        <EngineChoiceDialog
+          key={activeProjectId}
+          project={{ name: activeProjectObj?.name || "当前工程", kind: activeProjectObj ? platformMeta.kind : "unsupported" }}
+          carryPrompt={!!choosing.prompt}
+          busy={creating}
+          error={choiceError}
+          onClose={() => { if (!engineBusy.current) setChoosing(null); }}
+          onConfirm={confirmEngine}
+        />
+      )}
 
       <CommandPalette
         open={cmdOpen}
