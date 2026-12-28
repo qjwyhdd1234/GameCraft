@@ -234,7 +234,7 @@ class TestGitCodeUpdater(unittest.TestCase):
         py_ver = py["project"]["version"]
         self.assertEqual(Version(py_ver), Version(ver))
         self.assertEqual(py_ver, "0.10.13")
-        self.assertTrue(Version("0.10.11") < Version(py_ver) < Version("0.10.13"))
+        self.assertTrue(Version("0.10.12") < Version(py_ver) < Version("0.10.14"))
 
 
 if __name__ == "__main__":

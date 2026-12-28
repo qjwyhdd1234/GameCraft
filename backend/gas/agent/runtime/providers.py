@@ -1,6 +1,7 @@
 """Adapters return model data only. The host owns all editor and project tools."""
 
 import asyncio
+import inspect
 import tempfile
 import time
 import uuid
@@ -16,6 +17,17 @@ from .contracts import Binding
 
 CLI_CLEANUP_SEC = 4
 MIN_CLI_SEC = 15
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
 
 
 class PlanningFailure(RuntimeError):
@@ -572,49 +584,57 @@ class Provider:
                 b.model,
                 (url if ch else cfg.get("geminiBaseUrl")) or "https://generativelanguage.googleapis.com",
             )
-            data = await client.generate(
+            _kw = dict(
                 system_prompt=system,
                 contents=[{"role": "user", "parts": m.build_gemini_user_parts(text, images)}],
                 max_429_retries=0,
-                effort=api_effort,
             )
+            if _supports_kwarg(client.generate, "effort"):
+                _kw["effort"] = api_effort
+            data = await client.generate(**_kw)
             answer, calls, _ = m.parse_gemini_response(data)
             if calls:
                 raise ValueError("模型返回了未登记的外部调用。")
         elif proto == "anthropic":
             client = m.AnthropicAPIAdapter(key, url or "https://api.anthropic.com", b.model)
-            data = await client.messages(
+            _kw = dict(
                 system_prompt=system,
                 messages=[{"role": "user", "content": m.build_anthropic_user_content(text, images)}],
                 stream=False,
-                effort=api_effort,
             )
+            if _supports_kwarg(client.messages, "effort"):
+                _kw["effort"] = api_effort
+            data = await client.messages(**_kw)
             blocks = data.get("content") if isinstance(data.get("content"), list) else []
             if any(isinstance(p, dict) and p.get("type") == "tool_use" for p in blocks):
                 raise ValueError("模型返回了未登记的外部调用。")
             answer = "".join(p.get("text", "") for p in blocks if isinstance(p, dict) and p.get("type") == "text")
         elif proto == "openai_responses":
             client = m.OpenAIResponsesAdapter(key, url or "https://api.openai.com/v1", b.model)
-            data = await client.respond(
+            _kw = dict(
                 instructions=system,
                 input_items=[{"role": "user", "content": m.build_responses_user_content(text, images)}],
                 stream=False,
                 max_429_retries=0,
-                effort=api_effort,
             )
+            if _supports_kwarg(client.respond, "effort"):
+                _kw["effort"] = api_effort
+            data = await client.respond(**_kw)
             answer, calls, _ = m.extract_responses_output(data)
             if calls:
                 raise ValueError("模型返回了未登记的外部调用。")
         elif proto in ("openai", "openai_compat"):
             client = m.OpenAICompatAdapter(key, url or "https://api.openai.com/v1", b.model)
-            data = await client.chat(
+            _kw = dict(
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": m.build_openai_user_content(text, images)},
                 ],
                 max_429_retries=0,
-                effort=api_effort,
             )
+            if _supports_kwarg(client.chat, "effort"):
+                _kw["effort"] = api_effort
+            data = await client.chat(**_kw)
             choices = data.get("choices") if isinstance(data.get("choices"), list) else []
             msg = (
                 choices[0].get("message")

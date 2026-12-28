@@ -915,7 +915,7 @@ _SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
         "object and per-field locks, with live readback and undo; property edit only (behaviorVerified=false)"
     ),
     "entity.inspect": (
-        "read live Studio entity fields, color, locks and identity by unique full path or path with id/handle, query for list, {} for selection; property read only "
+        "read live Studio entity fields, color, locks and identity by unique full path or path with id/handle, query for list, or {} for selection; property read only "
         "(does not verify gameplay behavior)"
     ),
     "vfx.attach": (
