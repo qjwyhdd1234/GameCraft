@@ -8,6 +8,24 @@ from typing import Any
 
 
 _SAFE_MILESTONE_KINDS: frozenset[str] = frozenset({"text", "diff", "preview", "error"})
+_R1_STAGE_KEYS: tuple[str, ...] = (
+    "adapterInitMs",
+    "processSpawnMs",
+    "sessionResumeMs",
+    "connectionAcquireMs",
+    "promptBuildMs",
+    "promptSerializeMs",
+    "firstTransportEventMs",
+    "ttftMs",
+    "firstUsefulEventMs",
+    "firstToolCallMs",
+    "toolRoundTripMs",
+    "modelTotalMs",
+    "hostOverheadMs",
+    "totalTurnMs",
+    "cancelToStoppedMs",
+)
+_R1_STAGE_KEY_SET: frozenset[str] = frozenset(_R1_STAGE_KEYS)
 _SAFE_EVENT_NAMES: frozenset[str] = frozenset(
     {
         "requestAccepted",
@@ -184,6 +202,83 @@ class TurnTelemetry:
         self.obs_batch_has_new_info: bool | None = None
         self.obs_summary_enabled: bool = False
         self.last_segment_metrics: dict[str, Any] | None = None
+        # R1 unified model binding & stage timing fields (additive; preserves all legacy summary keys).
+        self.protocol: str | None = None
+        self.effort: str | None = None
+        self.effort_source: str | None = None
+        self.tool_mode: str | None = None
+        self.session_reused: bool | None = None
+        self.extra_model_round_trips: int = 0
+        self.error_category: str | None = None
+        self.stage_ms: dict[str, float | None] = {k: None for k in _R1_STAGE_KEYS}
+
+    def record_model_binding(
+        self,
+        binding: Any = None,
+        caps: Any = None,
+        *,
+        session_reused: bool | None = None,
+        extra_model_round_trips: int | None = None,
+    ) -> None:
+        """Record sanitized R1 model binding metadata without storing secrets or prompts."""
+        if not self.enabled:
+            return
+
+        def _get(obj: Any, *keys: str) -> Any:
+            if obj is None:
+                return None
+            if isinstance(obj, dict):
+                for k in keys:
+                    if k in obj and obj[k] is not None:
+                        return obj[k]
+                return None
+            for k in keys:
+                val = getattr(obj, k, None)
+                if val is not None:
+                    return val
+            return None
+
+        proto = _get(binding, "protocol")
+        if proto is not None:
+            self.protocol = str(proto)[:64]
+        eff = _get(binding, "effort")
+        if eff is not None:
+            self.effort = str(eff)[:32]
+        eff_src = _get(binding, "effort_source", "effortSource")
+        if eff_src is not None:
+            self.effort_source = str(eff_src)[:32]
+        tm = _get(binding, "tool_mode", "toolMode")
+        if tm is not None:
+            self.tool_mode = str(tm)[:32]
+        elif caps is not None:
+            native = _get(caps, "native_tool_calls", "nativeToolCalls")
+            if isinstance(native, bool) and self.tool_mode is None:
+                self.tool_mode = "native" if native else "compat_json"
+        if isinstance(session_reused, bool):
+            self.session_reused = session_reused
+        if isinstance(extra_model_round_trips, int) and not isinstance(extra_model_round_trips, bool):
+            self.extra_model_round_trips = max(0, extra_model_round_trips)
+
+    def record_stage_ms(self, name: str, ms: float | int) -> None:
+        """Record a non-negative R1 stage duration in milliseconds."""
+        if not self.enabled or name not in _R1_STAGE_KEY_SET:
+            return
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+            return
+        val = float(ms)
+        if val < 0.0:
+            val = 0.0
+        self.stage_ms[name] = round(val, 2)
+
+    def record_error_category(self, cat: str | None) -> None:
+        """Record a sanitized R1 error category code."""
+        if not self.enabled:
+            return
+        text = str(cat or "").strip()[:64]
+        self.error_category = text or None
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.summary()
 
     def record_observation_metrics(
         self,
@@ -520,4 +615,13 @@ class TurnTelemetry:
             "payloadSegments": self.last_segment_metrics,
             "eventsMs": events_ms,
             "cacheStats": dict(self.cache_stats),
+            "protocol": self.protocol,
+            "effort": self.effort,
+            "effortSource": self.effort_source,
+            "toolMode": self.tool_mode,
+            "sessionReused": self.session_reused,
+            "extraModelRoundTrips": self.extra_model_round_trips,
+            "errorCategory": self.error_category,
+            "stageMs": dict(self.stage_ms),
+            **self.stage_ms,
         }

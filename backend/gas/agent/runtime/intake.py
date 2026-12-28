@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from ..runtime_policy import resolve_model_binding
 from . import authz
 from .contracts import digest, uid
 from .g0_contracts import (
@@ -492,7 +493,42 @@ def resolve(agent, req):
         or req.get("model")
         or (cfg_engine.get("model") if cfg_engine.get("provider") == provider else "")
     )
-    effort = req.get("effort_override") or req.get("effort") or cfg_engine.get("effort") or "high"
+    raw_speed = _pick_key(req, "speed", default=None)
+    speed = str(raw_speed).strip().lower() if raw_speed is not None and str(raw_speed).strip() else None
+    effort_override = _pick_key(req, "effort_override", "effortOverride", default=None)
+    req_explicit_effort = req.get("effort") if effort_override is None else None
+    eff_cfg_engine = dict(cfg_engine)
+    explicit_effort_arg: str | None = None
+    if req_explicit_effort is not None and str(req_explicit_effort).strip():
+        explicit_effort_arg = str(req_explicit_effort).strip()
+    elif speed is not None:
+        # Per-turn speed choice must not be shadowed by DEFAULT_CONFIG["engine"]["effort"].
+        explicit_effort_arg = ""
+    channel_cfg = None
+    if isinstance(provider, str) and provider.startswith("custom:"):
+        cid = provider.split(":", 1)[1]
+        channel_cfg = next(
+            (
+                row
+                for row in (cfg_engine.get("customProviders") or ())
+                if isinstance(row, dict) and str(row.get("id") or "") == cid
+            ),
+            None,
+        )
+    account_scope = _pick_key(req, "account_scope", "accountScope", default=None)
+    binding, provider_caps = resolve_model_binding(
+        eff_cfg_engine,
+        provider=provider,
+        model=model,
+        effort_override=effort_override,
+        explicit_effort=explicit_effort_arg,
+        speed=speed,
+        session_id=sid,
+        channel_cfg=channel_cfg,
+        account_scope=account_scope,
+        prefer_native=False,
+    )
+    effort = binding.effort or "high"
     client = Provider(cfg_engine, provider, model, effort)
     if images and not client.supports_images():
         raise ValueError(
@@ -632,6 +668,16 @@ def resolve(agent, req):
         scopeBootId=captured_boot_id,
         bindingRev=binding_rev,
         scopeRef=scope_ref.to_dict(),
+        modelBinding=binding.to_dict(),
+        providerCapabilities=provider_caps.to_dict(),
+        bindingFingerprint=binding.fingerprint(
+            project_id=project["id"],
+            session_id=sid,
+            engine_kind=engine_kind,
+        ),
+        speed=binding.speed,
+        effortSource=binding.effort_source,
+        resolvedEffort=binding.effort,
         webEnabled=web_enabled,
         miniEnabled=mini_enabled,
         miniExportEnabled=mini_export_enabled,

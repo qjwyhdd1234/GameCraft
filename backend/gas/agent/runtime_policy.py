@@ -11,6 +11,183 @@ from typing import Any
 CONSERVATIVE_DEFAULT_WINDOW_TOKENS = 64_000
 CONSERVATIVE_DEFAULT_TURN_SOFT_BUDGET = 128_000
 
+SPEED_TO_EFFORT: dict[str, str] = {
+    "fast": "low",
+    "balanced": "medium",
+    "quality": "high",
+    "deep": "high",
+}
+
+_VALID_WIRE_PROTOCOLS: frozenset[str] = frozenset(
+    {
+        "openai_responses",
+        "openai_chat",
+        "anthropic_messages",
+        "gemini_native",
+        "cli_session",
+        "json_compat",
+    }
+)
+
+
+def resolve_effective_effort(
+    *,
+    effort_override: str | None = None,
+    explicit_effort: str | None = None,
+    speed: str | None = None,
+    provider_default: str = "medium",
+) -> tuple[str, str]:
+    """Resolve effective reasoning effort and provenance using strict 4-tier priority:
+    effort_override > explicit_effort > speed mapping > provider_default.
+    """
+    ov = str(effort_override or "").strip().lower()
+    if ov:
+        return ov, "effort_override"
+    ex = str(explicit_effort or "").strip().lower()
+    if ex:
+        return ex, "explicit_effort"
+    sp = str(speed or "").strip().lower()
+    if sp and sp in SPEED_TO_EFFORT:
+        return SPEED_TO_EFFORT[sp], "speed"
+    pd = str(provider_default or "").strip().lower() or "medium"
+    return pd, "default"
+
+
+def resolve_protocol_for_provider(
+    provider_id: str,
+    *,
+    channel_cfg: dict[str, Any] | None = None,
+    prefer_native: bool = True,
+) -> str:
+    """Resolve canonical wire protocol for a provider without guessing permissions from model names."""
+    pid = str(provider_id or "").strip().lower()
+    ch = channel_cfg if isinstance(channel_cfg, dict) else {}
+
+    explicit_proto = str(ch.get("protocol") or ch.get("wireProtocol") or "").strip().lower()
+    if explicit_proto in _VALID_WIRE_PROTOCOLS:
+        return explicit_proto
+
+    api_fmt = str(
+        ch.get("apiFormat") or ch.get("api_format") or ch.get("wireApi") or ch.get("wire_api") or ""
+    ).strip().lower()
+    if api_fmt in ("responses", "openai_responses"):
+        return "openai_responses" if prefer_native else "json_compat"
+    if api_fmt in ("anthropic", "anthropic_messages", "messages", "claude"):
+        return "anthropic_messages" if prefer_native else "json_compat"
+    if api_fmt in ("gemini", "gemini_native", "google"):
+        return "gemini_native" if prefer_native else "json_compat"
+    if api_fmt in ("chat", "openai", "openai_chat", "chat_completions"):
+        return "openai_chat" if prefer_native else "json_compat"
+
+    if pid.startswith("cli_"):
+        return "cli_session"
+    if pid in ("gemini_api", "gemini", "google_gemini"):
+        return "gemini_native" if prefer_native else "json_compat"
+    if pid in ("anthropic_api", "anthropic", "claude_api", "claude"):
+        return "anthropic_messages" if prefer_native else "json_compat"
+    if pid == "openai_responses":
+        return "openai_responses" if prefer_native else "json_compat"
+    if pid in ("openai_api", "openai_compat", "openai"):
+        return "openai_chat" if prefer_native else "json_compat"
+
+    if pid.startswith(("custom:", "ccswitch:")):
+        ch_type = str(ch.get("providerType") or ch.get("provider_type") or ch.get("type") or "").strip().lower()
+        base_url = str(ch.get("baseUrl") or ch.get("base_url") or ch.get("url") or "").strip().lower()
+        if "anthropic" in ch_type or "anthropic" in base_url:
+            return "anthropic_messages" if prefer_native else "json_compat"
+        if "gemini" in ch_type or "generativelanguage.googleapis.com" in base_url:
+            return "gemini_native" if prefer_native else "json_compat"
+        if "responses" in ch_type:
+            return "openai_responses" if prefer_native else "json_compat"
+        return "openai_chat" if prefer_native else "json_compat"
+
+    return "json_compat"
+
+
+def resolve_model_binding(
+    engine_cfg: dict[str, Any] | None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    effort_override: str | None = None,
+    speed: str | None = None,
+    session_id: str | None = None,
+    channel_cfg: dict[str, Any] | None = None,
+    account_scope: str | None = None,
+    prefer_native: bool = False,
+    api_capabilities: dict[str, Any] | None = None,
+    explicit_effort: str | None = None,
+    provider_default_effort: str = "medium",
+) -> tuple[Any, Any]:
+    """Resolve immutable `(ModelBinding, ProviderCapabilities)` via R1-A contracts."""
+    from .runtime.provider_capabilities import (
+        ProviderDiscoveryRequest,
+        discover_provider_capabilities,
+    )
+    from .runtime.provider_contracts import ModelBinding
+
+    eng = dict(engine_cfg) if isinstance(engine_cfg, dict) else {}
+    ch = dict(channel_cfg) if isinstance(channel_cfg, dict) else {}
+    prov_id = str(provider or eng.get("provider") or "").strip()
+    if not ch and prov_id.startswith("custom:"):
+        target_id = prov_id.split(":", 1)[1]
+        found = next(
+            (
+                row
+                for row in (eng.get("customProviders") or ())
+                if isinstance(row, dict) and str(row.get("id") or "") == target_id
+            ),
+            None,
+        )
+        if isinstance(found, dict):
+            ch = dict(found)
+
+    resolved_model = str(model or "").strip()
+    if not resolved_model:
+        if eng.get("provider") == prov_id and eng.get("model"):
+            resolved_model = str(eng.get("model") or "").strip()
+        elif prov_id == "gemini_api":
+            resolved_model = str(eng.get("geminiModel") or "").strip()
+        elif prov_id == "openai_compat":
+            resolved_model = str(eng.get("openaiModel") or "").strip()
+        elif ch.get("model"):
+            resolved_model = str(ch.get("model") or "").strip()
+
+    raw_explicit_effort = explicit_effort if explicit_effort is not None else eng.get("effort")
+    eff, eff_src = resolve_effective_effort(
+        effort_override=effort_override,
+        explicit_effort=raw_explicit_effort,
+        speed=speed,
+        provider_default=provider_default_effort,
+    )
+    norm_speed = str(speed).strip().lower() if speed is not None and str(speed).strip() else None
+
+    protocol = resolve_protocol_for_provider(prov_id, channel_cfg=ch, prefer_native=prefer_native)
+    caps = discover_provider_capabilities(
+        ProviderDiscoveryRequest(
+            provider_id=prov_id,
+            model_id=resolved_model,
+            protocol=protocol,
+            engine_cfg=eng,
+            channel_cfg=ch,
+            api_capabilities=api_capabilities,
+        )
+    )
+    tool_mode = "native" if (prefer_native and caps.native_tool_calls) else "compat_json"
+    binding = ModelBinding(
+        provider_id=prov_id,
+        model_id=resolved_model,
+        protocol=protocol,
+        account_scope=str(account_scope).strip() if account_scope is not None and str(account_scope).strip() else None,
+        effort=eff,
+        session_id=str(session_id).strip() if session_id is not None and str(session_id).strip() else None,
+        capability_revision=caps.capability_revision,
+        tool_mode=tool_mode,
+        speed=norm_speed,
+        effort_source=eff_src,
+    )
+    return binding, caps
+
 _KNOWN_MODEL_WINDOW_RULES: tuple[tuple[str, re.Pattern[str], int], ...] = (
     # Google Gemini families (1M context window)
     ("gemini-4", re.compile(r"(?:^|[/\-_.])gemini[\-_. ]?4\b", re.I), 1_000_000),
