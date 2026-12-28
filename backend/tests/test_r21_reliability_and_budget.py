@@ -315,7 +315,7 @@ class TestR21ReliabilityAndBudget(unittest.TestCase):
             # Budget awareness injected into every model prompt
             self.assertIn("budget", client.prompts[0])
             self.assertEqual(client.prompts[0]["budget"]["step"], 1)
-            self.assertEqual(client.prompts[0]["budget"]["maxSteps"], 16)
+            self.assertNotIn("maxSteps", client.prompts[0]["budget"])
 
     def test_cache_distinguishes_file_ranges(self):
         self._check_paging_cache(False)

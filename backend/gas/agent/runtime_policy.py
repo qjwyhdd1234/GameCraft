@@ -274,8 +274,8 @@ class AgentRuntimePolicy:
     max_429_retries: int = 3
     base_backoff_sec: float = 1.5
     max_backoff_sec: float = 30.0
-    max_steps_per_turn: int = 16
-    max_tokens_per_turn: int = 600_000
+    max_steps_per_turn: int = 0
+    max_tokens_per_turn: int = 0
     model_window_tokens: int = CONSERVATIVE_DEFAULT_WINDOW_TOKENS
     output_reserve_tokens: int = 8_192
     safety_margin_tokens: int = 2_048
@@ -296,8 +296,8 @@ class AgentRuntimePolicy:
         self.max_429_retries = _clamp_int(self.max_429_retries, 0, 6, 3)
         self.base_backoff_sec = _clamp_float(self.base_backoff_sec, 0.5, 10.0, 1.5)
         self.max_backoff_sec = max(self.base_backoff_sec, _clamp_float(self.max_backoff_sec, 2.0, 60.0, 30.0))
-        self.max_steps_per_turn = _clamp_int(self.max_steps_per_turn, 4, 40, 16)
-        self.max_tokens_per_turn = _clamp_int(self.max_tokens_per_turn, 8_000, 1_000_000, 600_000)
+        self.max_steps_per_turn = _clamp_int(self.max_steps_per_turn, 0, 1_000_000, 0)
+        self.max_tokens_per_turn = _clamp_int(self.max_tokens_per_turn, 0, 2_147_483_647, 0)
         self.model_window_tokens = _clamp_int(
             self.model_window_tokens, 8_000, 2_000_000, CONSERVATIVE_DEFAULT_WINDOW_TOKENS
         )
@@ -337,9 +337,9 @@ class AgentRuntimePolicy:
         return round(min(self.max_backoff_sec, max(self.base_backoff_sec, delay)), 3)
 
     def check_turn_budget(self, step: int, total_tokens: int) -> tuple[bool, str]:
-        if step > self.max_steps_per_turn:
+        if self.max_steps_per_turn and step > self.max_steps_per_turn:
             return False, f"超过单轮最大步数熔断上限 ({step} > {self.max_steps_per_turn})"
-        if total_tokens >= self.max_tokens_per_turn:
+        if self.max_tokens_per_turn and total_tokens >= self.max_tokens_per_turn:
             return False, f"达到单轮最大 Token 熔断上限 ({total_tokens} >= {self.max_tokens_per_turn})"
         return True, "ok"
 

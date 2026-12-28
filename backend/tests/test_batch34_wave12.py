@@ -49,7 +49,7 @@ def _make_ctx(root: Path, data: Path, engine_kind: str = "web") -> dict:
 class TestWave12Regressions(unittest.TestCase):
     def test_runtime_policy_default_token_budget(self) -> None:
         pol = AgentRuntimePolicy().clamp()
-        self.assertEqual(pol.max_tokens_per_turn, 600_000)
+        self.assertEqual(pol.max_tokens_per_turn, 0)
 
     def test_agy_windows_stream_json_guard_present(self) -> None:
         src = Path(models.__file__).read_text(encoding="utf-8")

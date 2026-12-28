@@ -1493,10 +1493,13 @@ def _read_many(stack, root, data, args, active, text_types=_TEXT):
     ok_count = 0
     fail_count = 0
 
-    for p in paths:
+    for index, p in enumerate(paths):
         _require(active(), "Project context changed")
         item_overhead = 260 + _json_encoded_len(p)
-        avail_json = remaining_json - item_overhead
+        # Reserve room for each still-unread file and its cursor. A short
+        # file donates its unused share to the rest of this batch.
+        reserve = sum(260 + _json_encoded_len(q) for q in paths[index:])
+        avail_json = (remaining_json - reserve) // (len(paths) - index)
         if avail_json <= 32:
             fail_count += 1
             items.append(

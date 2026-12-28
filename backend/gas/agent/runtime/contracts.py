@@ -740,6 +740,7 @@ class Decision:
     visualAssessment: dict | None = None
     calls: tuple[dict, ...] = ()
     suggestedEngine: str = ""
+    progress: str = ""
 
     @classmethod
     def parse(cls, text):
@@ -766,6 +767,7 @@ class Decision:
             "visualAssessment",
             "calls",
             "suggestedEngine",
+            "progress",
         }
         if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
@@ -863,6 +865,7 @@ class Decision:
             raw_va,
             parsed_calls,
             item.get("suggestedEngine", ""),
+            item.get("progress", "") if isinstance(item.get("progress"), str) else "",
         )
         if "suggestedEngine" in item and (
             decision.kind != "clarify"

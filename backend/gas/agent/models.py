@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import base64
+from functools import lru_cache
 import io
 import json
 import os
@@ -730,7 +732,9 @@ def check_codex_login(exe: str) -> None:
 
 def _codex_failure(detail: str) -> str:
     for pattern, tip in (
-        (r"quota|429|rate.limit|usage.limit|credits|resource_exhausted", "额度用尽或请求受限，请检查用量后重试。"),
+        (r"quota|usage.limit|out of credits|insufficient.credits|credit balance|billing.required", "额度不足，请检查当前账号或工作区的可用额度。"),
+        (r"\b429\b|rate.limit|too many requests", "请求过于频繁，请稍后重试。"),
+        (r"credits|resource_exhausted", "额度用尽或请求受限，请检查用量后重试。"),
         (r"model.*(?:not found|not supported|does not exist|unavailable|unsupported|not available)|invalid.model|model_not_found", "当前账号无法使用所选模型，请检查模型名称和权限。"),
         (r"unauthorized|401|forbidden|403|login|sign in|refresh.token", "登录失效或无权限，请运行 codex login 并检查账号。"),
         (r"unexpected argument|unrecognized subcommand|unknown option|invalid value", "CLI 参数不兼容，请检查 Codex 版本和推理强度。"),
@@ -1055,6 +1059,32 @@ def _provider_error(detail: Any) -> str:
     return "模型服务报告错误或未完成响应。"
 
 
+@asynccontextmanager
+async def _model_http(adapter, timeout):
+    scope = getattr(adapter, "_turn_scope", None)
+    if not scope:
+        async with create_async_http_client(timeout=timeout, target_url=adapter.base_url) as client:
+            yield client
+        return
+
+    from .runtime.adapters.http_pool import get_http_pool
+    from ..engines.proxy import _load_saved_network_cfg, resolve_proxy_settings
+    cfg = await asyncio.to_thread(_load_saved_network_cfg)
+    network = await asyncio.to_thread(resolve_proxy_settings, cfg)
+    keys = adapter._ordered_keys() if isinstance(adapter, GeminiAPIAdapter) else adapter.api_keys
+    identity = (scope, type(adapter).__name__, keys, adapter.base_url, network, timeout.as_dict())
+
+    def factory():
+        return create_async_http_client(
+            timeout=timeout, target_url=adapter.base_url, network_cfg=cfg,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=2, keepalive_expiry=120),
+        )
+
+    async with get_http_pool().borrow_compat(identity, factory) as (client, reused):
+        adapter.http_client_reused = reused
+        yield client
+
+
 class GeminiAPIAdapter:
     """Direct Google Gemini API adapter with multi-key quota rotation."""
 
@@ -1101,7 +1131,7 @@ class GeminiAPIAdapter:
             max_attempts = max(0, int(max_429_retries)) + 1
             max_503_retries = 2
             transient_503_used = 0
-            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
+            async with _model_http(self, httpx.Timeout(timeout, connect=20.0)) as client:
                 attempt = 0
                 while attempt < max_attempts:
                     avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
@@ -1276,7 +1306,7 @@ class OpenAICompatAdapter:
         try:
             bucket = f"openai_chat:{self.base_url}:{self.model}"
             max_attempts = max(0, int(max_429_retries)) + 1
-            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
+            async with _model_http(self, httpx.Timeout(timeout, connect=20.0)) as client:
                 for attempt in range(max_attempts):
                     avail = _select_ordered_keys(bucket, keys, exclude_cooled=True)
                     if not avail:
@@ -1377,7 +1407,7 @@ class OpenAIResponsesAdapter:
 
         last_err = ""
         try:
-            async with create_async_http_client(timeout=httpx.Timeout(timeout, connect=20.0), target_url=self.base_url) as client:
+            async with _model_http(self, httpx.Timeout(timeout, connect=20.0)) as client:
                 _rb = f"openai_resp:{self.base_url}:{self.model}"
                 max_attempts = max(0, int(max_429_retries)) + 1
                 for attempt in range(max_attempts):
@@ -1583,7 +1613,7 @@ class AnthropicAPIAdapter:
         last_err = ""
         try:
             http_to = httpx.Timeout(timeout, connect=20.0)
-            async with create_async_http_client(timeout=http_to, target_url=self.base_url) as client:
+            async with _model_http(self, http_to) as client:
                 is_official_ant = "api.anthropic.com" in self.base_url.lower()
                 _ab = f"anthropic:{self.base_url}:{self.model}"
                 max_attempts = max(0, int(max_429_retries)) + 1
@@ -2200,6 +2230,8 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
     reported_model = att.get("reported_model")
     return {
         "attemptIndex": index,
+        "process_reused": bool(att.get("process_reused")),
+        **({"planner_profile": att["planner_profile"]} if "planner_profile" in att else {}),
         "attemptId": att.get("attempt_id"),
         "ok": bool(att.get("ok")),
         "duration_sec": att.get("duration_sec"),
@@ -2207,6 +2239,8 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
         "first_transport_sec": att.get("first_transport_sec"),
         "ttft_sec": att.get("ttft_sec"),
         "stream_tail_sec": att.get("stream_tail_sec"),
+        "terminal_to_exit_sec": att.get("terminal_to_exit_sec"),
+        "timeout_phase": att.get("timeout_phase"),
         "intercepted": bool(att.get("planner_tool_attempted") or att.get("planner_protocol_rejected")),
         "intercept_event": att.get("planner_tool_event") or "",
         "usage": usage if isinstance(usage, dict) else None,
@@ -2222,6 +2256,40 @@ def _summarize_cli_attempt(att: dict[str, Any], index: int) -> dict[str, Any]:
         "effective_effort": att.get("effective_effort"),
         "error": att.get("error"),
     }
+
+
+# The CLI supplies transport and model access only. GameCraft owns its own
+# tool catalog, authorization, observations, and external side effects.
+_AGY_HOST_PROFILE = """---
+name: {name}
+description: GameCraft planner
+excludeDefaultComponents: true
+tools: []
+model: inherit
+commandExecutionPolicy: "off"
+---
+# GameCraft
+You are GameCraft's model. Follow the conversation and tool protocol provided by the host. Return only the requested output. The host executes operations and supplies all observations. Do not run external tools or read the host filesystem.
+"""
+
+
+@lru_cache(maxsize=8)
+def _agy_supports_profile_version(exe: str, mtime_ns: int, size: int) -> bool:
+    """Use the original isolated transport for old or unrecognized clients."""
+    result = subprocess.run(
+        [exe, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    ver = re.search(rb"\b(\d+)\.(\d+)\.(\d+)\b", result.stdout)
+    return bool(result.returncode == 0 and ver and tuple(map(int, ver.groups())) >= (1, 6, 4))
+
+
+def _agy_profile_supported(exe: str) -> bool:
+    try:
+        stat = Path(exe).stat()
+        return _agy_supports_profile_version(exe, stat.st_mtime_ns, stat.st_size)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 async def run_local_cli_turn(
@@ -2240,6 +2308,8 @@ async def run_local_cli_turn(
     timeout: int = 360,
     fresh_prompt: str = "",
     editor_only: bool = False,
+    idle_only: bool = False,
+    transport=None,
 ) -> dict[str, Any]:
     """Run a CLI turn. An editor planner has no delegated tool authority.
 
@@ -2284,6 +2354,8 @@ async def run_local_cli_turn(
         result.update(await _execute_cli(
             provider, prompt, project_root, engine_cfg, model, effort, mode, attached_images,
             cli_conversation_id, micro_fast, emit, timeout, editor_only, result,
+            **({"idle_only": True} if idle_only else {}),
+            **({"transport": transport} if transport and editor_only and idle_only else {}),
         ))
     except (ValueError, OSError, RuntimeError) as exc:
         message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else str(exc)
@@ -2296,15 +2368,16 @@ async def run_local_cli_turn(
     if editor_only and provider in ("cli_codex", "cli_agy") and result.get("planner_tool_attempted") is True:
         prev_outer_calls = int(result.get("outer_cli_calls") or 0)
         first_event = str(result.get("planner_tool_event") or "")
-        rem_timeout = int(timeout - (time.perf_counter() - t_turn_0))
+        rem_timeout = timeout if idle_only else int(timeout - (time.perf_counter() - t_turn_0))
         if rem_timeout >= 15 and project_root.is_dir() and not any(project_root.iterdir()):
             retry_attempt = _new_attempt()
-            retry_prompt = prompt + _PLANNER_RETRY_NOTICE
+            retry_prompt = (fresh_prompt or prompt) + _PLANNER_RETRY_NOTICE
             retry_start = time.perf_counter()
             try:
                 retry_attempt.update(await _execute_cli(
                     provider, retry_prompt, project_root, engine_cfg, model, effort, mode, attached_images,
                     "", micro_fast, emit, rem_timeout, True, retry_attempt,
+                    **({"idle_only": True} if idle_only else {}),
                 ))
             except (ValueError, OSError, RuntimeError) as retry_exc:
                 message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(retry_exc, OSError) and not isinstance(retry_exc, FileNotFoundError) else str(retry_exc)
@@ -2346,7 +2419,53 @@ async def _execute_cli(
     provider: str, prompt: str, project_root: Path, engine_cfg: dict[str, Any],
     model: str, effort: str, mode: str, attached_images: list[Path] | None,
     cli_conversation_id: str, micro_fast: bool, emit: ProgressCallback | None,
-    timeout: int, editor_only: bool, attempt: dict[str, Any],
+    timeout: int, editor_only: bool, attempt: dict[str, Any], *, idle_only: bool = False, transport=None,
+) -> dict[str, Any]:
+    async def invoke(folder: Path, profile: str = "") -> dict[str, Any]:
+        return await _stream_cli_process(
+            provider, prompt, folder, engine_cfg, model, effort, mode, attached_images,
+            cli_conversation_id, micro_fast, emit, timeout, editor_only, attempt,
+            idle_only=idle_only, planner_agent=profile, transport=transport,
+        )
+
+    if editor_only and provider == "cli_agy":
+        exe = find_agy_bin(engine_cfg.get("agyBin") or "")
+        if (transport and transport.process) or await asyncio.to_thread(_agy_profile_supported, exe):
+            if transport is not None:
+                folder = transport.workspace()
+                if not transport.profile:
+                    transport.profile = "gc-planner-" + uuid.uuid4().hex[:12]
+                    path = folder / ".agents" / "agents" / (transport.profile + ".md")
+                    path.parent.mkdir(parents=True)
+                    path.write_text(_AGY_HOST_PROFILE.format(name=transport.profile), encoding="utf-8")
+                attempt["planner_profile"] = "host_only"
+                try:
+                    return await invoke(folder, transport.profile)
+                finally:
+                    if not attempt.get("planner_paused"):
+                        await transport.close()
+
+            from .runtime.turn_directory import TurnDirectory
+
+            # Keep the planner root empty. A separate, fresh workspace contains
+            # just a static local profile, never a user file, credential or prompt.
+            with TurnDirectory(prefix="gc-model-") as tmp:
+                folder = Path(tmp)
+                name = "gc-planner-" + uuid.uuid4().hex[:12]
+                path = folder / ".agents" / "agents" / (name + ".md")
+                path.parent.mkdir(parents=True)
+                path.write_text(_AGY_HOST_PROFILE.format(name=name), encoding="utf-8")
+                attempt["planner_profile"] = "host_only"
+                return await invoke(folder, name)
+        attempt["planner_profile"] = "legacy_isolated"
+    return await invoke(project_root)
+
+
+async def _stream_cli_process(
+    provider: str, prompt: str, project_root: Path, engine_cfg: dict[str, Any],
+    model: str, effort: str, mode: str, attached_images: list[Path] | None,
+    cli_conversation_id: str, micro_fast: bool, emit: ProgressCallback | None,
+    timeout: int, editor_only: bool, attempt: dict[str, Any], *, idle_only: bool, planner_agent: str, transport=None,
 ) -> dict[str, Any]:
     async def _emit(ev: dict[str, Any]) -> None:
         if emit:
@@ -2354,7 +2473,12 @@ async def _execute_cli(
 
     if provider == "cli_codex":
         codex_exe = find_codex_bin(engine_cfg.get("codexBin") or "")
-        await asyncio.to_thread(check_codex_login, codex_exe)
+        if transport:
+            await transport.check_login(codex_exe, check_codex_login)
+        else:
+            await asyncio.to_thread(check_codex_login, codex_exe)
+    live = transport if editor_only and idle_only and planner_agent and provider == "cli_agy" else None
+    reused = bool(live and live.process is not None)
     extra_dirs = [] if editor_only or mode in ("plan", "ask") or provider == "cli_codex" else _collect_extra_cli_dirs(project_root, attached_images)
     stdin_payload: bytes | None = None
 
@@ -2367,7 +2491,7 @@ async def _execute_cli(
             eff_model, eff_flag = _resolve_agy_model_and_effort(model, effort, micro_fast=micro_fast)
             # Pass the actual prompt, never instructions to open a file outside the sandbox.
             c = [exe]
-            if os.name == "nt" and editor_only and len(subprocess.list2cmdline([prompt]).encode("utf-16-le")) > 48000:
+            if live or (os.name == "nt" and editor_only and len(subprocess.list2cmdline([prompt]).encode("utf-16-le")) > 48000):
                 c.extend(["--input-format", "stream-json"])
                 stdin_payload = (json.dumps({"event": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
             else:
@@ -2378,6 +2502,8 @@ async def _execute_cli(
                 c.append("--sandbox")
                 if editor_only:
                     c.append("--no-server")
+                    if planner_agent:
+                        c.extend(["--agent", planner_agent])
             else:
                 c.append("--dangerously-skip-permissions")
                 if micro_fast:
@@ -2447,7 +2573,7 @@ async def _execute_cli(
             if key in ("OLDPWD", "INIT_CWD", "CODEX_THREAD_ID") or key.startswith(("GAMECRAFT_", "GAS_", "ROBLOX_")):
                 env.pop(key)
     t_spawn_0 = time.perf_counter()
-    proc = await asyncio.create_subprocess_exec(
+    proc = live.process if reused else await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(project_root),
         stdin=asyncio.subprocess.PIPE if stdin_payload is not None else asyncio.subprocess.DEVNULL,
@@ -2459,7 +2585,10 @@ async def _execute_cli(
     )
     spawn_elapsed = round(max(0.0, time.perf_counter() - t_spawn_0), 4)
     suffix = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(model) if provider == "cli_agy" else None
-    attempt.update(cli_process_started=True, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
+    if live:
+        live.process = proc
+    paused = False
+    attempt.update(cli_process_started=not reused, process_reused=reused, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
                    resolved_model=model or None, effective_effort=effort or (suffix.group(2) if suffix else None))
 
     async def _send_prompt() -> None:
@@ -2470,7 +2599,8 @@ async def _execute_cli(
             except (BrokenPipeError, ConnectionResetError):
                 pass  # collect the provider's terminal failure from stderr
             finally:
-                proc.stdin.close()
+                if not live:
+                    proc.stdin.close()
 
     def _terminate_proc_tree() -> None:
         if proc.returncode is not None:
@@ -2505,9 +2635,18 @@ async def _execute_cli(
     streamed_chunks: list[str] = []
     final_response = ""
     found_cid = cli_conversation_id
+    step_usage = {}
     usage_info: dict[str, Any] = {}
     tool_events: list[dict[str, Any]] = []
     completed = False
+    # Only a complete terminal event may use a short pipe-drain allowance.
+    # Neither stderr noise nor transport keepalives count as planner progress.
+    planner_activity = t0
+    terminal_at: float | None = None
+    # Idle-mode planners have no turn deadline. A validated terminal event
+    # renews the same idle allowance while we drain pipes and verify exit.
+    # Only explicitly time-boxed helper calls have a fixed grace period.
+    helper_exit_grace = 3.0
     invalid_output = False
     seen_tools: dict[int, float] = {}
     codex_tool_starts: dict[str, float] = {}
@@ -2535,6 +2674,7 @@ async def _execute_cli(
             first_preview_sec = round(time.perf_counter() - t0, 2)
 
     async def _read_stdout():
+        nonlocal terminal_at, planner_activity, paused
         nonlocal final_response, found_cid, usage_info, denied_actions, last_tool_error, result_error, ttft_sec, completed, invalid_output, last_activity_ts, cli_first_input_sec, first_status_sec, first_transport_sec
         assert proc.stdout is not None
         while True:
@@ -2554,11 +2694,21 @@ async def _execute_cli(
             if not isinstance(ev, dict):
                 invalid_output = True
                 continue
-            if first_transport_sec is None:
+            first_event = first_transport_sec is None
+            if first_event:
                 first_transport_sec = round(now_ev - t0, 3)
             event = ev.get("event") or ev.get("type")
+            if editor_only and idle_only and terminal_at is None:
+                if now_ev - planner_activity > eff_req:
+                    raise asyncio.TimeoutError("模型输出停滞")
+                step_data = ev.get("step_update")
+                if (isinstance(step_data, dict) and step_data.get("text_delta")) or (
+                    event in ("item.delta", "response.output_text.delta") and ev.get("delta")
+                ) or (event=="item.completed" and isinstance(ev.get("item"),dict) and ev["item"].get("text")):
+                    planner_activity = now_ev
             if ev.get("request_id"):
                 attempt["provider_request_id"] = str(ev["request_id"])
+            previous_error = result_error
             if event in ("error", "turn.failed", "failed") or ev.get("error") or ev.get("is_error"):
                 result_error = str(ev.get("error") or ev.get("message") or event or "error")[:500]
             if editor_only and _planner_tool_attempt(provider, ev):
@@ -2588,8 +2738,18 @@ async def _execute_cli(
                 attempt["planner_tool_event"] = f"{ev_kind}:{item_kind}" if item_kind else ev_kind
                 raise RuntimeError("只读规划期间 CLI 尝试调用内部工具，已停止并丢弃回复。")
 
+            if editor_only and first_event and event in ("thread.started", "turn.started", "init"):
+                await _emit({"type": "status", "code": "connected"})
+            if editor_only and completed and event not in ("turn.failed", "error"):
+                # Even an empty terminal closes the stream. Late text must not
+                # turn an incomplete response into an executable decision.
+                invalid_output = True
+                continue
             if provider == "cli_agy":
                 ev_type = ev.get("event")
+                if reused and first_event and (ev_type != "step_update" or
+                        (ev.get("step_update") or {}).get("step_type") != "user_input"):
+                    raise RuntimeError("模型会话返回了与本次输入不匹配的事件，已丢弃。")
                 if ev_type == "init":
                     init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
                     if init_obj.get("model"):
@@ -2620,6 +2780,8 @@ async def _execute_cli(
                         cli_first_input_sec = round(now_ev - t0, 2)
                     if isinstance(su.get("usage"), dict):
                         _record_single_usage(su["usage"])
+                        if live and stype in ("agent_response", "planner_response"):
+                            step_usage[sidx] = su["usage"]
                     if stype == "agent_response" and isinstance(delta, str) and delta:
                         if first_status_sec is None:
                             first_status_sec = round(now_ev - t0, 3)
@@ -2701,14 +2863,30 @@ async def _execute_cli(
                         found_cid = str(res["conversation_id"])
                     if isinstance(res.get("response"), str) and res["response"].strip():
                         final_response = res["response"].strip()
+                    if completed and (final_response or streamed_chunks):
+                        terminal_at = now_ev
                     if isinstance(res.get("usage"), dict):
-                        usage_info = res["usage"]
+                        usage_info = live.request_usage(res["usage"], step_usage.values()) if live else res["usage"]
                         if peak_single_input_tokens == 0:
                             _record_single_usage(res["usage"])
                     if isinstance(res.get("denied_actions"), list):
                         denied_actions = [a for a in res["denied_actions"] if isinstance(a, dict)]
                     if res.get("error"):
                         result_error = str(res["error"])[:240]
+                    if live:
+                        from .runtime.turn_transport import readonly
+                        if reused and live.cid and found_cid != live.cid:
+                            raise RuntimeError("模型会话标识已变化，已丢弃本次回复。")
+                        # Only an approved read-only observation can keep stdin open.
+                        # Writes and final replies still require clean EOF + exit 0.
+                        if (completed and not invalid_output and not result_error and not denied_actions
+                                and found_cid and final_response and cli_first_input_sec is not None
+                                and attempt.get("reported_model") in (None, "", model)
+                                and readonly(final_response, live.previous["tools"])):
+                            live.cid = found_cid
+                            paused = True
+                            return
+                        proc.stdin.close()
             elif provider == "cli_codex":
                 etype = str(ev.get("type") or "")
                 if ev.get("thread_id"):
@@ -2780,14 +2958,22 @@ async def _execute_cli(
                         raise RuntimeError("Codex 无法连接 GameCraft 本地 Studio 服务，已停止，未确认实机写入。请先核对当前场景。")
                 elif etype == "turn.completed":
                     completed = True
+                    if final_response:
+                        terminal_at = now_ev
                     if isinstance(ev.get("usage"), dict):
                         usage_info = ev["usage"]
                         _record_single_usage(usage_info)
                 elif etype in ("turn.failed", "error"):
                     err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
-                    msg_e = str(err_obj.get("message") or ev.get("message") or ev.get("error") or "")
+                    detail = ev.get("error")
+                    msg_e = str(err_obj.get("message") or ev.get("message") or (detail if isinstance(detail, str) else "")).strip()
                     if msg_e:
                         result_error = msg_e[:240]
+                    if editor_only and etype == "turn.failed":
+                        # This is terminal, unlike a transient progress event. A
+                        # lingering process must not mask the provider rejection.
+                        # A bare turn.failed often follows a more specific error.
+                        raise RuntimeError(_codex_failure(msg_e or previous_error or result_error))
             elif provider == "cli_claude":
                 etype = str(ev.get("type") or "")
                 if ev.get("session_id"):
@@ -2922,10 +3108,30 @@ async def _execute_cli(
         try:
             pending = tasks.copy()
             while pending:
-                done, pending = await asyncio.wait(pending, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+                poll = 2.0
+                if editor_only:
+                    if idle_only:
+                        limit = (terminal_at if terminal_at is not None else planner_activity) + eff_req
+                    else:
+                        limit = t0 + eff_req + (helper_exit_grace if terminal_at is not None else 0)
+                    poll = max(0.0, min(poll, limit - time.perf_counter()))
+                done, pending = await asyncio.wait(pending, timeout=poll, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
-                if not pending:
+                if editor_only:
+                    now = time.perf_counter()
+                    if idle_only and terminal_at is not None and now > terminal_at + eff_req:
+                        timeout_reason = "模型已返回，等待 CLI 退出超时"
+                        raise asyncio.TimeoutError(timeout_reason)
+                    if idle_only and terminal_at is None and now - planner_activity >= eff_req:
+                        timeout_reason = f"连续 {eff_req}s 无有效模型输出"
+                        raise asyncio.TimeoutError(timeout_reason)
+                    in_time = terminal_at is not None and terminal_at <= t0 + eff_req
+                    if not idle_only and now >= t0 + eff_req + (helper_exit_grace if in_time else 0):
+                        timeout_reason = ("模型已返回，等待 CLI 退出超时" if in_time
+                                          else f"未在 {eff_req}s 内收到完整回复")
+                        raise asyncio.TimeoutError(timeout_reason)
+                if paused or not pending:
                     break
                 # While agy waits for background subagents (e.g. image-generator), parent stdout stays silent
                 # even though subagents actively write images into ~/.gemini/antigravity-cli/brain/<cid>/!
@@ -2961,7 +3167,7 @@ async def _execute_cli(
                 if idle_sec > eff_idle:
                     timeout_reason = f"连续无任何输出超过 {eff_idle}s（疑似卡死）"
                     raise asyncio.TimeoutError(timeout_reason)
-                if hard_cap is not None and total_sec > hard_cap:
+                if not editor_only and hard_cap is not None and total_sec > hard_cap:
                     timeout_reason = f"总耗时超过 {hard_cap}s"
                     raise asyncio.TimeoutError(timeout_reason)
         finally:
@@ -2972,7 +3178,13 @@ async def _execute_cli(
 
     try:
         await _run_with_activity_watchdog()
-        rc = await proc.wait()
+        if paused:
+            if proc.returncode is not None:
+                raise RuntimeError("模型会话已意外结束，已丢弃本次回复。")
+            attempt["planner_paused"] = True
+            rc = None
+        else:
+            rc = await proc.wait()
     except asyncio.CancelledError:
         await asyncio.to_thread(_terminate_proc_tree)
         try:
@@ -2986,6 +3198,7 @@ async def _execute_cli(
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
             pass
+        attempt["timeout_phase"] = "cli_exit" if terminal_at is not None else "model_idle"
         reason_lbl = timeout_reason or f">{hard_cap}s"
         msg_timeout = f"CLI 执行超时（{reason_lbl}），已自动终止子进程。"
         return {
@@ -3007,13 +3220,15 @@ async def _execute_cli(
             "duration_sec": round(time.perf_counter() - t0, 2),
         }
     finally:
-        if proc.returncode is None:
+        if not attempt.get("planner_paused") and proc.returncode is None:
             await asyncio.to_thread(_terminate_proc_tree)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
 
+        if terminal_at is not None and not paused and not attempt.get("timeout_phase"):
+            attempt["terminal_to_exit_sec"] = round(max(0.0, time.perf_counter() - terminal_at), 3)
         # Stream guards raise before the normal result is returned. Keep only
         # observed diagnostics, never the discarded text or invented usage.
         attempt.update(
@@ -3029,7 +3244,7 @@ async def _execute_cli(
     mismatch = model and model != "auto" and (
         attempt["resolved_model"] != model or (reported and reported != model)
     )
-    ok_result = bool(rc == 0 and completed and text and not result_error and not denied_actions
+    ok_result = bool((rc == 0 or paused) and completed and text and not result_error and not denied_actions
                      and not mismatch and not (editor_only and invalid_output))
     if not ok_result:
         detail = result_error + " " + stderr_text

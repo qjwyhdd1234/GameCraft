@@ -2,8 +2,6 @@
 
 import asyncio
 import inspect
-import tempfile
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,10 +12,11 @@ from ..runtime_policy import AgentRuntimePolicy
 from . import context_budget as cb, evidence as ev_mod
 from .contracts import Binding
 from .provider_contracts import classify_runtime_error
+from .turn_directory import TurnDirectory
+from .turn_transport import TurnTransport
 
 
-CLI_CLEANUP_SEC = 4
-MIN_CLI_SEC = 15
+CLI_IDLE_SEC = 360
 
 
 def _supports_kwarg(fn, name: str) -> bool:
@@ -40,6 +39,12 @@ class PlanningFailure(RuntimeError):
             message,
             code=str((self.diagnostic or {}).get("kind") or "") or None,
         )
+        if self.diagnostic.get("kind") == "budget_insufficient":
+            # Isolated CLI planning receives the same localized, safe errors as
+            # the native CLI adapters. Keep them out of tool-failure telemetry.
+            from .adapters.cli_agy_adapter import classify_cli_error
+
+            self.error_category = classify_cli_error(attempt, message)
 
 
 def classify_planning_failure(attempt: dict[str, Any] | None, message: str = "") -> dict[str, Any]:
@@ -57,7 +62,7 @@ def classify_planning_failure(attempt: dict[str, Any] | None, message: str = "")
         kind = "protocol_unknown"
     elif att.get("planner_tool_attempted") or att.get("tool_events"):
         kind = "tool_attempt"
-    elif any(tok in low for tok in ("额度", "quota", "429", "rate limit", "rate_limit", "usage limit", "usage_limit", "credits", "resource_exhausted", "budget")):
+    elif any(tok in low for tok in ("额度", "请求过于频繁", "quota", "429", "rate limit", "rate_limit", "usage limit", "usage_limit", "credits", "resource_exhausted", "budget")):
         kind = "budget_insufficient"
     elif any(tok in low for tok in ("不支持图片", "vision_unavailable", "no_image_attachments", "model_marked_non_vision")):
         kind = "vision_unavailable"
@@ -103,8 +108,6 @@ def _as_optional_bool(value):
 class Provider:
     def __init__(self, engine, provider, model, effort):
         self.engine = dict(engine)
-        # Each intake owns a fresh provider. CLI retries share this turn deadline.
-        self.turn_deadline: float | None = None
         self.channel = {}
         if provider == "cli_codex":
             model = model or m.codex_default_model()
@@ -132,14 +135,20 @@ class Provider:
             raise ValueError("请先明确选择后台模型，未发起创作。")
         self.binding = Binding(provider, model.strip(), effort)
 
+        self._turn = None
+        self.transport_stats = {}
+
+    def begin_turn(self, project_id, session_id):
+        self._turn = TurnTransport(project_id, session_id)
+        self.transport_stats = self._turn.stats
+
+    async def end_turn(self):
+        if self._turn is not None:
+            await self._turn.close()
+            self._turn = None
+
     def planning_seconds(self) -> int:
-        if self.turn_deadline is None:
-            return 360
-        # Leave time to terminate a subprocess and record its final receipt.
-        remaining = int(self.turn_deadline - time.monotonic()) - CLI_CLEANUP_SEC
-        if remaining < MIN_CLI_SEC:
-            raise TimeoutError("本轮剩余时间不足，未启动新的模型请求。")
-        return remaining
+        return CLI_IDLE_SEC
 
     def supports_images(self) -> bool:
         provider_low = (self.binding.provider or "").lower()
@@ -470,7 +479,7 @@ class Provider:
 
         # Materialize verified immutable bytes into an isolated temp dir cleaned up in finally
         # so the model adapter can never observe a mutated file on disk after verification.
-        with tempfile.TemporaryDirectory(prefix="gc-vis-") as vis_dir:
+        with TurnDirectory(prefix="gc-vis-") as vis_dir:
             send_paths: list[Path] = []
             vis_dir_path = Path(vis_dir)
             for idx, (blob, eff_mime) in enumerate(immutable_blobs):
@@ -482,6 +491,14 @@ class Provider:
             if b.provider.startswith("cli_"):
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("cancelled before cli turn")
+                original_prompt = system + "\n" + prompt
+                transport = self._turn
+                if transport and not _supports_kwarg(m.run_local_cli_turn, "transport"):
+                    transport = None
+                if transport and b.provider == "cli_agy":
+                    system, prompt, reusable = await transport.prepare(system, prompt, b)
+                    if not reusable:
+                        transport = None
                 req_measurement = self._measure_outbound_request(
                     system,
                     prompt,
@@ -489,6 +506,8 @@ class Provider:
                     image_count=len(send_images),
                     adapter_kind="cli",
                 )
+                if self._turn:
+                    self._turn.stats["sentChars"] += len(system) + 1 + len(prompt)
                 editor_only = True
                 cli_kwargs: dict[str, Any] = dict(
                     engine_cfg=self.engine,
@@ -499,18 +518,23 @@ class Provider:
                     editor_only=editor_only,
                     timeout=self.planning_seconds(),
                 )
+                if transport:
+                    cli_kwargs["transport"] = transport
+                    cli_kwargs["fresh_prompt"] = original_prompt
                 # models.run_local_cli_turn & codex_exec_args strictly forbid resuming a CLI
                 # conversation in isolated ephemeral planning mode (editor_only=True).
                 eff_conv_id = str(cli_conversation_id or "").strip() if not editor_only else ""
                 if eff_conv_id and _supports_kwarg(m.run_local_cli_turn, "cli_conversation_id"):
                     cli_kwargs["cli_conversation_id"] = eff_conv_id
+                if _supports_kwarg(m.run_local_cli_turn, "idle_only"):
+                    cli_kwargs["idle_only"] = True
                 if callable(emit) and _supports_kwarg(m.run_local_cli_turn, "emit"):
                     cli_kwargs["emit"] = emit
                 if micro_fast and _supports_kwarg(m.run_local_cli_turn, "micro_fast"):
                     cli_kwargs["micro_fast"] = True
                 # Never point a planning subprocess at the game or grant write access.
                 try:
-                    with tempfile.TemporaryDirectory(prefix="gc-plan-") as folder:
+                    with TurnDirectory(prefix="gc-plan-") as folder:
                         r = await m.run_local_cli_turn(
                             b.provider,
                             system + "\n" + prompt,
@@ -523,6 +547,8 @@ class Provider:
                     if not getattr(exc, "error_category", None):
                         setattr(exc, "error_category", classify_runtime_error(exc))
                     raise
+                if self._turn:
+                    self._turn.stats["processReuses"] += int(bool(r.get("process_reused")))
                 if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
                     err_msg = (
                         "规划进程尝试自行执行工具，已停止。"
@@ -572,7 +598,7 @@ class Provider:
                     usage_normalized=usage_norm,
                     requestMeasurement=req_measurement,
                     cli_conversation_id=returned_conv_id,
-                    session_reused=bool(eff_conv_id and r.get("session_reused", True)),
+                    session_reused=bool(r.get("process_reused") or (eff_conv_id and r.get("session_reused", True))),
                 )
 
             req_measurement = self._measure_outbound_request(
@@ -585,8 +611,12 @@ class Provider:
             try:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError("cancelled before api turn")
-                async with asyncio.timeout(160):
-                    res = await self._api(system, prompt, send_images)
+                # Each HTTP adapter already bounds connection, write and read inactivity.
+                if self._turn:
+                    self._turn.stats["sentChars"] += len(system) + len(prompt)
+                res = await self._api(system, prompt, send_images)
+                if self._turn:
+                    self._turn.stats["httpClientReuses"] += int(bool(res.get("http_client_reused")))
             except BaseException as exc:
                 setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
                 setattr(exc, "request_measurement", req_measurement)
@@ -624,6 +654,8 @@ class Provider:
             )
             if _supports_kwarg(client.generate, "effort"):
                 _kw["effort"] = api_effort
+            if self._turn:
+                client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
             data = await client.generate(**_kw)
             answer, calls, _ = m.parse_gemini_response(data)
             if calls:
@@ -637,6 +669,8 @@ class Provider:
             )
             if _supports_kwarg(client.messages, "effort"):
                 _kw["effort"] = api_effort
+            if self._turn:
+                client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
             data = await client.messages(**_kw)
             blocks = data.get("content") if isinstance(data.get("content"), list) else []
             if any(isinstance(p, dict) and p.get("type") == "tool_use" for p in blocks):
@@ -652,6 +686,8 @@ class Provider:
             )
             if _supports_kwarg(client.respond, "effort"):
                 _kw["effort"] = api_effort
+            if self._turn:
+                client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
             data = await client.respond(**_kw)
             answer, calls, _ = m.extract_responses_output(data)
             if calls:
@@ -667,6 +703,8 @@ class Provider:
             )
             if _supports_kwarg(client.chat, "effort"):
                 _kw["effort"] = api_effort
+            if self._turn:
+                client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
             data = await client.chat(**_kw)
             choices = data.get("choices") if isinstance(data.get("choices"), list) else []
             msg = (
@@ -682,6 +720,7 @@ class Provider:
         raw_usage = data.get("usageMetadata") or data.get("usage")
         return dict(
             text=answer,
+            http_client_reused=getattr(client, "http_client_reused", False),
             reported_model=data.get("modelVersion") or data.get("model"),
             effective_effort=api_effort or None,
             requested_effort=b.effort or None,

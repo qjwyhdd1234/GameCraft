@@ -145,15 +145,26 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
     critic = record.get("critic") if isinstance(record.get("critic"), dict) else {}
     speed = str(record.get("speed") or "fast")
 
-    if status == "timeout":
+    telemetry = metrics.get("turnTelemetry")
+    category = telemetry.get("errorCategory") if isinstance(telemetry, dict) else None
+    interrupted = status in ("partial", "blocked", "error")
+    if status == "timeout" or (interrupted and category == "PROVIDER_TIMEOUT"):
+        partial_timeout = status == "partial"
         findings.append(
             {
-                "severity": "P0",
+                "severity": "P1" if partial_timeout else "P0",
                 "code": "turn_timeout",
-                "title": "本轮执行超时终止",
+                "title": "模型等待超时，本轮部分完成" if partial_timeout else "本轮执行超时终止",
                 "detail": err_msg[:360] or "CLI 或模型通道超时",
             }
         )
+    elif interrupted and category in ("PROVIDER_QUOTA", "PROVIDER_RATE_LIMIT"):
+        findings.append({
+            "severity": "P1",
+            "code": category.lower(),
+            "title": "模型服务额度不足" if category == "PROVIDER_QUOTA" else "模型服务请求过于频繁",
+            "detail": err_msg[:360] or "模型服务未接受请求，未自动重试。",
+        })
     elif status == "error" or err_msg:
         findings.append(
             {

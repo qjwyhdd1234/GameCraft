@@ -158,9 +158,10 @@ class RuntimeDelivery(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.2)
                 async for ev in super().run_turn(session,req):
                     yield ev
-        with self.subTest(limit='deadline'), patch.object(loop,'_TURN_SEC',.08):
+        with self.subTest(limit='deadline'), patch.object(loop,'_MODEL_IDLE_SEC',.08):
             r=await self.run_case(provider_adapter=Delayed([[dict(type='text',text='TOO LATE')]]))
             self.assertNotEqual(r["status"],"answered")
+        self.a.policy_store.save({"max_tokens_per_turn":600000})
         a = _ScriptedNativeAdapter([[{"type":"usage","in":600001,"out":10},
                          dict(type="tool_call",callId="x",name="project.read",args={"path":"notes.txt"})],
                          [dict(type="text",text="budget overshoot")]])
@@ -181,7 +182,7 @@ class RuntimeDelivery(unittest.IsolatedAsyncioTestCase):
             [dict(type="tool_call", callId="write2", name="project__create",
                   args={"path": "late.txt", "content": "late"})],
         ])
-        with patch.object(loop, "_TURN_SEC", 0.6):
+        with patch.object(loop, "_MODEL_IDLE_SEC", 0.6):
             result = await self.run_case(provider_adapter=adapter)
         self.assertEqual(result["status"], "partial")
         self.assertTrue(result["undoable"])

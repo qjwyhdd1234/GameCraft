@@ -14,7 +14,6 @@ import {
   Copy,
   FileCode2,
   FolderOpen,
-  Gauge,
   GitBranch,
   History,
   ImagePlus,
@@ -33,6 +32,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  SquareTerminal,
   ThumbsUp,
   Undo2,
   Users,
@@ -49,7 +49,7 @@ import {
   type GameCraftDragItem,
 } from "../dragBridge";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import { ModelPicker } from "./ModelPicker";
+import { CodexModelReasoningPicker } from "./CodexModelReasoningPicker";
 import { PopoverMenu } from "./PopoverMenu";
 import { resolveModelEffortSpec } from "./VendorIcon";
 import type {
@@ -65,6 +65,7 @@ import type {
   LiveToolItem,
   ModelCatalogGroup,
   ModelTurnLiveState,
+  ModelCommentary,
   SearchFileItem,
   Session,
   Snapshot,
@@ -85,6 +86,7 @@ import {
   receiptTierInfo,
   reduceModelRuntimeEvent,
   requestTurnCancel,
+  sanitizeModelStreamDelta,
   statusLabel,
 } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
@@ -114,7 +116,7 @@ interface Props {
   attachedPicks: AttachedPickDraft[];
   mentionedFiles: string[];
   sending: boolean;
-  liveStatus: string;
+  liveStatus?: string;
   liveText: string;
   liveThinking?: string;
   liveTools: LiveToolItem[];
@@ -498,23 +500,6 @@ function DecisionCard({
   );
 }
 
-function ThinkingBlock({ text, live = false }: { text: string; live?: boolean }) {
-  const [open, setOpen] = useState(false);
-  if (!text.trim()) return null;
-  return (
-    <div className={`ag-thought ${live ? "live" : ""}`}>
-      <button type="button" className="ag-thought-toggle" onClick={() => setOpen((v) => !v)}>
-        <Sparkles size={12} className="ag-thought-ico" />
-        <span>{live ? "正在深度思考…" : `思考过程 · ${text.length} 字`}</span>
-        <span className={`tool-timeline-chevron ${open ? "open" : ""}`}>
-          <ChevronRight size={12} />
-        </span>
-      </button>
-      {open && <div className="ag-thought-body">{text}</div>}
-    </div>
-  );
-}
-
 function cleanStepDetail(label: string, detail?: string, summary?: string): string {
   let text = (detail || summarizeToolOutput(summary) || "").trim();
   if (!text) return "";
@@ -538,6 +523,120 @@ function cleanStepDetail(label: string, detail?: string, summary?: string): stri
   return text;
 }
 
+// Shared by the live conversation and the saved, expandable timeline.
+function actionCaption(group: (LiveToolItem | ToolEventItem)[]) {
+  const failed = group.filter(a => "status" in a ? a.status === "err" : !a.ok).length;
+  const item = group[0];
+  if (!item) return "";
+  if (group.length > 1) {
+    return failed ? group.length + " 项操作，" + failed + " 项未通过" : "已完成 " + group.length + " 项操作";
+  }
+  const label = item.detail || describeToolAction(item.tool).label;
+  if (failed) return label + "未通过";
+  switch (item.tool) {
+    case "project.read": case "project.read_range": case "project.read_many": return "已读取项目文件";
+    case "project.patch": case "project.replace_file": return "已编辑项目文件";
+    case "project.create": return "已创建项目文件";
+    case "project.list": return "已查看项目目录";
+    case "project.search": return "已搜索项目文件";
+    default: return "已执行 · " + label;
+  }
+}
+
+function TurnActivity({ label, state, actions, model }: {
+  label: string; state: ModelTurnLiveState | null; actions: LiveToolItem[]; model: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const regionId = React.useId();
+  if (!label && !open) return null;
+  if (label === "正在停止") return <div className="gc-turn-activity" role="status" data-testid="turn-activity">{label}</div>;
+  // Only user-visible commentary and host tool events enter the disclosure.
+  // A connection event is not an explanation of what the model is thinking.
+  const rows: React.ReactNode[] = [];
+  if (open) {
+    const steps = [...actions];
+    const unmatched = actions.filter(a => a.status === "running");
+    for (const call of state?.activeModelTools ?? []) {
+      const index = unmatched.findIndex(a => a.id === call.id || a.tool === call.name);
+      if (index >= 0) unmatched.splice(index, 1);
+      else steps.push({id:call.id, tool:call.name, status:"running"});
+    }
+    let cursor = 0;
+    const appendActions = (end: number) => {
+      while (cursor < Math.min(steps.length, end)) {
+        const a = steps[cursor++];
+        const status = a.status === "running" ? "进行中" : a.status === "ok" ? "完成" : "未通过";
+        const summary = a.summary && summarizeToolOutput(sanitizeModelStreamDelta(a.summary));
+        rows.push(<li key={"action-" + (a.id || cursor)} className={"gc-step-" + a.status}>
+          <div><strong>{sanitizeModelStreamDelta(a.detail || describeToolAction(a.tool).label)}</strong>
+            <small>{status}{a.duration_sec != null && " · " + fmtDuration(a.duration_sec)}</small></div>
+          {summary && <p>{summary}</p>}
+        </li>);
+      }
+    };
+    for (const note of state?.modelCommentary ?? []) {
+      if (Number.isSafeInteger(note.afterTools)) appendActions(note.afterTools ?? 0);
+      const text = sanitizeModelStreamDelta(note.text);
+      if (text) rows.push(<li key={"note-" + note.step} className="gc-step-note">{text}</li>);
+    }
+    appendActions(steps.length);
+  }
+  return <div className="gc-activity-disclosure">
+    <button type="button" className="gc-turn-activity" data-testid="turn-activity"
+      aria-expanded={open} aria-controls={open ? regionId : undefined} onClick={() => setOpen(v => !v)}>
+      {label === "正在执行" && <SquareTerminal size={15} aria-hidden="true" />}
+      <span>{label || "本轮步骤"}</span>
+      {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+    </button>
+    {open && <section id={regionId} data-testid="activity-steps" className="gc-step-list" aria-label="本轮步骤">
+      {model && <header>{model}</header>}
+      {rows.length ? <ol>{rows}</ol> : <p>尚无公开步骤。模型发出说明或调用工具后会在这里显示。</p>}
+    </section>}
+  </div>;
+}
+
+function ModelUpdates({ notes, actions = [], live = false }: {
+  notes?: ModelCommentary[]; actions?: (LiveToolItem | ToolEventItem)[]; live?: boolean;
+}) {
+  const lines = Array.isArray(notes) ? notes : [];
+  if (!lines.length && !(live && actions.length)) return null;
+  const blocks: React.ReactNode[] = [];
+  let offset = 0;
+  function showActions(until: number) {
+    if (until <= offset) return;
+    const group = actions.slice(offset, until);
+    const active = group.some(a => "status" in a && a.status === "running");
+    // The single activity line owns in-flight tools, including parallel batches.
+    if (live && active) { offset = until; return; }
+    blocks.push(
+      <details key={`tools-${offset}`} className="gc-inline-actions">
+        <summary><SquareTerminal size={15} aria-hidden="true" />{actionCaption(group)}</summary>
+        {group.map((item, i) => {
+          const state = "status" in item ? item.status : item.ok ? "ok" : "err";
+          return <div key={i}>
+            <span>{state === "running" ? "进行中" : state === "ok" ? "完成" : "未通过"} · {item.detail || describeToolAction(item.tool).label}</span>
+            {item.summary && <span>{sanitizeModelStreamDelta(summarizeToolOutput(item.summary))}</span>}
+          </div>;
+        })}
+      </details>
+    );
+    offset = until;
+  }
+  for (const note of lines) {
+    if (typeof note?.text !== "string") continue;
+    if (Number.isSafeInteger(note.afterTools)) showActions(Math.min(actions.length, note.afterTools ?? 0));
+    blocks.push(<p key={note.step}>{sanitizeModelStreamDelta(note.text)}</p>);
+  }
+  showActions(actions.length);
+  if (!blocks.length) return null;
+  return (
+    <div className="gc-model-updates" aria-live={live ? "polite" : "off"} aria-relevant="additions"
+      data-testid="model-updates">
+      {blocks}
+    </div>
+  );
+}
+
 function ToolTimeline({
   events,
   defaultOpen = false,
@@ -556,34 +655,17 @@ function ToolTimeline({
     if (defaultOpen) setOpen(true);
   }, [defaultOpen]);
 
-  const okCount = events.filter((e) => e.ok).length;
-  const errCount = events.length - okCount;
   const totalToolSec = events.reduce((acc, e) => acc + (typeof e.duration_sec === "number" ? e.duration_sec : 0), 0);
-  const last = events[events.length - 1];
-  const lastMeta = last ? describeToolAction(last.tool) : null;
-  const lastPreviewDetail = last && lastMeta ? cleanStepDetail(lastMeta.label, last.detail, last.summary) : "";
   const maxVisible = 6;
   const hiddenCount = !showAll && events.length > maxVisible ? events.length - maxVisible : 0;
   const visibleSlice = hiddenCount > 0 ? events.slice(hiddenCount) : events;
 
   return (
     <div className={`ag-activity ${open ? "open" : ""}`}>
-      <button type="button" className="ag-activity-head" onClick={() => setOpen((v) => !v)}>
-        <span className={`dc-activity-dot ${errCount > 0 ? "err" : "ok"}`} aria-hidden="true" />
-        <span className="ag-activity-title">
-          {titlePrefix ? `${titlePrefix} · ` : ""}已执行 {events.length} 步操作
-          {errCount > 0 ? <span className="ag-activity-err">（{errCount} 项异常）</span> : null}
-          {totalToolSec > 0 ? <span className="ag-activity-meta mono"> · {fmtDuration(totalToolSec)}</span> : null}
-        </span>
-        {!open && lastMeta && (
-          <span className="ag-activity-preview">
-            {lastMeta.label}
-            {lastPreviewDetail ? ` · ${lastPreviewDetail}` : ""}
-          </span>
-        )}
-        <span className={`tool-timeline-chevron ${open ? "open" : ""}`} style={{ marginLeft: open ? "auto" : 2 }}>
-          <ChevronRight size={12} />
-        </span>
+      <button type="button" className="ag-activity-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <SquareTerminal size={15} aria-hidden="true" />
+        <span>{titlePrefix && titlePrefix + " · "}{actionCaption(events)}</span>
+        {open && totalToolSec > 0 && <span className="ag-activity-meta mono">{fmtDuration(totalToolSec)}</span>}
       </button>
       <div className={`tool-timeline-collapse ${open ? "open" : ""}`}>
         <div>
@@ -725,6 +807,7 @@ function modelSummary(metrics: TurnMetrics) {
 
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
   const attempts = Array.isArray(metrics.attempts) ? metrics.attempts.length : metrics.attempts;
+  const isAgy = metrics.provider === "cli_agy";
   const hasTokens = metrics.totalTokens != null || metrics.inputTokens != null || metrics.outputTokens != null;
   const costStr = fmtUsd(metrics.costUsd);
   const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
@@ -748,6 +831,15 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
       </span>
       {attempts != null && <span>尝试 {attempts} 次</span>}
       {metrics.validResponses != null && <span>有效响应 {metrics.validResponses} 次</span>}
+      {metrics.transportStats && <>
+        <span title="GameCraft 各步发送的系统和任务文本长度，不含图片、CLI 额外上下文与内部重试。服务端报告的 Token 包含其上下文。">
+          请求正文 {metrics.transportStats.sentChars.toLocaleString()} 字符
+        </span>
+        {metrics.transportStats.processReuses > 0 && <span>模型进程复用 {metrics.transportStats.processReuses} 次</span>}
+        {metrics.transportStats.reusedChars > 0 && <span>少发 {metrics.transportStats.reusedChars.toLocaleString()} 字符</span>}
+        {metrics.transportStats.httpClientReuses > 0 && <span>HTTP 客户端复用 {metrics.transportStats.httpClientReuses} 次</span>}
+        {metrics.transportStats.loginReuses > 0 && <span>复用登录检查 {metrics.transportStats.loginReuses} 次</span>}
+      </>}
       {metrics.outerCliCalls != null && <span>CLI 调用 {metrics.outerCliCalls} 次</span>}
       {metrics.cacheHitPct != null && (
         <span className="ag-tel-item mono" title={savedStr ? "节省 ≈ " + savedStr : undefined}>
@@ -755,11 +847,14 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
         </span>
       )}
       {hasTokens && (
-        <span className="ag-tel-item mono">
-          {metrics.totalTokens != null && "总计 " + fmtTokens(metrics.totalTokens)}
-          {metrics.inputTokens != null && " 输入 " + fmtTokens(metrics.inputTokens)}
-          {metrics.outputTokens != null && " 输出 " + fmtTokens(metrics.outputTokens)}
-          {(metrics.thinkingTokens ?? 0) > 0 && " 思 " + fmtTokens(metrics.thinkingTokens)}
+        <span className="ag-tel-item mono" title={isAgy ? "通道报告取自 CLI 用量。缓存读取单列，推理已含在输出中。各次请求的输入会累计，不能直接换算成费用。" : undefined}>
+          {metrics.totalTokens != null && (isAgy ? "通道报告 " : "总计 ") + fmtTokens(metrics.totalTokens)}
+          {isAgy && metrics.uncachedInputTokens != null
+            ? " · 未缓存输入 " + fmtTokens(metrics.uncachedInputTokens)
+            : metrics.inputTokens != null && " · 输入 " + fmtTokens(metrics.inputTokens)}
+          {metrics.cacheReadTokens != null && metrics.cacheReadTokens > 0 && " · 缓存读取 " + fmtTokens(metrics.cacheReadTokens)}
+          {metrics.outputTokens != null && " · 输出 " + fmtTokens(metrics.outputTokens)}
+          {(metrics.thinkingTokens ?? 0) > 0 && (isAgy ? "（含推理 " : "（推理 ") + fmtTokens(metrics.thinkingTokens) + "）"}
         </span>
       )}
       {metrics.durationSec != null && (
@@ -787,17 +882,6 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
   );
 }
 
-const ElapsedTimer = React.memo(function ElapsedTimer({ active }: { active: boolean }) {
-  const [sec, setSec] = useState(0);
-  useEffect(() => {
-    if (!active) { setSec(0); return; }
-    const start = Date.now();
-    const t = window.setInterval(() => setSec(Math.floor((Date.now() - start) / 1000)), 1000);
-    return () => window.clearInterval(t);
-  }, [active]);
-  return <>{String(Math.floor(sec / 60)).padStart(2, "0")}:{String(sec % 60).padStart(2, "0")}</>;
-});
-
 export const ChatPane: React.FC<Props> = ({
   projectId,
   platformLabel,
@@ -820,14 +904,8 @@ export const ChatPane: React.FC<Props> = ({
   attachedPicks,
   mentionedFiles,
   sending,
-  liveStatus,
   liveText,
-  liveThinking = "",
   liveTools,
-  liveStages = [],
-  liveRoute = null,
-  liveGate = null,
-  liveCritic = null,
   liveSteers = [],
   turnPhase = "idle",
   turnMeta = null,
@@ -926,7 +1004,6 @@ export const ChatPane: React.FC<Props> = ({
   const dragDepthRef = useRef(0);
   const prevScrollTopRef = useRef(0);
   const lastDraftSessionRef = useRef<string>("");
-  const [showAllLiveTools, setShowAllLiveTools] = useState(false);
   const [localModelState, setLocalModelState] = useState<ModelTurnLiveState>(() =>
     createInitialModelTurnLiveState()
   );
@@ -966,8 +1043,37 @@ export const ChatPane: React.FC<Props> = ({
         ? localModelState
         : null;
 
+  const stopping = Boolean(turnMeta?.stopping || turnPhase === "stopping" ||
+    [effectiveModelState?.cancelState, localModelState.cancelState].some(c => c === "requested" || c === "stopping"));
+  const hasNarration = Boolean(effectiveModelState?.modelCommentary?.length);
+  const runningTool = liveTools.find(item => item.status === "running");
+  const executing = !!runningTool || !!effectiveModelState?.activeModelTools?.length ||
+    turnPhase === "tool_running" || turnPhase === "rendering" ||
+    effectiveModelState?.modelState === "tool_running" || effectiveModelState?.modelState === "verifying";
+  const finished = ["error", "completed", "cancelled"].includes(effectiveModelState?.modelState ?? "") ||
+    effectiveModelState?.cancelState === "stopped";
+  const awaitingUser = turnPhase === "waiting_user" || !!liveIntentResolution?.pendingOperationId ||
+    !!liveIntentResolution?.operationReceipt?.pendingApproval;
+  // Public text takes visual precedence while it is arriving. A pause can restore
+  // the transient status, but never creates an assistant message or a tool call.
+  const lastNote = effectiveModelState?.modelCommentary?.at(-1);
+  const incomingText = liveText || effectiveModelState?.streamedText || effectiveModelState?.answerDraft ||
+    (lastNote && (lastNote.afterTools ?? 0) === liveTools.length ? lastNote.text : "");
+  const [pausedText, setPausedText] = useState("");
+  const active = sending && !finished && !awaitingUser;
+  useEffect(() => {
+    if (!active || !incomingText || executing || stopping) {
+      setPausedText("");
+      return;
+    }
+    const timer = window.setTimeout(() => setPausedText(incomingText), 1100);
+    return () => window.clearTimeout(timer);
+  }, [active, incomingText, executing, stopping, streamRequestId]);
+  const activity = !active ? "" : stopping ? "正在停止" : executing ? "正在执行" :
+    incomingText && pausedText !== incomingText ? "" : "正在思考";
+
   const streamNode = useRef<HTMLDivElement>(null);
-  const hasStreamText = !!(liveText || effectiveModelState?.streamedText);
+  const hasStreamText = !!(liveText || effectiveModelState?.streamedText || effectiveModelState?.answerDraft);
   useEffect(() => {
     const node = streamNode.current;
     if (!streamRequestId || !sending || !hasStreamText || !node || typeof IntersectionObserver === "undefined") return;
@@ -1005,9 +1111,6 @@ export const ChatPane: React.FC<Props> = ({
     }
   }, [speed, showAdvancedBar, mode]);
 
-  useEffect(() => {
-    if (!sending) setShowAllLiveTools(false);
-  }, [sending]);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const msgNodeMapRef = useRef<Record<string, HTMLDivElement | null>>({});
@@ -1269,7 +1372,8 @@ export const ChatPane: React.FC<Props> = ({
     if (stickToBottomRef.current) {
       scheduleScrollBottom();
     }
-  }, [activeSession?.id, messages, liveStatus, liveTools.length, liveStages.length, liveThinking.length, liveText.length]);
+  }, [activeSession?.id, messages, activity, liveTools.length, liveText.length,
+      effectiveModelState?.modelCommentary, effectiveModelState?.answerDraft, effectiveModelState?.streamedText.length]);
 
   useEffect(() => {
     if (sending) {
@@ -1610,6 +1714,39 @@ export const ChatPane: React.FC<Props> = ({
     };
   }, [messages]);
 
+  // The composer owns stop/steering while the model speaks. Keep approvals,
+  // failures and undo controls visible, but never repeat a verified receipt.
+  const latestMessage = messages.at(-1);
+  const inlineReceipt = latestMessage?.role === "assistant" && latestMessage.meta?.modelCommentary?.length
+    ? receiptForDisplay(latestMessage) : null;
+  const bannerReceipt = liveIntentResolution?.operationReceipt;
+  const redundantBanner = !liveIntentResolution?.pendingOperationId &&
+    !liveIntentResolution?.constraintConflicts?.length && (
+      ((liveIntentResolution?.strategy === "agent_direct" || liveIntentResolution?.strategy === "runtime") &&
+        ((sending && bannerReceipt?.status === "executing") ||
+          (bannerReceipt?.status === "answered" && !bannerReceipt.hostSummary && !bannerReceipt.undoable)) &&
+        bannerReceipt.mutated === false && !bannerReceipt.pendingOperationId && !bannerReceipt.pendingApproval &&
+        !bannerReceipt.conflictDiagnostics && !liveIntentResolution.spokenPlan) ||
+      (sending && !bannerReceipt && liveIntentResolution?.strategy === "execute_with_checkpoint" &&
+        !liveIntentResolution.spokenPlan && !liveIntentResolution.systemHint) ||
+      (liveIntentResolution?.strategy === "runtime" && !!inlineReceipt?.operationId &&
+        bannerReceipt?.operationId === inlineReceipt.operationId &&
+        bannerReceipt.turnId === inlineReceipt.turnId && bannerReceipt.projectId === inlineReceipt.projectId &&
+        bannerReceipt.sessionId === inlineReceipt.sessionId && !bannerReceipt.pendingApproval &&
+        !bannerReceipt.pendingOperationId && !bannerReceipt.conflictDiagnostics &&
+        bannerReceipt.status === inlineReceipt.status && ["committed", "completed"].includes(bannerReceipt.status) &&
+        bannerReceipt.mutationStatus === "verified" && inlineReceipt.mutationStatus === "verified")
+    );
+
+  // Send a new request through the selected model. Never replay a tool call or an approval.
+  const lastMessage = displayEntries[displayEntries.length - 1]?.msg;
+  const lastReceipt = lastMessage && receiptForDisplay(lastMessage);
+  const canResume = !sending && !!activeSession && activeSession.project_id === projectId &&
+    lastMessage?.session_id === activeSession.id && lastMessage.role !== "user" &&
+    !!lastReceipt?.turnId && lastReceipt.sessionId === activeSession.id && lastReceipt.projectId === projectId &&
+    ["partial", "cancelled", "interrupted"].includes(String(lastReceipt.status)) &&
+    !["unknown", "undone"].includes(String(lastReceipt.mutationStatus));
+
   const prevUserByIdx = useMemo(() => {
     const map: Array<ChatMessage | undefined> = new Array(displayEntries.length);
     let lastUser: ChatMessage | undefined;
@@ -1927,7 +2064,7 @@ export const ChatPane: React.FC<Props> = ({
           }}
         >
         <div className="chat-feed-inner" ref={feedInnerRef}>
-        {messages.length === 0 && (
+        {messages.length === 0 && !sending && (
           <div className="welcome-wrap minimal">
             <img src="/icon.png" alt="GameCraft" className="welcome-hero-icon" />
             <div className="welcome-title">今天想先打磨哪部分？</div>
@@ -2219,6 +2356,8 @@ export const ChatPane: React.FC<Props> = ({
             const toneClass = neutralNotice ? "is-neutral" : isWarn ? "is-warn" : "is-danger";
             const prevUser = prevUserByIdx[idx];
             return (
+              <React.Fragment key={entryKey}>
+              <ModelUpdates notes={m.meta?.modelCommentary} actions={m.tool_events} />
               <div
                 key={entryKey}
                 ref={(el) => {
@@ -2278,7 +2417,7 @@ export const ChatPane: React.FC<Props> = ({
                     {sysText}
                   </div>
                 )}
-                {m.tool_events && m.tool_events.length > 0 && (
+                {!m.meta?.modelCommentary?.length && m.tool_events && m.tool_events.length > 0 && (
                   <ToolTimeline events={m.tool_events} defaultOpen={false} />
                 )}
                 {(canShowUndo || isSavedUnbound || (!sending && (prevUser || receiptStatus === "failed"))) && (
@@ -2404,6 +2543,7 @@ export const ChatPane: React.FC<Props> = ({
                   </div>
                 )}
               </div>
+              </React.Fragment>
             );
           })() : (
             <div
@@ -2413,7 +2553,7 @@ export const ChatPane: React.FC<Props> = ({
               }}
               className={`msg-block assistant ag-assistant-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
             >
-              {m.meta?.thinking && <ThinkingBlock text={m.meta.thinking} />}
+              <ModelUpdates notes={m.meta?.modelCommentary} actions={m.tool_events} />
 
               {m.meta?.deliverable && (() => {
                 const d = m.meta.deliverable!;
@@ -2556,11 +2696,11 @@ export const ChatPane: React.FC<Props> = ({
                 );
               })()}
 
-              {m.tool_events && m.tool_events.length > 0 && (
+              {!m.meta?.modelCommentary?.length && m.tool_events && m.tool_events.length > 0 && (
                 <ToolTimeline
                   events={m.tool_events}
                   titlePrefix={isPureMcpSync ? "Gemini 网页同步" : ""}
-                  defaultOpen={idx === displayEntries.length - 1 || (idx >= displayEntries.length - 3 && m.tool_events.length <= 6)}
+                  defaultOpen={false}
                 />
               )}
 
@@ -2718,7 +2858,7 @@ export const ChatPane: React.FC<Props> = ({
                 const mutLabel = mutationStatusLabel(mutationStatus);
                 const covLabel = goalCoverageLabel(goalCoverage);
                 const tier = !isUndone ? receiptTierInfo(receipt, receiptStatus) : null;
-                return (
+                const card = (
                   <div
                     data-testid="message-receipt-card"
                     data-receipt-status={receiptStatus || "none"}
@@ -3015,6 +3155,16 @@ export const ChatPane: React.FC<Props> = ({
                     )}
                   </div>
                 );
+                if (hasModelText && !!m.meta?.modelCommentary?.length && toneClass === "is-ok" &&
+                    !conflictDiagnostics && !showReason && !receipt?.pendingApproval && !isWaitingApproval &&
+                    !receipt?.visualComparison && !isSavedUnbound && mutationStatus === "verified" &&
+                    ["completed", "committed"].includes(receiptStatus)) {
+                  return <details className="gc-inline-actions">
+                    <summary>{canShowUndo ? "查看修改与撤销" : "查看修改"}</summary>
+                    {card}
+                  </details>;
+                }
+                return card;
               })()}
 
               {m.meta?.decision && (
@@ -3164,7 +3314,7 @@ export const ChatPane: React.FC<Props> = ({
 
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
-                  {m.meta?.workflow?.status && (
+                  {m.meta?.workflow?.status && m.meta.workflow.status !== "answered" && (
                     <span className="ag-tel-item" title={m.meta.workflow.runId}>
                       {statusLabel(m.meta.workflow.status, {
                         goalCoverage: m.meta.operationReceipt?.goalCoverage ?? m.meta.workflow.goalCoverage,
@@ -3175,7 +3325,12 @@ export const ChatPane: React.FC<Props> = ({
                     </span>
                   )}
                   {m.meta?.metrics || m.meta?.workflow?.metrics ? (
-                    <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
+                    m.meta.modelCommentary?.length || m.meta.workflow?.status === "answered" || m.meta.operationReceipt?.status === "answered" ? (
+                      <details className="gc-inline-actions">
+                        <summary>模型与用量</summary>
+                        <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
+                      </details>
+                    ) : <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
                   ) : (
                     <span className="ag-tel-item mono">{m.created_at?.slice(11, 16)}</span>
                   )}
@@ -3280,286 +3435,36 @@ export const ChatPane: React.FC<Props> = ({
           )
         )}
 
-        {sending && (() => {
-          const hiddenLiveCount = showAllLiveTools ? 0 : Math.max(0, liveTools.length - 5);
-          const visibleLiveTools = hiddenLiveCount > 0 ? liveTools.slice(-5) : liveTools;
-          const hasRailContent = liveStages.length > 0 || Boolean(liveThinking) || liveTools.length > 0;
-          const routeText = liveRoute
-            ? liveRoute.lane === "model_build"
-              ? "分步建模"
-              : liveRoute.lane === "micro_direct"
-              ? "极速直达"
-              : liveRoute.microFast
-              ? "极速微操"
-              : liveRoute.autoRouted
-              ? `自动 · ${liveRoute.resolved === "continuous" ? "持续" : "快速"}`
-              : liveRoute.resolved === "continuous"
-              ? "持续模式"
-              : "快速模式"
-            : "";
-          const hasMetaLine = Boolean(
-            (liveRoute && (liveRoute.domainShortLabel || routeText)) ||
-              liveGate ||
-              (liveCritic && (liveCritic.skipped || liveCritic.score !== undefined)) ||
-              liveSteers.length > 0
-          );
+        {canResume && (
+          <div className="msg-block assistant">
+            <button type="button" className="btn btn-sm"
+              disabled={!!input.trim() || attachedPicks.length > 0 || mentionedFiles.length > 0}
+              title="使用当前模型核对进度，仅继续未完成的部分"
+              onClick={() => onSend("请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。")}>
+              继续上次任务
+            </button>
+          </div>
+        )}
 
-          return (
-            <div className="msg-block assistant ag-assistant-msg">
-              <div className="dc-live-stream">
-                <div className="dc-live-head">
-                  <div className="dc-live-focus">
-                    <span className="dc-beacon" aria-hidden="true" />
-                    <span className="dc-live-focus-text">
-                      {turnPhase !== "idle" && turnPhase !== "sending" && /^(正在发送|正在等待后台接收|等待后台接收)/.test((liveStatus || "").trim())
-                        ? "任务已接收，正在等待模型…"
-                        : liveStatus || "正在执行任务…"}
-                    </span>
-                  </div>
-                  <div className="dc-live-controls">
-                    <span className="ag-live-timer mono">
-                      <ElapsedTimer active={sending} />
-                    </span>
-                    <button type="button" className="ag-stop-btn" onClick={handleStopWithCancelState}>
-                      <Square size={8} fill="currentColor" />{" "}
-                      {effectiveModelState?.cancelState === "stopping" || effectiveModelState?.cancelState === "requested"
-                        ? "正在停止..."
-                        : effectiveModelState?.cancelState === "stopped"
-                          ? "已停止"
-                          : "停止"}
-                    </button>
-                  </div>
-                </div>
-
-                {effectiveModelState && (
-                  effectiveModelState.protocol ||
-                  effectiveModelState.modelId ||
-                  effectiveModelState.currentTool ||
-                  effectiveModelState.verificationState ||
-                  effectiveModelState.cancelState !== "idle" ||
-                  effectiveModelState.errorCategory
-                ) && (
-                  <div className="dc-live-meta" data-testid="model-runtime-bar">
-                    {(effectiveModelState.protocol || effectiveModelState.modelId) && (
-                      <span className="dc-meta-item mono" data-testid="model-runtime-protocol">
-                        {[effectiveModelState.protocol, effectiveModelState.modelId].filter(Boolean).join(" · ")}
-                      </span>
-                    )}
-                    {effectiveModelState.currentTool && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="model-runtime-tool">
-                          工具：{effectiveModelState.currentTool}
-                        </span>
-                      </>
-                    )}
-                    {effectiveModelState.toolProgress && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="model-runtime-progress">
-                          {effectiveModelState.toolProgress}
-                        </span>
-                      </>
-                    )}
-                    {effectiveModelState.verificationState && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="model-runtime-verify">
-                          验证：{effectiveModelState.verificationState}
-                        </span>
-                      </>
-                    )}
-                    {effectiveModelState.cancelState !== "idle" && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="model-runtime-cancel">
-                          {effectiveModelState.cancelState === "requested" || effectiveModelState.cancelState === "stopping"
-                            ? "正在停止..."
-                            : effectiveModelState.cancelState === "stopped"
-                              ? "已停止"
-                              : "停止失败"}
-                        </span>
-                      </>
-                    )}
-                    {effectiveModelState.errorCategory && effectiveModelState.modelState === "error" && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="model-runtime-error">
-                          {effectiveModelState.errorCategory}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {hasMetaLine && (
-                  <div className="dc-live-meta">
-                    {liveRoute?.domainShortLabel && (
-                      <span
-                        className="dc-meta-item"
-                        title={liveRoute.domainLabel ? `当前专属工作流：${liveRoute.domainLabel}` : ""}
-                      >
-                        <span className="dc-meta-dot accent" />
-                        {liveRoute.domainShortLabel}
-                        {liveRoute.domainLocked ? " · 锁定" : ""}
-                      </span>
-                    )}
-                    {liveRoute?.domainShortLabel && routeText && <span className="dc-meta-sep">·</span>}
-                    {routeText && (
-                      <span className="dc-meta-item" title={liveRoute?.reason || ""}>
-                        {routeText}
-                      </span>
-                    )}
-                    {liveGate && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item">
-                          <span
-                            className={`dc-meta-dot ${
-                              liveGate.status === "passed" ? "ok" : liveGate.status === "checking" ? "accent" : "warn"
-                            }`}
-                          />
-                          {liveGate.detail}
-                        </span>
-                      </>
-                    )}
-                    {liveCritic && liveCritic.skipped ? (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item" data-testid="live-critic-skipped">
-                          <span className="dc-meta-dot" />
-                          独立评审跳过
-                        </span>
-                      </>
-                    ) : liveCritic && liveCritic.score !== undefined && (
-                      <>
-                        <span className="dc-meta-sep">·</span>
-                        <span className="dc-meta-item">
-                          <span className={`dc-meta-dot ${liveCritic.pass ? "ok" : "warn"}`} />
-                          评审 {liveCritic.score}/10
-                        </span>
-                      </>
-                    )}
-                    {liveSteers.map((st, si) => {
-                      const entry: LiveSteerEntry = typeof st === "string"
-                        ? { id: String(si), text: st, state: "queued", queuedAtMs: 0 }
-                        : st;
-                      return (
-                        <React.Fragment key={entry.id || si}>
-                          <span className="dc-meta-sep">·</span>
-                          <span className={`dc-meta-item gc-steer-chip state-${entry.state}`} data-testid={`live-steer-${entry.state}`}>
-                            {entry.state === "applied" ? "已应用调整" : "已收到调整"}：{entry.text.slice(0, 26)}
-                          </span>
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {hasRailContent && (
-                  <div className="dc-rail">
-                    {liveStages.length > 0 && (
-                      <div className="dc-stage-list">
-                        {liveStages.map((st) => (
-                          <div key={st.id} className={`ag-stage-item ${st.status}`}>
-                            <span className={`ag-stage-mark ${st.status}`}>
-                              {st.status === "done" ? (
-                                <Check size={9} strokeWidth={3} />
-                              ) : st.status === "in_progress" ? (
-                                <Loader2 size={9} className="spin" />
-                              ) : st.status === "warn" ? (
-                                "!"
-                              ) : (
-                                st.index
-                              )}
-                            </span>
-                            <span className="ag-stage-title">{st.title}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {liveThinking && <ThinkingBlock text={liveThinking} live />}
-
-                    {liveTools.length > 0 && (
-                      <div className="ag-live-steps">
-                        {hiddenLiveCount > 0 && (
-                          <button
-                            type="button"
-                            className="ag-live-more"
-                            onClick={() => setShowAllLiveTools(true)}
-                          >
-                            展开更早的 {hiddenLiveCount} 步操作（共 {liveTools.length} 步）
-                          </button>
-                        )}
-                        {showAllLiveTools && liveTools.length > 5 && (
-                          <button
-                            type="button"
-                            className="ag-live-more"
-                            onClick={() => setShowAllLiveTools(false)}
-                          >
-                            收起早期步骤，仅看最近 5 步
-                          </button>
-                        )}
-                        <div className="ag-step-rail">
-                          {visibleLiveTools.map((t, i) => {
-                            const meta = describeToolAction(t.tool);
-                            const sum = t.status === "err" ? summarizeToolOutput(t.summary) : "";
-                            const detailText = cleanStepDetail(meta.label, t.detail, sum);
-                            return (
-                              <div key={t.id || i} className={`ag-step-row ${t.status}`}>
-                                <div className="ag-step-main">
-                                  <span className={`ag-step-dot ${t.status}`}>
-                                    {t.status === "running" ? (
-                                      <Loader2 size={9} className="spin" />
-                                    ) : t.status === "ok" ? (
-                                      <Check size={9} strokeWidth={3} />
-                                    ) : (
-                                      <X size={9} strokeWidth={3} />
-                                    )}
-                                  </span>
-                                  <span className="ag-step-ico">{meta.icon}</span>
-                                  <span className="ag-step-label">{meta.label}</span>
-                                  {detailText && (
-                                    <span className="ag-step-detail mono" title={detailText}>
-                                      {detailText}
-                                    </span>
-                                  )}
-                                  <span className="ag-step-dur mono">
-                                    {t.status === "running"
-                                      ? "运行中"
-                                      : typeof t.duration_sec === "number"
-                                      ? fmtDuration(t.duration_sec)
-                                      : ""}
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {(liveText || effectiveModelState?.streamedText) ? (
-                <div ref={streamNode} className="dc-live-md-wrap" data-testid="model-streamed-text">
+        {sending && (hasNarration || hasStreamText || !!activity || liveTools.length > 0) && (
+          <div className="msg-block assistant ag-assistant-msg">
+            <ModelUpdates notes={effectiveModelState?.modelCommentary} actions={liveTools} live />
+            {hasStreamText && (
+              <div ref={streamNode} className="dc-live-md-wrap" data-testid="model-streamed-text">
+                {effectiveModelState?.answerDraft && !liveText && !effectiveModelState.streamedText ? (
+                  <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{effectiveModelState.answerDraft}</span>
+                ) : (
                   <MarkdownRenderer
                     text={liveText || effectiveModelState?.streamedText || ""}
                     onClickFileLink={handleFileLinkClick}
                   />
-                  <span className="dc-stream-caret" aria-hidden="true" />
-                </div>
-              ) : liveTools.length === 0 ? (
-                <div className="thinking-skeleton" aria-hidden="true">
-                  <div className="shimmer-box" style={{ width: "82%" }} />
-                  <div className="shimmer-box" style={{ width: "60%" }} />
-                </div>
-              ) : null}
-            </div>
-          );
-        })()}
+                )}
+              </div>
+            )}
+            {active && <TurnActivity key={JSON.stringify([activeSession?.id, streamRequestId])}
+              label={activity} state={effectiveModelState} actions={liveTools} model={model} />}
+          </div>
+        )}
           <div ref={endRef} />
           </div>
         </div>
@@ -3576,7 +3481,7 @@ export const ChatPane: React.FC<Props> = ({
         >
           {sending && <span className="scroll-live-dot" aria-hidden="true" />}
           <ChevronDown size={13} />
-          <span>{sending ? "新内容生成中 · 回到底部" : "回到底部"}</span>
+          <span>回到底部</span>
         </button>
       </div>
 
@@ -3688,7 +3593,7 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {liveIntentResolution && (
+        {liveIntentResolution && !redundantBanner && (
           <IntentResolutionBanner
             resolution={liveIntentResolution}
             variant="chat"
@@ -3752,106 +3657,18 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {(sending || turnPhase !== "idle") && (() => {
-          const effectivePhase: TurnPhase =
-            turnMeta?.stopping || turnPhase === "stopping"
-              ? "stopping"
-              : turnPhase !== "idle"
-              ? turnPhase
-              : "sending";
-          const phaseLabelMap: Record<Exclude<TurnPhase, "idle">, string> = {
-            sending: "正在发送",
-            accepted: "任务已接收",
-            waiting_model: "正在等待模型",
-            tool_running: "正在执行工具",
-            rendering: "画布渲染确认中",
-            waiting_user: "等待确认",
-            stopping: "正在停止",
-          };
-          const phaseLabel = phaseLabelMap[effectivePhase];
-          const runningTool = [...liveTools].reverse().find((t) => t.status === "running");
-          const latestDoneTool = [...liveTools].reverse().find((t) => t.status === "ok" || t.status === "err");
-          const rawLiveStatus = (liveStatus || "").trim();
-          const isStalePreAckStatus =
-            effectivePhase !== "sending" &&
-            /^(正在发送|正在等待后台接收|等待后台接收)/.test(rawLiveStatus);
-          const isRedundantPhaseStatus =
-            rawLiveStatus === phaseLabel ||
-            rawLiveStatus === `${phaseLabel}…` ||
-            rawLiveStatus === `${phaseLabel}...`;
-          const filteredLiveStatus =
-            isStalePreAckStatus || isRedundantPhaseStatus ? "" : rawLiveStatus;
-          const activeDetail =
-            effectivePhase === "tool_running" && runningTool
-              ? `${describeToolAction(runningTool.tool).label}${runningTool.detail ? ` · ${runningTool.detail}` : ""}`
-              : turnMeta?.lastTool && effectivePhase === "tool_running"
-              ? turnMeta.lastTool
-              : filteredLiveStatus;
-          const recentOutcome =
-            turnMeta?.lastOutcome ||
-            (latestDoneTool
-              ? `${describeToolAction(latestDoneTool.tool).label}${latestDoneTool.status === "err" ? "失败" : "完成"}`
-              : "");
-          const steerEntries: LiveSteerEntry[] = liveSteers.map((st, idx) =>
-            typeof st === "string"
-              ? { id: String(idx), text: st, state: "queued", queuedAtMs: 0 }
-              : st
-          );
-          return (
-            <div
-              className={`gc-progress-bar phase-${effectivePhase}`}
-              data-testid="composer-progress-bar"
-              role="status"
-              aria-live="polite"
-            >
-              <div className="gc-progress-main">
-                <span className={`gc-progress-phase phase-${effectivePhase}`} data-testid="progress-bar-phase">
-                  <span className="gc-progress-dot" aria-hidden="true" />
-                  {phaseLabel}
+        {sending && liveSteers.length > 0 && (
+          <div className="gc-progress-steers" aria-live="polite">
+            {liveSteers.slice(-3).map((item, idx) => {
+              const se = typeof item === "string" ? {id: String(idx), text: item, state: "queued"} : item;
+              return (
+                <span key={se.id} className={`gc-steer-pill state-${se.state}`} data-testid={`progress-steer-${se.state}`}>
+                  {se.state === "applied" ? "已应用调整" : "已收到调整"}：{se.text.slice(0, 28)}
                 </span>
-                {activeDetail && activeDetail !== phaseLabel && (
-                  <span className="gc-progress-detail" data-testid="progress-bar-detail" title={activeDetail}>
-                    {activeDetail}
-                  </span>
-                )}
-                {recentOutcome && (
-                  <span className="gc-progress-outcome" data-testid="progress-bar-outcome" title={recentOutcome}>
-                    最近：{recentOutcome}
-                  </span>
-                )}
-              </div>
-              <div className="gc-progress-right">
-                <span className="gc-progress-timer mono" data-testid="progress-bar-timer">
-                  <ElapsedTimer active={sending} />
-                </span>
-                <button
-                  type="button"
-                  className="gc-progress-stop"
-                  data-testid="progress-bar-stop-btn"
-                  disabled={effectivePhase === "stopping"}
-                  onClick={onStop}
-                  title="立即停止派发新操作"
-                  aria-label={effectivePhase === "stopping" ? "正在停止" : "停止任务"}
-                >
-                  <Square size={9} fill="currentColor" /> {effectivePhase === "stopping" ? "停止中" : "停止"}
-                </button>
-              </div>
-              {steerEntries.length > 0 && (
-                <div className="gc-progress-steers" data-testid="progress-bar-steers">
-                  {steerEntries.slice(-3).map((se, idx) => (
-                    <span
-                      key={se.id || idx}
-                      className={`gc-steer-pill state-${se.state}`}
-                      data-testid={`progress-steer-${se.state}`}
-                    >
-                      {se.state === "applied" ? "已应用调整" : "已收到调整"}：{se.text.slice(0, 28)}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })()}
+              );
+            })}
+          </div>
+        )}
 
         {platformLabel && (
           <div className="gc-engine-bar">
@@ -3932,7 +3749,7 @@ export const ChatPane: React.FC<Props> = ({
             disabled={creatingWeb}
             placeholder={
               sending
-                ? "AI 执行中… 直接输入并按 Enter 实时插话纠偏…"
+                ? "补充要求，按 Enter 发送…"
                 : attachedPicks.length > 0
                 ? "描述对已选中 3D 位置或参考图的修改要求…"
                 : `发消息、拖入画布图片，或输入 / 快捷指令…`
@@ -3972,7 +3789,7 @@ export const ChatPane: React.FC<Props> = ({
                 {mode === "agent" && (
                   <div
                     className="speed-pill"
-                    title="自动：小改走快速省额度、大活自动切持续；快速：单轮极速+硬门禁；持续：分阶段推进+自动存档点+独立冷眼评审"
+                    title="切换任务模式。推理强度单独设置，快速模式也保留你选择的推理强度。"
                   >
                     {speedGlider.width > 0 && (
                       <span
@@ -4037,31 +3854,19 @@ export const ChatPane: React.FC<Props> = ({
 
           <div className="composer-bar">
             <div className="composer-bar-left">
-              <ModelPicker
+              <CodexModelReasoningPicker
                 groups={modelCatalog}
                 provider={provider}
                 model={model}
                 effort={displayEffort}
+                effortOptions={effortSpec.options}
                 loading={loadingCatalog}
-                onSelect={onSelectModel}
+                onSelectModel={onSelectModel}
+                onChangeEffort={onChangeEffort}
                 onRefresh={onRefreshCatalog}
                 onManageProviders={onManageProviders}
                 onSwitchToGeminiWeb={onSwitchToGeminiWeb}
               />
-              {effortSpec.supportsEffort && effortSpec.options.length > 0 && (
-                <PopoverMenu
-                  value={displayEffort}
-                  options={effortSpec.options}
-                  onChange={onChangeEffort}
-                  direction="up"
-                  prefixIcon={<Gauge size={11} color="var(--ink-3)" />}
-                  title={
-                    effortSpec.fixedEffort
-                      ? `当前模型思考强度：${displayEffort.toUpperCase()}（切换将自动匹配同系列变体）`
-                      : "调整当前模型的推理思考强度"
-                  }
-                />
-              )}
               <span
                 className="composer-model-routing"
                 title="模型根据用户目标、实时观察和工具契约自主选择能力与顺序，宿主只负责权限、工程范围、事务和验证"
@@ -4149,9 +3954,10 @@ export const ChatPane: React.FC<Props> = ({
                   <button
                     type="button"
                     className="composer-send-btn stop"
-                    onClick={onStop}
-                    title="立即终止模型与子进程"
-                    aria-label="停止执行"
+                    onClick={handleStopWithCancelState}
+                    disabled={stopping}
+                    title={stopping ? "正在停止" : "停止执行"}
+                    aria-label={stopping ? "正在停止" : "停止执行"}
                   >
                     <Square size={11} fill="currentColor" />
                   </button>

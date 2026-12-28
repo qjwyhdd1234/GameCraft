@@ -1756,6 +1756,7 @@ def finish(
             deliverable=artifact["deliverable"],
         )
     msg_meta = {
+        **({"modelCommentary": list(ctx["_modelCommentary"])} if ctx.get("_modelCommentary") else {}),
         "metrics": metrics,
         "workflow": data,
         "operationReceipt": receipt,

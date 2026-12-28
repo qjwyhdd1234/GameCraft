@@ -668,9 +668,7 @@ export default function App() {
   const [turnMeta, setTurnMeta] = useState<{ lastTool?: string; lastOutcome?: string; stopping?: boolean } | null>(null);
   const stopSentForRequestRef = useRef<Set<string>>(new Set());
   const userLeftWorkbenchRef = useRef<boolean>(false);
-  const [liveStatus, setLiveStatus] = useState("");
   const [liveText, setLiveText] = useState("");
-  const [liveThinking, setLiveThinking] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolItem[]>([]);
   const [modelRuntimeState, setModelRuntimeState] = useState<ModelTurnLiveState>(() =>
     createInitialModelTurnLiveState()
@@ -747,8 +745,6 @@ export default function App() {
   const [toastExiting, setToastExiting] = useState(false);
   const tokenBufRef = useRef<string>("");
   const tokenRafRef = useRef<number | null>(null);
-  const thinkingBufRef = useRef<string>("");
-  const thinkingRafRef = useRef<number | null>(null);
   const wsBackoffRef = useRef<number>(1500);
   const active3dModelPathRef = useRef<string>("");
   active3dModelPathRef.current = active3dModelPath || "";
@@ -2101,11 +2097,6 @@ export default function App() {
       window.clearTimeout(tokenRafRef.current);
       tokenRafRef.current = null;
     }
-    thinkingBufRef.current = "";
-    if (thinkingRafRef.current !== null) {
-      window.clearTimeout(thinkingRafRef.current);
-      thinkingRafRef.current = null;
-    }
     sendingRef.current = false;
     setSending(false);
     setTurnPhase("idle");
@@ -2116,9 +2107,7 @@ export default function App() {
       frameQueueRef.current.timer = null;
     }
     frameQueueRef.current.latest = null;
-    setLiveStatus("");
     setLiveText("");
-    setLiveThinking("");
     setLiveTools([]);
     setModelRuntimeState(createInitialModelTurnLiveState());
     setLiveStages([]);
@@ -2222,6 +2211,12 @@ export default function App() {
         if (sessId !== activeSessionIdRef.current) return;
         if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
             || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
+        if (data.type === "assistant_commentary" || data.type === "assistant_draft") {
+          if (data.source !== "model" || !eventRequest || eventRequest !== currentRequest.current) return;
+          if (data.text) markFirstModelText(eventRequest);
+          setModelRuntimeState((prev) => reduceModelRuntimeEvent(prev, data));
+          return;
+        }
         if (typeof data.type === "string" && MODEL_RUNTIME_EVENT_TYPES.has(data.type as any)) {
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId && (data.type === "model_text_delta" || data.type === "model_status" || data.type === "model_tool_call")) {
@@ -2245,11 +2240,6 @@ export default function App() {
           }
           if (ackReqId) markHostAck(ackReqId);
           setTurnPhase((prev) => (prev === "sending" ? "accepted" : prev));
-          setLiveStatus((prev) =>
-            !prev || prev.includes("正在发送") || prev.includes("等待后台接收")
-              ? "任务已接收，正在等待模型…"
-              : prev
-          );
           return;
         }
         if (data.type === "model_frame" && data.frameId) {
@@ -2453,23 +2443,9 @@ export default function App() {
         } else if (data.type === "intent_resolution" && data.resolution) {
           setLiveIntentResolution(data.resolution as IntentResolution);
         } else if (data.type === "status" || data.type === "progress") {
-          const progress = data.text || data.message || data.summary || data.stage || data.phase;
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markHostAck(reqId);
           setTurnPhase((prev) => (prev === "sending" || prev === "accepted" ? "waiting_model" : prev));
-          if (typeof progress === "string" && progress) setLiveStatus(progress);
-        } else if (data.type === "thinking") {
-          if (data.delta) {
-            thinkingBufRef.current += String(data.delta);
-            if (thinkingRafRef.current === null) {
-              thinkingRafRef.current = window.setTimeout(() => {
-                const chunk = thinkingBufRef.current;
-                thinkingBufRef.current = "";
-                thinkingRafRef.current = null;
-                if (chunk) setLiveThinking((prev) => (prev + chunk).slice(-4000));
-              }, 50);
-            }
-          }
         } else if (data.type === "token") {
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId && data.delta) {
@@ -2572,7 +2548,6 @@ export default function App() {
             refreshModels(curPid);
           }
         } else if (data.type === "workflow_route") {
-          setLiveStatus(data.reason || "模型正在选择所需能力，准备执行…");
           setLiveRoute({
             requested: data.requested || "auto",
             resolved: data.resolved || "fast",
@@ -2593,7 +2568,6 @@ export default function App() {
         } else if (data.type === "workflow_critic") {
           setLiveCritic(data.critic || null);
         } else if (data.type === "decision_card" && data.decision) {
-          setLiveStatus("等待你点击确认接下来的方案…");
         } else if (data.type === "checkpoint") {
           setWorkflowRefreshTick((n) => n + 1);
           showToast(`已创建安全存档点：${data.checkpoint?.label || data.checkpoint?.id || ""}`);
@@ -2629,7 +2603,6 @@ export default function App() {
             }
             return prev;
           });
-          setLiveStatus("已接收调整，正在按最新要求重新规划…");
         } else if (data.type === "steer_applied") {
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markSteerApplied(reqId);
@@ -2788,10 +2761,6 @@ export default function App() {
         window.clearTimeout(tokenRafRef.current);
         tokenRafRef.current = null;
       }
-      if (thinkingRafRef.current !== null) {
-        window.clearTimeout(thinkingRafRef.current);
-        thinkingRafRef.current = null;
-      }
       ws.close();
     };
   }, [activeSession?.id, wsReconnectTick]);
@@ -2924,7 +2893,6 @@ export default function App() {
       setTurnPhase("sending");
       setTurnMeta(null);
       setModelRuntimeState(createInitialModelTurnLiveState());
-      setLiveStatus(needsModel ? "正在读取当前画布…" : "正在发送…");
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
         window.requestAnimationFrame(() => markSendingPainted(requestId));
       } else {
@@ -2948,7 +2916,6 @@ export default function App() {
       }
       if (!queued) releaseDraftReferences();
       setMessages(prev => [...prev, optimistic]);
-      setLiveStatus("正在等待后台接收…");
       const mc = (modelContext || {}) as Record<string, any>;
       const toStrList = (v: unknown): string[] =>
         Array.isArray(v)
@@ -3470,7 +3437,6 @@ export default function App() {
     }
     sendingRef.current = true;
     setSending(true);
-    setLiveStatus(decision === "confirm" ? "正在按原请求继续执行…" : "正在保留受保护对象并执行其他部分…");
     setLiveText("");
     setLiveTools([]);
     setLiveStages([]);
@@ -3585,7 +3551,6 @@ export default function App() {
     } else if (wsRef.current?.readyState === WebSocket.OPEN) {
       try {
         wsRef.current.send(JSON.stringify({ type: "cancel", request_id: currentRequest.current }));
-        setLiveStatus("已请求停止，等待后台核对已发出的修改…");
         return;
       } catch {
         setModelRuntimeState((prev) => markCancelStopped(prev, false));
@@ -4148,7 +4113,6 @@ export default function App() {
             }}
             onClose={() => setShowAdvancedStatus(false)}
             sending={sending}
-            liveStatus={liveStatus}
             workingCount={workingCount}
             needsYouCount={needsYouCount}
             workersTotal={workers.length}
@@ -4689,7 +4653,6 @@ export default function App() {
                 setModelChat(!modelChat || creatorSplitLive);
                 setCreatorSplitLive(false);
               } : undefined}
-              modelProgress={sending ? liveStatus : undefined}
               draftRequest={draftRequest}
               onDraftHandled={(d, result) => {
                 setDraftRequest(current => current === d ? null : current);
@@ -4815,9 +4778,7 @@ export default function App() {
               attachedPicks={attachedPicks}
               mentionedFiles={mentionedFiles}
               sending={sending}
-              liveStatus={liveStatus}
               liveText={liveText}
-              liveThinking={liveThinking}
               liveTools={liveTools}
               liveStages={liveStages}
               liveRoute={liveRoute}
@@ -4881,7 +4842,7 @@ export default function App() {
                     ? "已切为「自动」模式：小改动走快速省额度，大任务自动切持续"
                     : sp === "continuous"
                     ? "已切为「持续」模式：分阶段推进 + 自动存档点 + 独立冷眼评审"
-                    : "已切为「快速」模式：单轮极速 + 代码硬验收门禁"
+                    : "已切为「快速」模式，保留当前模型和推理强度"
                 );
               }}
               onRemovePick={(id) => setAttachedPicks((prev) => prev.filter((p) => p.pick.id !== id))}
@@ -4929,7 +4890,7 @@ export default function App() {
                       ? "已切为「自动」智能分流模式"
                       : next === "continuous"
                       ? "已切为「持续」多阶段运作模式"
-                      : "已切为「快速」极速模式"
+                      : "已切为「快速」模式，保留当前模型和推理强度"
                   );
                 } else if (action === "compact") {
                   if (activeSession) {

@@ -1392,14 +1392,16 @@ class WebPreviewManager:
         self._generations: dict[str, int] = {}
         self._states: dict[str, _ProjectWebState] = {}
 
-    def _active_client_locked(self, st: _ProjectWebState, sess: _PreviewSession | None, gen: int) -> dict[str, Any] | None:
+    def _active_client_locked(self, st: _ProjectWebState, sess: _PreviewSession | None, gen: int,
+                              *, prune: bool = True) -> dict[str, Any] | None:
         if sess is None or not sess.thread.is_alive():
             return None
         now = time.time()
         best: dict[str, Any] | None = None
         for cid, info in list(st.clients.items()):
             if now - float(info.get("lastSeenAt") or 0.0) > _BRIDGE_CLIENT_STALE_SECONDS:
-                st.clients.pop(cid, None)
+                if prune:
+                    st.clients.pop(cid, None)
                 continue
             if int(info.get("generation") or 0) != gen:
                 continue
@@ -3025,6 +3027,22 @@ class WebPreviewManager:
                 "controlEpoch": st.control_epoch,
                 "buildSeq": st.build_seq,
             }
+
+    def peek_availability(self, *, project_id: str) -> dict[str, bool]:
+        """Best-effort planning hint; never wait for a build or run window cleanup."""
+        if not self._lock.acquire(blocking=False):
+            return {}
+        try:
+            pid = str(project_id or "").strip()
+            st = self._states.get(pid)
+            sess = self._sessions.get(pid)
+            if not st or not sess or not sess.thread.is_alive():
+                return {"running": False, "pageConnected": False, "frameVisible": False}
+            client = self._active_client_locked(st, sess, self._generations.get(pid, 0), prune=False)
+            return {"running": True, "pageConnected": client is not None,
+                    "frameVisible": bool(client and client.get("visible"))}
+        finally:
+            self._lock.release()
 
     def status(self, *, project_id: str) -> dict[str, Any]:
         pid = str(project_id or "").strip()

@@ -390,6 +390,7 @@ export function requestTurnCancel(state: ModelTurnLiveState): ModelTurnLiveState
     state.cancelState === "requested" ? "stopping" : "requested";
   return {
     ...state,
+    answerDraft: "",
     cancelState: nextCancel,
     cancelable: true,
     toolProgress: nextCancel === "stopping" ? "正在停止…" : "已请求停止…",
@@ -428,7 +429,7 @@ export function normalizeModelEvent(event: Record<string, unknown>): Record<stri
   const fields = body as Record<string, unknown>;
   const normalized = { ...event };
   for (const key of ["providerId", "modelId", "protocol", "text", "delta", "message", "code",
-    "errorCategory", "status", "toolProgress", "cancelable", "reconnectable", "verificationState"]) {
+    "errorCategory", "status", "callId", "toolProgress", "cancelable", "reconnectable", "verificationState"]) {
     if (typeof fields[key] === "string" || typeof fields[key] === "boolean") normalized[key] = fields[key];
   }
   if (typeof fields.name === "string") normalized.toolName = fields.name;
@@ -455,6 +456,36 @@ export function reduceModelRuntimeEvent(
 
   // Legacy event compatibility (non-breaking)
   if (!MODEL_RUNTIME_EVENT_TYPES.has(type as ModelRuntimeEventType)) {
+    if (type === "assistant_draft") {
+      if (isCancelActive || state.modelState === "completed" || state.modelState === "error" ||
+          state.streamedText || event.source !== "model" || typeof event.text !== "string" ||
+          event.text.length > 16384 || typeof event.step !== "number" ||
+          !Number.isSafeInteger(event.step) || event.step < 1) return state;
+      const answerDraft = sanitizeModelStreamDelta(event.text);
+      return { ...state, answerDraft, firstUsefulAt: state.firstUsefulAt ?? (answerDraft ? nowMs : null) };
+    }
+    if (type === "assistant_commentary") {
+      if (isCancelActive || state.modelState === "completed" || state.modelState === "error" ||
+          event.source !== "model" || typeof event.step !== "number" ||
+          !Number.isSafeInteger(event.step) || event.step < 1) return state;
+      const step = event.step;
+      const notes = state.modelCommentary ?? [];
+      const latest = notes.at(-1);
+      if (latest && latest.step > step) return state;
+      const text = typeof event.text === "string" ? sanitizeModelStreamDelta(event.text).trim() : "";
+      if (!text || text.length > 640) return state;
+      const extending = latest?.step === step;
+      if (extending && (latest.text === text || !text.startsWith(latest.text))) return state;
+      const afterTools = typeof event.afterTools === "number" && Number.isSafeInteger(event.afterTools)
+        ? Math.max(0, event.afterTools) : 0;
+      return {
+        ...state,
+        firstUsefulAt: state.firstUsefulAt ?? nowMs,
+        modelCommentary: [...(extending ? notes.slice(0, -1) : notes), { step, text, afterTools }],
+        // A native assistant preface was already streamed before the tool call.
+        streamedText: event.promote === true ? "" : state.streamedText,
+      };
+    }
     if (type === "request_ack") {
       if (isCancelActive) return state;
       return {
@@ -489,7 +520,8 @@ export function reduceModelRuntimeEvent(
       const toolName = String(event.tool || event.toolName || "").trim();
       return {
         ...state,
-        currentTool: toolName && state.currentTool === toolName ? null : state.currentTool,
+        modelState: !toolName || toolName === state.currentTool ? "thinking" : state.modelState,
+        currentTool: !toolName || state.currentTool === toolName ? null : state.currentTool,
         verificationState: event.verified === true ? "verified" : state.verificationState,
       };
     }
@@ -497,6 +529,7 @@ export function reduceModelRuntimeEvent(
       if (state.cancelState === "stopped" || state.modelState === "cancelled") return state;
       return {
         ...state,
+        answerDraft: "",
         modelState: "completed",
         currentTool: null,
         cancelable: false,
@@ -506,6 +539,7 @@ export function reduceModelRuntimeEvent(
       if (state.cancelState === "stopped" || state.modelState === "cancelled") return state;
       return {
         ...state,
+        answerDraft: "",
         modelState: "error",
         currentTool: null,
         cancelable: false,
@@ -544,6 +578,8 @@ export function reduceModelRuntimeEvent(
         protocol: pickStr(event.protocol) || state.protocol,
         connectionState: "connected",
         modelState: "thinking",
+        currentTool: null,
+        activeModelTools: [],
         cancelable: typeof event.cancelable === "boolean" ? event.cancelable : true,
         reconnectable: typeof event.reconnectable === "boolean" ? event.reconnectable : state.reconnectable,
         cancelState: "idle",
@@ -561,6 +597,7 @@ export function reduceModelRuntimeEvent(
       return {
         ...state,
         modelState: "streaming",
+        answerDraft: "",
         streamedText: state.streamedText + safeDelta,
         firstUsefulAt: state.firstUsefulAt ?? ts,
       };
@@ -592,27 +629,29 @@ export function reduceModelRuntimeEvent(
         firstUsefulAt: state.firstUsefulAt ?? (statusText ? ts : null),
       };
     }
-    case "model_tool_call": {
-      const toolName = (pickStr(event.toolName) || pickStr(event.tool)).trim();
-      const prog = pickStr(event.toolProgress) || pickStr(event.progress) || (toolName ? `调用 ${toolName}` : state.toolProgress);
-      return {
-        ...state,
-        modelState: "tool_running",
-        currentTool: toolName || state.currentTool,
-        toolProgress: prog,
-        firstUsefulAt: state.firstUsefulAt ?? ts,
-      };
-    }
+    case "model_tool_call":
     case "model_tool_result": {
       const toolName = (pickStr(event.toolName) || pickStr(event.tool)).trim();
-      const nextVer = pickStr(event.verificationState) || state.verificationState;
-      const prog = pickStr(event.toolProgress) || pickStr(event.progress) || state.toolProgress;
+      const id = pickStr(event.callId);
+      const started = type === "model_tool_call";
+      const pending = [...(state.activeModelTools ?? [])];
+      // Results need not repeat the name. Parallel invocations may share it.
+      const index = pending.findIndex(call => id ? call.id === id : !toolName || call.name === toolName);
+      if (started) {
+        if (!id || index < 0) pending.push({ id, name: toolName });
+      } else if (index >= 0) {
+        pending.splice(index, 1);
+      }
+      const verification = pickStr(event.verificationState);
       return {
         ...state,
-        currentTool: !toolName || state.currentTool === toolName ? null : state.currentTool,
-        toolProgress: prog,
-        verificationState: nextVer,
-        modelState: nextVer === "verifying" ? "verifying" : state.modelState,
+        activeModelTools: pending,
+        currentTool: pending.at(-1)?.name || null,
+        modelState: pending.length ? "tool_running" : verification === "verifying" ? "verifying" : "thinking",
+        toolProgress: pickStr(event.toolProgress) || pickStr(event.progress) ||
+          (started && toolName ? "调用 " + toolName : state.toolProgress),
+        verificationState: verification || state.verificationState,
+        firstUsefulAt: state.firstUsefulAt ?? (started ? ts : null),
       };
     }
     case "model_usage":
@@ -628,6 +667,7 @@ export function reduceModelRuntimeEvent(
       }
       return {
         ...state,
+        answerDraft: "",
         modelState: "completed",
         currentTool: null,
         cancelable: false,
@@ -646,6 +686,7 @@ export function reduceModelRuntimeEvent(
         errCat === "PROVIDER_TIMEOUT" || errCat === "PROVIDER_UNAVAILABLE";
       return {
         ...state,
+        answerDraft: "",
         modelState: "error",
         currentTool: null,
         cancelable: false,
@@ -657,6 +698,7 @@ export function reduceModelRuntimeEvent(
     case "model_cancelled":
       return {
         ...state,
+        answerDraft: "",
         modelState: "cancelled",
         cancelState: "stopped",
         currentTool: null,

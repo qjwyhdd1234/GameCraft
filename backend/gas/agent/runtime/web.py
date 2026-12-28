@@ -24,6 +24,11 @@ _PREVIEW_MGR = WebPreviewManager()
 _EVENT_BROADCASTER: Any = None
 
 
+def preview_context(project_id: str) -> dict[str, Any]:
+    """Expose current preview availability without paths, URLs, logs or tool side effects."""
+    return _PREVIEW_MGR.peek_availability(project_id=project_id)
+
+
 def set_web_event_broadcaster(cb: Any) -> None:
     global _EVENT_BROADCASTER
     _EVENT_BROADCASTER = cb

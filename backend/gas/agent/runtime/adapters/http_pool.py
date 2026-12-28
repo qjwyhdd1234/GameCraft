@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+from contextlib import asynccontextmanager
 import time
 from typing import Any
 
@@ -44,6 +47,8 @@ class ProviderHttpPool:
         self._write_timeout = float(write_timeout)
         self._pool_timeout = float(pool_timeout)
         self._idle_ttl_seconds = float(idle_ttl_seconds)
+        self._idle_compat = {}
+        self._expiry = None
         self._clients: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
         self._locks: dict[int, asyncio.Lock] = {}
 
@@ -64,6 +69,7 @@ class ProviderHttpPool:
         verify_tls: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: httpx.Timeout | None = None,
+        leased: bool = False,
     ) -> tuple[httpx.AsyncClient, bool, float]:
         """Return `(client, reused, acquire_ms)`. Reuses existing open client on matching key."""
         t0 = time.perf_counter()
@@ -79,6 +85,7 @@ class ProviderHttpPool:
                     and (transport is None or entry.get("transport") is transport)
                 ):
                     entry["last_used"] = time.monotonic()
+                    entry["leases"] += int(leased)
                     acquire_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                     return client, True, acquire_ms
                 try:
@@ -118,10 +125,31 @@ class ProviderHttpPool:
                 "client": new_client,
                 "last_used": time.monotonic(),
                 "loop_id": loop_id,
+                "leases": int(leased),
                 "transport": transport,
             }
             acquire_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return new_client, False, acquire_ms
+
+    def release(self, client):
+        for entry in self._clients.values():
+            if entry["client"] is client:
+                entry["leases"] = max(0, entry["leases"] - 1)
+                entry["last_used"] = time.monotonic()
+                self._schedule_expiry()
+                return
+
+    def _schedule_expiry(self):
+        if self._expiry or not self._clients:
+            return
+        loop = asyncio.get_running_loop()
+
+        async def sweep():
+            self._expiry = None
+            await self.evict_idle()
+            self._schedule_expiry()
+
+        self._expiry = loop.call_later(max(1, self._idle_ttl_seconds), lambda: loop.create_task(sweep()))
 
     async def evict_idle(self, *, max_idle_seconds: float | None = None) -> int:
         """Close and remove clients idle longer than `max_idle_seconds` (defaults to pool TTL)."""
@@ -131,7 +159,7 @@ class ProviderHttpPool:
         async with self._get_lock():
             for key in list(self._clients.keys()):
                 entry = self._clients[key]
-                if (now - float(entry.get("last_used") or 0.0)) >= ttl:
+                if not entry["leases"] and (now - float(entry.get("last_used") or 0.0)) >= ttl:
                     stale.append(entry["client"])
                     self._clients.pop(key, None)
         for client in stale:
@@ -142,11 +170,48 @@ class ProviderHttpPool:
                 pass
         return len(stale)
 
+    @asynccontextmanager
+    async def borrow_compat(self, identity, factory):
+        """Only idle connections are reusable. Never evict in-flight requests."""
+        loop = asyncio.get_running_loop()
+        key = account_key(identity)
+        old = self._idle_compat.pop(key, None)
+        if old is not None:
+            old[1].cancel()
+        reused = old is not None and not old[0].is_closed
+        client = old[0] if reused else await asyncio.to_thread(factory)
+        success = False
+        try:
+            yield client, reused
+            success = True
+        finally:
+            if not success or client.is_closed or key in self._idle_compat:
+                await client.aclose()
+            else:
+                client.cookies.clear()
+
+                def expire():
+                    if entry := self._idle_compat.pop(key, None):
+                        loop.create_task(entry[0].aclose())
+
+                self._idle_compat[key] = (client, loop.call_later(self._keepalive_expiry, expire))
+                if len(self._idle_compat) > self._max_keepalive_connections:
+                    displaced, timer = self._idle_compat.pop(next(iter(self._idle_compat)))
+                    timer.cancel()
+                    await displaced.aclose()
+
     async def aclose_all(self) -> None:
         """Close every pooled HTTP client."""
         async with self._get_lock():
             clients = [entry["client"] for entry in self._clients.values()]
             self._clients.clear()
+            if self._expiry:
+                self._expiry.cancel()
+                self._expiry = None
+            for client, timer in self._idle_compat.values():
+                timer.cancel()
+                clients.append(client)
+            self._idle_compat.clear()
         for client in clients:
             try:
                 if not client.is_closed:
@@ -170,12 +235,14 @@ class ProviderHttpPool:
         }
 
 
-_DEFAULT_POOL: ProviderHttpPool | None = None
+def account_key(*items):
+    return hashlib.sha256(json.dumps(items, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def get_http_pool() -> ProviderHttpPool:
-    """Return process-wide singleton ProviderHttpPool."""
-    global _DEFAULT_POOL
-    if _DEFAULT_POOL is None:
-        _DEFAULT_POOL = ProviderHttpPool()
-    return _DEFAULT_POOL
+    """Sockets are bound to the application event loop, never shared across loops."""
+    loop = asyncio.get_running_loop()
+    pool = getattr(loop, "_gc_provider_pool", None)
+    if pool is None:
+        loop._gc_provider_pool = pool = ProviderHttpPool()
+    return pool

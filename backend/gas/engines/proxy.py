@@ -487,6 +487,7 @@ def create_async_http_client(
     timeout: float | httpx.Timeout = 120.0,
     target_url: str = "",
     follow_redirects: bool = True,
+    limits: httpx.Limits | None = None,
     network_cfg: dict[str, Any] | None = None,
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient that automatically follows OS/VPN proxy and bypasses loopback."""
@@ -494,7 +495,7 @@ def create_async_http_client(
     if _is_loopback_url(target_url):
         return httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=follow_redirects,
+            follow_redirects=follow_redirects, **({"limits": limits} if limits else {}),
             proxy=None,
             trust_env=False,
             verify=verify,
@@ -507,7 +508,7 @@ def create_async_http_client(
     if target_url and _matches_no_proxy(target_url, st.get("effectiveNoProxy") or ""):
         return httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=follow_redirects,
+            follow_redirects=follow_redirects, **({"limits": limits} if limits else {}),
             proxy=None,
             trust_env=False,
             verify=verify,
@@ -521,7 +522,7 @@ def create_async_http_client(
     if st["mode"] == "direct" or not eff:
         return httpx.AsyncClient(
             timeout=timeout,
-            follow_redirects=follow_redirects,
+            follow_redirects=follow_redirects, **({"limits": limits} if limits else {}),
             proxy=None,
             trust_env=False,
             verify=verify,
@@ -529,7 +530,7 @@ def create_async_http_client(
 
     return httpx.AsyncClient(
         timeout=timeout,
-        follow_redirects=follow_redirects,
+        follow_redirects=follow_redirects, **({"limits": limits} if limits else {}),
         proxy=eff,
         trust_env=False,
         verify=verify,

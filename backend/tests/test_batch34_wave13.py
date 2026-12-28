@@ -46,10 +46,10 @@ def _make_ctx(root: Path, data: Path) -> dict:
 
 
 class TestWave13Regressions(unittest.TestCase):
-    def test_evolution_policy_default_is_600k(self) -> None:
+    def test_evolution_policy_limits_are_opt_in(self) -> None:
         policy_path = Path(__file__).resolve().parents[2] / "evolution" / "agent_runtime_policy.json"
         data = json.loads(policy_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["max_tokens_per_turn"], 600000)
+        self.assertEqual(data["max_tokens_per_turn"], 0)
 
     def test_project_replace_file_version_guard_and_undo(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

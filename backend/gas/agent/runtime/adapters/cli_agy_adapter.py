@@ -10,13 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from ..provider_adapter import ModelSessionHandle
+from ..turn_directory import TurnDirectory
 from ..provider_capabilities import (
     ProviderCapabilities,
     ProviderDiscoveryRequest,
@@ -415,12 +415,12 @@ class _CliSessionAdapterBase:
         state["pending_tool_results"].clear()
         prompt = _build_cli_prompt(request, pending_results)
 
-        tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+        tmp_ctx: TurnDirectory | None = None
         proj_root_str = str(request.project_root or "").strip()
         if proj_root_str and Path(proj_root_str).is_dir():
             project_root = Path(proj_root_str)
         else:
-            tmp_ctx = tempfile.TemporaryDirectory(prefix="gc-cli-turn-")
+            tmp_ctx = TurnDirectory(prefix="gc-cli-turn-")
             project_root = Path(tmp_ctx.name)
 
         queue: asyncio.Queue[ModelEvent | object] = asyncio.Queue()

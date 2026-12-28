@@ -7,7 +7,7 @@ from pathlib import Path
 
 from gas.agent.runtime import context_budget, project, tools
 from gas.agent.runtime.contracts import Decision
-from gas.agent.runtime.loop import _compact_prompt_payload, serialize_model_payload, _receipt_window, _receipt_answer
+from gas.agent.runtime.loop import _compact_prompt_payload, serialize_model_payload
 from gas.agent.runtime.providers import Provider
 from gas.config import ConfigStore
 
@@ -72,16 +72,10 @@ class WebProjectHandoff(unittest.TestCase):
                 self.assertEqual((wire["engineKind"], wire["user"]), (engine, user))
                 self.assertEqual(wire["tools"], defs)
 
-    def test_cli_planning_respects_remaining_turn_deadline(self):
+    def test_cli_planning_uses_fresh_inactivity_timeout(self):
         client = Provider({}, "cli_codex", "gpt-6.3-astra", "xhigh")
-        client.turn_deadline = time.monotonic() + 398
-        self.assertGreater(client.planning_seconds(), 150)
-        self.assertLess(client.planning_seconds(), 398)
-        client.turn_deadline = time.monotonic() + 70
-        self.assertLessEqual(client.planning_seconds(), 66)
-        client.turn_deadline = time.monotonic() + 10
-        with self.assertRaises(TimeoutError):
-            client.planning_seconds()
+        self.assertEqual(client.planning_seconds(),360)
+        self.assertFalse(hasattr(client,"turn_deadline"))
 
     def test_real_initialization_emits_current_entry_and_count(self):
         import asyncio
@@ -103,21 +97,3 @@ class WebProjectHandoff(unittest.TestCase):
         self.assertTrue((root / "index.html").is_file())
         self.assertEqual(state["fileCount"], len([p for p in root.rglob("*") if p.is_file()]))
         self.assertFalse(state["running"])
-
-    def test_bounded_receipt_window_after_long_decision(self):
-        # The real slow turn reached its next decision at 405.89s.
-        writes = [{"tool": "project.commit_stage"}]
-        for elapsed, ops, used, cli, allowed in [
-            (405.89, writes, False, True, True), (405.89, [], False, True, False),
-            (405.89, writes, True, True, False), (405.89, writes, False, False, False),
-            (310, writes, False, True, False), (420, writes, False, True, False),
-        ]:
-            self.assertEqual(_receipt_window(elapsed, ops, used=used, cli=cli), allowed)
-        for raw in (
-            {"kind": "call", "tool": "project.create", "args": {}},
-            {"kind": "observe", "calls": [{"tool": "project.list", "args": {}}]},
-            {"kind": "clarify", "message": "more?"},
-            {"kind": "finish", "message": "ok", "taskId": "different"},
-        ):
-            self.assertFalse(_receipt_answer(Decision.parse(json.dumps(raw))))
-        self.assertTrue(_receipt_answer(Decision.parse('{"kind":"finish","message":"finished"}')))

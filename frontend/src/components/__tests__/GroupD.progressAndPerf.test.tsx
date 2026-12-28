@@ -78,7 +78,7 @@ function renderChatPaneWithPhase(overrides: {
   );
 }
 
-describe("Group D: Compact progress bar, steering distinction & monotonic perf trace (D01, D08)", () => {
+describe("Group D: Conversation-only output, steering distinction & monotonic perf trace (D01, D08)", () => {
   beforeEach(() => {
     resetPerfTrace();
     installPerfTraceHook();
@@ -88,53 +88,15 @@ describe("Group D: Compact progress bar, steering distinction & monotonic perf t
     cleanup();
   });
 
-  it("shows honest lifecycle transitions without fake percentages", () => {
-    const { rerender } = renderChatPaneWithPhase({ turnPhase: "sending", liveStatus: "正在发送…" });
-    expect(screen.getByTestId("composer-progress-bar")).toBeTruthy();
-    expect(screen.getByTestId("progress-bar-phase").textContent).toBe("正在发送");
-    expect(screen.getByTestId("composer-progress-bar").textContent).not.toMatch(/\d+%/);
-
-    rerender(
-      <ChatPane
-        projectId="proj-d"
-        widthPercent={50}
-        activeSession={{ id: "sess-d", project_id: "proj-d", title: "D", provider: "cli_agy", created_at: "", updated_at: "" }}
-        messages={[]}
-        modelCatalog={[]}
-        provider="cli_agy"
-        model="gemini-helium-high"
-        effort="high"
-        mode="agent"
-        speed="auto"
-        workflowDomain="auto"
-        attachedPicks={[]}
-        mentionedFiles={[]}
-        sending={true}
-        liveStatus="任务已接收，正在等待模型…"
-        liveText=""
-        liveTools={[]}
-        turnPhase="accepted"
-        onSelectModel={vi.fn()}
-        onRefreshCatalog={vi.fn()}
-        onManageProviders={vi.fn()}
-        onChangeEffort={vi.fn()}
-        onChangeMode={vi.fn()}
-        onChangeSpeed={vi.fn()}
-        onChangeWorkflowDomain={vi.fn()}
-        onRemovePick={vi.fn()}
-        onAddMentionFile={vi.fn()}
-        onRemoveMentionFile={vi.fn()}
-        onUploadImage={vi.fn()}
-        onOpenSnapshot={vi.fn()}
-        onQuickAction={vi.fn()}
-        onSend={vi.fn()}
-        onStop={vi.fn()}
-        onToast={vi.fn()}
-      />
-    );
-    expect(screen.getByTestId("progress-bar-phase").textContent).toBe("任务已接收");
-    expect(screen.getByTestId("composer-progress-bar").textContent).not.toMatch(/\d+%/);
-  });
+  it.each(["sending", "accepted", "waiting_model", "tool_running", "rendering"] as const)(
+    "keeps %s bookkeeping outside the conversation even before the first word", (turnPhase) => {
+      const {container} = renderChatPaneWithPhase({ turnPhase, liveStatus: "第 3 次决策 · 正在接收并校验模型输出" });
+      expect(screen.queryByTestId("composer-progress-bar")).toBeNull();
+      expect(container.textContent).not.toMatch(/模型处理中|任务已接收|正在发送|次决策|模型输出|正在执行工具|渲染确认中/);
+      expect(container.querySelector(".thinking-skeleton, .dc-live-head")).toBeNull();
+      expect(screen.getByRole("button", {name:"停止执行"})).toBeTruthy();
+    }
+  );
 
   it("distinguishes steer_queued (已收到调整) from steer_applied (已应用调整)", () => {
     renderChatPaneWithPhase({
@@ -147,19 +109,19 @@ describe("Group D: Compact progress bar, steering distinction & monotonic perf t
     });
     expect(screen.getByTestId("progress-steer-queued").textContent).toContain("已收到调整：上层屋顶改成蓝色");
     expect(screen.getByTestId("progress-steer-applied").textContent).toContain("已应用调整：底座尺寸保持不变");
-    expect(screen.getByTestId("progress-bar-outcome").textContent).toContain("底盘完成");
+    expect(screen.queryByText(/底盘完成/)).toBeNull();
   });
 
-  it("disables progress bar stop button while stopping (idempotent hard stop)", () => {
+  it("disables composer stop button while stopping (idempotent hard stop)", () => {
     const onStop = vi.fn();
     renderChatPaneWithPhase({
       turnPhase: "stopping",
       turnMeta: { stopping: true },
       onStop,
     });
-    const stopBtn = screen.getByTestId("progress-bar-stop-btn") as HTMLButtonElement;
+    const stopBtn = screen.getByRole("button", {name:"正在停止"}) as HTMLButtonElement;
     expect(stopBtn.disabled).toBe(true);
-    expect(stopBtn.textContent).toContain("停止中");
+    expect(screen.queryByTestId("composer-progress-bar")).toBeNull();
     fireEvent.click(stopBtn);
     fireEvent.click(stopBtn);
     expect(onStop).not.toHaveBeenCalled();
@@ -206,13 +168,9 @@ describe("Group D: Compact progress bar, steering distinction & monotonic perf t
     expect(Object.isFrozen(hook)).toBe(true);
   });
 
-  it("hides contradictory waiting-for-accept subtitle once phase is accepted", () => {
-    renderChatPaneWithPhase({
-      turnPhase: "accepted",
-      liveStatus: "正在等待后台接收…",
-    });
-    expect(screen.getByTestId("progress-bar-phase").textContent).toBe("任务已接收");
-    expect(screen.getByTestId("composer-progress-bar").textContent).not.toContain("正在等待后台接收");
+  it("never echoes stale host status after acknowledgement", () => {
+    const {container} = renderChatPaneWithPhase({ turnPhase:"accepted", liveStatus:"正在等待后台接收…" });
+    expect(container.textContent).not.toMatch(/任务已接收|等待后台接收|等待模型/);
   });
 
   it("records sendingPaintSkipped=true instead of fake paint timestamp when response finishes before paint", () => {

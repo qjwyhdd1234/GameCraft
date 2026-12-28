@@ -759,6 +759,8 @@ def create_app(
         except Exception:
             pass
         yield
+        from .agent.runtime.adapters.http_pool import get_http_pool
+        await get_http_pool().aclose_all()
         if bg_tunnel_task and not bg_tunnel_task.done():
             bg_tunnel_task.cancel()
         try:

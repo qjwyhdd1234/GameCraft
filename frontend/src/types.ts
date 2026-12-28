@@ -680,6 +680,7 @@ export interface LiveToolItem {
 }
 
 export interface TurnMetrics {
+  transportStats?: { sentChars: number; reusedChars: number; processReuses: number; httpClientReuses: number; loginReuses: number };
   outerCliCalls?: number | null;
   provider?: string;
   model?: string | null;
@@ -764,7 +765,14 @@ export interface DraftOpenResult {
   error?: string;
 }
 
+export interface ModelCommentary {
+  step: number;
+  text: string;
+  afterTools?: number;
+}
+
 export interface MessageMeta {
+  modelCommentary?: ModelCommentary[];
   operationReceipt?: OperationReceipt | null;
   systemError?: string;
   metrics?: TurnMetrics;
@@ -1970,6 +1978,8 @@ export type ModelCancelState =
   | "stop_failed";
 
 export interface ModelTurnLiveState {
+  answerDraft?: string;
+  modelCommentary?: ModelCommentary[];
   turnId: string;
   providerId: string;
   modelId: string;
@@ -1977,6 +1987,7 @@ export interface ModelTurnLiveState {
   connectionState: ModelConnectionState;
   modelState: ModelExecutionState;
   currentTool: string | null;
+  activeModelTools?: { id: string; name: string }[];
   toolProgress: string;
   firstUsefulAt: number | null;
   cancelable: boolean;

@@ -18,6 +18,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          // Keep the unminified transforms below esbuild's 1 MiB temp-file
+          // threshold: Windows can deny removal of the transport file.
+          if (id.includes("/three/build/three.core.js")) return "three-core";
+          if (id.endsWith("/src/components/CreatorWorkbenchPane.tsx")) return "creator-workbench";
           if (id.includes("node_modules/three")) return "three-vendor";
           if (id.includes("node_modules/lucide-react")) return "lucide-vendor";
           if (id.includes("node_modules/react-dom") || id.includes("node_modules/react/")) return "react-vendor";

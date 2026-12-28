@@ -62,7 +62,6 @@ export interface DynamicIslandProps {
   onClose: () => void;
   // Live activity
   sending: boolean;
-  liveStatus: string;
   workingCount: number;
   needsYouCount: number;
   workersTotal: number;
@@ -169,7 +168,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   onToggle,
   onClose,
   sending,
-  liveStatus,
   workingCount,
   needsYouCount,
   workersTotal,
@@ -570,7 +568,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   const aiStreaming = Boolean(nativeVoice?.aiStreaming);
   const capsuleBusy = Boolean(builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking || nativeVoice?.waitingForReply);
   const capsuleText = voiceErr ? `语音提示：${voiceErr}` : aiLiveText ? aiLiveText : lastLiveTr?.text ? `我：${lastLiveTr.text}` : nativeVoice?.voiceNotice || "";
-  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (liveStatus || voiceStatus?.activeJobs?.[0]?.stage || "正在执行任务…") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : nativeVoice?.waitingForReply ? (lastLiveTr?.text ? "正在处理…" : "正在识别语音…") : connectingLive ? "正在连接 Live…" : siriAwake ? "已唤醒 · 我在听，请说" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
+  const capsuleStage = voiceErr ? "语音异常" : isBusy ? (voiceStatus?.activeJobs?.[0]?.stage || "GameCraft") : nativeVoice?.vadSpeaking ? "正在听你说…" : (builtinSpeaking || aiStreaming) ? (voiceLiveStatus?.settings?.ttsEnabled ? "正在语音回复" : "AI 流式回复中") : nativeVoice?.waitingForReply ? (lastLiveTr?.text ? "正在处理…" : "正在识别语音…") : connectingLive ? "正在连接 Live…" : siriAwake ? "已唤醒 · 我在听，请说" : siriStandby ? `待机中 · 喊「${primaryWakeWord}」` : "语音已就绪";
   useEffect(() => {
     if (!capsuleText) { setCaptionVisible(false); return; }
     setCaptionVisible(true);
@@ -583,9 +581,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   // Compact status text
   const compactText = isBusy
     ? sending
-      ? liveStatus && liveStatus.length <= 14
-        ? liveStatus
-        : "AI 正在执行"
+      ? "GameCraft"
       : voiceActiveJobs > 0
       ? voiceStatus?.activeJobs?.[0]?.stage || "语音执行中"
       : workingCount > 0

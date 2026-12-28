@@ -35,7 +35,7 @@ from ..provider_events import (
     make_turn_started,
     make_usage,
 )
-from .http_pool import ProviderHttpPool, get_http_pool
+from .http_pool import ProviderHttpPool, get_http_pool, account_key
 
 
 def _is_retryable_status(status_code: int) -> bool:
@@ -83,7 +83,7 @@ class OpenAIProviderAdapter:
         self._engine_cfg = dict(engine_cfg or {})
         self._channel_cfg = dict(channel_cfg or {})
         self._api_capabilities = dict(api_capabilities) if isinstance(api_capabilities, dict) else None
-        self._pool = pool or get_http_pool()
+        self._pool = pool
         self._transport = transport
         self._max_retries = max(0, int(max_retries))
         self._backoff_base = max(0.0, float(backoff_base))
@@ -291,11 +291,15 @@ class OpenAIProviderAdapter:
 
         emitted_any_tool = False
         attempt = 0
+        pool = self._pool or get_http_pool()
+        client = None
         try:
-            client, _reused, _acq_ms = await self._pool.acquire_client(
+            client, _reused, _acq_ms = await pool.acquire_client(
                 self.provider_id,
                 self.base_url,
-                account_scope=session.binding.account_scope or self._account_scope,
+                account_scope=account_key(session.binding.account_scope or self._account_scope,
+                                          self._api_key, request.project_id, sid, session.binding.protocol),
+                leased=True,
                 verify_tls=self._verify_tls,
                 transport=self._transport,
             )
@@ -536,4 +540,6 @@ class OpenAIProviderAdapter:
             yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
             return
         finally:
+            if client is not None:
+                pool.release(client)
             self._active_tasks.pop(hid, None)
