@@ -489,16 +489,19 @@ class Provider:
                     image_count=len(send_images),
                     adapter_kind="cli",
                 )
+                editor_only = True
                 cli_kwargs: dict[str, Any] = dict(
                     engine_cfg=self.engine,
                     model=b.model,
                     effort=b.effort,
                     mode="ask",
                     attached_images=list(send_images),
-                    editor_only=True,
+                    editor_only=editor_only,
                     timeout=self.planning_seconds(),
                 )
-                eff_conv_id = str(cli_conversation_id or "").strip()
+                # models.run_local_cli_turn & codex_exec_args strictly forbid resuming a CLI
+                # conversation in isolated ephemeral planning mode (editor_only=True).
+                eff_conv_id = str(cli_conversation_id or "").strip() if not editor_only else ""
                 if eff_conv_id and _supports_kwarg(m.run_local_cli_turn, "cli_conversation_id"):
                     cli_kwargs["cli_conversation_id"] = eff_conv_id
                 if callable(emit) and _supports_kwarg(m.run_local_cli_turn, "emit"):

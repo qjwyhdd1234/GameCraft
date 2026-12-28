@@ -244,12 +244,9 @@ class TestR5R7MainChainRuntime(unittest.IsolatedAsyncioTestCase):
                 cfg.save({**cfg.load(), "activeProjectId": pid_b})
                 t6 = await agent.run_turn(session_id=sid_b, user_text="Proj B", mode="agent", allow_studio=False)
 
-            self.assertEqual(seen_conv_ids[0], None)
-            self.assertEqual(seen_conv_ids[1], "conv_1")
-            self.assertEqual(seen_conv_ids[2], "conv_1")
-            self.assertEqual(seen_conv_ids[3], None)
-            self.assertEqual(seen_conv_ids[4], None)
-            self.assertEqual(seen_conv_ids[5], None)
+            # Isolated ephemeral planning (editor_only=True) MUST NOT pass cli_conversation_id
+            # into run_local_cli_turn (enforced by models.py:2270 & codex_exec_args:864).
+            self.assertEqual(seen_conv_ids, [None, None, None, None, None, None])
             self.assertIs(t1["workflow"]["metrics"]["turnTelemetry"]["sessionReused"], False)
             self.assertIs(t2["workflow"]["metrics"]["turnTelemetry"]["sessionReused"], True)
             self.assertIs(t3["workflow"]["metrics"]["turnTelemetry"]["sessionReused"], True)
