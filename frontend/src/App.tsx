@@ -23,7 +23,16 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { canUndoReceipt, chatResult, type ChatResult } from "./runtimeChat";
+import {
+  MODEL_RUNTIME_EVENT_TYPES,
+  canUndoReceipt,
+  chatResult,
+  createInitialModelTurnLiveState,
+  markCancelStopped,
+  reduceModelRuntimeEvent,
+  requestTurnCancel,
+  type ChatResult,
+} from "./runtimeChat";
 import {
   buildModelFrameAck,
   computeCanvasVisibility,
@@ -98,6 +107,7 @@ import type {
   McpGatewayStatus,
   ModelCatalogGroup,
   ModelInfo,
+  ModelTurnLiveState,
   NetworkConfig,
   NetworkProxyStatus,
   ProjectMemoryScopeMode,
@@ -661,6 +671,9 @@ export default function App() {
   const [liveText, setLiveText] = useState("");
   const [liveThinking, setLiveThinking] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolItem[]>([]);
+  const [modelRuntimeState, setModelRuntimeState] = useState<ModelTurnLiveState>(() =>
+    createInitialModelTurnLiveState()
+  );
   const [liveStages, setLiveStages] = useState<WorkflowStage[]>([]);
   const [liveRoute, setLiveRoute] = useState<{
     requested: string;
@@ -754,6 +767,7 @@ export default function App() {
   const [webPreviewState, setWebPreviewState] = useState<WebPreviewState | null>(null);
   useEffect(() => {
     setMiniLocalPreviewOpen(false);
+    setModelRuntimeState(createInitialModelTurnLiveState());
   }, [activeProjectId]);
   const webGenByProjectRef = useRef<Record<string, number>>({});
   const commitWebPreviewState = (pid: string, next: WebPreviewState | null, merge = false) => {
@@ -2105,6 +2119,7 @@ export default function App() {
     setLiveText("");
     setLiveThinking("");
     setLiveTools([]);
+    setModelRuntimeState(createInitialModelTurnLiveState());
     setLiveStages([]);
     setLiveRoute(null);
     setLiveGate(null);
@@ -2206,6 +2221,20 @@ export default function App() {
         if (sessId !== activeSessionIdRef.current) return;
         if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
             || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
+        if (typeof data.type === "string" && MODEL_RUNTIME_EVENT_TYPES.has(data.type as any)) {
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId && (data.type === "model_text_delta" || data.type === "model_status" || data.type === "model_tool_call")) {
+            markHostAck(reqId);
+          }
+          if (reqId && data.type === "model_text_delta" && (data.delta || data.text)) {
+            markFirstModelText(reqId);
+          }
+          if (reqId && data.type === "model_tool_result") {
+            markFirstToolResult(reqId);
+          }
+          setModelRuntimeState((prev) => reduceModelRuntimeEvent(prev, data));
+          return;
+        }
         if (data.type === "request_ack") {
           const ackReqId = eventRequest || currentRequest.current || "";
           if (data.code === "REQUEST_ID_CONFLICT") {
@@ -2669,6 +2698,13 @@ export default function App() {
         } else if (data.type === "deliverable_ready" && data.deliverable) {
           presentDelivery(data.deliverable, sessId, curPid);
         } else if (["done", "partial", "unknown", "cancelled", "error"].includes(data.type) || data.status === "already_running") {
+          if (data.type === "cancelled") {
+            setModelRuntimeState((prev) =>
+              markCancelStopped(prev, true, typeof data.errorCategory === "string" ? data.errorCategory : undefined)
+            );
+          } else if (data.type === "error" && data.errorCategory === "STOP_FAILED") {
+            setModelRuntimeState((prev) => markCancelStopped(prev, false, "STOP_FAILED"));
+          }
           finishChat(data, sessId, curPid);
           api.listSessions(curPid).then((r) => {
             if (cancelled) return;
@@ -2877,6 +2913,7 @@ export default function App() {
       setSending(true);
       setTurnPhase("sending");
       setTurnMeta(null);
+      setModelRuntimeState(createInitialModelTurnLiveState());
       setLiveStatus(needsModel ? "正在读取当前画布…" : "正在发送…");
       if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
         window.requestAnimationFrame(() => markSendingPainted(requestId));
@@ -3524,13 +3561,19 @@ export default function App() {
     }
     setTurnPhase("stopping");
     setTurnMeta((prev) => ({ ...prev, stopping: true }));
+    setModelRuntimeState((prev) => requestTurnCancel(prev));
     if (chatHttpOpRef.current) {
       chatHttpOpRef.current.cancel();
       chatHttpOpRef.current = null;
+      setModelRuntimeState((prev) => markCancelStopped(prev, true));
     } else if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "cancel", request_id: currentRequest.current }));
-      setLiveStatus("已请求停止，等待后台核对已发出的修改…");
-      return;
+      try {
+        wsRef.current.send(JSON.stringify({ type: "cancel", request_id: currentRequest.current }));
+        setLiveStatus("已请求停止，等待后台核对已发出的修改…");
+        return;
+      } catch {
+        setModelRuntimeState((prev) => markCancelStopped(prev, false));
+      }
     }
     finishChat({ type: "unknown", detail: "已停止等待，执行结果尚未确认，请核对已发出的修改。" },
       activeSession.id, activeProjectId);
@@ -4918,6 +4961,7 @@ export default function App() {
                 restorePickInViewport(pick, focused || [], true).catch(() => {});
               }}
               onStop={handleStopTurn}
+              modelRuntimeState={modelRuntimeState}
               liveIntentResolution={liveIntentResolution}
               onDismissIntentResolution={() => setLiveIntentResolution(null)}
               onUndoLatestIntent={async (receipt, opts) => {

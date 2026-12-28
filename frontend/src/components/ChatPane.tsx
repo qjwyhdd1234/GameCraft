@@ -63,6 +63,7 @@ import type {
   ConflictDiagnostics,
   LiveToolItem,
   ModelCatalogGroup,
+  ModelTurnLiveState,
   SearchFileItem,
   Session,
   Snapshot,
@@ -75,7 +76,16 @@ import type {
   WorkflowSpeed,
   WorkflowStage,
 } from "../types";
-import { canUndoReceipt, goalCoverageLabel, mutationStatusLabel, receiptTierInfo, statusLabel } from "../runtimeChat";
+import {
+  canUndoReceipt,
+  createInitialModelTurnLiveState,
+  goalCoverageLabel,
+  mutationStatusLabel,
+  receiptTierInfo,
+  reduceModelRuntimeEvent,
+  requestTurnCancel,
+  statusLabel,
+} from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 interface Props {
@@ -126,6 +136,9 @@ interface Props {
   liveSteers?: Array<string | LiveSteerEntry>;
   turnPhase?: TurnPhase;
   turnMeta?: { lastTool?: string; lastOutcome?: string; stopping?: boolean } | null;
+  modelRuntimeState?: ModelTurnLiveState | null;
+  modelRuntimeEvents?: Array<Record<string, unknown>>;
+  onCancelStateChange?: (next: ModelTurnLiveState) => void;
   queuedPrompts?: string[];
   onQueuePrompt?: (text: string) => void;
   onSteerLive?: (text: string) => void;
@@ -816,6 +829,9 @@ export const ChatPane: React.FC<Props> = ({
   liveSteers = [],
   turnPhase = "idle",
   turnMeta = null,
+  modelRuntimeState = null,
+  modelRuntimeEvents,
+  onCancelStateChange,
   queuedPrompts = [],
   onQueuePrompt,
   onSteerLive,
@@ -908,6 +924,53 @@ export const ChatPane: React.FC<Props> = ({
   const prevScrollTopRef = useRef(0);
   const lastDraftSessionRef = useRef<string>("");
   const [showAllLiveTools, setShowAllLiveTools] = useState(false);
+  const [localModelState, setLocalModelState] = useState<ModelTurnLiveState>(() =>
+    createInitialModelTurnLiveState()
+  );
+  const processedModelEventsLenRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!modelRuntimeEvents || modelRuntimeEvents.length === 0) {
+      processedModelEventsLenRef.current = 0;
+      if (!sending) {
+        setLocalModelState(createInitialModelTurnLiveState());
+      }
+      return;
+    }
+    const startIdx =
+      modelRuntimeEvents.length < processedModelEventsLenRef.current
+        ? 0
+        : processedModelEventsLenRef.current;
+    if (startIdx === modelRuntimeEvents.length) return;
+    setLocalModelState((prev) => {
+      let next = startIdx === 0 ? createInitialModelTurnLiveState() : prev;
+      for (let i = startIdx; i < modelRuntimeEvents.length; i++) {
+        const ev = modelRuntimeEvents[i];
+        if (ev && typeof ev === "object") {
+          next = reduceModelRuntimeEvent(next, ev);
+        }
+      }
+      return next;
+    });
+    processedModelEventsLenRef.current = modelRuntimeEvents.length;
+  }, [modelRuntimeEvents, sending]);
+
+  const effectiveModelState: ModelTurnLiveState | null = modelRuntimeState
+    ? modelRuntimeState
+    : modelRuntimeEvents && modelRuntimeEvents.length > 0
+      ? localModelState
+      : localModelState.cancelState !== "idle"
+        ? localModelState
+        : null;
+
+  const handleStopWithCancelState = () => {
+    setLocalModelState((prev) => {
+      const next = requestTurnCancel(prev);
+      onCancelStateChange?.(next);
+      return next;
+    });
+    onStop();
+  };
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [speedGlider, setSpeedGlider] = useState<{ left: number; width: number }>({ left: 0, width: 0 });
   const speedBtnRefs = useRef<Record<WorkflowSpeed, HTMLButtonElement | null>>({
@@ -3230,11 +3293,77 @@ export const ChatPane: React.FC<Props> = ({
                     <span className="ag-live-timer mono">
                       <ElapsedTimer active={sending} />
                     </span>
-                    <button type="button" className="ag-stop-btn" onClick={onStop}>
-                      <Square size={8} fill="currentColor" /> 停止
+                    <button type="button" className="ag-stop-btn" onClick={handleStopWithCancelState}>
+                      <Square size={8} fill="currentColor" />{" "}
+                      {effectiveModelState?.cancelState === "stopping" || effectiveModelState?.cancelState === "requested"
+                        ? "正在停止..."
+                        : effectiveModelState?.cancelState === "stopped"
+                          ? "已停止"
+                          : "停止"}
                     </button>
                   </div>
                 </div>
+
+                {effectiveModelState && (
+                  effectiveModelState.protocol ||
+                  effectiveModelState.modelId ||
+                  effectiveModelState.currentTool ||
+                  effectiveModelState.verificationState ||
+                  effectiveModelState.cancelState !== "idle" ||
+                  effectiveModelState.errorCategory
+                ) && (
+                  <div className="dc-live-meta" data-testid="model-runtime-bar">
+                    {(effectiveModelState.protocol || effectiveModelState.modelId) && (
+                      <span className="dc-meta-item mono" data-testid="model-runtime-protocol">
+                        {[effectiveModelState.protocol, effectiveModelState.modelId].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                    {effectiveModelState.currentTool && (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="model-runtime-tool">
+                          工具：{effectiveModelState.currentTool}
+                        </span>
+                      </>
+                    )}
+                    {effectiveModelState.toolProgress && (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="model-runtime-progress">
+                          {effectiveModelState.toolProgress}
+                        </span>
+                      </>
+                    )}
+                    {effectiveModelState.verificationState && (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="model-runtime-verify">
+                          验证：{effectiveModelState.verificationState}
+                        </span>
+                      </>
+                    )}
+                    {effectiveModelState.cancelState !== "idle" && (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="model-runtime-cancel">
+                          {effectiveModelState.cancelState === "requested" || effectiveModelState.cancelState === "stopping"
+                            ? "正在停止..."
+                            : effectiveModelState.cancelState === "stopped"
+                              ? "已停止"
+                              : "停止失败"}
+                        </span>
+                      </>
+                    )}
+                    {effectiveModelState.errorCategory && effectiveModelState.modelState === "error" && (
+                      <>
+                        <span className="dc-meta-sep">·</span>
+                        <span className="dc-meta-item" data-testid="model-runtime-error">
+                          {effectiveModelState.errorCategory}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
 
                 {hasMetaLine && (
                   <div className="dc-live-meta">
@@ -3387,9 +3516,12 @@ export const ChatPane: React.FC<Props> = ({
                 )}
               </div>
 
-              {liveText ? (
-                <div className="dc-live-md-wrap">
-                  <MarkdownRenderer text={liveText} onClickFileLink={handleFileLinkClick} />
+              {(liveText || effectiveModelState?.streamedText) ? (
+                <div className="dc-live-md-wrap" data-testid="model-streamed-text">
+                  <MarkdownRenderer
+                    text={liveText || effectiveModelState?.streamedText || ""}
+                    onClickFileLink={handleFileLinkClick}
+                  />
                   <span className="dc-stream-caret" aria-hidden="true" />
                 </div>
               ) : liveTools.length === 0 ? (

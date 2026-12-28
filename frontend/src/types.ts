@@ -1902,3 +1902,86 @@ export interface ProjectMemoryUpdatePayload {
   expectedRevision: number;
   requestId: string;
 }
+
+// Batch R5-UI: Standard model streaming events & live cancel state machine
+export type ModelRuntimeEventType =
+  | "model_session_started"
+  | "model_turn_started"
+  | "model_text_delta"
+  | "model_status"
+  | "model_tool_call"
+  | "model_tool_result"
+  | "model_usage"
+  | "model_turn_completed"
+  | "model_error"
+  | "model_cancelled";
+
+export interface ModelRuntimeEvent {
+  type: ModelRuntimeEventType;
+  turnId?: string;
+  sessionId?: string;
+  providerId?: string;
+  modelId?: string;
+  protocol?: string;
+  text?: string;
+  delta?: string;
+  status?: string;
+  callId?: string;
+  toolName?: string;
+  tool?: string;
+  progress?: string;
+  toolProgress?: string;
+  verificationState?: string;
+  usage?: Record<string, unknown>;
+  errorCategory?: string;
+  code?: string;
+  error?: string;
+  message?: string;
+  reason?: string;
+  cancelable?: boolean;
+  reconnectable?: boolean;
+  ts?: number;
+  seq?: number;
+}
+
+export type ModelConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+export type ModelExecutionState =
+  | "idle"
+  | "thinking"
+  | "streaming"
+  | "tool_running"
+  | "verifying"
+  | "completed"
+  | "error"
+  | "cancelled";
+
+export type ModelCancelState =
+  | "idle"
+  | "requested"
+  | "stopping"
+  | "stopped"
+  | "stop_failed";
+
+export interface ModelTurnLiveState {
+  turnId: string;
+  providerId: string;
+  modelId: string;
+  protocol: string;
+  connectionState: ModelConnectionState;
+  modelState: ModelExecutionState;
+  currentTool: string | null;
+  toolProgress: string;
+  firstUsefulAt: number | null;
+  cancelable: boolean;
+  reconnectable: boolean;
+  verificationState: string;
+  cancelState: ModelCancelState;
+  streamedText: string;
+  errorCategory: string | null;
+}

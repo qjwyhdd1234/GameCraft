@@ -1,4 +1,13 @@
-import type { ChatMessage, IntentResolution, MessageMeta, OperationReceipt, Snapshot, TurnDeliverable } from "./types";
+import type {
+  ChatMessage,
+  IntentResolution,
+  MessageMeta,
+  ModelRuntimeEventType,
+  ModelTurnLiveState,
+  OperationReceipt,
+  Snapshot,
+  TurnDeliverable,
+} from "./types";
 
 export interface ChatResult {
   type?: string;
@@ -313,4 +322,332 @@ export function chatResult(data: ChatResult, sessionId: string) {
         }
       : undefined;
   return { message, receipt, deliverable };
+}
+
+// =========================================================================
+// Batch R5-UI: Standard model_* streaming event & cancel state machine
+// =========================================================================
+
+export const MODEL_RUNTIME_EVENT_TYPES = new Set<ModelRuntimeEventType>([
+  "model_session_started",
+  "model_turn_started",
+  "model_text_delta",
+  "model_status",
+  "model_tool_call",
+  "model_tool_result",
+  "model_usage",
+  "model_turn_completed",
+  "model_error",
+  "model_cancelled",
+]);
+
+export function createInitialModelTurnLiveState(
+  overrides?: Partial<ModelTurnLiveState>
+): ModelTurnLiveState {
+  return {
+    turnId: "",
+    providerId: "",
+    modelId: "",
+    protocol: "",
+    connectionState: "idle",
+    modelState: "idle",
+    currentTool: null,
+    toolProgress: "",
+    firstUsefulAt: null,
+    cancelable: false,
+    reconnectable: false,
+    verificationState: "",
+    cancelState: "idle",
+    streamedText: "",
+    errorCategory: null,
+    ...(overrides || {}),
+  };
+}
+
+/**
+ * Strip raw thinking blocks and obvious secret/token strings before exposing
+ * streamed model deltas to the UI.
+ */
+export function sanitizeModelStreamDelta(raw: string): string {
+  if (!raw) return "";
+  let out = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
+    .replace(/<\/?(?:think|thinking)>/gi, "");
+  out = out
+    .replace(/"undoToken"\s*:\s*"[^"]*"/gi, '"undoToken":"[REDACTED]"')
+    .replace(/undoToken\s*[:=]\s*[^\s,;]+/gi, "undoToken=[REDACTED]")
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/g, "Bearer [REDACTED]")
+    .replace(/\b(?:sk|AIza)-[A-Za-z0-9_\-]{8,}\b/g, "[REDACTED]");
+  return out;
+}
+
+export function requestTurnCancel(state: ModelTurnLiveState): ModelTurnLiveState {
+  if (state.cancelState === "stopped" || state.modelState === "cancelled") {
+    return state;
+  }
+  const nextCancel: ModelTurnLiveState["cancelState"] =
+    state.cancelState === "requested" ? "stopping" : "requested";
+  return {
+    ...state,
+    cancelState: nextCancel,
+    cancelable: true,
+    toolProgress: nextCancel === "stopping" ? "正在停止…" : "已请求停止…",
+  };
+}
+
+export function markCancelStopped(
+  state: ModelTurnLiveState,
+  ok: boolean,
+  errorCategory?: string | null
+): ModelTurnLiveState {
+  if (ok) {
+    return {
+      ...state,
+      cancelState: "stopped",
+      modelState: "cancelled",
+      currentTool: null,
+      cancelable: false,
+      toolProgress: "已停止",
+      errorCategory: errorCategory ?? "CANCELLED",
+    };
+  }
+  return {
+    ...state,
+    cancelState: "stop_failed",
+    cancelable: true,
+    toolProgress: "停止失败",
+    errorCategory: errorCategory ?? state.errorCategory ?? "STOP_FAILED",
+  };
+}
+
+export function reduceModelRuntimeEvent(
+  state: ModelTurnLiveState,
+  event: Record<string, unknown>,
+  nowMs: number = Date.now()
+): ModelTurnLiveState {
+  if (!event || typeof event !== "object") return state;
+  const type = String(event.type || "");
+  if (!type) return state;
+
+  const isCancelActive =
+    state.cancelState === "requested" ||
+    state.cancelState === "stopping" ||
+    state.cancelState === "stopped" ||
+    state.modelState === "cancelled";
+
+  // Legacy event compatibility (non-breaking)
+  if (!MODEL_RUNTIME_EVENT_TYPES.has(type as ModelRuntimeEventType)) {
+    if (type === "request_ack") {
+      if (isCancelActive) return state;
+      return {
+        ...state,
+        turnId: typeof event.turnId === "string" && event.turnId ? event.turnId : state.turnId,
+        connectionState: "connected",
+        modelState: state.modelState === "idle" ? "thinking" : state.modelState,
+        cancelable: true,
+      };
+    }
+    if (type === "status") {
+      if (isCancelActive) return state;
+      const msg = typeof event.message === "string" ? event.message : typeof event.status === "string" ? event.status : "";
+      return {
+        ...state,
+        toolProgress: msg || state.toolProgress,
+      };
+    }
+    if (type === "tool_start") {
+      if (isCancelActive) return state;
+      const toolName = String(event.tool || event.toolName || "").trim();
+      return {
+        ...state,
+        modelState: "tool_running",
+        currentTool: toolName || state.currentTool,
+        toolProgress: String(event.detail || event.label || toolName || state.toolProgress),
+        firstUsefulAt: state.firstUsefulAt ?? nowMs,
+      };
+    }
+    if (type === "tool_end") {
+      if (isCancelActive) return state;
+      const toolName = String(event.tool || event.toolName || "").trim();
+      return {
+        ...state,
+        currentTool: toolName && state.currentTool === toolName ? null : state.currentTool,
+        verificationState: event.verified === true ? "verified" : state.verificationState,
+      };
+    }
+    if (type === "done") {
+      if (state.cancelState === "stopped" || state.modelState === "cancelled") return state;
+      return {
+        ...state,
+        modelState: "completed",
+        currentTool: null,
+        cancelable: false,
+      };
+    }
+    if (type === "error") {
+      if (state.cancelState === "stopped" || state.modelState === "cancelled") return state;
+      return {
+        ...state,
+        modelState: "error",
+        currentTool: null,
+        cancelable: false,
+        errorCategory: String(event.errorCategory || event.code || "PROVIDER_UNAVAILABLE"),
+      };
+    }
+    return state;
+  }
+
+  // Strictly ignore late non-terminal events after cancel has been requested/stopped.
+  const isTerminalModelEvent =
+    type === "model_cancelled" || type === "model_error" || type === "model_turn_completed";
+  if (isCancelActive && !isTerminalModelEvent) {
+    return state;
+  }
+
+  const ts = typeof event.ts === "number" && Number.isFinite(event.ts) ? event.ts : nowMs;
+  const pickStr = (v: unknown) => (typeof v === "string" ? v : "");
+
+  switch (type as ModelRuntimeEventType) {
+    case "model_session_started":
+      return {
+        ...state,
+        providerId: pickStr(event.providerId) || state.providerId,
+        modelId: pickStr(event.modelId) || state.modelId,
+        protocol: pickStr(event.protocol) || state.protocol,
+        connectionState: "connected",
+        reconnectable: typeof event.reconnectable === "boolean" ? event.reconnectable : state.reconnectable,
+      };
+    case "model_turn_started":
+      return {
+        ...state,
+        turnId: pickStr(event.turnId) || state.turnId,
+        providerId: pickStr(event.providerId) || state.providerId,
+        modelId: pickStr(event.modelId) || state.modelId,
+        protocol: pickStr(event.protocol) || state.protocol,
+        connectionState: "connected",
+        modelState: "thinking",
+        cancelable: typeof event.cancelable === "boolean" ? event.cancelable : true,
+        reconnectable: typeof event.reconnectable === "boolean" ? event.reconnectable : state.reconnectable,
+        cancelState: "idle",
+        errorCategory: null,
+      };
+    case "model_text_delta": {
+      const rawDelta =
+        typeof event.delta === "string"
+          ? event.delta
+          : typeof event.text === "string"
+            ? event.text
+            : "";
+      const safeDelta = sanitizeModelStreamDelta(rawDelta);
+      if (!safeDelta) return state;
+      return {
+        ...state,
+        modelState: "streaming",
+        streamedText: state.streamedText + safeDelta,
+        firstUsefulAt: state.firstUsefulAt ?? ts,
+      };
+    }
+    case "model_status": {
+      const explicitText = pickStr(event.progress) || pickStr(event.toolProgress) || pickStr(event.message);
+      const statusText = explicitText || state.toolProgress || pickStr(event.status);
+      const rawPhase = pickStr(event.status).toLowerCase();
+      const nextModelState: ModelTurnLiveState["modelState"] =
+        rawPhase === "verifying"
+          ? "verifying"
+          : rawPhase === "tool_running"
+            ? "tool_running"
+            : rawPhase === "streaming"
+              ? "streaming"
+              : rawPhase === "thinking"
+                ? "thinking"
+                : state.modelState === "idle"
+                  ? "thinking"
+                  : state.modelState;
+      const nextVer =
+        pickStr(event.verificationState) ||
+        (rawPhase === "verifying" ? "verifying" : state.verificationState);
+      return {
+        ...state,
+        modelState: nextModelState,
+        toolProgress: statusText || state.toolProgress,
+        verificationState: nextVer,
+        firstUsefulAt: state.firstUsefulAt ?? (statusText ? ts : null),
+      };
+    }
+    case "model_tool_call": {
+      const toolName = (pickStr(event.toolName) || pickStr(event.tool)).trim();
+      const prog = pickStr(event.toolProgress) || pickStr(event.progress) || (toolName ? `调用 ${toolName}` : state.toolProgress);
+      return {
+        ...state,
+        modelState: "tool_running",
+        currentTool: toolName || state.currentTool,
+        toolProgress: prog,
+        firstUsefulAt: state.firstUsefulAt ?? ts,
+      };
+    }
+    case "model_tool_result": {
+      const toolName = (pickStr(event.toolName) || pickStr(event.tool)).trim();
+      const nextVer = pickStr(event.verificationState) || state.verificationState;
+      const prog = pickStr(event.toolProgress) || pickStr(event.progress) || state.toolProgress;
+      return {
+        ...state,
+        currentTool: toolName && state.currentTool === toolName ? null : state.currentTool,
+        toolProgress: prog,
+        verificationState: nextVer,
+        modelState: nextVer === "verifying" ? "verifying" : state.modelState,
+      };
+    }
+    case "model_usage":
+      return {
+        ...state,
+        providerId: pickStr(event.providerId) || state.providerId,
+        modelId: pickStr(event.modelId) || state.modelId,
+        protocol: pickStr(event.protocol) || state.protocol,
+      };
+    case "model_turn_completed":
+      if (state.cancelState === "stopped" || state.modelState === "cancelled") {
+        return state;
+      }
+      return {
+        ...state,
+        modelState: "completed",
+        currentTool: null,
+        cancelable: false,
+        verificationState: pickStr(event.verificationState) || state.verificationState,
+        toolProgress: pickStr(event.toolProgress) || state.toolProgress,
+      };
+    case "model_error": {
+      if (state.cancelState === "stopped" || state.modelState === "cancelled") {
+        return state;
+      }
+      const errCat =
+        pickStr(event.errorCategory) ||
+        pickStr(event.code) ||
+        "PROVIDER_UNAVAILABLE";
+      const isConnLoss =
+        errCat === "PROVIDER_TIMEOUT" || errCat === "PROVIDER_UNAVAILABLE";
+      return {
+        ...state,
+        modelState: "error",
+        currentTool: null,
+        cancelable: false,
+        errorCategory: errCat,
+        connectionState: isConnLoss ? "disconnected" : state.connectionState,
+        toolProgress: pickStr(event.message) || pickStr(event.error) || state.toolProgress,
+      };
+    }
+    case "model_cancelled":
+      return {
+        ...state,
+        modelState: "cancelled",
+        cancelState: "stopped",
+        currentTool: null,
+        cancelable: false,
+        errorCategory: pickStr(event.errorCategory) || "CANCELLED",
+        toolProgress: pickStr(event.reason) || "已停止",
+      };
+    default:
+      return state;
+  }
 }
