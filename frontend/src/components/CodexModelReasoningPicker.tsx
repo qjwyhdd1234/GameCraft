@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
@@ -41,6 +50,8 @@ type Props = {
   onSwitchToGeminiWeb?: () => void;
 };
 
+type IntensityLevel = "none" | "calm" | "warm" | "intense" | "ultra";
+
 interface PickerModelEntry {
   key: string;
   provider: string;
@@ -58,6 +69,37 @@ interface PickerModelEntry {
   tierCount: number;
   searchText: string;
 }
+
+interface StarParticleSpec {
+  id: number;
+  x: string;
+  y: string;
+  size: string;
+  dur: string;
+  delay: string;
+  driftX: string;
+  driftY: string;
+  tone: "white" | "blue" | "lavender" | "violet";
+}
+
+const STAR_PARTICLES: StarParticleSpec[] = [
+  { id: 1, x: "9%", y: "22%", size: "2px", dur: "4.6s", delay: "-0.4s", driftX: "2px", driftY: "-12px", tone: "blue" },
+  { id: 2, x: "18%", y: "68%", size: "1.5px", dur: "5.2s", delay: "-2.1s", driftX: "-2px", driftY: "-14px", tone: "white" },
+  { id: 3, x: "26%", y: "14%", size: "2.5px", dur: "4.1s", delay: "-1.3s", driftX: "3px", driftY: "-10px", tone: "lavender" },
+  { id: 4, x: "33%", y: "44%", size: "1.5px", dur: "5.6s", delay: "-3.2s", driftX: "-1px", driftY: "-16px", tone: "violet" },
+  { id: 5, x: "42%", y: "19%", size: "2px", dur: "4.8s", delay: "-0.8s", driftX: "2px", driftY: "-11px", tone: "white" },
+  { id: 6, x: "51%", y: "74%", size: "2px", dur: "5.1s", delay: "-2.7s", driftX: "-2px", driftY: "-15px", tone: "blue" },
+  { id: 7, x: "58%", y: "12%", size: "3px", dur: "4.3s", delay: "-1.9s", driftX: "2px", driftY: "-12px", tone: "lavender" },
+  { id: 8, x: "66%", y: "36%", size: "1.5px", dur: "5.4s", delay: "-3.6s", driftX: "-3px", driftY: "-14px", tone: "white" },
+  { id: 9, x: "74%", y: "20%", size: "2px", dur: "4.5s", delay: "-1.1s", driftX: "1px", driftY: "-13px", tone: "violet" },
+  { id: 10, x: "82%", y: "62%", size: "2.5px", dur: "4.9s", delay: "-2.4s", driftX: "-2px", driftY: "-15px", tone: "lavender" },
+  { id: 11, x: "90%", y: "26%", size: "1.5px", dur: "5.3s", delay: "-0.5s", driftX: "-1px", driftY: "-12px", tone: "blue" },
+  { id: 12, x: "14%", y: "48%", size: "2px", dur: "5.0s", delay: "-3.9s", driftX: "3px", driftY: "-13px", tone: "violet" },
+  { id: 13, x: "48%", y: "30%", size: "1.5px", dur: "4.4s", delay: "-1.6s", driftX: "-2px", driftY: "-10px", tone: "blue" },
+  { id: 14, x: "63%", y: "78%", size: "2px", dur: "5.5s", delay: "-2.9s", driftX: "2px", driftY: "-16px", tone: "white" },
+  { id: 15, x: "79%", y: "46%", size: "1.5px", dur: "4.7s", delay: "-0.2s", driftX: "-1px", driftY: "-11px", tone: "lavender" },
+  { id: 16, x: "30%", y: "82%", size: "2px", dur: "5.2s", delay: "-3.4s", driftX: "2px", driftY: "-14px", tone: "violet" },
+];
 
 const EFFORT_LABELS: Partial<Record<EffortLevel, string>> = {
   none: "关闭",
@@ -83,7 +125,36 @@ const EFFORT_SUBS: Partial<Record<EffortLevel, string>> = {
   persistent: "持久深度思考，适合长链路",
 };
 
+const ULTRA_HINTS: Partial<Record<EffortLevel, string>> = {
+  ultra: "多步深度推演 · 更快消耗额度",
+  persistent: "持久自主推进 · 持续执行长链路任务",
+};
+
 const SLIDER_THUMB_PX = 22;
+
+function resolveIntensity(effort: EffortLevel, hasEffort: boolean): IntensityLevel {
+  if (!hasEffort) return "none";
+  if (effort === "none" || effort === "minimal" || effort === "low") return "calm";
+  if (effort === "medium" || effort === "high") return "warm";
+  if (effort === "xhigh" || effort === "max") return "intense";
+  if (effort === "ultra" || effort === "persistent") return "ultra";
+  return "warm";
+}
+
+function mixChannel(a: number, b: number, t: number) {
+  return Math.round(a + (b - a) * t);
+}
+
+function interpolateAccentRgb(ratio: number): string {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  // #4D93F8 (77,147,248) -> #9333EA (147,51,234) -> #C084FC (192,132,252)
+  if (clamped <= 0.62) {
+    const t = clamped / 0.62;
+    return `${mixChannel(77, 147, t)}, ${mixChannel(147, 51, t)}, ${mixChannel(248, 234, t)}`;
+  }
+  const t = (clamped - 0.62) / 0.38;
+  return `${mixChannel(147, 192, t)}, ${mixChannel(51, 132, t)}, ${mixChannel(234, 252, t)}`;
+}
 
 function effortLabel(option: ResolvedEffortOption | undefined, value: EffortLevel) {
   return EFFORT_LABELS[value] || option?.label || value;
@@ -267,6 +338,7 @@ export function CodexModelReasoningPicker({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const lastStandardEffortRef = useRef<EffortLevel | null>(null);
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<"root" | "models">("root");
   const [query, setQuery] = useState("");
@@ -284,10 +356,28 @@ export function CodexModelReasoningPicker({
     ? Math.max(0, effortOptions.findIndex((option) => option.value === effectiveEffort))
     : 0;
   const currentOption = hasEffort ? effortOptions[currentIndex] : undefined;
+  const maxOption = hasEffort ? effortOptions[effortOptions.length - 1] : undefined;
   const isMaxEffort = hasEffort && currentIndex === effortOptions.length - 1;
   const sliderRatio = !hasEffort || effortOptions.length <= 1 ? 0.5 : currentIndex / (effortOptions.length - 1);
+  const intensity = resolveIntensity(effectiveEffort, hasEffort);
   const currentEffortText = effortLabel(currentOption, effectiveEffort);
   const currentEffortSub = effortSub(currentOption, effectiveEffort);
+  const ultraHint = intensity === "ultra" ? ULTRA_HINTS[effectiveEffort] : undefined;
+
+  useEffect(() => {
+    if (hasEffort && effectiveEffort !== "persistent") {
+      lastStandardEffortRef.current = effectiveEffort;
+    }
+  }, [hasEffort, effectiveEffort]);
+
+  const fxStyle = useMemo<CSSProperties>(() => {
+    const ratioRounded = Number(sliderRatio.toFixed(4));
+    const accentRgb = interpolateAccentRgb(ratioRounded);
+    return {
+      ["--gc-ratio" as string]: String(ratioRounded),
+      ["--gc-accent-rgb" as string]: accentRgb,
+    };
+  }, [sliderRatio]);
 
   const active = useMemo(
     () => resolveActiveModel(groups, provider, model, hasEffort),
@@ -388,12 +478,38 @@ export function CodexModelReasoningPicker({
       window.removeEventListener("scroll", place, true);
       observer?.disconnect();
     };
-  }, [open, view, activeVendorTab, query, visibleCount, close]);
+  }, [open, view, activeVendorTab, query, visibleCount, ultraHint, close]);
 
   const chooseEffort = (next: EffortLevel) => {
     if (next !== effectiveEffort) {
+      if (effectiveEffort !== "persistent" && next === "persistent") {
+        lastStandardEffortRef.current = effectiveEffort;
+      }
       setPendingEffort(next);
       onChangeEffort(next);
+    }
+  };
+
+  const handleInfinityClick = () => {
+    if (!maxOption) return;
+    if (maxOption.value === "persistent" && effectiveEffort === "persistent") {
+      const fallback = lastStandardEffortRef.current;
+      if (
+        fallback &&
+        fallback !== "persistent" &&
+        effortOptions.some((option) => option.value === fallback)
+      ) {
+        chooseEffort(fallback);
+        return;
+      }
+    }
+    if (effectiveEffort !== maxOption.value) {
+      if (effectiveEffort !== "persistent") {
+        lastStandardEffortRef.current = effectiveEffort;
+      }
+      chooseEffort(maxOption.value);
+    } else {
+      onChangeEffort(maxOption.value);
     }
   };
 
@@ -415,14 +531,12 @@ export function CodexModelReasoningPicker({
   const firstOptionLabel = hasEffort
     ? effortLabel(effortOptions[0], effortOptions[0].value)
     : "";
-  const lastOptionLabel = hasEffort
-    ? effortLabel(
-        effortOptions[effortOptions.length - 1],
-        effortOptions[effortOptions.length - 1].value
-      )
+  const lastOptionLabel = hasEffort && maxOption
+    ? effortLabel(maxOption, maxOption.value)
     : "";
 
   const showSectionHeaders = activeVendorTab === "all" && vendorSections.length > 0;
+  const canTogglePersistent = maxOption?.value === "persistent" && effectiveEffort === "persistent";
 
   return (
     <>
@@ -430,6 +544,9 @@ export function CodexModelReasoningPicker({
         ref={triggerRef}
         type="button"
         className={`gc-codex-picker-trigger ${open ? "open" : ""}`}
+        data-effort={effectiveEffort}
+        data-intensity={intensity}
+        style={fxStyle}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
@@ -443,7 +560,19 @@ export function CodexModelReasoningPicker({
       >
         <VendorIcon vendor={active.vendor} size={13} className="gc-codex-trigger-icon" />
         <span className="gc-codex-trigger-model">{active.label}</span>
-        {hasEffort && <span className="gc-codex-trigger-effort">{currentEffortText}</span>}
+        {hasEffort && (
+          <span className="gc-codex-trigger-effort">
+            {effectiveEffort === "persistent" && (
+              <InfinityIcon
+                size={11}
+                strokeWidth={2.2}
+                className="gc-codex-trigger-infinity"
+                aria-hidden="true"
+              />
+            )}
+            <span>{currentEffortText}</span>
+          </span>
+        )}
         <ChevronDown size={12} className="gc-codex-trigger-chevron" aria-hidden="true" />
       </button>
 
@@ -453,9 +582,37 @@ export function CodexModelReasoningPicker({
             ref={panelRef}
             id={panelId}
             className={`gc-codex-picker-popover ${view === "models" ? "models" : ""}`}
+            data-effort={effectiveEffort}
+            data-intensity={intensity}
+            style={fxStyle}
             role="dialog"
             aria-label="模型与思考程度"
           >
+            {view === "root" && hasEffort && (
+              <div className="gc-codex-picker-fx-layer" aria-hidden="true">
+                <div className="gc-codex-picker-aurora" aria-hidden="true" />
+                <div className="gc-codex-picker-particles" aria-hidden="true">
+                  {STAR_PARTICLES.map((star) => (
+                    <span
+                      key={star.id}
+                      className={`gc-codex-star gc-codex-star--${star.tone}`}
+                      style={
+                        {
+                          ["--x" as string]: star.x,
+                          ["--y" as string]: star.y,
+                          ["--size" as string]: star.size,
+                          ["--dur" as string]: star.dur,
+                          ["--delay" as string]: star.delay,
+                          ["--drift-x" as string]: star.driftX,
+                          ["--drift-y" as string]: star.driftY,
+                        } as CSSProperties
+                      }
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
             {view === "root" ? (
               <div className="gc-codex-picker-root">
                 {hasEffort && (
@@ -484,70 +641,81 @@ export function CodexModelReasoningPicker({
                 </button>
 
                 {hasEffort ? (
-                  <div className="gc-codex-picker-slider-row">
-                    <div className="gc-codex-picker-slider-col">
-                      <div className="gc-codex-picker-slider-wrap">
-                        <div className="gc-codex-picker-track" aria-hidden="true">
+                  <>
+                    <div className="gc-codex-picker-slider-row">
+                      <div className="gc-codex-picker-slider-col">
+                        <div className="gc-codex-picker-slider-wrap">
+                          <div className="gc-codex-picker-track" aria-hidden="true">
+                            <span
+                              className="gc-codex-picker-track-fill"
+                              style={{ width: sliderPosCalc(sliderRatio) }}
+                            />
+                            {effortOptions.map((option, index) => {
+                              const dotRatio =
+                                effortOptions.length <= 1
+                                  ? 0.5
+                                  : index / (effortOptions.length - 1);
+                              const isFilled = index <= currentIndex;
+                              return (
+                                <i
+                                  key={option.value}
+                                  className={isFilled ? "filled" : ""}
+                                  style={{ left: sliderPosCalc(dotRatio) }}
+                                />
+                              );
+                            })}
+                          </div>
                           <span
-                            className="gc-codex-picker-track-fill"
-                            style={{ width: sliderPosCalc(sliderRatio) }}
+                            className="gc-codex-picker-thumb"
+                            aria-hidden="true"
+                            style={{ left: sliderPosCalc(sliderRatio) }}
                           />
-                          {effortOptions.map((option, index) => {
-                            const dotRatio =
-                              effortOptions.length <= 1
-                                ? 0.5
-                                : index / (effortOptions.length - 1);
-                            const isFilled = index <= currentIndex;
-                            return (
-                              <i
-                                key={option.value}
-                                className={isFilled ? "filled" : ""}
-                                style={{ left: sliderPosCalc(dotRatio) }}
-                              />
-                            );
-                          })}
+                          <input
+                            className="gc-codex-picker-range"
+                            type="range"
+                            min={0}
+                            max={Math.max(0, effortOptions.length - 1)}
+                            step={1}
+                            value={currentIndex}
+                            aria-label="推理强度"
+                            aria-valuetext={currentEffortText}
+                            onChange={(event) => {
+                              const nextOption = effortOptions[Number(event.target.value)];
+                              chooseEffort(nextOption?.value || effort);
+                            }}
+                          />
                         </div>
-                        <span
-                          className="gc-codex-picker-thumb"
-                          aria-hidden="true"
-                          style={{ left: sliderPosCalc(sliderRatio) }}
-                        />
-                        <input
-                          className="gc-codex-picker-range"
-                          type="range"
-                          min={0}
-                          max={Math.max(0, effortOptions.length - 1)}
-                          step={1}
-                          value={currentIndex}
-                          aria-label="推理强度"
-                          aria-valuetext={currentEffortText}
-                          onChange={(event) => {
-                            const nextOption = effortOptions[Number(event.target.value)];
-                            chooseEffort(nextOption?.value || effort);
-                          }}
-                        />
+                        {effortOptions.length >= 2 && (
+                          <div className="gc-codex-picker-endpoints" aria-hidden="true">
+                            <span>{firstOptionLabel}</span>
+                            <span>{lastOptionLabel}</span>
+                          </div>
+                        )}
                       </div>
-                      {effortOptions.length >= 2 && (
-                        <div className="gc-codex-picker-endpoints" aria-hidden="true">
-                          <span>{firstOptionLabel}</span>
-                          <span>{lastOptionLabel}</span>
-                        </div>
-                      )}
+
+                      <button
+                        type="button"
+                        className={`gc-codex-picker-infinity ${isMaxEffort ? "active" : ""}`}
+                        aria-label="最高思考档位"
+                        aria-pressed={isMaxEffort}
+                        title={
+                          canTogglePersistent
+                            ? "再次点击切回上一常规思考档位"
+                            : "切换到当前模型支持的最高思考档位"
+                        }
+                        onClick={handleInfinityClick}
+                      >
+                        <InfinityIcon size={14} strokeWidth={2.1} aria-hidden="true" />
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      className={`gc-codex-picker-infinity ${isMaxEffort ? "active" : ""}`}
-                      aria-label="最高思考档位"
-                      aria-pressed={isMaxEffort}
-                      title="切换到当前模型支持的最高思考档位"
-                      onClick={() =>
-                        chooseEffort(effortOptions[effortOptions.length - 1]?.value || effort)
-                      }
-                    >
-                      <InfinityIcon size={14} strokeWidth={2.1} aria-hidden="true" />
-                    </button>
-                  </div>
+                    {ultraHint && (
+                      <div className="gc-codex-picker-ultra-hint" role="note">
+                        <span className="gc-codex-picker-ultra-dot" aria-hidden="true" />
+                        <span>{ultraHint}</span>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <p className="gc-codex-picker-no-effort">当前模型不支持调节思考强度</p>
                 )}

@@ -307,4 +307,155 @@ describe("Codex-style model and reasoning picker", () => {
     fireEvent.keyDown(search, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "模型与思考程度" })).toBeNull();
   });
+
+  it("maps effort levels to calm/warm/intense/ultra intensity with particles, aurora, ratio var, and ultra hints", () => {
+    const fullOptions = [
+      { value: "low" as const, label: "低", sub: "快速" },
+      { value: "medium" as const, label: "中", sub: "均衡" },
+      { value: "high" as const, label: "高", sub: "深度" },
+      { value: "xhigh" as const, label: "极高", sub: "严密" },
+      { value: "max" as const, label: "最高", sub: "满配" },
+      { value: "ultra" as const, label: "极致", sub: "多步" },
+      { value: "persistent" as const, label: "持久", sub: "长链路" },
+    ];
+
+    const onChangeEffort = vi.fn();
+    const { rerender } = render(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="low"
+        effortOptions={fullOptions}
+        onChangeEffort={onChangeEffort}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "模型与思考程度" });
+    expect(trigger.getAttribute("data-effort")).toBe("low");
+    expect(trigger.getAttribute("data-intensity")).toBe("calm");
+
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    expect(dialog.getAttribute("data-intensity")).toBe("calm");
+    expect(dialog.style.getPropertyValue("--gc-ratio")).toBe("0");
+
+    const particles = dialog.querySelector(".gc-codex-picker-particles");
+    const aurora = dialog.querySelector(".gc-codex-picker-aurora");
+    expect(particles).toBeTruthy();
+    expect(particles?.getAttribute("aria-hidden")).toBe("true");
+    expect(aurora?.getAttribute("aria-hidden")).toBe("true");
+    expect(particles!.querySelectorAll(".gc-codex-star").length).toBeGreaterThanOrEqual(14);
+    expect(dialog.querySelector(".gc-codex-picker-ultra-hint")).toBeNull();
+
+    const cases: Array<{ effort: (typeof fullOptions)[number]["value"]; intensity: string; hint?: string }> = [
+      { effort: "medium", intensity: "warm" },
+      { effort: "high", intensity: "warm" },
+      { effort: "xhigh", intensity: "intense" },
+      { effort: "max", intensity: "intense" },
+      { effort: "ultra", intensity: "ultra", hint: "多步深度推演" },
+      { effort: "persistent", intensity: "ultra", hint: "持久自主推进" },
+    ];
+
+    for (const c of cases) {
+      rerender(
+        <CodexModelReasoningPicker
+          groups={groups}
+          provider="cli_codex"
+          model="gpt-6.3-astra"
+          effort={c.effort}
+          effortOptions={fullOptions}
+          onChangeEffort={onChangeEffort}
+          onSelectModel={vi.fn()}
+          onRefresh={vi.fn()}
+          onManageProviders={vi.fn()}
+        />
+      );
+      expect(trigger.getAttribute("data-effort")).toBe(c.effort);
+      expect(trigger.getAttribute("data-intensity")).toBe(c.intensity);
+      expect(dialog.getAttribute("data-effort")).toBe(c.effort);
+      expect(dialog.getAttribute("data-intensity")).toBe(c.intensity);
+
+      const hintEl = dialog.querySelector(".gc-codex-picker-ultra-hint");
+      if (c.hint) {
+        expect(hintEl?.textContent).toContain(c.hint);
+      } else {
+        expect(hintEl).toBeNull();
+      }
+    }
+
+    // Trigger echoes persistent state with infinity icon
+    expect(trigger.textContent).toContain("持久");
+    expect(trigger.querySelector(".gc-codex-trigger-infinity")).toBeTruthy();
+
+    // Switching to models subpanel hides FX layer cleanly
+    fireEvent.click(screen.getByRole("button", { name: /GPT-6\.3 Astra/ }));
+    expect(dialog.querySelector(".gc-codex-picker-particles")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-aurora")).toBeNull();
+  });
+
+  it("sets data-intensity=none and omits particles/aurora for non-effort models", () => {
+    render(
+      <CodexModelReasoningPicker
+        groups={[{ ...groups[0], models: [{ id: "plain", label: "Plain", supportsEffort: false }] }]}
+        provider="cli_codex"
+        model="plain"
+        effort="ultra"
+        effortOptions={[]}
+        onChangeEffort={vi.fn()}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    const trigger = screen.getByRole("button", { name: "模型与思考程度" });
+    expect(trigger.getAttribute("data-intensity")).toBe("none");
+
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "模型与思考程度" });
+    expect(dialog.getAttribute("data-intensity")).toBe("none");
+    expect(dialog.querySelector(".gc-codex-picker-particles")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-aurora")).toBeNull();
+    expect(dialog.querySelector(".gc-codex-picker-ultra-hint")).toBeNull();
+  });
+
+  it("toggles persistent infinity mode back to last standard effort when clicked again", () => {
+    const fullOptions = [
+      { value: "low" as const, label: "低", sub: "快速" },
+      { value: "medium" as const, label: "中", sub: "均衡" },
+      { value: "high" as const, label: "高", sub: "深度" },
+      { value: "persistent" as const, label: "持久", sub: "长链路" },
+    ];
+    const onChangeEffort = vi.fn();
+
+    render(
+      <CodexModelReasoningPicker
+        groups={groups}
+        provider="cli_codex"
+        model="gpt-6.3-astra"
+        effort="medium"
+        effortOptions={fullOptions}
+        onChangeEffort={onChangeEffort}
+        onSelectModel={vi.fn()}
+        onRefresh={vi.fn()}
+        onManageProviders={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "模型与思考程度" }));
+    const infinityBtn = screen.getByRole("button", { name: "最高思考档位" });
+
+    fireEvent.click(infinityBtn);
+    expect(onChangeEffort).toHaveBeenLastCalledWith("persistent");
+    expect(infinityBtn.classList.contains("active")).toBe(true);
+
+    // Clicking active persistent infinity toggles back to remembered "medium"
+    fireEvent.click(infinityBtn);
+    expect(onChangeEffort).toHaveBeenLastCalledWith("medium");
+    expect(infinityBtn.classList.contains("active")).toBe(false);
+  });
 });
