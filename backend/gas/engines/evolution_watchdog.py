@@ -234,11 +234,44 @@ class EvolutionWatchdog:
         self.check_and_recover_on_startup()
 
     def _git_head(self) -> str:
-        if not (self.project_root / ".git").exists():
-            return ""
+        git_entry = self.project_root / ".git"
         try:
-            r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.project_root, capture_output=True, text=True, timeout=5)
-            return r.stdout.strip() if r.returncode == 0 else ""
+            if git_entry.is_file():
+                raw = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.startswith("gitdir:"):
+                    git_dir = Path(raw.split(":", 1)[1].strip())
+                    if not git_dir.is_absolute():
+                        git_dir = (self.project_root / git_dir).resolve()
+                else:
+                    return ""
+            elif git_entry.is_dir():
+                git_dir = git_entry
+            else:
+                return ""
+            head_file = git_dir / "HEAD"
+            if not head_file.is_file():
+                return ""
+            head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if not head:
+                return ""
+            if not head.startswith("ref:"):
+                return head
+            ref = head.split(":", 1)[1].strip()
+            if not ref:
+                return ""
+            ref_file = git_dir / ref
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#") or line.startswith("^"):
+                        continue
+                    parts = line.split(" ", 1)
+                    if len(parts) == 2 and parts[1].strip() == ref:
+                        return parts[0].strip()
+            return ""
         except Exception:
             return ""
 

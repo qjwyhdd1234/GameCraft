@@ -861,7 +861,7 @@ def main(argv: list[str] | None = None) -> None:
     # On a slow cold start the HTTP listener may come up after WebKit's
     # first navigation. A refused navigation leaves a blank native window.
     native_mac = sys.platform == "darwin" and not args.browser
-    deadline = time.monotonic() + (0.8 if native_mac else 5.0)
+    deadline = time.monotonic() + (2.5 if native_mac else 5.0)
     while not server.started and t.is_alive() and time.monotonic() < deadline:
         time.sleep(0.05)
     splash = native_mac and not server.started
@@ -1026,19 +1026,22 @@ def main(argv: list[str] | None = None) -> None:
 
             if splash:
                 def _navigate_when_ready():
-                    started = time.monotonic()
-                    warned = False
-                    while not win.events.closed.is_set():
-                        if server.started and t.is_alive():
-                            win.load_url(url)
-                            return
-                        if not t.is_alive():
-                            win.load_html(startup_page("本地服务启动失败，请退出并重新打开 GameCraft。"))
-                            return
-                        if not warned and time.monotonic() - started > 45:
-                            win.load_html(startup_page("本地服务仍在启动，请检查系统是否有待处理的提示。"))
-                            warned = True
-                        time.sleep(0.1)
+                    def _poll():
+                        started = time.monotonic()
+                        warned = False
+                        while not win.events.closed.is_set():
+                            if server.started and t.is_alive():
+                                win.load_url(url)
+                                return
+                            if not t.is_alive():
+                                win.load_html(startup_page("本地服务启动失败，请退出并重新打开 GameCraft。"))
+                                return
+                            if not warned and time.monotonic() - started > 45:
+                                win.load_html(startup_page("本地服务仍在启动，请检查系统是否有待处理的提示。"))
+                                warned = True
+                            time.sleep(0.1)
+
+                    threading.Thread(target=_poll, daemon=True, name="GAS-SplashNav").start()
 
                 win.events.shown += _navigate_when_ready
 

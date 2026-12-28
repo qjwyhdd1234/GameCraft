@@ -122,7 +122,7 @@ class ControlPlaneHub:
 def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
     @app.get("/api/control/state")
     async def api_control_state(scan_fleet: bool = False):
-        return hub.get_full_state(scan_fleet=scan_fleet)
+        return await asyncio.to_thread(hub.get_full_state, scan_fleet)
 
     @app.post("/api/control/command")
     async def api_control_command(payload: dict[str, Any]):
@@ -148,12 +148,13 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
     @app.post("/api/control/heartbeat")
     async def api_control_heartbeat(payload: dict[str, Any] | None = None):
         if bool(getattr(app.state, "degraded_mode", False)):
-            return {"ok": False, "degradedMode": True, "skipped": True, **hub.watchdog.get_status()}
+            st = await asyncio.to_thread(hub.watchdog.get_status)
+            return {"ok": False, "degradedMode": True, "skipped": True, **st}
         body = payload or {}
         info = body.get("clientInfo") if isinstance(body.get("clientInfo"), dict) else {}
         snapshot_id = str(body.get("snapshotId") or "")
         if not snapshot_id:
-            return hub.watchdog.get_status()
+            return await asyncio.to_thread(hub.watchdog.get_status)
         runner = getattr(app.state, "evolution_runner", None)
         if runner:
             return await runner.confirm_frontend(snapshot_id, info)
