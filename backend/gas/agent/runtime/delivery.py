@@ -341,6 +341,16 @@ def _zip_file_valid(zip_path: str, expected_stamp: str = "") -> bool:
         return False
 
 
+def confirmed_effect(tool, effect, data):
+    """A creation-capable tool may have updated a specific existing asset."""
+    if (tool == "sprite.render_spec" and effect == "create" and isinstance(data, dict)
+            and data.get("iteratedInPlace") is True and data.get("assetId")
+            and data.get("previousVersionId") and data.get("versionId")
+            and data["previousVersionId"] != data["versionId"]):
+        return "modify"
+    return effect
+
+
 def evaluate_goals(
     goals: list[dict] | None,
     *,

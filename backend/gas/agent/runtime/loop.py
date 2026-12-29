@@ -2054,6 +2054,8 @@ async def _run_native_adapter_loop(
                          if not any(r.mutated for r in res_envs) else [])
             for ce, re_env in zip(pending_calls, res_envs):
                 eff = infer_operation_effect(ce.name, ce.arguments)
+                if re_env.ok and re_env.verified and re_env.mutated:
+                    eff = delivery.confirmed_effect(ce.name, eff, re_env.data)
                 tgt = infer_operation_target(ce.name, ce.arguments, re_env.data)
                 turn_tel.record_tool(
                     tool=ce.name,
@@ -4683,6 +4685,8 @@ async def run(agent, req):
             summary = str(r.get("summary") or r.get("error") or "")[:460]
             op_target = str(r.get("target") or infer_operation_target(d.tool, d.args, r))
             op_effect = str(r.get("effect") or infer_operation_effect(d.tool, d.args))
+            if r.get("ok") is True and r.get("verified") is True and r.get("mutated") is True:
+                op_effect = delivery.confirmed_effect(d.tool, op_effect, r.get("data"))
             verified_at = datetime.now(timezone.utc).isoformat()
             stage_evidence = _stage_evidence(d.tool, r)
             is_steer_interrupt = bool(
@@ -4807,6 +4811,9 @@ async def run(agent, req):
                 ev_data = r.get("data") if isinstance(r.get("data"), dict) else {}
                 ev_receipt = r.get("receipt") if isinstance(r.get("receipt"), dict) else {}
                 ev_aliases = sorted(_verified_write_targets(op_target, ev_data))
+                if d.tool == "operation.undo" and isinstance(ev_data.get("undoneOperationIds"), list):
+                    # Only IDs the journal actually rolled back, never the requested ID alone.
+                    ev_aliases.extend(normalize_target(i) for i in ev_data["undoneOperationIds"] if isinstance(i, str))
                 if d.tool == "web.initialize":
                     ev_aliases.extend(["web", "web.project"])
                     init_written = r.get("writtenFiles") or ev_data.get("writtenFiles") or []
