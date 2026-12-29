@@ -14,6 +14,7 @@ import { api, CancelableOp, isAbortError } from "../api";
 import type { AgentUsageLedgerResponse, SessionWorkflowState } from "../types";
 import { ProgressLedgerPanel } from "./ProgressLedgerPanel";
 import { MinigamePreflightPanel } from "./MinigamePreflightPanel";
+import { EnvironmentHealthPanel } from "./EnvironmentHealthPanel";
 
 type UsageScope = "session" | "project" | "global";
 
@@ -597,6 +598,13 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
         refreshTick={refreshTick}
         onToast={onToast}
         onSendPrompt={onSendPrompt}
+      />
+
+      {/* Section 5: Stage 4A/4B Environment Health, Diagnostics Export & Godot 4 Inspect (collapsed by default) */}
+      <EnvironmentHealthPanel
+        projectId={projectId}
+        refreshTick={refreshTick}
+        onToast={onToast}
       />
     </div>
   );

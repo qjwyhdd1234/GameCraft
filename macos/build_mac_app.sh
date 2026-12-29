@@ -208,6 +208,7 @@ fi
   --collect-submodules gas.engines.progress_ledger \
   --collect-submodules gas.engines.sfx2d \
   --collect-submodules gas.engines.workspace_exec \
+  --collect-submodules gas.engines.godot4 \
   --hidden-import socksio \
   --hidden-import objc \
   --hidden-import Foundation \

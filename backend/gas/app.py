@@ -173,6 +173,7 @@ from .engines.studio_bridge import StudioBridge
 from .engines.entity_inspector import EntityInspector
 from .api_stage2_ui import create_stage2_ui_router
 from .api_stage3_pipelines import create_stage3_pipelines_router
+from .api_stage4_onboarding import create_stage4_onboarding_router
 from .engines.visual_parser import (
     build_hybrid_studio_regions,
     classify_visual_asset,
@@ -8507,6 +8508,14 @@ def create_app(
         )
     )
     app.include_router(create_stage3_pipelines_router(cfg_store))
+    _stage4_data_dir = Path(cfg_store.path).resolve().parent
+    app.include_router(create_stage4_onboarding_router(cfg_store, data_dir=_stage4_data_dir))
+    try:
+        from .api_stage4_godot import create_stage4_godot_router
+    except ImportError:  # pragma: no cover - optional until Stage 4A module lands
+        create_stage4_godot_router = None  # type: ignore[assignment]
+    if create_stage4_godot_router is not None:
+        app.include_router(create_stage4_godot_router(cfg_store, data_dir=_stage4_data_dir))
 
     brand_png = root_dir / "assets" / "gamecraft_app.png"
 

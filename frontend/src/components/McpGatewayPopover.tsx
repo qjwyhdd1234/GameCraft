@@ -34,6 +34,7 @@ import {
 } from "../apiStage2";
 import type { McpGatewayStatus, VoiceAgentStatus, VoiceSafetyPolicy } from "../types";
 import "./Stage2Ui.css";
+import "./Stage4Panels.css";
 
 interface KvPair {
   key: string;
@@ -744,6 +745,60 @@ export const McpGatewayPopover: React.FC<Props> = ({
                     <RefreshCw size={11} className={extLoading ? "spin" : ""} />
                   </button>
                 </div>
+              </div>
+
+              <div className="s4-mcp-presets" data-testid="mcp-ext-presets">
+                <span className="s4-mcp-presets-label">快捷预设</span>
+                <button
+                  type="button"
+                  className="s4-mcp-preset-btn"
+                  data-testid="mcp-ext-preset-godot"
+                  onClick={() => {
+                    setExtFormError("");
+                    setExtForm({
+                      ...emptyExternalForm("project"),
+                      serverId: "godot-mcp",
+                      scope: "project",
+                      transport: "stdio",
+                      command: "npx",
+                      argsText: "-y godot-mcp",
+                      allowWrites: false,
+                      description: "连接运行中的 Godot 4 编辑器实时场景树（默认只读，可与内置 Godot 4 底座互补）",
+                    });
+                  }}
+                >
+                  Godot 4 MCP
+                </button>
+                <button
+                  type="button"
+                  className="s4-mcp-preset-btn"
+                  data-testid="mcp-ext-preset-image"
+                  onClick={() => {
+                    setExtFormError("");
+                    setExtForm({
+                      ...emptyExternalForm("project"),
+                      serverId: "image-gen-mcp",
+                      scope: "project",
+                      transport: "http",
+                      url: "http://127.0.0.1:8788/mcp",
+                      allowWrites: false,
+                      description: "外部 AI 生图（如 Nano Banana / ComfyUI MCP），落盘后自动衔接 sprite2d 后处理",
+                    });
+                  }}
+                >
+                  外部生图 MCP
+                </button>
+                <button
+                  type="button"
+                  className="s4-mcp-preset-btn clear"
+                  data-testid="mcp-ext-preset-clear"
+                  onClick={() => {
+                    setExtFormError("");
+                    setExtForm(emptyExternalForm(projectId ? "project" : "global"));
+                  }}
+                >
+                  自定义清空
+                </button>
               </div>
 
               {extForm && (
