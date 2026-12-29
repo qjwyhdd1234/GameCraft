@@ -656,6 +656,34 @@ class _Call:
             )
         return token
 
+    def remember_draft(self, saved, origin=None):
+        """Record a version-checked undo token for a persisted local draft when no live preview exists."""
+        if not isinstance(saved, dict) or not saved.get("draftId") or not saved.get("versionId"):
+            return None
+        pid = str(self.ctx.get("projectId") or "").strip()
+        if not pid:
+            return None
+        token = uid("stage_draft")
+        before_doc = {
+            "kind": "workbench_draft",
+            "projectId": pid,
+            "parentDraftId": str((origin or {}).get("draftId") or ""),
+            "parentVersionId": str((origin or {}).get("versionId") or ""),
+        }
+        after_doc = {
+            "kind": "workbench_draft",
+            "editor": "workbench",
+            "projectId": pid,
+            "draftId": str(saved["draftId"]),
+            "versionId": str(saved["versionId"]),
+        }
+        with self.undo_store() as db:
+            db.execute(
+                "INSERT INTO previews VALUES (?,?,?,?,?)",
+                (token, digest(self.scope), "workbench", encode(before_doc), encode(after_doc)),
+            )
+        return token
+
     async def stage(self, name, args):
         if name in ("stage.undo", "model.undo"):
             _keys(args, "undoToken")
@@ -669,6 +697,49 @@ class _Call:
             if not entry:
                 raise ValueError("预览撤销凭据无效或已过期。")
             before, after = map(json.loads, entry)
+            if after.get("kind") == "workbench_draft":
+                pid = str(self.ctx.get("projectId") or "").strip()
+                if not pid or pid != str(after.get("projectId") or ""):
+                    raise ValueError("撤销凭据不属于当前工程，已拒绝跨工程撤销。")
+                target_draft_id = str(after.get("draftId") or "").strip()
+                expected_vid = str(after.get("versionId") or "").strip()
+                res = self.store.archive_or_delete_draft(
+                    target_draft_id,
+                    expected_version_id=expected_vid,
+                    project_id=pid,
+                )
+                if not res.get("ok"):
+                    code = str(res.get("code") or res.get("error") or "").upper()
+                    if code == "VERSION_CONFLICT":
+                        raise ValueError(f"草稿 {target_draft_id} 已被后续修改，已保留当前修改。")
+                    raise ValueError(str(res.get("message") or res.get("error") or "无法撤回本地草稿。"))
+                with self.undo_store() as db:
+                    db.execute("DELETE FROM previews WHERE token=?", (token,))
+                parent_id = str(before.get("parentDraftId") or "").strip()
+                parent_vid = str(before.get("parentVersionId") or "").strip()
+                if parent_id:
+                    parent_draft = self.store.get_draft(parent_id)
+                    if parent_draft:
+                        self.ctx["modelDraft"] = parent_draft
+                    else:
+                        self.ctx.pop("modelDraft", None)
+                else:
+                    self.ctx.pop("modelDraft", None)
+                summary = (
+                    f"已撤回本地草稿 {target_draft_id}，恢复至上一版草稿 {parent_id}（版本 {parent_vid}）。"
+                    if parent_id
+                    else f"已撤回并归档本地草稿 {target_draft_id}。"
+                )
+                return _result(
+                    summary,
+                    {
+                        "draftId": target_draft_id,
+                        "archived": True,
+                        "restoredDraftId": parent_id,
+                        "restoredVersionId": parent_vid,
+                    },
+                    mutated=True,
+                )
             editor = after.get("editor", "workbench")
             if name == "model.undo" and editor != "workbench":
                 raise ValueError("撤销凭据不属于建模工作台。")
@@ -1470,7 +1541,7 @@ class _Call:
                 f"{message}「{title}」共 {len(parts)} 个部件，未写入实机。{pf_note}",
                 data,
                 mutated=True,
-                token=self.remember(before, after),
+                token=self.remember(before, after) or self.remember_draft(saved, origin=source),
             ),
             **saved_link,
             "draftVersion": draft_version_str,

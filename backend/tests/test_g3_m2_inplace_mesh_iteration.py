@@ -419,6 +419,101 @@ class TestG3M2InPlaceMeshIteration(unittest.TestCase):
         self.assertTrue(preview_abs.is_file())
         self.assertGreater(preview_abs.stat().st_size, 1024)
 
+    def test_model_patch_persisted_draft_undo_without_live_preview_and_conflict_guard(self) -> None:
+        from gas.agent.runtime import editors as editor_tools
+
+        ctx_turn = {
+            "projectId": "proj_m2",
+            "sessionId": "sess_m2_ed",
+            "runId": "run_ed_1",
+            "turnId": "run_ed_1",
+            "callId": "call_ed_1",
+            "engineKind": "web",
+            "mode": "agent",
+            "dataDir": self.data_dir,
+            "context_ok": lambda: True,
+        }
+        c_res = asyncio.run(
+            editor_tools.invoke(
+                None,
+                "model.create",
+                {
+                    "title": "风吹斜树",
+                    "parts": [
+                        {"name": "trunk", "shape": "cylinder", "pos": [0, 1.5, 0], "size": [0.5, 3.0, 0.5], "color": "#6e4b2a"},
+                        {"name": "leaf_1", "shape": "ball", "pos": [0.6, 3.1, 0], "size": [1.5, 1.2, 1.5], "color": "#3d7a37"},
+                        {"name": "leaf_2", "shape": "ball", "pos": [1.2, 2.8, 0.3], "size": [1.2, 1.0, 1.2], "color": "#4c8f43"},
+                    ],
+                },
+                ctx_turn,
+            )
+        )
+        self.assertTrue(c_res["ok"], c_res)
+        self.assertTrue(c_res.get("undoToken"), "model.create should emit persisted draft undoToken")
+        d1_id = c_res["data"]["draftId"]
+        v1_id = c_res["data"]["versionId"]
+
+        # Patch in a new turn context (same session/project, no live preview)
+        ctx_turn2 = {
+            **ctx_turn,
+            "runId": "run_ed_2",
+            "turnId": "run_ed_2",
+            "callId": "call_ed_2",
+        }
+        ctx_turn2.pop("modelDraft", None)
+        p_res = asyncio.run(
+            editor_tools.invoke(
+                None,
+                "model.patch",
+                {
+                    "draftId": d1_id,
+                    "versionId": v1_id,
+                    "edits": [{"index": 2, "name": "leaf_2", "size": [0.8, 0.7, 0.8]}],
+                },
+                ctx_turn2,
+            )
+        )
+        self.assertTrue(p_res["ok"], p_res)
+        tok2 = p_res.get("undoToken")
+        self.assertTrue(tok2 and tok2.startswith("stage_draft_"), p_res)
+        d2_id = p_res["data"]["draftId"]
+        store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+        self.assertIsNotNone(store.get_draft(d2_id))
+
+        # If user manually edits derived draft d2 before undo, undo MUST refuse and keep user edit
+        ov = store.set_manual_overlay(d2_id, {"overrides": {"trunk": {"color": "#994422"}}})
+        self.assertTrue(ov["ok"], ov)
+        u_conflict = asyncio.run(
+            editor_tools.invoke(None, "stage.undo", {"undoToken": tok2}, ctx_turn2)
+        )
+        self.assertFalse(u_conflict["ok"])
+        self.assertIn("已被后续修改", u_conflict["summary"])
+        self.assertIsNotNone(store.get_draft(d2_id))
+
+        # Fresh unmodified patch undoes cleanly back to parent draft d1
+        p_res3 = asyncio.run(
+            editor_tools.invoke(
+                None,
+                "model.patch",
+                {
+                    "draftId": d1_id,
+                    "versionId": v1_id,
+                    "edits": [{"index": 2, "name": "leaf_2", "size": [0.8, 0.7, 0.8]}],
+                },
+                {**ctx_turn, "runId": "run_ed_3", "turnId": "run_ed_3", "callId": "call_ed_3"},
+            )
+        )
+        self.assertTrue(p_res3["ok"], p_res3)
+        d3_id = p_res3["data"]["draftId"]
+        tok3 = p_res3["undoToken"]
+        u_ok = asyncio.run(
+            editor_tools.invoke(None, "stage.undo", {"undoToken": tok3}, ctx_turn2)
+        )
+        self.assertTrue(u_ok["ok"], u_ok)
+        self.assertIsNone(store.get_draft(d3_id))
+        self.assertIsNotNone(store.get_draft(d1_id))
+        self.assertEqual(u_ok["data"]["restoredDraftId"], d1_id)
+
 
 if __name__ == "__main__":
     unittest.main()
