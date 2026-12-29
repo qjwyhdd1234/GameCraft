@@ -2948,6 +2948,8 @@ class AssetWorkbenchManager:
             "colorHex": draft.get("colorHex"),
             "scaleXYZ": copy.deepcopy(draft.get("scaleXYZ")),
             "parts": copy.deepcopy(draft.get("parts") or []),
+            "baseParts": copy.deepcopy(draft.get("baseParts") or draft.get("parts") or []),
+            "manualOverlay": copy.deepcopy(draft.get("manualOverlay") or self._empty_manual_overlay()),
             "materials": copy.deepcopy(draft.get("materials") or {}),
             "rig": copy.deepcopy(draft.get("rig") or {}),
             "vfxSockets": copy.deepcopy(draft.get("vfxSockets") or []),
@@ -3642,6 +3644,255 @@ class AssetWorkbenchManager:
                 "revision": next_rev,
                 "materials": copy.deepcopy(draft["materials"]),
                 "toonProfile": copy.deepcopy(draft.get("toonProfile")),
+            }
+
+    def update_draft_mesh_version(
+        self,
+        draft_id: str,
+        *,
+        expected_version_id: str,
+        project_id: str,
+        name: str,
+        category: str,
+        dimensions: List[float],
+        color_hex: str,
+        parts: List[Dict[str, Any]],
+        tags: List[str],
+        mesh_source: Dict[str, Any],
+        materials: Dict[str, Dict[str, Any]],
+        toon_profile: Optional[Dict[str, Any]] = None,
+        commit_boundary: Optional[Callable[[], Any]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically publish a new parametric mesh version on an existing draft while preserving manualOverlay."""
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            if callable(commit_boundary):
+                cb = commit_boundary()
+                if isinstance(cb, dict) and cb.get("ok") is False:
+                    return cb
+            draft = self._state.get("drafts", {}).get(draft_id)
+            if not draft:
+                return {"ok": False, "error": f"draft not found: {draft_id}", "code": "DRAFT_NOT_FOUND"}
+            _, access_err = self.check_draft_project_access(draft_id, project_id, allow_shared_read=False)
+            if access_err is not None:
+                return access_err
+            self._ensure_draft_meta(draft)
+            if draft.get("versionLocked"):
+                return {
+                    "ok": False,
+                    "error": "version_locked",
+                    "code": "VERSION_LOCKED",
+                    "message": draft.get("versionLockReason") or "草稿已锁定版本，无法继续迭代。",
+                }
+            cur_vid = str(draft.get("versionId") or "").strip()
+            exp_vid = str(expected_version_id or "").strip()
+            if not exp_vid or exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "version_conflict",
+                    "code": "VERSION_CONFLICT",
+                    "conflict": True,
+                    "message": f"草稿版本已变化（传入 baseVersion={exp_vid}，当前 versionId={cur_vid}），请重新读取后再迭代。",
+                    "draftId": draft_id,
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                }
+            self._ensure_baseline_version_locked(draft, label="pre_mesh_iteration")
+            preserved_ov = self._normalize_manual_overlay(draft.get("manualOverlay"))
+            has_manual = self._has_overlay_entries(preserved_ov)
+            new_base_parts = copy.deepcopy(parts)
+            # Keep part-level toonProfile synced with material slots / draft toonProfile
+            for part in new_base_parts:
+                if not isinstance(part, dict):
+                    continue
+                mat_id = str(part.get("material") or part.get("materialId") or "").strip()
+                slot = materials.get(mat_id) if mat_id else None
+                if isinstance(slot, dict) and slot.get("shading") is not None:
+                    part["toonProfile"] = copy.deepcopy(
+                        {
+                            k: slot[k]
+                            for k in (
+                                "shading",
+                                "bands",
+                                "shadowThreshold",
+                                "shadowSoftness",
+                                "shadowTint",
+                                "rimColor",
+                                "rimStrength",
+                                "specularStep",
+                                "outline",
+                                "lightDirection",
+                                "lightAzimuth",
+                                "lightElevation",
+                            )
+                            if k in slot and slot[k] is not None
+                        }
+                    )
+                elif toon_profile is not None:
+                    part["toonProfile"] = copy.deepcopy(toon_profile)
+            merged_parts = (
+                self._apply_manual_overlay_to_parts(new_base_parts, preserved_ov)
+                if has_manual
+                else copy.deepcopy(new_base_parts)
+            )
+            next_rev = max(1, int(draft.get("revision") or 1)) + 1
+            ver_num = len(draft["versions"]) + 1
+            new_vid = f"meshv_{next_rev}_{uuid.uuid4().hex[:6]}"
+            draft["name"] = str(name or draft.get("name") or "")
+            draft["category"] = str(category or draft.get("category") or "props")
+            draft["dimensions"] = copy.deepcopy(dimensions)
+            draft["colorHex"] = str(color_hex or draft.get("colorHex") or "#c8a97e")
+            draft["tags"] = copy.deepcopy(tags)
+            draft["baseParts"] = copy.deepcopy(new_base_parts)
+            draft["manualOverlay"] = copy.deepcopy(preserved_ov)
+            draft["parts"] = merged_parts
+            draft["materials"] = copy.deepcopy(materials)
+            if toon_profile is not None:
+                draft["toonProfile"] = copy.deepcopy(toon_profile)
+            else:
+                draft.pop("toonProfile", None)
+            draft["meshSource"] = copy.deepcopy(mesh_source)
+            draft["previousVersionId"] = cur_vid
+            draft["versionId"] = new_vid
+            draft["revision"] = next_rev
+            draft["localSaved"] = True
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+            draft["studioPlacementPreflight"] = compute_studio_placement_preflight(merged_parts)
+            draft["updatedAt"] = _now_iso()
+            draft["versions"].append(
+                {
+                    "versionId": new_vid,
+                    "versionNumber": ver_num,
+                    "revision": next_rev,
+                    "label": f"mesh_v{ver_num}",
+                    "note": "同草稿参数化网格迭代",
+                    "author": "agent_mesh",
+                    "savedAt": _now_iso(),
+                    "state": self._snapshot_draft_state(draft),
+                }
+            )
+            self._save()
+            draft_view = _draft_with_preflight(draft)
+            return {
+                "ok": True,
+                "draftId": draft_id,
+                "versionId": new_vid,
+                "previousVersionId": cur_vid,
+                "revision": next_rev,
+                "preservedManualChanges": has_manual,
+                "draft": draft_view,
+            }
+
+    def rollback_mesh_version(
+        self,
+        draft_id: str,
+        *,
+        target_version_id: str,
+        expected_current_version_id: str,
+        project_id: str,
+    ) -> Dict[str, Any]:
+        """Atomically restore a draft's full mesh state (parts, manualOverlay, meshSource, materials) to target_version_id."""
+        with _cross_instance_lock(self.path):
+            self.reload_state()
+            draft = self._state.get("drafts", {}).get(draft_id)
+            if not draft:
+                return {"ok": False, "error": f"draft not found: {draft_id}", "code": "DRAFT_NOT_FOUND"}
+            _, access_err = self.check_draft_project_access(draft_id, project_id, allow_shared_read=False)
+            if access_err is not None:
+                return access_err
+            self._ensure_draft_meta(draft)
+            if draft.get("versionLocked"):
+                return {"ok": False, "error": "version_locked", "code": "VERSION_LOCKED"}
+            cur_vid = str(draft.get("versionId") or "").strip()
+            exp_vid = str(expected_current_version_id or "").strip()
+            if not exp_vid or exp_vid != cur_vid:
+                return {
+                    "ok": False,
+                    "error": "version_conflict",
+                    "code": "VERSION_CONFLICT",
+                    "conflict": True,
+                    "message": f"草稿 {draft_id} 已被后续修改（当前 {cur_vid}，期望 {exp_vid}），已保留现场。",
+                    "draftId": draft_id,
+                    "expectedVersionId": exp_vid,
+                    "currentVersionId": cur_vid,
+                }
+            target_vid = str(target_version_id or "").strip()
+            target = next((v for v in (draft.get("versions") or []) if v.get("versionId") == target_vid), None)
+            if target is None:
+                return {
+                    "ok": False,
+                    "error": "version_not_found",
+                    "code": "VERSION_NOT_FOUND",
+                    "draftId": draft_id,
+                    "targetVersionId": target_vid,
+                }
+            st = copy.deepcopy(target.get("state") or {})
+            self._ensure_baseline_version_locked(draft, label="pre_mesh_rollback")
+            if st.get("name") is not None:
+                draft["name"] = st["name"]
+            if st.get("category") is not None:
+                draft["category"] = st["category"]
+            if st.get("dimensions") is not None:
+                draft["dimensions"] = copy.deepcopy(st["dimensions"])
+            if st.get("colorHex") is not None:
+                draft["colorHex"] = st["colorHex"]
+            if st.get("scaleXYZ") is not None:
+                draft["scaleXYZ"] = copy.deepcopy(st["scaleXYZ"])
+            if isinstance(st.get("parts"), list):
+                draft["parts"] = copy.deepcopy(st["parts"])
+            if isinstance(st.get("baseParts"), list):
+                draft["baseParts"] = copy.deepcopy(st["baseParts"])
+            else:
+                draft["baseParts"] = copy.deepcopy(draft.get("parts") or [])
+            if isinstance(st.get("manualOverlay"), dict):
+                draft["manualOverlay"] = self._normalize_manual_overlay(st["manualOverlay"])
+            else:
+                draft["manualOverlay"] = self._empty_manual_overlay()
+            draft["materials"] = copy.deepcopy(st.get("materials") or {})
+            if isinstance(st.get("toonProfile"), dict):
+                draft["toonProfile"] = copy.deepcopy(st["toonProfile"])
+            else:
+                draft.pop("toonProfile", None)
+            if isinstance(st.get("meshSource"), dict):
+                draft["meshSource"] = copy.deepcopy(st["meshSource"])
+            else:
+                draft.pop("meshSource", None)
+            if isinstance(st.get("tags"), list):
+                draft["tags"] = copy.deepcopy(st["tags"])
+            next_rev = max(1, int(draft.get("revision") or 1)) + 1
+            ver_num = len(draft["versions"]) + 1
+            new_vid = f"meshrb_{next_rev}_{uuid.uuid4().hex[:6]}"
+            draft["previousVersionId"] = cur_vid
+            draft["restoredFromVersionId"] = target_vid
+            draft["versionId"] = new_vid
+            draft["revision"] = next_rev
+            draft["localSaved"] = True
+            draft["previewRendered"] = False
+            draft["studioApplied"] = False
+            draft["studioPlacementPreflight"] = compute_studio_placement_preflight(draft.get("parts") or [])
+            draft["updatedAt"] = _now_iso()
+            draft["versions"].append(
+                {
+                    "versionId": new_vid,
+                    "versionNumber": ver_num,
+                    "revision": next_rev,
+                    "label": f"undo_mesh_to_{target_vid}",
+                    "note": f"撤回同草稿网格迭代并恢复至 {target_vid}",
+                    "author": "undo",
+                    "savedAt": _now_iso(),
+                    "state": self._snapshot_draft_state(draft),
+                }
+            )
+            self._save()
+            return {
+                "ok": True,
+                "draftId": draft_id,
+                "versionId": new_vid,
+                "previousVersionId": cur_vid,
+                "restoredFromVersionId": target_vid,
+                "revision": next_rev,
+                "draft": _draft_with_preflight(draft),
             }
 
     async def update_material_profile_async(

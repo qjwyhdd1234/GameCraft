@@ -29,6 +29,28 @@ def preview_context(project_id: str) -> dict[str, Any]:
     return _PREVIEW_MGR.peek_availability(project_id=project_id)
 
 
+def preview_capability_state(
+    project_id: str,
+    *,
+    project_root: str | Path | None = None,
+    source_revision: str = "",
+) -> dict[str, Any]:
+    """Non-blocking W6 projection combining live preview status with revision-matched verify receipt."""
+    pid = str(project_id or "").strip()
+    cur_rev = str(source_revision or "").strip()
+    if not cur_rev and project_root:
+        try:
+            root_path = Path(project_root)
+            if root_path.is_dir():
+                from ...engines.web.builder import _compute_source_revision
+
+                cur_rev = _compute_source_revision(root_path)
+        except Exception:
+            cur_rev = ""
+    st = _PREVIEW_MGR.peek_capability_state(project_id=pid, current_source_revision=cur_rev)
+    return {**st, "sourceRevision": cur_rev}
+
+
 def set_web_event_broadcaster(cb: Any) -> None:
     global _EVENT_BROADCASTER
     _EVENT_BROADCASTER = cb
@@ -433,6 +455,14 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             ver["artifactId"] = artifact_id
             ver["artifactDigest"] = artifact_digest
             ver["sourceRevision"] = source_revision
+            _PREVIEW_MGR.record_verification(
+                project_id=pid,
+                source_revision=source_revision,
+                artifact_id=artifact_id,
+                artifact_digest=artifact_digest,
+                verified_level=str(ver.get("verifiedLevel") or ("interaction_verified" if ver.get("ok") else "none")),
+                ok=bool(ver.get("ok")),
+            )
             ver["receipt"] = make_receipt(
                 operation_id=op_id,
                 project_id=pid,

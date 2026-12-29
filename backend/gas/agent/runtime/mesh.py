@@ -91,6 +91,8 @@ _GENERATE_ALLOWED_KEYS = frozenset(
         "previewSize",
         "runQa",
         "tags",
+        "draftId",
+        "baseVersion",
         "candidateId",
         "primitivePatches",
         "removePrimitives",
@@ -196,9 +198,10 @@ TOOLS: list[tuple[str, str]] = [
     ),
     (
         "mesh.generate",
-        "{backend:'sculta'|'blender',title:str,primitives?:Prim[],candidateId?:str,primitivePatches?:Patch[],"
+        "{backend?:'sculta'|'blender',title?:str,primitives?:Prim[],draftId?:str,baseVersion?:str,"
+        "candidateId?:str,primitivePatches?:Patch[],removePrimitives?:(str|int)[],addPrimitives?:Prim[],"
         "operations?:Op[],toonProfile?:Toon,category?:str,previewSize?:int,runQa?:bool} "
-        "sandboxed parametric mesh (pass primitives OR candidateId+primitivePatches)",
+        "sandboxed parametric mesh (pass primitives, OR draftId+baseVersion+primitivePatches to iterate same draft, OR candidateId+primitivePatches)",
     ),
     (
         "material.inspect",
@@ -254,14 +257,18 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "mesh.generate": {
         "description": (
-            "Sandboxed parametric mesh generation producing GLB + editable recipe source + immutable draft. "
-            "Provide EITHER full `primitives` OR `candidateId` + `primitivePatches` (never resend the entire recipe when patching a failed candidate). "
+            "Sandboxed parametric mesh generation producing GLB + preview PNG + editable recipe source + immutable draft version. "
+            "Provide EITHER full `primitives` OR `candidateId` + `primitivePatches` (retrying a failed candidate), "
+            "OR `draftId` + `baseVersion` + `primitivePatches`/`removePrimitives`/`addPrimitives` "
+            "(in-place iteration updating the SAME draftId as a new version while preserving untouched parts and manual overlays). "
             "Stages in temp dir and runs preflight + QA before publishing; arbitrary code/commands are forbidden."
         ),
         "coordinateSystem": "Y-up meters, right-handed; rotations in radians (auto-converted to Z-up for Blender/Sculta).",
         "args": {
-            "backend": {"type": "string", "required": True, "enum": ["sculta", "blender"]},
-            "title": {"type": "string", "required": True, "minLength": 1, "maxLength": 80},
+            "backend": {"type": "string", "required": False, "enum": ["sculta", "blender"], "description": "Required for new draft; defaults to existing draft/candidate backend when iterating."},
+            "title": {"type": "string", "required": False, "minLength": 1, "maxLength": 80, "description": "Required for new draft; defaults to existing draft/candidate title when iterating."},
+            "draftId": {"type": "string", "required": False, "description": "Existing saved draftId to iterate in-place as a new version (must pass matching baseVersion)."},
+            "baseVersion": {"type": "string", "required": False, "description": "Required with draftId: current draft versionId for optimistic concurrency."},
             "category": {"type": "string", "required": False, "default": "props", "maxLength": 40},
             "previewSize": {"type": "integer", "required": False, "default": 512, "min": 128, "max": 1024},
             "runQa": {"type": "boolean", "required": False, "default": True},
@@ -356,7 +363,7 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "qaPageSize": {"type": "integer", "required": False, "default": 10, "min": 1, "max": 50},
         },
         "forbiddenArgs": ["code", "script", "python", "command", "shell", "exec", "eval"],
-        "errorCodes": ["FORBIDDEN_ARGUMENT", "SCOPE_CHANGED", "BACKEND_NOT_INSTALLED", "QA_OR_PREFLIGHT_FAILED"],
+        "errorCodes": ["FORBIDDEN_ARGUMENT", "SCOPE_CHANGED", "VERSION_CONFLICT", "VERSION_LOCKED", "RECIPE_NOT_FOUND", "BACKEND_NOT_INSTALLED", "QA_OR_PREFLIGHT_FAILED"],
     },
     "material.inspect": {
         "description": "Read draft material slots, PBR/toon parameters, rig/sockets, and meshSource for the active project.",
@@ -917,7 +924,7 @@ def _decode_undo_token(token: Any) -> dict[str, Any]:
         data = json.loads(base64.urlsafe_b64decode((body + pad).encode("ascii")).decode("utf-8"))
     except Exception as exc:
         raise ValueError("网格/材质撤销凭据已损坏。") from exc
-    if not isinstance(data, dict) or data.get("kind") not in ("mesh_generate", "material_patch"):
+    if not isinstance(data, dict) or data.get("kind") not in ("mesh_generate", "mesh_generate_version", "material_patch"):
         raise ValueError("不支持的网格/材质撤销类型。")
     return data
 
@@ -1177,7 +1184,7 @@ def _probe_capabilities() -> dict[str, Any]:
         "version": "",
         "meshQaAvailable": False,
         "reasonCode": "",
-        "supportedFormats": ["glb"],
+        "supportedFormats": ["glb", "png"],
     }
     try:
         blender_exe = find_blender_exe()
@@ -1244,7 +1251,7 @@ def _probe_capabilities() -> dict[str, Any]:
             "glbPreflight": glb_info["version"],
         },
         "supportedBackends": supported_backends,
-        "supportedFormats": ["glb", "png"] if "sculta" in supported_backends else ["glb"],
+        "supportedFormats": ["glb", "png"] if supported_backends else ["glb"],
         "supportedPrimitives": {
             "blender": sorted(_BLENDER_PRIMITIVES),
             "sculta": sorted(_SCULTA_PRIMITIVES),
@@ -1712,9 +1719,41 @@ def _build_sculta_script(primitives: list[dict[str, Any]], operations: list[dict
     return "\n\n".join(lines) + "\n"
 
 
+def _validate_preview_png(png_path: Path, expected_size: int | None = None) -> tuple[bool, str]:
+    """Verify preview.png exists, decodes cleanly as PNG, and matches expected dimensions when specified."""
+    if not png_path.is_file():
+        return False, "preview.png 不存在"
+    try:
+        if png_path.stat().st_size <= 0:
+            return False, "preview.png 为空文件"
+    except OSError as exc:
+        return False, f"无法读取 preview.png：{exc}"
+    try:
+        from PIL import Image
+
+        with Image.open(png_path) as im:
+            im.verify()
+        with Image.open(png_path) as im2:
+            im2.load()
+            if str(im2.format or "").upper() != "PNG":
+                return False, f"preview.png 格式无效：{im2.format}"
+            w, h = im2.size
+            if w <= 0 or h <= 0:
+                return False, f"preview.png 尺寸无效：{w}x{h}"
+            if expected_size is not None and (w != expected_size or h != expected_size):
+                return False, f"preview.png 尺寸不匹配（期望 {expected_size}x{expected_size}，实际 {w}x{h}）"
+        return True, ""
+    except Exception as exc:
+        return False, f"preview.png 解码校验失败：{exc}"
+
+
 def _build_blender_script(
     recipe: dict[str, Any],
     out_glb_path: Path,
+    out_png_path: Path | None = None,
+    preview_size: int = 512,
+    *,
+    cpu_only: bool = False,
 ) -> str:
     """Build a strictly parameterized, server-generated Blender 5.2 script (no user code interpolation)."""
     payload = {
@@ -1722,13 +1761,18 @@ def _build_blender_script(
         "operations": recipe["operations"],
         "toonProfile": recipe.get("toonProfile"),
         "outGlb": str(out_glb_path.resolve()),
+        "outPng": str(out_png_path.resolve()) if out_png_path is not None else "",
+        "previewSize": max(128, min(1024, int(preview_size))),
+        "cpuOnly": bool(cpu_only),
     }
     payload_literal = repr(json.dumps(payload, ensure_ascii=True))
     return f'''# Auto-generated by GameCraft mesh runtime (parameterized recipe; no user Python)
 import json
 import math
+import os
 import bpy
 import bmesh
+from mathutils import Vector
 
 RECIPE = json.loads({payload_literal})
 
@@ -1747,8 +1791,9 @@ def _get_or_create_material(prim, toon):
     mat = bpy.data.materials.get(mat_name)
     if mat is None:
         mat = bpy.data.materials.new(name=mat_name)
-        mat.use_nodes = True
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if getattr(mat, "node_tree", None) is None:
+            mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF") if getattr(mat, "node_tree", None) else None
         if bsdf is not None:
             bsdf.inputs["Base Color"].default_value = _hex_to_linear_rgba(prim["color"])
             if "Metallic" in bsdf.inputs:
@@ -1891,6 +1936,79 @@ bpy.ops.export_scene.gltf(
     export_apply=True,
     export_materials="EXPORT",
 )
+
+if RECIPE.get("outPng"):
+    try:
+        mesh_objs = [o for o in scene.objects if o.type == "MESH"]
+        if mesh_objs:
+            pts = [o.matrix_world @ Vector(c) for o in mesh_objs for c in o.bound_box]
+            bmin = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+            bmax = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+            center = (bmin + bmax) * 0.5
+            ext = bmax - bmin
+            radius = max(ext.length * 0.5, 0.5)
+        else:
+            center = Vector((0.0, 0.0, 0.5))
+            radius = 1.0
+        cam_data = bpy.data.cameras.new("GC_PreviewCam")
+        cam_data.lens = 50.0
+        cam_obj = bpy.data.objects.new("GC_PreviewCam", cam_data)
+        scene.collection.objects.link(cam_obj)
+        scene.camera = cam_obj
+        dist = radius * 2.8
+        cam_obj.location = center + Vector((dist * 0.72, -dist * 0.85, dist * 0.52))
+        cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
+        key_data = bpy.data.lights.new("GC_KeySun", type="SUN")
+        key_data.energy = 3.2
+        key_obj = bpy.data.objects.new("GC_KeySun", key_data)
+        scene.collection.objects.link(key_obj)
+        key_obj.rotation_euler = (math.radians(48.0), math.radians(15.0), math.radians(32.0))
+        fill_data = bpy.data.lights.new("GC_FillSun", type="SUN")
+        fill_data.energy = 1.1
+        fill_obj = bpy.data.objects.new("GC_FillSun", fill_data)
+        scene.collection.objects.link(fill_obj)
+        fill_obj.rotation_euler = (math.radians(65.0), math.radians(-20.0), math.radians(-140.0))
+        world = bpy.data.worlds.new("GC_PreviewWorld")
+        if getattr(world, "node_tree", None) is None:
+            world.use_nodes = True
+        bg = world.node_tree.nodes.get("Background") if getattr(world, "node_tree", None) else None
+        if bg is not None:
+            bg.inputs["Color"].default_value = (0.14, 0.16, 0.2, 1.0)
+            bg.inputs["Strength"].default_value = 0.75
+        scene.world = world
+        # Prefer headless-safe CPU Cycles directly (Blender 5.2 static enum_items omits dynamic Cycles)
+        engine_candidates = ("CYCLES", "BLENDER_WORKBENCH") if RECIPE.get("cpuOnly") else ("CYCLES", "BLENDER_WORKBENCH", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT")
+        selected_engine = ""
+        for eng in engine_candidates:
+            try:
+                scene.render.engine = eng
+                selected_engine = eng
+                break
+            except Exception:
+                continue
+        if selected_engine == "CYCLES" and hasattr(scene, "cycles"):
+            scene.cycles.device = "CPU"
+            scene.cycles.samples = 8
+            if hasattr(scene.cycles, "use_denoising"):
+                scene.cycles.use_denoising = False
+            if hasattr(scene.cycles, "use_adaptive_sampling"):
+                scene.cycles.use_adaptive_sampling = False
+            if hasattr(scene.cycles, "max_bounces"):
+                scene.cycles.max_bounces = 4
+        psize = int(RECIPE.get("previewSize") or 512)
+        scene.render.resolution_x = psize
+        scene.render.resolution_y = psize
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = "PNG"
+        scene.render.filepath = RECIPE["outPng"]
+        bpy.ops.render.render(write_still=True)
+    except Exception:
+        if RECIPE.get("outPng") and os.path.exists(RECIPE["outPng"]):
+            try:
+                os.remove(RECIPE["outPng"])
+            except OSError:
+                pass
+        raise
 '''
 
 
@@ -2097,6 +2215,7 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
     if not raw_path and not raw_draft_id:
         return _err("INVALID_ARGUMENT", "必须提供 path（工程内相对路径）或 draftId。", stage="mesh.inspect_glb")
 
+    draft_meta: dict[str, Any] | None = None
     if raw_draft_id and not raw_path:
         try:
             store = _store(ctx)
@@ -2105,6 +2224,7 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
         draft, denied = _check_draft_access(store, raw_draft_id, pid)
         if denied is not None:
             return denied
+        draft_meta = draft if isinstance(draft, dict) else None
         mesh_src = (draft or {}).get("meshSource") if isinstance(draft, dict) else None
         mesh_src_dict = mesh_src if isinstance(mesh_src, dict) else {}
         if mesh_src_dict.get("geometryStale") is True:
@@ -2233,6 +2353,34 @@ def _handle_inspect_glb(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
     }
     if raw_draft_id:
         data["draftId"] = raw_draft_id
+        if isinstance(draft_meta, dict):
+            data["versionId"] = str(draft_meta.get("versionId") or "")
+            data["hasManualChanges"] = bool(draft_meta.get("hasManualChanges", False))
+            ms_meta = draft_meta.get("meshSource") if isinstance(draft_meta.get("meshSource"), dict) else {}
+            if ms_meta.get("backend"):
+                data["backend"] = str(ms_meta["backend"])
+            if ms_meta.get("previewImagePath"):
+                data["previewImagePath"] = str(ms_meta["previewImagePath"])
+            recipe_rel = str(ms_meta.get("recipePath") or "").strip()
+            if recipe_rel:
+                try:
+                    recipe_abs = _resolve_safe_project_path(project_root, recipe_rel)
+                    if recipe_abs.is_file():
+                        recipe_obj = json.loads(recipe_abs.read_text(encoding="utf-8"))
+                        if isinstance(recipe_obj, dict):
+                            r_prims = recipe_obj.get("primitives")
+                            if isinstance(r_prims, list):
+                                data["recipePrimitives"] = r_prims
+                                data["primitiveNames"] = [
+                                    str(p.get("name") or "")
+                                    for p in r_prims
+                                    if isinstance(p, dict) and p.get("name")
+                                ]
+                            if isinstance(recipe_obj.get("operations"), list):
+                                data["recipeOperations"] = recipe_obj["operations"]
+                            data["canIterateInPlace"] = True
+                except (PermissionError, OSError, ValueError):
+                    pass
     summary = (
         f"GLB 预检{'通过' if data['passed'] else '未通过'}：{rel_path}（"
         f"{data['triangles']} 三角面，{data['meshCount']} 网格，{data['materialCount']} 材质，"
@@ -2268,6 +2416,8 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         return scope_err or _err("SCOPE_CHANGED", "缺少工程作用域。")
 
     req_candidate_id = str(args.get("candidateId") or "").strip()
+    req_draft_id = str(args.get("draftId") or "").strip()
+    req_base_version = str(args.get("baseVersion") or "").strip()
     effective_args: dict[str, Any] = copy.deepcopy(args)
     patch_issues: list[dict[str, Any]] = []
     loaded_cand: dict[str, Any] | None = None
@@ -2281,8 +2431,113 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                 stage="mesh.generate",
                 data={"candidateId": req_candidate_id, "draftId": "", "localSaved": False},
             )
+        cand_draft_id = str(loaded_cand.get("recipe", {}).get("draftId") or "").strip()
+        if req_draft_id and cand_draft_id and req_draft_id != cand_draft_id:
+            return _err(
+                "INVALID_ARGUMENT",
+                f"candidateId 绑定草稿 {cand_draft_id}，与传入 draftId={req_draft_id} 冲突。",
+                stage="mesh.generate",
+            )
         prior_cand_rev = int(loaded_cand.get("candidateRevision") or 0)
         effective_args, patch_issues = _apply_candidate_patches(loaded_cand["recipe"], args)
+        if cand_draft_id and not req_draft_id:
+            req_draft_id = cand_draft_id
+            effective_args["draftId"] = cand_draft_id
+        if not req_base_version and effective_args.get("baseVersion"):
+            req_base_version = str(effective_args.get("baseVersion") or "").strip()
+    elif req_draft_id:
+        if not req_base_version:
+            return _err(
+                "INVALID_ARGUMENT",
+                "同草稿迭代必须同时提供 baseVersion（当前草稿 versionId）以防并发覆盖。",
+                stage="mesh.generate",
+                data={"draftId": req_draft_id, "localSaved": False},
+            )
+        try:
+            pre_store = _store(ctx)
+            if hasattr(pre_store, "reload_state"):
+                pre_store.reload_state()
+        except Exception as exc:
+            return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.generate")
+        existing_draft, denied = _check_draft_access(pre_store, req_draft_id, pid)
+        if denied is not None or existing_draft is None:
+            return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{req_draft_id}", stage="mesh.generate")
+        if existing_draft.get("versionLocked"):
+            return _err(
+                "VERSION_LOCKED",
+                "草稿已锁定版本，请先解锁后再迭代。",
+                stage="mesh.generate",
+                data={"draftId": req_draft_id, "versionId": str(existing_draft.get("versionId") or "")},
+            )
+        cur_vid_pre = str(existing_draft.get("versionId") or "").strip()
+        if req_base_version != cur_vid_pre:
+            return _err(
+                "VERSION_CONFLICT",
+                f"草稿版本已变化（传入 baseVersion={req_base_version}，当前 versionId={cur_vid_pre}），请重新读取后再迭代。",
+                stage="mesh.generate",
+                data={"draftId": req_draft_id, "baseVersion": req_base_version, "currentVersionId": cur_vid_pre},
+            )
+        ms_pre = existing_draft.get("meshSource") if isinstance(existing_draft.get("meshSource"), dict) else {}
+        base_recipe: dict[str, Any] | None = None
+        recipe_rel_pre = str(ms_pre.get("recipePath") or "").strip()
+        if recipe_rel_pre:
+            try:
+                recipe_abs_pre = _resolve_safe_project_path(project_root, recipe_rel_pre)
+                if recipe_abs_pre.is_file():
+                    loaded_r = json.loads(recipe_abs_pre.read_text(encoding="utf-8"))
+                    if isinstance(loaded_r, dict):
+                        base_recipe = loaded_r
+            except (PermissionError, OSError, ValueError):
+                base_recipe = None
+        if base_recipe is None:
+            if args.get("primitives") is not None:
+                base_recipe = {
+                    "backend": str(args.get("backend") or ms_pre.get("backend") or "blender"),
+                    "title": str(args.get("title") or existing_draft.get("name") or "Mesh"),
+                    "category": str(args.get("category") or existing_draft.get("category") or "props"),
+                    "primitives": [],
+                    "operations": [],
+                    "toonProfile": existing_draft.get("toonProfile"),
+                    "tags": list(existing_draft.get("tags") or []),
+                }
+            else:
+                return _err(
+                    "RECIPE_NOT_FOUND",
+                    f"草稿 {req_draft_id} 缺少可迭代的参数化 recipe.json，无法应用局部补丁；请传入完整 primitives 或新建草稿。",
+                    stage="mesh.generate",
+                    data={"draftId": req_draft_id},
+                )
+        effective_args, patch_issues = _apply_candidate_patches(base_recipe, args)
+        effective_args["draftId"] = req_draft_id
+        effective_args["baseVersion"] = req_base_version
+    elif req_base_version:
+        return _err(
+            "INVALID_ARGUMENT",
+            "传入 baseVersion 时必须同时指定 draftId。",
+            stage="mesh.generate",
+        )
+
+    # If retrying a failed candidate tied to an existing draftId, re-check version before expensive compute
+    if req_draft_id and req_candidate_id:
+        try:
+            pre_store = _store(ctx)
+            if hasattr(pre_store, "reload_state"):
+                pre_store.reload_state()
+            existing_draft, denied = _check_draft_access(pre_store, req_draft_id, pid)
+            if denied is not None or existing_draft is None:
+                return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{req_draft_id}", stage="mesh.generate")
+            if existing_draft.get("versionLocked"):
+                return _err("VERSION_LOCKED", "草稿已锁定版本，无法继续迭代。", stage="mesh.generate")
+            cur_vid_pre = str(existing_draft.get("versionId") or "").strip()
+            if req_base_version and req_base_version != cur_vid_pre:
+                return _err(
+                    "VERSION_CONFLICT",
+                    f"草稿版本已变化（期望 baseVersion={req_base_version}，当前 versionId={cur_vid_pre}），请重新读取后再迭代。",
+                    stage="mesh.generate",
+                    data={"draftId": req_draft_id, "baseVersion": req_base_version, "currentVersionId": cur_vid_pre},
+                )
+        except Exception as exc:
+            return _err("STORE_UNAVAILABLE", str(exc), stage="mesh.generate")
 
     backend = str(effective_args.get("backend") or "").strip().lower()
     if backend not in ("sculta", "blender"):
@@ -2480,6 +2735,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
 
         # Generate server-authored safe script
         t_gen_start = time.perf_counter()
+        cpu_retried = False
         try:
             if backend == "sculta":
                 source_text = _build_sculta_script(primitives, operations)
@@ -2496,7 +2752,13 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                     timeout=90,
                 )
             else:
-                source_text = _build_blender_script(recipe, tmp_glb_path)
+                source_text = _build_blender_script(
+                    recipe,
+                    tmp_glb_path,
+                    out_png_path=tmp_png_path,
+                    preview_size=preview_size,
+                    cpu_only=False,
+                )
                 tmp_editable_path.write_text(source_text, encoding="utf-8")
                 runner_res = await asyncio.to_thread(
                     run_blender_script,
@@ -2505,6 +2767,42 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                     factory_startup=True,
                     timeout=120,
                 )
+                # Bounded single isolated CPU retry on unexpected native crash (never on cancel/scope-change/timeout)
+                rc_first = runner_res.get("returncode")
+                if not runner_res.get("ok") and rc_first not in (0, 124, None):
+                    retry_boundary_err = _check_commit_boundary(ctx, "mesh.generate")
+                    if retry_boundary_err is not None:
+                        retry_boundary_err["draftId"] = ""
+                        retry_boundary_err["data"]["draftId"] = ""
+                        retry_boundary_err["data"]["localSaved"] = False
+                        retry_boundary_err["data"]["jobId"] = job_id
+                        return retry_boundary_err
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    tmp_dir = tmp_root / f"mesh_{job_id}_cpu"
+                    if root_res not in tmp_dir.resolve().parents:
+                        return _err("PATH_OUT_OF_SCOPE", "重试临时目录越界。", stage="mesh.generate")
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_recipe_path = tmp_dir / "recipe.json"
+                    tmp_glb_path = tmp_dir / "model.glb"
+                    tmp_png_path = tmp_dir / "preview.png"
+                    tmp_editable_path = tmp_dir / "source.py"
+                    tmp_recipe_path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
+                    source_text = _build_blender_script(
+                        recipe,
+                        tmp_glb_path,
+                        out_png_path=tmp_png_path,
+                        preview_size=preview_size,
+                        cpu_only=True,
+                    )
+                    tmp_editable_path.write_text(source_text, encoding="utf-8")
+                    cpu_retried = True
+                    runner_res = await asyncio.to_thread(
+                        run_blender_script,
+                        tmp_dir,
+                        code=source_text,
+                        factory_startup=True,
+                        timeout=120,
+                    )
         except FileNotFoundError as exc:
             return _err(
                 "BACKEND_NOT_INSTALLED",
@@ -2540,7 +2838,12 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             boundary_err["data"]["jobId"] = job_id
             return boundary_err
 
-        if not runner_res.get("ok") or not tmp_glb_path.is_file() or tmp_glb_path.stat().st_size == 0:
+        if (
+            not runner_res.get("ok")
+            or runner_res.get("returncode") not in (0, None)
+            or not tmp_glb_path.is_file()
+            or tmp_glb_path.stat().st_size == 0
+        ):
             diag = runner_res.get("diagnosis") or {}
             err_kind = str(diag.get("errorKind") or "generation_failed")
             return _err(
@@ -2553,11 +2856,33 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                     "draftId": "",
                     "localSaved": False,
                     "returncode": runner_res.get("returncode"),
+                    "cpuRetried": cpu_retried,
                     "errorKind": err_kind,
                     "stderrTail": str(runner_res.get("stderr") or "")[-600:],
                 },
                 extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
             )
+
+        # Strict PNG decode & dimension integrity check BEFORE publishing (never treat raw existence as valid!)
+        preview_valid = False
+        if tmp_png_path.is_file():
+            expected_png_size = preview_size if backend == "blender" else None
+            preview_valid, png_err = _validate_preview_png(tmp_png_path, expected_size=expected_png_size)
+            if not preview_valid:
+                return _err(
+                    "PREVIEW_INVALID",
+                    f"{backend} 预览图校验未通过，已放弃发布草稿：{png_err}",
+                    stage="mesh.generate",
+                    data={
+                        "backend": backend,
+                        "jobId": job_id,
+                        "draftId": "",
+                        "localSaved": False,
+                        "previewError": png_err,
+                        "cpuRetried": cpu_retried,
+                    },
+                    extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+                )
 
         # Mandatory GLB preflight check on the staged artifact
         glb_bytes = tmp_glb_path.read_bytes()
@@ -2684,7 +3009,7 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         assets_root.mkdir(parents=True, exist_ok=True)
         shutil.move(str(tmp_dir), str(job_dir))
         published = True
-        if (job_dir / "preview.png").is_file() and (job_dir / "preview.png").stat().st_size > 0:
+        if preview_valid and (job_dir / "preview.png").is_file():
             rel_png = f"{rel_dir}/preview.png"
 
         parts = _build_draft_parts(primitives, toon_profile)
@@ -2698,49 +3023,10 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
         if toon_profile and toon_profile.get("shading") == "toon" and "toon" not in tags:
             tags.append("toon")
 
-        # P0-A: snapshot exact generated file manifest (relPath, sha256, size) BEFORE creating draft/undo token
+        # P0-A: snapshot exact generated file manifest (relPath, sha256, size) BEFORE creating/updating draft/undo token
         generated_artifacts = _snapshot_generated_artifacts(job_dir, project_root)
 
-        draft_id = ""
-        try:
-            draft_base = store.create_asset_draft(
-                name=title,
-                category=category,
-                dimensions=dims,
-                color_hex=primary_color,
-                parts=parts,
-                tags=tags,
-                project_id=pid,
-            )
-            draft_id = str(draft_base["draftId"])
-            mesh_source = {
-                "backend": backend,
-                "jobId": job_id,
-                "recipePath": rel_recipe,
-                "editableSourcePath": rel_editable,
-                "glbPath": rel_glb,
-                "previewImagePath": rel_png,
-                "glbSha256": glb_sha256,
-                "fileSizeBytes": len(glb_bytes),
-                "triangles": triangles,
-                "meshCount": mesh_count,
-                "preflightPassed": preflight_passed,
-                "qaExecuted": qa_executed,
-                "qaPassed": qa_passed,
-                "geometryStale": False,
-                "generatedArtifacts": generated_artifacts,
-                "generatedAt": _now_iso(),
-            }
-            draft = _persist_draft_mesh_meta(
-                store,
-                draft_id,
-                mesh_source=mesh_source,
-                toon_profile=toon_profile,
-                materials=materials,
-            )
-            version_id = str(draft.get("versionId") or draft_base["versionId"])
-        except Exception as exc:
-            # Roll back published asset directory ONLY for the files this failed call just moved in
+        def _rollback_just_published() -> None:
             if published and job_dir.is_dir():
                 for art in generated_artifacts:
                     try:
@@ -2754,11 +3040,89 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                         job_dir.rmdir()
                 except OSError:
                     pass
+
+        mesh_source = {
+            "backend": backend,
+            "jobId": job_id,
+            "recipePath": rel_recipe,
+            "editableSourcePath": rel_editable,
+            "glbPath": rel_glb,
+            "previewImagePath": rel_png,
+            "glbSha256": glb_sha256,
+            "fileSizeBytes": len(glb_bytes),
+            "triangles": triangles,
+            "meshCount": mesh_count,
+            "preflightPassed": preflight_passed,
+            "qaExecuted": qa_executed,
+            "qaPassed": qa_passed,
+            "geometryStale": False,
+            "generatedArtifacts": generated_artifacts,
+            "generatedAt": _now_iso(),
+        }
+
+        draft_id = ""
+        previous_version_id = ""
+        iterated_in_place = False
+        preserved_manual_changes = False
+        try:
+            if req_draft_id:
+                iterated_in_place = True
+                upd_res = store.update_draft_mesh_version(
+                    req_draft_id,
+                    expected_version_id=req_base_version,
+                    project_id=pid,
+                    name=title,
+                    category=category,
+                    dimensions=dims,
+                    color_hex=primary_color,
+                    parts=parts,
+                    tags=tags,
+                    mesh_source=mesh_source,
+                    materials=materials,
+                    toon_profile=toon_profile,
+                    commit_boundary=ctx.get("_checkCommitBoundary"),
+                )
+                if not upd_res.get("ok"):
+                    _rollback_just_published()
+                    err_code = str(upd_res.get("code") or upd_res.get("error") or "DRAFT_PERSIST_FAILED").upper()
+                    return _err(
+                        err_code,
+                        str(upd_res.get("message") or upd_res.get("error") or "同草稿网格迭代落盘失败，已回滚本次发布产物。"),
+                        stage="mesh.generate",
+                        data=dict(upd_res),
+                        extra={"draftId": req_draft_id, "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+                    )
+                draft_id = str(upd_res["draftId"])
+                version_id = str(upd_res["versionId"])
+                previous_version_id = str(upd_res.get("previousVersionId") or req_base_version)
+                preserved_manual_changes = bool(upd_res.get("preservedManualChanges", False))
+                draft = upd_res.get("draft") or store.get_draft(draft_id) or {}
+            else:
+                draft_base = store.create_asset_draft(
+                    name=title,
+                    category=category,
+                    dimensions=dims,
+                    color_hex=primary_color,
+                    parts=parts,
+                    tags=tags,
+                    project_id=pid,
+                )
+                draft_id = str(draft_base["draftId"])
+                draft = _persist_draft_mesh_meta(
+                    store,
+                    draft_id,
+                    mesh_source=mesh_source,
+                    toon_profile=toon_profile,
+                    materials=materials,
+                )
+                version_id = str(draft.get("versionId") or draft_base["versionId"])
+        except Exception as exc:
+            _rollback_just_published()
             return _err(
                 "DRAFT_PERSIST_FAILED",
                 f"草稿落盘失败，已回滚本次发布产物：{exc}",
                 stage="mesh.generate",
-                extra={"draftId": "", "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
+                extra={"draftId": req_draft_id, "localSaved": False, "studioApplied": False, "previewRendered": False, "targetCompatibility": "not_tested"},
             )
 
         preview_rendered = await _emit_model_frame_with_ack(
@@ -2778,16 +3142,29 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
                     stored["previewRendered"] = True
                     store._save()
 
-        undo_token = _encode_undo_token(
-            {
-                "kind": "mesh_generate",
-                "draftId": draft_id,
-                "projectId": pid,
-                "expectedVersionId": version_id,
-                "assetDir": rel_dir,
-                "generatedArtifacts": generated_artifacts,
-            }
-        )
+        if iterated_in_place:
+            undo_token = _encode_undo_token(
+                {
+                    "kind": "mesh_generate_version",
+                    "draftId": draft_id,
+                    "projectId": pid,
+                    "targetVersionId": previous_version_id,
+                    "expectedCurrentVersionId": version_id,
+                    "assetDir": rel_dir,
+                    "generatedArtifacts": generated_artifacts,
+                }
+            )
+        else:
+            undo_token = _encode_undo_token(
+                {
+                    "kind": "mesh_generate",
+                    "draftId": draft_id,
+                    "projectId": pid,
+                    "expectedVersionId": version_id,
+                    "assetDir": rel_dir,
+                    "generatedArtifacts": generated_artifacts,
+                }
+            )
         if req_candidate_id:
             _delete_failed_candidate(ctx, req_candidate_id)
 
@@ -2803,6 +3180,10 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "draftId": draft_id,
             "versionId": version_id,
             "draftVersion": version_id,
+            **({"previousVersionId": previous_version_id} if iterated_in_place else {}),
+            "iteratedInPlace": iterated_in_place,
+            "preservedManualChanges": preserved_manual_changes,
+            "primitiveNames": [p["name"] for p in primitives],
             "contentDigest": digest(draft.get("parts") or parts),
             "renderRevision": str(ctx.get("_frameRevision") or ""),
             "deliveryMode": "atomic_final",
@@ -2835,10 +3216,21 @@ async def _handle_generate(args: dict[str, Any], ctx: dict[str, Any]) -> dict[st
             "targetCompatibility": "not_tested",
         }
         summary = (
-            f"已在受控沙箱通过 {backend} 生成 3D 网格「{title}」（{triangles} 三角面，"
-            f"预检通过，QA {'通过' if qa_passed is True else '未执行'}），"
-            f"已保存草稿 {draft_id}（{'预览已确认' if preview_rendered else '预览未重绘'}，"
-            f"未应用到 Studio，目标兼容待测试）。"
+            (
+                f"已在原草稿 {draft_id} 上通过 {backend} 迭代生成新版本 {version_id}（原版本 {previous_version_id}，"
+                f"{triangles} 三角面，预检通过，QA {'通过' if qa_passed is True else '未执行'}，"
+                f"{'已保留手工修改，' if preserved_manual_changes else ''}"
+                f"{'预览图已生成，' if rel_png else ''}"
+                f"{'预览已确认' if preview_rendered else '预览未重绘'}，未应用到 Studio）。"
+            )
+            if iterated_in_place
+            else (
+                f"已在受控沙箱通过 {backend} 生成 3D 网格「{title}」（{triangles} 三角面，"
+                f"预检通过，QA {'通过' if qa_passed is True else '未执行'}），"
+                f"已保存草稿 {draft_id}（{'预览图已生成，' if rel_png else ''}"
+                f"{'预览已确认' if preview_rendered else '预览未重绘'}，"
+                f"未应用到 Studio，目标兼容待测试）。"
+            )
         )
         return _ok(
             summary,
@@ -3497,6 +3889,121 @@ def _handle_undo(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         return _ok(
             f"已撤回网格生成草稿 {draft_id} 并安全清理 {len(deleted_files)} 个未修改生成产物。",
             {"draftId": draft_id, "deletedFiles": deleted_files, "undoneKind": "mesh_generate"},
+            mutated=True,
+            verified=True,
+            status="verified",
+        )
+
+    if kind == "mesh_generate_version":
+        target_vid = str(tok.get("targetVersionId") or "").strip()
+        expected_cur_vid = str(tok.get("expectedCurrentVersionId") or "").strip()
+        asset_dir_rel = str(tok.get("assetDir") or "").strip()
+        draft, denied = _check_draft_access(store, draft_id, pid)
+        if denied is not None or draft is None:
+            return denied or _err("DRAFT_NOT_FOUND", f"未找到草稿：{draft_id}", stage="mesh.undo")
+        if str(draft.get("versionId") or "") != expected_cur_vid:
+            return _err(
+                "VERSION_CONFLICT",
+                f"草稿 {draft_id} 已被后续修改（当前 {draft.get('versionId')}，期望 {expected_cur_vid}），已保留现场。",
+                stage="mesh.undo",
+            )
+        manifest = tok.get("generatedArtifacts")
+        if not manifest:
+            ms = draft.get("meshSource") if isinstance(draft.get("meshSource"), dict) else {}
+            manifest = ms.get("generatedArtifacts")
+
+        files_to_delete: list[Path] = []
+        target_dir: Path | None = None
+        if asset_dir_rel:
+            if project_root is None:
+                return _err(
+                    "SCOPE_CHANGED",
+                    "缺少工程根目录，无法校验迭代产物完整性，已保守拒绝撤销删除。",
+                    stage="mesh.undo",
+                    data={"draftId": draft_id, "assetDir": asset_dir_rel},
+                )
+            checked_files, checked_dir, art_err = _check_artifact_manifest_for_undo(
+                project_root=project_root,
+                asset_dir_rel=asset_dir_rel,
+                manifest=manifest,
+                draft_id=draft_id,
+                store=store,
+            )
+            if art_err is not None:
+                return art_err
+            files_to_delete = checked_files or []
+            target_dir = checked_dir
+
+        res = store.rollback_mesh_version(
+            draft_id,
+            target_version_id=target_vid,
+            expected_current_version_id=expected_cur_vid,
+            project_id=pid,
+        )
+        if not res.get("ok"):
+            return _err(
+                str(res.get("code") or res.get("error") or "UNDO_CONFLICT").upper(),
+                str(res.get("message") or res.get("error") or "草稿版本已变化，无法自动撤销。"),
+                stage="mesh.undo",
+                data=dict(res),
+            )
+        new_vid = str(res.get("versionId") or "")
+
+        deleted_files: list[str] = []
+        delete_errors: list[str] = []
+        root_res = project_root.resolve() if project_root is not None else None
+        for fpath in files_to_delete:
+            try:
+                if fpath.is_file():
+                    fpath.unlink()
+                    if root_res is not None:
+                        deleted_files.append(fpath.relative_to(root_res).as_posix())
+                    else:
+                        deleted_files.append(fpath.name)
+            except OSError as exc:
+                delete_errors.append(f"{fpath.name}: {exc}")
+
+        if target_dir is not None and target_dir.is_dir():
+            for subdir in sorted(
+                (p for p in target_dir.rglob("*") if p.is_dir()),
+                key=lambda p: len(p.parts),
+                reverse=True,
+            ):
+                try:
+                    if not any(subdir.iterdir()):
+                        subdir.rmdir()
+                except OSError:
+                    pass
+            try:
+                if not any(target_dir.iterdir()):
+                    target_dir.rmdir()
+            except OSError:
+                pass
+
+        if delete_errors:
+            return _err(
+                "ARTIFACT_CLEANUP_PARTIAL",
+                f"草稿 {draft_id} 已恢复至 {target_vid}，但部分迭代产物清理失败：{', '.join(delete_errors[:4])}",
+                stage="mesh.undo",
+                data={
+                    "draftId": draft_id,
+                    "restoredFromVersionId": target_vid,
+                    "versionId": new_vid,
+                    "deletedFiles": deleted_files,
+                    "deleteErrors": delete_errors,
+                    "undoneKind": "mesh_generate_version",
+                },
+                extra={"mutated": True, "verified": False, "status": "partial"},
+            )
+        return _ok(
+            f"已撤回草稿 {draft_id} 的同草稿网格迭代，恢复至 {target_vid} 快照（新版本 {new_vid}），并安全清理 {len(deleted_files)} 个未修改迭代产物。",
+            {
+                "draftId": draft_id,
+                "restoredFromVersionId": target_vid,
+                "versionId": new_vid,
+                "deletedFiles": deleted_files,
+                "undoneKind": "mesh_generate_version",
+            },
             mutated=True,
             verified=True,
             status="verified",
