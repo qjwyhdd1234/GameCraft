@@ -381,6 +381,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             tool_name=tool_name,
             arguments=tool_args,
             read_only_mode=ro,
+            artifact_dir=proj_root / ".gamecraft" / "mcp_images",
+            project_root=proj_root,
         )
     except PermissionError as exc:
         msg = str(exc)
@@ -417,6 +419,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         **({"structuredContent": norm["structuredContent"]} if "structuredContent" in norm else {}),
         "truncated": norm["truncated"],
     }
+    if isinstance(norm.get("savedImages"), list):
+        data["savedImages"] = [
+            str(item.get("path") or item) if isinstance(item, dict) else str(item)
+            for item in norm["savedImages"]
+        ]
     summary = (
         f"已调用外部只读 MCP 工具 '{sid}.{tool_name}'。"
         if not ext_mut

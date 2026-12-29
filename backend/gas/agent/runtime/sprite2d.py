@@ -50,6 +50,7 @@ from ...engines.sprite2d import (
     sanitize_slug,
     slice_grid_sheet,
 )
+from ...engines.sprite2d.mcp_ingest import process_external_image_to_sprite
 from .. import editor_tasks as tasks
 
 _FORBIDDEN_CODE_KEYS = frozenset({"code", "script", "python", "command", "shell", "eval", "exec"})
@@ -124,6 +125,11 @@ _BUILD_MAP_ALLOWED_KEYS = frozenset(
     }
 )
 _QA_ALLOWED_KEYS = frozenset({"path", "assetId", "profile", "maxColors", "tileSize"})
+_PROCESS_EXTERNAL_ALLOWED_KEYS = frozenset({
+    "sourcePath", "title", "exportDir", "cols", "rows", "removeBackground", "bgTolerance",
+    "maxColors", "anchor", "targetWidth", "targetHeight", "fps", "exportAseprite",
+    "exportGodot", "assetId", "expectedVersionId",
+})
 
 TOOLS: list[tuple[str, str]] = [
     (
@@ -154,6 +160,12 @@ TOOLS: list[tuple[str, str]] = [
         "width?:int,height?:int,layers?:obj[],grid?:int[][],exportFormats?:('web_json'|'tiled')[],outputDir?:str,"
         "assetId?:str,baseVersion?:str} seam-proven autotiles, seamless parallax layers, and Tiled/Web layouts",
     ),
+    (
+        "sprite.process_external",
+        "{sourcePath:str,title?:str,exportDir?:str,cols?:int,rows?:int,removeBackground?:bool,bgTolerance?:int,maxColors?:int,"
+        "anchor?:'bottom_center'|'center'|'none',targetWidth?:int,targetHeight?:int,fps?:int,exportAseprite?:bool,"
+        "exportGodot?:bool,assetId?:str,expectedVersionId?:str} process a project-local MCP image into a QA-audited sprite",
+    ),
 ]
 
 SCHEMAS: dict[str, str] = dict(TOOLS)
@@ -166,6 +178,7 @@ LABELS: dict[str, str] = {
     "sprite.render_spec": "受控渲染声明式 2D/像素精灵与帧动画",
     "sprite.process_sheet": "执行 2D 精灵去背、对齐与多引擎图集打包",
     "sprite.build_map_assets": "生成无缝 2D 自动瓦片、视差背景与关卡布局",
+    "sprite.process_external": "将外部 MCP 图像处理为可撤销的 2D 精灵资产",
 }
 
 EFFECTS: dict[str, str] = {
@@ -174,6 +187,7 @@ EFFECTS: dict[str, str] = {
     "sprite.render_spec": "create",
     "sprite.process_sheet": "create",
     "sprite.build_map_assets": "create",
+    "sprite.process_external": "create",
 }
 
 DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
@@ -1685,6 +1699,49 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return await asyncio.to_thread(_handle_process_sheet_sync, raw_args, ctx)
     if name == "sprite.build_map_assets":
         return await asyncio.to_thread(_handle_build_map_assets_sync, raw_args, ctx)
+    if name == "sprite.process_external":
+        def _process_external() -> dict[str, Any]:
+            if set(raw_args) - _PROCESS_EXTERNAL_ALLOWED_KEYS or not str(raw_args.get("sourcePath") or "").strip():
+                return _err("INVALID_ARGUMENT", "sprite.process_external 需要合法的 sourcePath 参数。", stage=name)
+            boundary_err = _check_commit_boundary(ctx, name)
+            if boundary_err is not None:
+                return boundary_err
+            pid, project_root, scope_err = _resolve_scope(ctx, require_root=True)
+            if scope_err is not None or project_root is None:
+                return scope_err or _err("SCOPE_CHANGED", "缺少工程作用域。", stage=name)
+            data_root = ctx.get("dataDir")
+            if not data_root:
+                return _err("SCOPE_CHANGED", "缺少资产数据目录。", stage=name)
+            try:
+                result = process_external_image_to_sprite(
+                    project_root=project_root, project_id=pid, data_dir=Path(str(data_root)),
+                    source_rel_path=str(raw_args["sourcePath"]), title=str(raw_args.get("title") or ""),
+                    export_dir=str(raw_args.get("exportDir") or ""), cols=raw_args.get("cols", 1), rows=raw_args.get("rows", 1),
+                    remove_background=bool(raw_args.get("removeBackground", True)), bg_tolerance=raw_args.get("bgTolerance", 28),
+                    max_colors=raw_args.get("maxColors", 0), anchor=str(raw_args.get("anchor") or "bottom_center"),
+                    target_width=raw_args.get("targetWidth", 0), target_height=raw_args.get("targetHeight", 0),
+                    fps=raw_args.get("fps", 8), export_aseprite=bool(raw_args.get("exportAseprite", True)),
+                    export_godot=bool(raw_args.get("exportGodot", False)), asset_id=raw_args.get("assetId"),
+                    expected_version_id=raw_args.get("expectedVersionId"),
+                )
+                store = Sprite2DAssetStore(Path(str(data_root)))
+                asset = store.get_asset(str(result.get("assetId") or "")) or {}
+                token = _encode_undo_token({
+                    "kind": "sprite_create" if int(asset.get("revision") or 1) == 1 else "sprite_iterate",
+                    "projectId": pid, "assetId": result.get("assetId"),
+                    "expectedVersionId": result.get("versionId"), "targetVersionId": asset.get("previousVersionId"),
+                    "exportDir": result.get("exportDir"), "snapshotDir": asset.get("snapshotDir"),
+                    "generatedArtifacts": asset.get("generatedArtifacts") or [],
+                })
+                result["undoToken"] = token
+                return _ok("已将外部 MCP 图像处理为 2D 精灵资产。", result, mutated=True, verified=True, extra=result)
+            except FileNotFoundError as exc:
+                return _err("SOURCE_NOT_FOUND", str(exc), stage=name)
+            except (PermissionError, ValueError) as exc:
+                return _err("INVALID_ARGUMENT", str(exc), stage=name)
+            except Exception as exc:
+                return _err("SPRITE_PROCESS_FAILED", str(exc), stage=name)
+        return await asyncio.to_thread(_process_external)
     if name == "sprite.undo":
         return await asyncio.to_thread(_handle_undo_sync, raw_args, ctx)
     return _err("UNKNOWN_TOOL", f"未知的 2D 资产工具：{name}", stage=name)
