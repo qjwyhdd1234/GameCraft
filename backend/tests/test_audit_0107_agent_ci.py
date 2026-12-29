@@ -442,11 +442,17 @@ class TestP119DefaultOkAndCacheGating(unittest.TestCase):
                 ]
                 for idx, (label, ret_val, expected_state) in enumerate(tx_cases, start=1):
                     rid, _ = journal.accept(sess["id"], "p1", f"req_tx_{idx}", f"h_{idx}", {"studio": {}, "projectBinding": "b", "worker": False})
+                    # An unknown receipt freezes its target. Keep these independent
+                    # handler-return cases on distinct, fully scoped resources.
+                    path = f"{label}.txt"
 
                     async def _handler(_a, _n, _args, _ctx, _ret=ret_val):
                         return _ret
 
                     ctx = {
+                        "root": tmp_p,
+                        "projectId": "p1",
+                        "sessionId": sess["id"],
                         "runId": rid,
                         "callId": "",
                         "context_ok": lambda: True,
@@ -458,7 +464,7 @@ class TestP119DefaultOkAndCacheGating(unittest.TestCase):
                     out = await transactions.execute(
                         agent,
                         ctx,
-                        Decision("call", "", "project.create", {"label": label}),
+                        Decision("call", "", "project.create", {"path": path, "content": label}),
                         {"project.create": ("desc", _handler)},
                         1,
                     )
