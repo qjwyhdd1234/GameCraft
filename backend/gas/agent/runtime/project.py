@@ -962,6 +962,8 @@ def _write(name, args, ctx, pending, stack):
     if patch_meta is not None:
         record_payload["patchMeta"] = patch_meta
     _prepare(folder, token, record_payload)
+    if not undo and ctx.get("_recordWriteProof"):
+        ctx["_recordWriteProof"]({"before":version,"after":after})
     if undo and after:
         _prepare(folder, restoration(after), dict(scope=scope, version=original["logical"]))
     _require(ctx["context_ok"](), "Project context changed")

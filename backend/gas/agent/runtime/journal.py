@@ -237,6 +237,9 @@ class Journal:
                 id TEXT PRIMARY KEY,run TEXT REFERENCES agent_runs(run),tool TEXT,
                 fingerprint TEXT,state TEXT,result TEXT,sequence INTEGER,
                 UNIQUE(run,fingerprint));
+              CREATE TABLE IF NOT EXISTS agent_write_fences(
+                resource TEXT PRIMARY KEY, operation TEXT UNIQUE NOT NULL REFERENCES agent_operations(id),
+                proof TEXT);
               CREATE TABLE IF NOT EXISTS agent_pending_plans(
                 id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
                 run_id TEXT NOT NULL,original_text TEXT NOT NULL,model_message TEXT NOT NULL,
@@ -355,7 +358,7 @@ class Journal:
                 (rid, time.time(), kind, encode(data)),
             ).lastrowid
 
-    def reserve(self, rid, name, fingerprint, sequence):
+    def reserve(self, rid, name, fingerprint, sequence, *, resource=None):
         key = uid("call")
         with self.connect() as c:
             if not c.execute(
@@ -363,7 +366,13 @@ class Journal:
                 (key, rid, name, fingerprint, sequence),
             ).rowcount:
                 raise ValueError("相同写入已处理，禁止重复提交。")
-        self.mark(key, "sent")
+            if resource:
+                # The unique constraint and reservation share a transaction across processes.
+                if not c.execute("INSERT OR IGNORE INTO agent_write_fences(resource,operation) VALUES(?,?)",
+                                 (resource,key)).rowcount:
+                    c.rollback()
+                    return None
+            c.execute("UPDATE agent_operations SET state='sent' WHERE id=?", (key,))
         return key
 
     def mark(self, key, state, result=None):
@@ -372,6 +381,36 @@ class Journal:
                 "UPDATE agent_operations SET state=?,result=coalesce(?,result) WHERE id=?",
                 (state, encode(result) if result is not None else None, key),
             )
+
+            if state not in ("sent", "prepared", "partial", "unknown", "undoing"):
+                c.execute("DELETE FROM agent_write_fences WHERE operation=?", (key,))
+
+    def record_write_proof(self, key, proof):
+        with self.connect() as c:
+            if not c.execute("UPDATE agent_write_fences SET proof=? WHERE operation=? AND proof IS NULL",
+                             (encode(proof),key)).rowcount:
+                raise ValueError("Missing or changed write reservation")
+
+    def pending_fence(self, resource):
+        with self.connect() as c:
+            row = c.execute(
+                "SELECT f.operation,f.proof FROM agent_write_fences f JOIN agent_operations o "
+                "ON f.operation=o.id WHERE f.resource=? AND o.state IN ('unknown','partial')",
+                (resource,)).fetchone()
+            if row:
+                return row["operation"], json.loads(row["proof"] or "{}")
+
+    def release_fence(self, resource, key, observation):
+        with self.connect() as c:
+            if not c.execute("DELETE FROM agent_write_fences WHERE resource=? AND operation=? "
+                             "AND EXISTS (SELECT 1 FROM agent_operations WHERE id=? AND state IN ('unknown','partial'))",
+                             (resource,key,key)).rowcount:
+                return False
+            # Keep the original outcome and its authorization unchanged. Store
+            # a separate observation, not a synthetic successful write/undo.
+            c.execute("INSERT INTO agent_events(run,at,kind,data) SELECT run,?,?,? FROM agent_operations WHERE id=?",
+                      (time.time(),"write.reconciled",encode(dict(observation,operationId=key)),key))
+            return True
 
     def record_progress(self, key, progress):
         """Durably merge incremental progress metadata into agent_operations.result without changing state."""

@@ -437,8 +437,18 @@ class SteerConstraintsAndThreeStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stored_unk["requiresReconcile"])
         self.assertFalse(stored_unk["retryAllowed"])
 
+        # Reuse the target only after a fresh read, as required across turns.
+        async def reconcile(ctx):
+            async def read_current(*_):
+                return dict(ok=True, verified=True, mutated=False, path="game.js", version="current")
+            read = Decision(kind="observe", tool="project.read", args={"path":"game.js"}, message="")
+            observed = await transactions.execute(self.agent, ctx, read, {"project.read": ("d", read_current)}, 1)
+            self.assertTrue(observed["reconciliation"]["released"])
+            self.assertFalse(observed["reconciliation"]["priorWriteVerified"])
+
         # 2b) Tool raising StageOutcomeUnknownError persists rich unknown record
         ctx_exc = self._begin_run_ctx("post_exc")
+        await reconcile(ctx_exc)
 
         async def _fn_exc(agent, tool, args, c):
             c["steeringSeq"] = 2
@@ -456,6 +466,7 @@ class SteerConstraintsAndThreeStateTests(unittest.IsolatedAsyncioTestCase):
 
         # 3) Verified commit completed before steer was acted on
         ctx_ok = self._begin_run_ctx("post_ok")
+        await reconcile(ctx_ok)
 
         async def _fn_ok(agent, tool, args, c):
             c["steeringSeq"] = 1

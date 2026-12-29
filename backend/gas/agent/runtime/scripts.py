@@ -1174,9 +1174,15 @@ async def _do_sync(agent, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         write_payload["expectedId"] = resolved_id
         write_payload["expectedSource"] = before_source
 
+    if ctx.get("_recordWriteProof"):
+        ctx["_recordWriteProof"]({"before":before_hash, "after":target_hash,
+                                  "handle":resolved_handle if exists else None, "create":not exists})
     res = await _run_script_luau(agent, ctx, write_payload)
     if not res.get("ok"):
         code = str(res.get("code") or "SYNC_FAILED")
+        if code in ("INVALID_STUDIO_RESPONSE", "REQUEST_MISMATCH", "SYNC_FAILED"):
+            return dict(ok=False,verified=False,mutated=False,status="unknown",code=code,
+                        target=full_name,summary="未收到有效同步回执，请先用 script.inspect 核对实机状态。")
         err = str(res.get("error") or "同步脚本失败")
         return {
             "ok": False,

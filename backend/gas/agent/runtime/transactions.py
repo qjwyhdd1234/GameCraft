@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from .. import editor_tasks as tasks
-from . import authz
+from . import authz, write_continuity
 from .contracts import digest, infer_operation_effect, infer_operation_target, uid
 from .tools import READS
 
@@ -214,10 +214,15 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             "summary": "工具不可用或观察请求包含写操作，请检查工具清单。",
         }
     fn = registry[tool][1]
+    resource = (write_continuity.resource_key(ctx, tool, args)
+                if hasattr(journal, "pending_fence") else None)
     if tool in READS:
+        fence = journal.pending_fence(resource) if resource else None
         ctx["callId"] = uid("observe")
         r = await fn(agent, tool, args, ctx)
         if isinstance(r, dict):
+            if fence:
+                write_continuity.observe(journal, resource, fence, tool, r, ctx)
             return dict(
                 r,
                 target=str(r.get("target") or infer_operation_target(tool, args, r) or target),
@@ -401,7 +406,13 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 op_fp = digest([tool, args, rev_token])
         else:
             op_fp = digest([tool, args])
-        key = journal.reserve(rid, tool, op_fp, step)
+        if resource:
+            key = journal.reserve(rid, tool, op_fp, step, resource=resource)
+            if key is None:
+                return write_continuity.blocked(tool, target, effect)
+            ctx["_recordWriteProof"] = lambda proof: journal.record_write_proof(key,proof)
+        else:
+            key = journal.reserve(rid, tool, op_fp, step)
         ctx["callId"] = key
         ctx["operationKey"] = key
 
@@ -575,6 +586,8 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             journal.mark(key, "unknown")
             raise
         finally:
+            if resource:
+                ctx.pop("_recordWriteProof", None)
             if prev_boundary_cb is None:
                 ctx.pop("_checkCommitBoundary", None)
             else:
