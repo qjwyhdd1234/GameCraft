@@ -1,9 +1,35 @@
 """Bound and redact model-visible tool results, preserving evidence and continuation keys."""
 
 import hashlib
+import difflib
 from . import context_budget
 from .contracts import digest, encode, normalize_target
 from .turn_context import SYSTEM
+
+
+def extract_diff_stats(tool, args=None, result=None):
+    """Return exact line stats only when both sides are available as data."""
+    args = args if isinstance(args, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    for source in (result, result.get("data") if isinstance(result.get("data"), dict) else {}):
+        if isinstance(source.get("linesAdded"), int) and isinstance(source.get("linesRemoved"), int):
+            return {"linesAdded": source["linesAdded"], "linesRemoved": source["linesRemoved"]}
+    if tool not in ("project.patch", "project.create", "project.replace_file"):
+        return {}
+    old = args.get("oldText") if tool == "project.patch" else args.get("before")
+    new = args.get("newText") if tool == "project.patch" else args.get("content")
+    if tool == "project.create":
+        old = ""
+    if not isinstance(old, str) or not isinstance(new, str):
+        return {}
+    added = removed = 0
+    old_lines, new_lines = old.splitlines(), new.splitlines()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+    return {"linesAdded": added, "linesRemoved": removed}
 
 
 _PRESERVED_SUMMARY_KEYS = (

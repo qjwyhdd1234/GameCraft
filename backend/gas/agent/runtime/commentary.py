@@ -16,6 +16,7 @@ _PRIVATE = re.compile(
     r"undoToken|(?:meshundo|effectundo|undo):|(?:api[_-]?key|password|access[_-]?token|secret)\s*[:=]|"
     r"Bearer\s+\S|sk-[a-z0-9_-]{8,}|['\"](?:args|tool|kind|calls|reasoning|systemPrompt)['\"]\s*:"
 )
+_INTERNAL_VISIBLE = re.compile(r"\b(?:project\.(?:patch|create|replace_file|commit_stage)|tools\.(?:describe|load)|sprite\.[a-z_]+|godot\.[a-z_]+)\b|\b(?:spv|plv)_[0-9a-f]+(?:_[0-9a-f]+)?\b", re.I)
 
 
 def public_note(value):
@@ -26,7 +27,8 @@ def public_note(value):
         return ""
     if any(0xD800 <= ord(c) <= 0xDFFF for c in text):
         return ""
-    return text
+    text = _INTERNAL_VISIBLE.sub("", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 
 def read_prefix(prefix):
@@ -101,3 +103,16 @@ async def publish(ctx, emit, turn_tel, step, value, after_tools, *, promote=Fals
     turn_tel.mark_first_useful()
     turn_tel.mark_first_user_visible("text")
     await emit({"type": "assistant_commentary", "source": "model", "promote": promote, **note})
+
+
+def dedupe_terminal_reply(ctx, reply):
+    """Drop only an identical final commentary note before persistence."""
+    text = public_note(reply)
+    notes = ctx.get("_modelCommentary")
+    if not text or not isinstance(notes, list) or not notes:
+        return False
+    last = notes[-1]
+    if isinstance(last, dict) and public_note(last.get("text")) == text:
+        notes.pop()
+        return True
+    return False

@@ -24,7 +24,7 @@ from .provider_contracts import (
     ToolResultEnvelope,
     classify_runtime_error,
 )
-from .result_projector import _canonical_obs_fingerprint
+from .result_projector import _canonical_obs_fingerprint, extract_diff_stats
 from .telemetry import TurnTelemetry
 from .tool_bridge import ToolBridge, _STALE_OR_CONFLICT_CODES, _envelope_error
 from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
@@ -709,6 +709,7 @@ async def _run_native_adapter_loop(
                                 effect=eff,
                                 errorCode="ASK_CANNOT_MIX_WITH_WRITES",
                             )
+                            ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
                             events.append(ev_item)
                             agent.journal.event(rid, "tool", ev_item)
                             await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
@@ -814,6 +815,7 @@ async def _run_native_adapter_loop(
                             effect=eff,
                             **({"errorCode": re_env.error_code} if re_env.error_code else {}),
                         )
+                        ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
                         events.append(ev_item)
                         agent.journal.event(rid, "tool", ev_item)
                         await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
@@ -901,6 +903,7 @@ async def _run_native_adapter_loop(
                         effect="read",
                         errorCode="INVALID_QUESTION_CARD",
                     )
+                    ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
                     events.append(ev_item)
                     agent.journal.event(rid, "tool", ev_item)
                     await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
@@ -958,6 +961,7 @@ async def _run_native_adapter_loop(
                     target="",
                     effect="read",
                 )
+                ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
                 events.append(ev_item)
                 agent.journal.event(rid, "tool", ev_item)
                 await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
@@ -1047,6 +1051,7 @@ async def _run_native_adapter_loop(
                     target=tgt,
                     effect=eff,
                 )
+                ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
                 events.append(ev_item)
                 agent.journal.event(rid, "tool", ev_item)
                 await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})

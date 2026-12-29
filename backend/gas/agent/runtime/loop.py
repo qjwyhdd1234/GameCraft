@@ -51,6 +51,7 @@ from .result_projector import (
     _OBS_VOLATILE_KEYS,
     _PRESERVED_SUMMARY_KEYS,
     _canonical_obs_fingerprint,
+    extract_diff_stats,
     _compact_prompt_payload,
     _compact_result_entry,
     _compact_results_list,
@@ -1982,6 +1983,7 @@ async def run(agent, req):
                 target=op_target,
                 effect=op_effect,
                 **({"reusedObservation": True} if r.get("reusedObservation") else {}),
+                **extract_diff_stats(d.tool, d.args, r),
             )
             events.append(event)
             agent.journal.event(rid, "tool", event)
@@ -2805,6 +2807,7 @@ async def run(agent, req):
         postRejectToolCalls=post_reject_tool_calls,
         postRejectKnownTokens=post_reject_tokens_out,
     )
+    commentary.dedupe_terminal_reply(ctx, reply)
     result = await finish_turn(
         agent, ctx, ledger, task_id=task_id, active_task=active_task, outcome=outcome, exit_kind=exit_kind,
         recovered_failures=recovered_failures, state=state, reply=reply, events=events, metrics=metrics,
