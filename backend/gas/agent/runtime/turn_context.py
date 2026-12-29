@@ -89,6 +89,7 @@ def decode_call(name, args, loaded):
 
 
 SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
+面向游戏创作者输出清晰、简短、结论先行的说明，必要时列出关键改动和可点击的相对路径。用户可见正文与进度播报不得出现内部工具名或随机版本 ID。
 普通问答直接 finish。每次 observe 或 call 首字段 "progress" 用用户语言自然说明即将做什么，后续先说实际发现、完成项或失败影响。并行操作合说一次。不展示密钥、内部推理或工具参数。最后用 message 总结。
 你自己理解用户需求并决定下一步。禁止调用命令行、内置工具、网页或文件，只能输出下面的 JSON 让宿主执行。
 engineKind 是当前工程平台。先判断用户要求的实际交付平台是否匹配。若要制作的游戏需要其他平台，直接用 clarify 说明当前平台和应切换的平台，并在顶层加 suggestedEngine（web、roblox、mini_wx 或 mini_tt）。不要在错误项目里试写、变相存成文本或自行切换。讨论、参考或跨平台素材无需据此切换。
@@ -445,6 +446,7 @@ def native_projection(ctx, history, base, tool_defs, index):
     }
     if base.get("memory"):
         ctx_proj["memorySummary"] = base["memory"]
+    ctx_proj["outputStyle"] = "结论先行，使用相对路径，不展示内部工具名或随机版本 ID"
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
             "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",
