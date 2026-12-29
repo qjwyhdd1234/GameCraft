@@ -105,13 +105,18 @@ def _decision_issue(exc):
     if isinstance(exc, json.JSONDecodeError):
         return "DECISION_JSON", f"JSON 语法错误，行 {exc.lineno} 列 {exc.colno}。检查引号、换行转义和闭合。"
     # Static contract errors only. Unknown exceptions may contain arbitrary values.
+    msg = str(exc)
+    if msg == "questionCard 仅可用于 clarify 或 propose 决策。":
+        return "DECISION_QCARD_KIND", msg
+    if msg.startswith("questionCard 无效："):
+        return "DECISION_QCARD_INVALID", msg
     return {
         "重复字段": ("DECISION_DUPLICATE", "同一个 JSON 对象中不能有重复字段。"),
         "未知的决策字段": ("DECISION_FIELDS", "只使用契约列出的顶层字段，工具参数应放入 args。"),
         "缺少工具名": ("DECISION_TOOL", "单项工具请求应指定 tool。"),
         "goals 条目缺少 id/target/effect": ("DECISION_GOALS", "每个目标都需要 id、target 和 effect。"),
         "observe 不能同时指定 tool/args 与 calls": ("DECISION_BATCH", "观察请求仅选用 calls 或 tool 与 args 其中一种形式。"),
-    }.get(str(exc), ("DECISION_SCHEMA", "决策对象未通过结构校验，检查 kind 对应的字段和类型。"))
+    }.get(msg, ("DECISION_SCHEMA", "决策对象未通过结构校验，检查 kind 对应的字段和类型。"))
 
 
 def _record_truncation_savings(turn_tel_ref, projected):
@@ -1094,6 +1099,18 @@ async def run(agent, req):
             valid = native_out["valid"]
             model_total_sec = native_out["model_total_sec"]
             tool_total_sec = native_out["tool_total_sec"]
+            if exit_kind in ("clarify", "propose") and isinstance(ctx.get("questionCard"), dict):
+                q_text = str(ctx["questionCard"].get("question") or reply or "").strip()
+                if ensure_task("waiting_user", open_question=q_text) and hasattr(
+                    agent.journal, "record_task_progress"
+                ):
+                    active_task = agent.journal.record_task_progress(
+                        task_id,
+                        goals=ledger.turn_goals or None,
+                        open_question=q_text,
+                        status="waiting_user",
+                        run_id=rid,
+                    )
             if error_reason == _NO_PROGRESS:
                 budget_report = {"stopReason":"NO_PROGRESS","stepsUsed":valid}
             loop_steps = range(0)
@@ -1837,6 +1854,17 @@ async def run(agent, req):
                         turn_tel.mark_event("firstModelText")
                     turn_tel.mark_first_user_visible("text")
                 if d.kind in ("clarify", "propose"):
+                    if isinstance(getattr(d, "questionCard", None), dict):
+                        qcard = dict(d.questionCard)
+                        if not qcard.get("id"):
+                            qcard["id"] = f"qcard_{rid}_{step}"
+                        ctx["questionCard"] = qcard
+                        await emit({
+                            "type": "question_card",
+                            "sessionId": sid,
+                            "runId": rid,
+                            "questionCard": qcard,
+                        })
                     if ensure_task("waiting_user", open_question=reply) and hasattr(
                         agent.journal, "record_task_progress"
                     ):

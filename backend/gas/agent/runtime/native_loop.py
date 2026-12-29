@@ -8,7 +8,14 @@ from itertools import count
 from . import authz, commentary, delivery, intake, native_tool_schema, provider_events as pe_mod, read_freshness, tools
 from .adapters.request_state import input_allowance
 from .continuity import ProgressWatch
-from .contracts import infer_operation_effect, infer_operation_target, infer_write_intent_digest, uid
+from .contracts import (
+    _clean_qcard_text,
+    infer_operation_effect,
+    infer_operation_target,
+    infer_write_intent_digest,
+    normalize_question_card,
+    uid,
+)
 from .provider_adapter import ModelSessionHandle
 from .provider_contracts import (
     ModelBinding,
@@ -655,6 +662,337 @@ async def _run_native_adapter_loop(
             await emit({"type":"assistant_draft", "source":"model", "step":step, "text":""})
             continue
         if pending_calls:
+            has_user_ask = any(ce.name == turn_context.USER_ASK_TOOL for ce in pending_calls)
+            if has_user_ask:
+                if len(pending_calls) > 1:
+                    has_non_read = any(
+                        c.name not in tools.READS and c.name != turn_context.USER_ASK_TOOL
+                        for c in pending_calls
+                    )
+                    if has_non_read:
+                        refusal_msg = "user.ask 不能与写入或非只读工具同一批调用，整批未执行。请决定先执行写入，或先单独调用 user.ask 向用户提问。"
+                        t_perf = time.perf_counter()
+                        for ce in pending_calls:
+                            detail = "展示创意选项卡" if ce.name == turn_context.USER_ASK_TOOL else tools.LABELS.get(ce.name, ce.name)
+                            await emit({"type": "tool_start", "id": f"{rid}_{step}_{ce.call_id}", "tool": ce.name, "detail": detail})
+                            re_env = ToolResultEnvelope(
+                                call_id=ce.call_id,
+                                ok=False,
+                                verified=False,
+                                mutated=False,
+                                status="rejected",
+                                error_code="ASK_CANNOT_MIX_WITH_WRITES",
+                                summary=refusal_msg,
+                            )
+                            eff = "read" if ce.name == turn_context.USER_ASK_TOOL else infer_operation_effect(ce.name, ce.arguments)
+                            tgt = "" if ce.name == turn_context.USER_ASK_TOOL else infer_operation_target(ce.name, ce.arguments, {})
+                            turn_tel.record_tool(
+                                tool=ce.name,
+                                effect=eff,
+                                started_at=t_perf,
+                                ended_at=time.perf_counter(),
+                                ok=False,
+                                call_id=ce.call_id,
+                                cache_hit=False,
+                            )
+                            ev_item = dict(
+                                tool=ce.name,
+                                detail=detail,
+                                ok=False,
+                                summary=refusal_msg[:460],
+                                verified=False,
+                                mutated=False,
+                                callId=ce.call_id,
+                                target=tgt,
+                                effect=eff,
+                                errorCode="ASK_CANNOT_MIX_WITH_WRITES",
+                            )
+                            events.append(ev_item)
+                            agent.journal.event(rid, "tool", ev_item)
+                            await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
+                            await _emit_me(
+                                pe_mod.make_tool_result(
+                                    turn_id=rid,
+                                    session_id=sid,
+                                    call_id=ce.call_id,
+                                    ok=False,
+                                    status=re_env.status,
+                                    summary=re_env.summary,
+                                    error_code=re_env.error_code,
+                                    operation_id=None,
+                                    undoable=False,
+                                    seq=_next_seq(),
+                                )
+                            )
+                            await adapter.submit_tool_result(session_handle, re_env)
+                        watch.record([
+                            _canonical_obs_fingerprint(c.name, c.arguments, {"ok": False, "errorCode": "ASK_CANNOT_MIX_WITH_WRITES"})
+                            for c in pending_calls
+                        ])
+                        continue
+
+                    # Mixed with read-only tools only: execute reads first and reject user.ask so model asks alone next turn.
+                    read_calls = [c for c in pending_calls if c.name != turn_context.USER_ASK_TOOL]
+                    if any(turn_context.wait_for_studio(ce.name, ce.arguments) for ce in read_calls):
+                        await collect_studio(wait=True)
+                    remaining_ok, limit_msg = policy.check_turn_budget(step, int(acc.finalize().get("totalTokens") or 0))
+                    if not remaining_ok:
+                        exit_kind, reply, error_reason = "budget", limit_msg, limit_msg
+                        break
+                    for ce in pending_calls:
+                        detail = "展示创意选项卡" if ce.name == turn_context.USER_ASK_TOOL else tools.LABELS.get(ce.name, ce.name)
+                        await emit({"type": "tool_start", "id": f"{rid}_{step}_{ce.call_id}", "tool": ce.name, "detail": detail})
+                    t_mono = time.monotonic()
+                    t_perf = time.perf_counter()
+                    read_envs, read_hits, read_spans = await _execute_native_batch_with_cache(
+                        bridge,
+                        read_cache,
+                        agent,
+                        ctx,
+                        read_calls,
+                        step=step,
+                        cancel_event=cancel_event,
+                        turn_tel=turn_tel,
+                    )
+                    t_end_perf = time.perf_counter()
+                    tool_total_sec += time.monotonic() - t_mono
+                    ctx["_nativeToolSec"] = tool_total_sec
+                    read_by_idx: dict[int, tuple[ToolResultEnvelope, bool, tuple[float, float]]] = {}
+                    r_ptr = 0
+                    for idx_c, ce in enumerate(pending_calls):
+                        if ce.name != turn_context.USER_ASK_TOOL:
+                            read_by_idx[idx_c] = (read_envs[r_ptr], read_hits[r_ptr], read_spans[r_ptr])
+                            r_ptr += 1
+                    mixed_fps = []
+                    for idx_c, ce in enumerate(pending_calls):
+                        if ce.name == turn_context.USER_ASK_TOOL:
+                            ask_err = "user.ask 必须单独调用，已先执行本批只读工具。请基于读取结果在下一轮单独调用 user.ask。"
+                            re_env = ToolResultEnvelope(
+                                call_id=ce.call_id,
+                                ok=False,
+                                verified=False,
+                                mutated=False,
+                                status="rejected",
+                                error_code="ASK_MUST_BE_ALONE",
+                                summary=ask_err,
+                            )
+                            is_cache_hit = False
+                            sp_start, sp_end = t_perf, t_end_perf
+                            detail = "展示创意选项卡"
+                            eff = "read"
+                            tgt = ""
+                        else:
+                            re_env, is_cache_hit, (sp_start, sp_end) = read_by_idx[idx_c]
+                            detail = tools.LABELS.get(ce.name, ce.name)
+                            eff = infer_operation_effect(ce.name, ce.arguments)
+                            tgt = infer_operation_target(ce.name, ce.arguments, re_env.data)
+                        mixed_fps.append(_canonical_obs_fingerprint(
+                            ce.name,
+                            ce.arguments,
+                            {"ok": re_env.ok, "data": re_env.data, "errorCode": re_env.error_code, "summary": re_env.summary},
+                        ))
+                        turn_tel.record_tool(
+                            tool=ce.name,
+                            effect=eff,
+                            started_at=sp_start or t_perf,
+                            ended_at=sp_end or t_end_perf,
+                            ok=re_env.ok,
+                            call_id=ce.call_id,
+                            cache_hit=is_cache_hit,
+                        )
+                        ev_item = dict(
+                            tool=ce.name,
+                            detail=detail,
+                            ok=re_env.ok,
+                            summary=re_env.summary[:460],
+                            verified=re_env.verified,
+                            mutated=re_env.mutated,
+                            callId=ce.call_id,
+                            target=tgt,
+                            effect=eff,
+                            **({"errorCode": re_env.error_code} if re_env.error_code else {}),
+                        )
+                        events.append(ev_item)
+                        agent.journal.event(rid, "tool", ev_item)
+                        await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
+                        await _emit_me(
+                            pe_mod.make_tool_result(
+                                turn_id=rid,
+                                session_id=sid,
+                                call_id=ce.call_id,
+                                ok=re_env.ok,
+                                status=re_env.status,
+                                summary=re_env.summary,
+                                error_code=re_env.error_code,
+                                operation_id=re_env.operation_id,
+                                undoable=re_env.undoable,
+                                seq=_next_seq(),
+                            )
+                        )
+                        if ce.name != turn_context.USER_ASK_TOOL and not re_env.ok:
+                            unresolved_failures.append(
+                                dict(
+                                    tool=ce.name,
+                                    target=tgt,
+                                    writeIntentDigest="",
+                                    errorCode=re_env.error_code or "TOOL_EXECUTION_FAILED",
+                                    effect=eff,
+                                    status=re_env.status,
+                                    mutated=re_env.mutated,
+                                    projectId=pid,
+                                    sessionId=sid,
+                                    studioId=str(ctx.get("studioId") or ""),
+                                    summary=re_env.summary,
+                                    reason=re_env.summary,
+                                    callId=ce.call_id,
+                                    runId=rid,
+                                )
+                            )
+                        if ce.name == "tools.describe" and re_env.ok:
+                            data = re_env.data
+                            for entry in data.get("tools") or [data.get("tool")]:
+                                if isinstance(entry, dict) and entry.get("available"):
+                                    loaded.add(entry["name"])
+                        await adapter.submit_tool_result(session_handle, re_env)
+                    watch.record(mixed_fps)
+                    continue
+
+                # Standalone user.ask call
+                ce = pending_calls[0]
+                t_perf = time.perf_counter()
+                raw_text = "".join(text_chunks).strip()
+                card, qc_err = normalize_question_card(
+                    ce.arguments,
+                    fallback_question=raw_text,
+                    card_id=f"qcard_{rid}_{step}",
+                )
+                await emit({"type": "tool_start", "id": f"{rid}_{step}_{ce.call_id}", "tool": ce.name, "detail": "展示创意选项卡"})
+                if qc_err or card is None:
+                    err_summary = f"选项卡格式无效：{qc_err}"
+                    re_env = ToolResultEnvelope(
+                        call_id=ce.call_id,
+                        ok=False,
+                        verified=False,
+                        mutated=False,
+                        status="rejected",
+                        error_code="INVALID_QUESTION_CARD",
+                        summary=err_summary,
+                    )
+                    turn_tel.record_tool(
+                        tool=ce.name,
+                        effect="read",
+                        started_at=t_perf,
+                        ended_at=time.perf_counter(),
+                        ok=False,
+                        call_id=ce.call_id,
+                        cache_hit=False,
+                    )
+                    ev_item = dict(
+                        tool=ce.name,
+                        detail="展示创意选项卡",
+                        ok=False,
+                        summary=err_summary[:460],
+                        verified=False,
+                        mutated=False,
+                        callId=ce.call_id,
+                        target="",
+                        effect="read",
+                        errorCode="INVALID_QUESTION_CARD",
+                    )
+                    events.append(ev_item)
+                    agent.journal.event(rid, "tool", ev_item)
+                    await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
+                    await _emit_me(
+                        pe_mod.make_tool_result(
+                            turn_id=rid,
+                            session_id=sid,
+                            call_id=ce.call_id,
+                            ok=False,
+                            status=re_env.status,
+                            summary=re_env.summary,
+                            error_code=re_env.error_code,
+                            operation_id=None,
+                            undoable=False,
+                            seq=_next_seq(),
+                        )
+                    )
+                    await adapter.submit_tool_result(session_handle, re_env)
+                    watch.record([_canonical_obs_fingerprint(ce.name, ce.arguments, {"ok": False, "errorCode": "INVALID_QUESTION_CARD"})])
+                    continue
+
+                # Valid standalone user.ask: clean prior format errors, pair tool_result, emit question_card & pause.
+                unresolved_failures[:] = [
+                    f for f in unresolved_failures
+                    if f.get("errorCode") != "INVALID_QUESTION_CARD"
+                ]
+                ctx["questionCard"] = card
+                ok_summary = "已向用户展示选项卡片，等待用户选择。"
+                re_env = ToolResultEnvelope(
+                    call_id=ce.call_id,
+                    ok=True,
+                    verified=True,
+                    mutated=False,
+                    status="waiting_user",
+                    summary=ok_summary,
+                    data={"questionCard": card},
+                )
+                turn_tel.record_tool(
+                    tool=ce.name,
+                    effect="read",
+                    started_at=t_perf,
+                    ended_at=time.perf_counter(),
+                    ok=True,
+                    call_id=ce.call_id,
+                    cache_hit=False,
+                )
+                ev_item = dict(
+                    tool=ce.name,
+                    detail="展示创意选项卡",
+                    ok=True,
+                    summary=ok_summary,
+                    verified=True,
+                    mutated=False,
+                    callId=ce.call_id,
+                    target="",
+                    effect="read",
+                )
+                events.append(ev_item)
+                agent.journal.event(rid, "tool", ev_item)
+                await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
+                await adapter.submit_tool_result(session_handle, re_env)
+                await _emit_me(
+                    pe_mod.make_tool_result(
+                        turn_id=rid,
+                        session_id=sid,
+                        call_id=ce.call_id,
+                        ok=True,
+                        status=re_env.status,
+                        summary=re_env.summary,
+                        error_code=None,
+                        operation_id=None,
+                        undoable=False,
+                        seq=_next_seq(),
+                    )
+                )
+                await emit({
+                    "type": "question_card",
+                    "sessionId": sid,
+                    "runId": rid,
+                    "questionCard": card,
+                })
+                clean_reply = _clean_qcard_text(raw_text, 2000, multiline=True)
+                reply = clean_reply or (
+                    (card["recap"] + "\n\n" if card["recap"] else "") + card["question"]
+                )
+                if not first_text_emitted and reply:
+                    await _emit_me(pe_mod.make_text_delta(turn_id=rid, session_id=sid, text=reply, seq=_next_seq()))
+                    first_text_emitted = True
+                turn_tel.mark_first_user_visible("text")
+                await _emit_me(pe_mod.make_turn_completed(turn_id=rid, session_id=sid, seq=_next_seq()))
+                exit_kind = "propose"
+                outcome = None
+                break
+
             await commentary.publish(ctx, emit, turn_tel, step, "".join(text_chunks), len(events), promote=True)
             if any(turn_context.wait_for_studio(ce.name, ce.arguments) for ce in pending_calls):
                 await collect_studio(wait=True)

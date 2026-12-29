@@ -800,6 +800,7 @@ export interface MessageMeta {
   lane?: string;
   rulesApplied?: string[];
   decision?: DecisionCardData;
+  questionCard?: QuestionCard;
   focusedPartPaths?: string[];
   mentionedFiles?: string[];
   source?: string;
@@ -849,6 +850,24 @@ export interface DecisionCardData {
   stepLabel?: string;
   allowCustom?: boolean;
   options: DecisionOption[];
+}
+
+export interface QuestionCardOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionCard {
+  id: string;
+  step?: number;
+  of?: number;
+  recap?: string;
+  question: string;
+  details?: string;
+  multiSelect?: boolean;
+  options: QuestionCardOption[];
 }
 
 export interface QaScriptDiag {

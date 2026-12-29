@@ -5,6 +5,7 @@ import type {
   ModelRuntimeEventType,
   ModelTurnLiveState,
   OperationReceipt,
+  QuestionCard,
   Snapshot,
   TurnDeliverable,
 } from "./types";
@@ -29,6 +30,7 @@ export interface ChatResult {
   intentResolution?: IntentResolution | null;
   snapshot?: Snapshot;
   deliverable?: TurnDeliverable;
+  questionCard?: QuestionCard;
   mutated?: boolean;
   allGoalsVerified?: boolean;
   verifiedCount?: number;
@@ -288,6 +290,7 @@ export function chatResult(data: ChatResult, sessionId: string) {
   }
   const metrics = workflow.metrics ?? meta?.metrics;
   const deliverable = data.deliverable ?? meta?.deliverable ?? receipt?.deliverable ?? undefined;
+  const questionCard = data.questionCard ?? meta?.questionCard;
   const assistantContent = typeof assistantSource?.content === "string" ? assistantSource.content : "";
   const replyContent = typeof data.reply === "string" ? data.reply : "";
   const msgString = typeof data.message === "string" ? data.message : "";
@@ -324,6 +327,7 @@ export function chatResult(data: ChatResult, sessionId: string) {
       workflow.goalCoverage ||
       workflow.pendingApproval ||
       deliverable ||
+      questionCard ||
       data.snapshot ||
       systemError
   );
@@ -350,6 +354,7 @@ export function chatResult(data: ChatResult, sessionId: string) {
             metrics,
             deliverable,
             operationReceipt: receipt,
+            ...(questionCard ? { questionCard } : {}),
             ...(systemError ? { systemError } : {}),
           },
         }

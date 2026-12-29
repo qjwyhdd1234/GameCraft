@@ -1783,6 +1783,16 @@ def finish(
             placement=placed.get("placement"),
             deliverable=artifact["deliverable"],
         )
+    qcard = (
+        ctx.get("questionCard")
+        if (
+            is_model_authored
+            and ok
+            and status == "waiting_user"
+            and isinstance(ctx.get("questionCard"), dict)
+        )
+        else None
+    )
     msg_meta = {
         **({"modelCommentary": list(ctx["_modelCommentary"])} if ctx.get("_modelCommentary") else {}),
         "metrics": metrics,
@@ -1791,6 +1801,7 @@ def finish(
         "runId": rid,
         "runtimeRefs": ctx.get("refs", {}),
         **({"pendingApproval": approval_payload} if approval_payload else {}),
+        **({"questionCard": qcard} if qcard is not None else {}),
         **({"systemError": system_error_text} if (not is_model_authored and not ok and system_error_text) else {}),
         **artifact,
     }
@@ -1839,6 +1850,7 @@ def finish(
         operationReceipt=receipt,
         mutated=changed,
         pendingApproval=approval_payload,
+        **({"questionCard": qcard} if qcard is not None else {}),
         **artifact,
     )
     if not ok:

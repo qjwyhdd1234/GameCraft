@@ -2645,6 +2645,8 @@ export default function App() {
         } else if (data.type === "workflow_critic") {
           setLiveCritic(data.critic || null);
         } else if (data.type === "decision_card" && data.decision) {
+        } else if (data.type === "question_card") {
+          // Handled cleanly via terminal done/HTTP payload and durable message.meta.questionCard
         } else if (data.type === "checkpoint") {
           setWorkflowRefreshTick((n) => n + 1);
           showToast(`已创建安全存档点：${data.checkpoint?.label || data.checkpoint?.id || ""}`);
@@ -4814,6 +4816,7 @@ export default function App() {
             ) : (
             <ChatPane
               projectId={activeProjectId}
+              engineKind={activeProjectObj?.kind || "roblox"}
               platformLabel={platformMeta.label}
               onManageProjects={() => openSettingsTab("workspaces")}
               transferDraft={transferDraft}

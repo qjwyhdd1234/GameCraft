@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+from typing import Any
 import uuid
+from .provider_contracts import strip_sensitive_payload
 
 
 VALID_GOAL_EFFECTS: frozenset[str] = frozenset(
@@ -750,6 +752,253 @@ def revise_goals(
     }
 
 
+_QCARD_THINK_BLOCK_RE = re.compile(
+    r"<\s*(?:think|thought)\b[^>]*>.*?</\s*(?:think|thought)\s*>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_QCARD_THINK_UNCLOSED_RE = re.compile(
+    r"<\s*(?:think|thought)\b[^>]*>.*$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_QCARD_THINK_TAG_RE = re.compile(
+    r"</?\s*(?:think|thought)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+_QCARD_BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)、])\s+")
+_QCARD_REC_MARKER_RE = re.compile(
+    r"(?:^\s*(?:\(\s*(?:recommended|推荐)\s*\)|\[\s*(?:recommended|推荐)\s*\]|（\s*(?:recommended|推荐)\s*）|【\s*(?:recommended|推荐)\s*】)\s*|"
+    r"\s*(?:\(\s*(?:recommended|推荐)\s*\)|\[\s*(?:recommended|推荐)\s*\]|（\s*(?:recommended|推荐)\s*）|【\s*(?:recommended|推荐)\s*】)\s*$)",
+    flags=re.IGNORECASE,
+)
+_QCARD_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_\-]")
+
+
+def _clean_qcard_text(value: Any, max_len: int, *, multiline: bool = False) -> str:
+    if value is None or isinstance(value, (bool, dict, list)):
+        return ""
+    text = str(value)
+    text = _QCARD_THINK_BLOCK_RE.sub("", text)
+    text = _QCARD_THINK_UNCLOSED_RE.sub("", text)
+    text = _QCARD_THINK_TAG_RE.sub("", text)
+    sanitized = strip_sensitive_payload(text)
+    text = sanitized if isinstance(sanitized, str) else ""
+    if multiline:
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        text = "\n".join(lines)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    else:
+        text = re.sub(r"\s+", " ", text).strip()
+    if max_len > 0 and len(text) > max_len:
+        text = text[:max_len].rstrip()
+    return text
+
+
+def _extract_recommended_marker(label: str) -> tuple[str, bool]:
+    text = str(label or "").strip()
+    found = False
+    while text:
+        new_text = _QCARD_REC_MARKER_RE.sub("", text).strip()
+        if new_text == text:
+            break
+        found = True
+        text = new_text
+    return re.sub(r"\s+", " ", text).strip(), found
+
+
+def _parse_qcard_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\s*-?\d+\s*", value):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_qcard_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    return bool(value)
+
+
+def _clean_qcard_id(value: Any, max_len: int = 64) -> str:
+    cleaned = _clean_qcard_text(value, max_len)
+    if not cleaned or cleaned == "[REDACTED]":
+        return ""
+    return _QCARD_SAFE_ID_RE.sub("_", cleaned).strip("_")[:max_len]
+
+
+def _parse_qcard_line_option(line: str) -> tuple[str, str, bool]:
+    text = _QCARD_BULLET_RE.sub("", str(line or "").strip()).strip()
+    if not text:
+        return "", "", False
+    if "|" in text:
+        raw_label, raw_desc = text.split("|", 1)
+    else:
+        raw_label, raw_desc = text, ""
+    label = _clean_qcard_text(raw_label, 200)
+    label, rec = _extract_recommended_marker(label)
+    label = label[:80].rstrip()
+    desc = _clean_qcard_text(raw_desc, 180)
+    return label, desc, rec
+
+
+def normalize_question_card(
+    raw: Any,
+    *,
+    fallback_question: str = "",
+    card_id: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate and normalize a creative QuestionCard payload into the canonical wire contract."""
+    if not isinstance(raw, dict):
+        return None, "questionCard 必须为对象"
+
+    recap = _clean_qcard_text(raw.get("recap"), 240)
+    question = _clean_qcard_text(raw.get("question"), 240)
+    if not question:
+        question = _clean_qcard_text(fallback_question, 240)
+    if not question:
+        return None, "缺少问题文本"
+
+    details = _clean_qcard_text(raw.get("details"), 800, multiline=True)
+
+    raw_step = _parse_qcard_int(raw.get("step"))
+    raw_of = _parse_qcard_int(raw.get("of"))
+    step = max(1, min(8, raw_step if raw_step is not None else 1))
+    if raw_of is not None:
+        of = max(1, min(8, raw_of))
+        step = min(step, of)
+    else:
+        of = max(1, step)
+
+    if "multiSelect" in raw and raw.get("multiSelect") is not None:
+        multi_select = _parse_qcard_bool(raw.get("multiSelect"))
+    elif "multi_select" in raw and raw.get("multi_select") is not None:
+        multi_select = _parse_qcard_bool(raw.get("multi_select"))
+    else:
+        multi_select = False
+
+    raw_options = raw.get("options")
+    parsed_items: list[dict[str, Any]] = []
+    if isinstance(raw_options, str):
+        clean_raw_opts = _QCARD_THINK_BLOCK_RE.sub("", raw_options)
+        clean_raw_opts = _QCARD_THINK_UNCLOSED_RE.sub("", clean_raw_opts)
+        clean_raw_opts = _QCARD_THINK_TAG_RE.sub("", clean_raw_opts)
+        for line in clean_raw_opts.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            label, desc, rec = _parse_qcard_line_option(line)
+            if not label:
+                continue
+            parsed_items.append({"id": "", "label": label, "description": desc, "recommended": rec})
+    elif isinstance(raw_options, (list, tuple)):
+        for entry in raw_options:
+            if isinstance(entry, str):
+                label, desc, rec = _parse_qcard_line_option(entry)
+                if not label:
+                    continue
+                parsed_items.append({"id": "", "label": label, "description": desc, "recommended": rec})
+            elif isinstance(entry, dict):
+                raw_label = entry.get("label")
+                if raw_label is None or not str(raw_label).strip():
+                    raw_label = entry.get("title")
+                if raw_label is None or not str(raw_label).strip():
+                    raw_label = entry.get("text")
+                raw_desc = entry.get("description")
+                if raw_desc is None or not str(raw_desc).strip():
+                    raw_desc = entry.get("hint")
+                if raw_desc is None or not str(raw_desc).strip():
+                    raw_desc = entry.get("detail")
+                if raw_desc is None or not str(raw_desc).strip():
+                    raw_desc = entry.get("subtitle")
+                label = _clean_qcard_text(raw_label, 200)
+                label, marker_rec = _extract_recommended_marker(label)
+                label = label[:80].rstrip()
+                if not label:
+                    continue
+                desc = _clean_qcard_text(raw_desc, 180)
+                rec = bool(marker_rec or _parse_qcard_bool(entry.get("recommended")))
+                opt_id = _clean_qcard_id(entry.get("id"), 64)
+                parsed_items.append({"id": opt_id, "label": label, "description": desc, "recommended": rec})
+    else:
+        return None, "options 必须为选项列表或多行文本"
+
+    # Deduplicate case-insensitively on trimmed label, keep at most one recommended (first wins).
+    deduped: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    rec_index: int | None = None
+    for item in parsed_items:
+        key = item["label"].strip().lower()
+        if not key or key in seen_labels:
+            continue
+        seen_labels.add(key)
+        is_rec = False
+        if item["recommended"] and rec_index is None:
+            is_rec = True
+            rec_index = len(deduped)
+        deduped.append({
+            "id": item["id"],
+            "label": item["label"],
+            "description": item["description"],
+            "recommended": is_rec,
+        })
+
+    if rec_index is not None and rec_index > 0:
+        rec_item = deduped.pop(rec_index)
+        deduped.insert(0, rec_item)
+
+    if len(deduped) < 2:
+        return None, "至少需要 2 个不重复选项"
+    if len(deduped) > 6:
+        deduped = deduped[:6]
+
+    used_ids: set[str] = set()
+    options: list[dict[str, Any]] = []
+    for idx, item in enumerate(deduped, start=1):
+        opt_id = item["id"]
+        if not opt_id or opt_id in used_ids:
+            seq = idx
+            opt_id = f"opt_{seq}"
+            while opt_id in used_ids:
+                seq += 1
+                opt_id = f"opt_{seq}"
+        used_ids.add(opt_id)
+        options.append({
+            "id": opt_id,
+            "label": item["label"],
+            "description": item["description"],
+            "recommended": bool(item["recommended"]),
+        })
+
+    resolved_id = _clean_qcard_id(raw.get("id"), 64) or _clean_qcard_id(card_id, 64)
+    if not resolved_id:
+        h = hashlib.sha256(
+            encode({"q": question, "o": [o["label"] for o in options]}).encode("utf-8")
+        ).hexdigest()[:12]
+        resolved_id = f"qcard_{h}"
+
+    return (
+        {
+            "id": resolved_id,
+            "step": step,
+            "of": of,
+            "recap": recap,
+            "question": question,
+            "details": details,
+            "multiSelect": multi_select,
+            "options": options,
+        },
+        "",
+    )
+
+
 @dataclass(frozen=True)
 class Binding:
     provider: str
@@ -772,6 +1021,7 @@ class Decision:
     calls: tuple[dict, ...] = ()
     suggestedEngine: str = ""
     progress: str = ""
+    questionCard: dict | None = None
 
     @classmethod
     def parse(cls, text):
@@ -799,6 +1049,7 @@ class Decision:
             "calls",
             "suggestedEngine",
             "progress",
+            "questionCard",
         }
         if not isinstance(item, dict) or set(item) - allowed_fields:
             raise ValueError("未知的决策字段")
@@ -883,9 +1134,28 @@ class Decision:
                 or (isinstance(va_obs, list) and all(isinstance(x, str) for x in va_obs))
             ):
                 raise ValueError("visualAssessment.observations 无效")
+        kind = item.get("kind")
+        msg = item.get("message", "")
+        if not isinstance(msg, str):
+            raise ValueError("工具格式错误")
+        question_card: dict | None = None
+        if "questionCard" in item and item.get("questionCard") is not None:
+            if kind not in ("clarify", "propose"):
+                raise ValueError("questionCard 仅可用于 clarify 或 propose 决策。")
+            question_card, qc_err = normalize_question_card(
+                item["questionCard"],
+                fallback_question=msg,
+            )
+            if qc_err or question_card is None:
+                raise ValueError(f"questionCard 无效：{qc_err}")
+            if not msg.strip():
+                msg = (
+                    (question_card["recap"] + "\n\n" if question_card["recap"] else "")
+                    + question_card["question"]
+                )
         decision = cls(
-            item.get("kind"),
-            item.get("message", ""),
+            kind,
+            msg,
             item.get("tool", ""),
             item.get("args", {}),
             item.get("final", False),
@@ -897,6 +1167,7 @@ class Decision:
             parsed_calls,
             item.get("suggestedEngine", ""),
             item.get("progress", "") if isinstance(item.get("progress"), str) else "",
+            question_card,
         )
         if "suggestedEngine" in item and (
             decision.kind != "clarify"

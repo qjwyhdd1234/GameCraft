@@ -18,11 +18,13 @@ class TestGoldenEvalHarness(unittest.TestCase):
     def test_offline_golden_cases_all_pass(self) -> None:
         report = run_offline_golden_suite(label="test_baseline")
         expected_total = len(GOLDEN_CASE_IDS)
-        self.assertEqual(expected_total, 14)
+        self.assertEqual(expected_total, 15)
+        self.assertIn("E15_creative_question_card_dual_mode", GOLDEN_CASE_IDS)
         self.assertEqual(report["summary"]["total"], expected_total)
         self.assertEqual(set(report["cases"].keys()), set(GOLDEN_CASE_IDS))
         failed = {cid: r for cid, r in report["cases"].items() if not r.get("passed")}
         self.assertEqual(failed, {}, f"Golden cases failed: {failed}")
+        self.assertTrue(report["cases"]["E15_creative_question_card_dual_mode"]["passed"])
         self.assertEqual(report["summary"]["passed"], expected_total)
         self.assertEqual(report["summary"]["failed"], 0)
 

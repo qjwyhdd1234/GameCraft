@@ -169,10 +169,19 @@ def build_catalog_tool_definitions(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     entries = runtime_tools.catalog(ctx, include_unavailable=False)
     if turn_context.enabled(ctx):
         core = turn_context.core_names(ctx)
-        entries = [e for e in entries if e["name"] in core]
+        entries = [e for e in entries if e["name"] in core and e["name"] != "tools.describe"]
         entries.extend(dict(name=name, description=desc, available=True, group="tools",
                             effect="read" if name == "tools.load" else "dispatch")
                        for name, desc in turn_context.WIRE.items())
+    if not ctx.get("worker"):
+        entries = list(entries)
+        entries.append(dict(
+            name=turn_context.USER_ASK_TOOL,
+            description=turn_context.USER_ASK_WIRE_DESC,
+            available=True,
+            group="interaction",
+            effect="read",
+        ))
     for entry in entries:
         name = str(entry.get("name") or "").strip()
         if not name or not entry.get("available"):

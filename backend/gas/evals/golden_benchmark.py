@@ -28,16 +28,31 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
+from ..agent import models as agent_models
 from ..agent.orchestrator import AgentOrchestrator
 from ..agent.telemetry import AgentUsageLedger
-from ..agent.runtime import authz, contracts, editors, effect, mesh, native_tool_schema, sprite2d, tools, transactions
+from ..agent.runtime import (
+    authz,
+    contracts,
+    editors,
+    effect,
+    mesh,
+    native_tool_schema,
+    provider_events as pe,
+    sprite2d,
+    tools,
+    transactions,
+)
 from ..agent.runtime.adapters.anthropic_adapter import AnthropicProviderAdapter
 from ..agent.runtime.adapters.gemini_adapter import GeminiProviderAdapter
 from ..agent.runtime.adapters.openai_adapter import OpenAIProviderAdapter
 from ..agent.runtime.journal import Journal
+from ..agent.runtime.provider_adapter import ModelSessionHandle
+from ..agent.runtime.provider_capabilities import ProviderCapabilities, ProviderDiscoveryRequest
 from ..agent.runtime.provider_contracts import ModelBinding, ModelRequest, ToolCallEnvelope, ToolResultEnvelope
 from ..agent.runtime.telemetry import TurnTelemetry
 from ..agent.runtime.tool_bridge import ToolBridge
@@ -62,6 +77,7 @@ GOLDEN_CASE_IDS: tuple[str, ...] = (
     "E12_continuation_dynamic_context_dedup",
     "E13_usage_ledger_honest_known_aggregates",
     "E14_turn_telemetry_stage_ms_populated",
+    "E15_creative_question_card_dual_mode",
 )
 
 
@@ -154,6 +170,256 @@ def _latest_op_row(h: dict[str, Any], tool_name: str) -> dict[str, Any] | None:
         if r.get("tool") == tool_name:
             return r
     return None
+
+
+class _EvalScriptedNativeAdapter:
+    """Offline deterministic native ProviderAdapter stub for golden eval cases."""
+
+    def __init__(self, turns: list[list[dict[str, Any]]]) -> None:
+        self.turns = list(turns)
+        self.turn_idx = 0
+        self.submitted_results: list[ToolResultEnvelope] = []
+        self.cancelled_reasons: list[str] = []
+        self.open_count = 0
+
+    async def discover(self, request: ProviderDiscoveryRequest) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            native_tool_calls=True,
+            streaming=True,
+            persistent_session=True,
+            resumable_session=True,
+            structured_output=True,
+            vision_input=False,
+            usage_reporting=True,
+            cancel=True,
+            max_context_tokens=128_000,
+            max_output_tokens=8_192,
+            source="golden_eval_stub",
+            capability_revision="r1",
+        )
+
+    async def open_session(self, binding: ModelBinding) -> ModelSessionHandle:
+        self.open_count += 1
+        return ModelSessionHandle(
+            handle_id=f"eval_nh_{self.open_count}",
+            binding=binding,
+            project_id="",
+            gamecraft_session_id="",
+            engine_kind="",
+        )
+
+    async def run_turn(self, session: ModelSessionHandle, request: ModelRequest):
+        script = self.turns[min(self.turn_idx, len(self.turns) - 1)]
+        self.turn_idx += 1
+        for seq, item in enumerate(script, start=1):
+            kind = item["type"]
+            if kind == "text":
+                yield pe.make_text_delta(turn_id=request.turn_id, session_id=request.session_id, text=item["text"], seq=seq)
+            elif kind == "tool_call":
+                yield pe.make_tool_call(
+                    turn_id=request.turn_id,
+                    session_id=request.session_id,
+                    call_id=item["callId"],
+                    name=item["name"],
+                    arguments=item.get("args") or {},
+                    origin="model_native",
+                    seq=seq,
+                )
+            elif kind == "completed":
+                yield pe.make_turn_completed(turn_id=request.turn_id, session_id=request.session_id, seq=seq)
+
+    async def submit_tool_result(self, session: ModelSessionHandle, result: ToolResultEnvelope) -> None:
+        self.submitted_results.append(result)
+
+    async def cancel(self, session: ModelSessionHandle, reason: str) -> None:
+        self.cancelled_reasons.append(reason)
+
+    async def close(self, session: ModelSessionHandle) -> None:
+        session.closed = True
+
+
+async def _eval_e15_creative_question_card_dual_mode(tmp: Path) -> dict[str, Any]:
+    """Golden gate E15: dual-mode creative QuestionCard normalization, budget, compat & native flows."""
+    t0 = time.perf_counter()
+
+    # 1. Normalization, dedup, unique recommended pinning, <think> stripping, secret redaction & Decision.parse guard
+    sk_secret = "sk-" + "a1b2c3d4" * 4
+    bearer_secret = "Bearer " + "e5f6g7h8" * 4
+    raw_card = {
+        "step": 2,
+        "of": 4,
+        "recap": f"<think>hidden {sk_secret}</think> 准备制作横版冒险 {sk_secret}",
+        "question": "<thought>internal</thought>先选核心玩法方向？",
+        "details": f"说明内容 {bearer_secret}",
+        "options": "\n".join([
+            "",
+            "- 快节奏：每局 30 秒分胜负 | 适合碎片时间",
+            "• 策略回合制 (Recommended) | 强调资源规划：慢热耐玩",
+            "  快节奏：每局 30 秒分胜负 | 重复项应被去重",
+            "<think>nope</think>探索解谜【推荐】 | 偏重叙事与氛围",
+            "",
+        ]),
+    }
+    card, err = contracts.normalize_question_card(raw_card, card_id="eval_qcard_01")
+    assert err == "" and card is not None, f"normalize_question_card failed: {err}"
+    assert card["id"] == "eval_qcard_01"
+    assert (card["step"], card["of"]) == (2, 4)
+    opts = card["options"]
+    assert len(opts) == 3, f"expected 3 deduped options, got {len(opts)}: {opts}"
+    assert opts[0]["label"] == "策略回合制" and opts[0]["recommended"] is True, opts
+    assert sum(1 for o in opts if o["recommended"]) == 1, opts
+    assert opts[1]["label"] == "快节奏：每局 30 秒分胜负", opts
+    assert opts[2]["label"] == "探索解谜" and opts[2]["recommended"] is False, opts
+    card_json = json.dumps(card, ensure_ascii=False)
+    assert "<think>" not in card_json and "</think>" not in card_json and "<thought>" not in card_json, card_json
+    assert sk_secret not in card_json and bearer_secret not in card_json, card_json
+    assert card["recap"] == "[REDACTED]" and card["details"] == "[REDACTED]", card
+
+    rejected_finish = False
+    try:
+        contracts.Decision.parse(json.dumps({
+            "kind": "finish",
+            "outcome": "answer",
+            "message": "done",
+            "questionCard": {"question": "选风格", "options": ["像素", "写实"]},
+        }))
+    except ValueError as exc:
+        rejected_finish = "questionCard" in str(exc)
+    assert rejected_finish, "Decision.parse must reject questionCard on finish"
+
+    # 2. Native tool slot budget across all 4 platforms and hidden from workers
+    platform_counts: dict[str, int] = {}
+    for ek in ("web", "roblox", "mini_wx", "mini_tt"):
+        defs = native_tool_schema.build_catalog_tool_definitions({
+            "mode": "agent",
+            "engineKind": ek,
+            "allowStudio": True,
+            "studioId": "studio_eval_1",
+        })
+        names = {d["name"] for d in defs}
+        assert "user.ask" in names, f"{ek} missing user.ask"
+        assert len(defs) <= 18, f"{ek} tool budget exceeded: {len(defs)}"
+        platform_counts[ek] = len(defs)
+
+        worker_defs = native_tool_schema.build_catalog_tool_definitions({
+            "mode": "agent",
+            "engineKind": ek,
+            "worker": True,
+        })
+        assert "user.ask" not in {d["name"] for d in worker_defs}, f"{ek} worker leaked user.ask"
+
+    # 3. Compat mode closed loop (propose + questionCard -> waiting_user, mutated=False, persisted)
+    h_compat = _make_offline_harness(tmp / "compat", engine_kind="web")
+    compat_agent = h_compat["agent"]
+    compat_db = compat_agent.db
+    compat_sid = h_compat["ctx"]["sessionId"]
+    compat_events: list[dict[str, Any]] = []
+
+    async def _compat_sink(ev: dict[str, Any]) -> None:
+        compat_events.append(ev)
+
+    async def _fake_cli(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "text": json.dumps({
+                "kind": "propose",
+                "message": "先确定美术方向。",
+                "questionCard": {
+                    "step": 1,
+                    "of": 2,
+                    "question": "你偏好哪种画风？",
+                    "options": [
+                        {"label": "像素复古 (Recommended)", "description": "清晰可爱"},
+                        {"label": "低多边形", "description": "清爽现代"},
+                    ],
+                },
+            }),
+            "cli_conversation_id": "conv_eval_e15",
+            "reported_model": "codex-eval",
+        }
+
+    with patch.object(agent_models, "run_local_cli_turn", new=AsyncMock(side_effect=_fake_cli)):
+        r_compat = await compat_agent.run_turn(
+            session_id=compat_sid,
+            user_text="帮我构思一款新游戏",
+            mode="agent",
+            allow_studio=False,
+            tool_mode="compat",
+            provider_override="cli_codex",
+            model_override="codex-eval",
+            emit=_compat_sink,
+        )
+    assert r_compat.get("ok") is True, r_compat
+    assert r_compat.get("status") == "waiting_user", r_compat
+    assert r_compat.get("mutated") is False, r_compat
+    assert isinstance(r_compat.get("questionCard"), dict), r_compat
+    compat_msgs = [m for m in compat_db.list_messages(compat_sid, limit=10) if m["role"] == "assistant"]
+    assert compat_msgs and compat_msgs[-1]["meta"].get("questionCard") == r_compat["questionCard"], compat_msgs
+    assert [e["questionCard"] for e in compat_events if e.get("type") == "question_card"] == [r_compat["questionCard"]]
+
+    # 4. Native mode closed loop + mixed write/ask rejection with zero mutation
+    h_native = _make_offline_harness(tmp / "native", engine_kind="web")
+    native_agent = h_native["agent"]
+    native_db = native_agent.db
+    native_sid = h_native["ctx"]["sessionId"]
+    native_proj = h_native["projDir"]
+    native_agent.config_store.save({
+        **native_agent.config_store.load(),
+        "engine": {
+            "provider": "openai_compat",
+            "model": "gpt-eval",
+            "openaiModel": "gpt-eval",
+            "effort": "high",
+        },
+    })
+    native_events: list[dict[str, Any]] = []
+
+    async def _native_sink(ev: dict[str, Any]) -> None:
+        native_events.append(ev)
+
+    adapter = _EvalScriptedNativeAdapter(turns=[
+        [
+            {"type": "tool_call", "callId": "w1", "name": "project__create", "args": {"path": "should_not_exist.txt", "content": "nope"}},
+            {"type": "tool_call", "callId": "a1", "name": "user__ask", "args": {"question": "确认吗？", "options": "是 | 继续\n否 | 取消"}},
+            {"type": "completed"},
+        ],
+        [
+            {"type": "tool_call", "callId": "a2", "name": "user__ask", "args": {"question": "先选核心风格？", "options": "像素 (Recommended) | 经典\n卡通 | 鲜艳"}},
+            {"type": "completed"},
+        ],
+    ])
+    r_native = await native_agent.run_turn(
+        session_id=native_sid,
+        user_text="做个新游戏",
+        mode="agent",
+        allow_studio=False,
+        tool_mode="native",
+        provider_adapter=adapter,
+        emit=_native_sink,
+    )
+    assert not (native_proj / "should_not_exist.txt").exists(), "mixed write+ask must not write files"
+    assert r_native.get("ok") is True, r_native
+    assert r_native.get("status") == "waiting_user", r_native
+    assert r_native.get("mutated") is False, r_native
+    assert [r.call_id for r in adapter.submitted_results] == ["w1", "a1", "a2"], adapter.submitted_results
+    assert adapter.submitted_results[0].error_code == "ASK_CANNOT_MIX_WITH_WRITES", adapter.submitted_results[0]
+    assert adapter.submitted_results[1].error_code == "ASK_CANNOT_MIX_WITH_WRITES", adapter.submitted_results[1]
+    assert adapter.submitted_results[2].ok is True and adapter.submitted_results[2].status == "waiting_user", adapter.submitted_results[2]
+    assert isinstance(r_native.get("questionCard"), dict), r_native
+    native_msgs = [m for m in native_db.list_messages(native_sid, limit=10) if m["role"] == "assistant"]
+    assert native_msgs and native_msgs[-1]["meta"].get("questionCard") == r_native["questionCard"], native_msgs
+    assert [e["questionCard"] for e in native_events if e.get("type") == "question_card"] == [r_native["questionCard"]]
+
+    return {
+        "passed": True,
+        "durationSec": round(time.perf_counter() - t0, 3),
+        "details": {
+            "platformToolCounts": platform_counts,
+            "compatStatus": r_compat["status"],
+            "nativeStatus": r_native["status"],
+            "nativeSubmittedCalls": len(adapter.submitted_results),
+        },
+    }
 
 
 def _probe_adapter_prefix_stability() -> dict[str, Any]:
@@ -719,6 +985,9 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
             assert not missing, f"expected stageMs fields missing: {missing} (got {stage_ms})"
             assert all(float(v) >= 0.0 for v in populated.values())
             return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"stageMs": populated}}
+
+        if case_id == "E15_creative_question_card_dual_mode":
+            return await _eval_e15_creative_question_card_dual_mode(tmp)
 
         raise ValueError(f"Unknown eval case: {case_id}")
 

@@ -65,6 +65,8 @@ import type {
   ModelCatalogGroup,
   ModelTurnLiveState,
   ModelCommentary,
+  QuestionCard,
+  QuestionCardOption,
   SearchFileItem,
   Session,
   Snapshot,
@@ -89,9 +91,12 @@ import {
   sanitizeModelStreamDelta,
 } from "../runtimeChat";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
+import { ChatQuestionCard, QuestionCardHistoryTag } from "./ChatQuestionCard";
+import { pickNextCreativeIdea } from "./creativeIdeas";
 
 interface Props {
   projectId: string;
+  engineKind?: string;
   platformLabel?: string;
   onManageProjects?: () => void;
   onChooseEngine?: (text?: string) => void;
@@ -954,6 +959,7 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
 
 export const ChatPane: React.FC<Props> = ({
   projectId,
+  engineKind = "roblox",
   platformLabel,
   onManageProjects,
   onChooseEngine,
@@ -1056,6 +1062,10 @@ export const ChatPane: React.FC<Props> = ({
   const [showAdvancedBar, setShowAdvancedBar] = useState(false);
   const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({});
   const [dismissedDecisionIds, setDismissedDecisionIds] = useState<Record<string, boolean>>({});
+  const [asideByCardId, setAsideByCardId] = useState<Record<string, boolean>>({});
+  const [submittingCardOptId, setSubmittingCardOptId] = useState<string | null>(null);
+  const submittingCardRef = useRef(false);
+  const lastSuggestedIdeaRef = useRef("");
   const [undoingCpId, setUndoingCpId] = useState("");
   const [popupKind, setPopupKind] = useState<"none" | "mention" | "slash">("none");
   const [popupQuery, setPopupQuery] = useState("");
@@ -1398,6 +1408,10 @@ export const ChatPane: React.FC<Props> = ({
       prevSessionIdRef.current = sid;
       stickToBottomRef.current = true;
       lastSnappedSessionRef.current = "";
+      setAsideByCardId({});
+      submittingCardRef.current = false;
+      setSubmittingCardOptId(null);
+      lastSuggestedIdeaRef.current = "";
     }
     if (sid && sid !== lastDraftSessionRef.current) {
       lastDraftSessionRef.current = sid;
@@ -1408,6 +1422,103 @@ export const ChatPane: React.FC<Props> = ({
       } catch {}
     }
   }, [activeSession?.id]);
+
+  useEffect(() => {
+    setAsideByCardId({});
+    submittingCardRef.current = false;
+    setSubmittingCardOptId(null);
+    lastSuggestedIdeaRef.current = "";
+  }, [projectId]);
+
+  const isMac = useMemo(
+    () =>
+      typeof navigator !== "undefined" &&
+      /mac/i.test(navigator.platform || navigator.userAgent || ""),
+    []
+  );
+
+  // Strictly derive the active question card from the latest assistant message of the active session.
+  const activeQuestionInfo = useMemo<{ messageId: string; card: QuestionCard } | null>(() => {
+    if (sending || !activeSession || messages.length === 0) return null;
+    const tail = messages[messages.length - 1];
+    if (!tail || tail.role !== "assistant") return null;
+    if (tail.session_id && tail.session_id !== activeSession.id) return null;
+    const qcard = tail.meta?.questionCard;
+    if (!qcard || !Array.isArray(qcard.options) || qcard.options.length < 2) return null;
+    return { messageId: tail.id, card: qcard };
+  }, [sending, activeSession, messages]);
+
+  const activeQuestionCard = activeQuestionInfo?.card ?? null;
+  const activeQuestionMsgId = activeQuestionInfo?.messageId ?? null;
+
+  useEffect(() => {
+    submittingCardRef.current = false;
+    setSubmittingCardOptId(null);
+  }, [activeQuestionCard?.id, activeQuestionMsgId]);
+
+  const bannerReceiptForCard = liveIntentResolution?.operationReceipt;
+  const hasHighRiskBanner = Boolean(
+    liveIntentResolution &&
+      (liveIntentResolution.pendingOperationId ||
+        bannerReceiptForCard?.pendingOperationId ||
+        bannerReceiptForCard?.pendingApproval ||
+        bannerReceiptForCard?.status === "awaiting_approval" ||
+        liveIntentResolution.strategy === "confirm_high_risk" ||
+        liveIntentResolution.strategy === "confirm_constraint_conflict")
+  );
+  const isCardAside = Boolean(
+    activeQuestionCard &&
+      (hasHighRiskBanner || asideByCardId[activeQuestionCard.id])
+  );
+
+  const handleQuestionSingle = async (opt: QuestionCardOption) => {
+    if (!activeQuestionCard || sending || submittingCardRef.current) return;
+    submittingCardRef.current = true;
+    setSubmittingCardOptId(opt.id);
+    const trimmed = input.trim();
+    const text = trimmed ? `${opt.label}\n${trimmed}` : opt.label;
+    try {
+      const accepted = await Promise.resolve(onSend(text));
+      if (accepted !== false && trimmed) {
+        setInput((cur) => (cur.trim() === trimmed ? "" : cur));
+      }
+    } catch {
+      onToast("发送选项失败，请重试");
+    } finally {
+      submittingCardRef.current = false;
+      setSubmittingCardOptId(null);
+    }
+  };
+
+  const handleQuestionMulti = async (opts: QuestionCardOption[]) => {
+    if (!activeQuestionCard || opts.length === 0 || sending || submittingCardRef.current) return;
+    submittingCardRef.current = true;
+    setSubmittingCardOptId("__multi__");
+    const trimmed = input.trim();
+    const base = `我选择：${opts.map((o) => o.label).join("、")}`;
+    const text = trimmed ? `${base}\n补充说明：${trimmed}` : base;
+    try {
+      const accepted = await Promise.resolve(onSend(text));
+      if (accepted !== false && trimmed) {
+        setInput((cur) => (cur.trim() === trimmed ? "" : cur));
+      }
+    } catch {
+      onToast("发送选项失败，请重试");
+    } finally {
+      submittingCardRef.current = false;
+      setSubmittingCardOptId(null);
+    }
+  };
+
+  const ideaBlocked = input.trim() !== "" && input !== lastSuggestedIdeaRef.current;
+  const handleSuggestIdea = () => {
+    if (ideaBlocked) return;
+    const next = pickNextCreativeIdea(engineKind, lastSuggestedIdeaRef.current || input);
+    lastSuggestedIdeaRef.current = next;
+    setHistCursor(-1);
+    setInput(next);
+    textareaRef.current?.focus();
+  };
 
   useEffect(() => {
     const sid = activeSession?.id;
@@ -1685,6 +1796,27 @@ export const ChatPane: React.FC<Props> = ({
         e.preventDefault();
         if (popupKind === "slash") selectSlash(filteredSlash[popupIdx] || filteredSlash[0]);
         else selectMention(mentionItems[popupIdx] || mentionItems[0]);
+        return;
+      }
+    }
+
+    if (activeQuestionCard && !isCardAside && !sending) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAsideByCardId((prev) => ({ ...prev, [activeQuestionCard.id]: true }));
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.key === "Enter" &&
+        !activeQuestionCard.multiSelect &&
+        !input.trim()
+      ) {
+        e.preventDefault();
+        const target =
+          activeQuestionCard.options.find((opt) => opt.recommended) ||
+          activeQuestionCard.options[0];
+        if (target) void handleQuestionSingle(target);
         return;
       }
     }
@@ -2527,6 +2659,18 @@ export const ChatPane: React.FC<Props> = ({
             <div className="welcome-sub">
               {activeSession ? "说说你的想法，或拖入一张参考图。生成的素材会出现在画布里。" : "新建工程，或回到已有工程继续开发。"}
             </div>
+            {activeSession && (
+              <button
+                type="button"
+                className="gc-idea-btn"
+                data-testid="welcome-idea-btn"
+                disabled={ideaBlocked}
+                title={ideaBlocked ? "清空当前输入后可再次推荐创意" : "随机填入一条游戏创意灵感"}
+                onClick={handleSuggestIdea}
+              >
+                🎲 推荐创意
+              </button>
+            )}
           </div>
         )}
 
@@ -2876,6 +3020,9 @@ export const ChatPane: React.FC<Props> = ({
                 </div>
               )}
               {!isPureMcpSync && renderReceipt(m, idx)}
+              {m.meta?.questionCard && activeQuestionMsgId !== m.id && (
+                <QuestionCardHistoryTag card={m.meta.questionCard} />
+              )}
               {m.meta?.decision && (
                 <DecisionCard
                   decision={m.meta.decision}
@@ -3270,7 +3417,16 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {liveIntentResolution && !redundantBanner && (
+        {liveIntentResolution &&
+          (hasHighRiskBanner ||
+            (!redundantBanner &&
+              !(
+                activeQuestionCard &&
+                !isCardAside &&
+                !canUndoReceipt(bannerReceipt) &&
+                !bannerReceipt?.conflictDiagnostics &&
+                !["failed", "blocked", "unknown"].includes(String(bannerReceipt?.status || ""))
+              ))) && (
           <IntentResolutionBanner
             resolution={liveIntentResolution}
             variant="chat"
@@ -3279,6 +3435,22 @@ export const ChatPane: React.FC<Props> = ({
               onConfirmPendingIntent?.(pendingOperationId, decision, targets);
             }}
             onDismiss={onDismissIntentResolution}
+          />
+        )}
+
+        {activeQuestionCard && (
+          <ChatQuestionCard
+            card={activeQuestionCard}
+            aside={isCardAside}
+            disabled={sending}
+            submittingOptionId={submittingCardOptId}
+            composerText={input}
+            isMac={isMac}
+            onSelectSingle={(opt) => void handleQuestionSingle(opt)}
+            onSubmitMulti={(opts) => void handleQuestionMulti(opts)}
+            onToggleAside={(nextAside) =>
+              setAsideByCardId((prev) => ({ ...prev, [activeQuestionCard.id]: nextAside }))
+            }
           />
         )}
 
@@ -3417,6 +3589,8 @@ export const ChatPane: React.FC<Props> = ({
             placeholder={
               sending
                 ? "补充要求，按 Enter 发送…"
+                : activeQuestionCard && !isCardAside
+                ? "也可以直接输入你自己的想法（或按 Esc 暂存选项）…"
                 : attachedPicks.length > 0
                 ? "描述对已选中 3D 位置或参考图的修改要求…"
                 : `发消息、拖入画布图片，或输入 / 快捷指令…`
