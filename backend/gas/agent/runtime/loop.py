@@ -3433,6 +3433,7 @@ async def run(agent, req):
         ctx.pop("studioError", None)
         ctx.update(studio)
 
+    finish_compaction = None
     try:
         prior = agent.db.list_messages(sid, limit=16)
         history = [
@@ -3532,6 +3533,7 @@ async def run(agent, req):
             gap_view = await session_compaction.advance(
                 agent, ctx, req, user_msg["id"], client, policy, acc, emit, status,
                 input_allowance(policy, binding.model, binding.provider))
+            finish_compaction = ctx.pop("_finishCompaction", None)
         memory = None if mem_explicitly_off else agent.db.get_session_memory(sid)
         raw_mem_summary = (memory.get("summary_md") or memory.get("summary") or "") if memory else ""
         if gap_view:
@@ -3674,6 +3676,11 @@ async def run(agent, req):
                 normalized_notes.append({**n, "id": nid, "noteId": nid, "text": txt})
             if not normalized_notes:
                 return []
+            # The WebSocket broker is transient. Persist consumed user corrections
+            # once, separately from tool receipts and model-authored summaries.
+            for note in normalized_notes:
+                agent.db.add_message(sid, "user", note["text"],
+                                     meta={"runId":rid, "origin":"steer", "noteId":note["id"]})
             edits.extend(n["text"] for n in normalized_notes)
             ctx["steeringSeq"] = int(ctx.get("steeringSeq") or 0) + len(normalized_notes)
             ctx["instruction"] = "\n".join([req["user_text"], *edits])
@@ -5331,6 +5338,11 @@ async def run(agent, req):
         await emit(pe_mod.make_error(turn_id=rid, session_id=sid, message=reply, code=err_cat).to_dict())
         turn_tel.mark_first_user_visible("error")
     finally:
+        if finish_compaction:
+            try:
+                await finish_compaction()
+            except Exception as exc:
+                ctx["_compaction"].update(fallback=type(exc).__name__)
         if hasattr(client, "end_turn"):
             await client.end_turn()
         if studio_probe is not None:
@@ -5346,7 +5358,8 @@ async def run(agent, req):
             except Exception:
                 pass
     model_total_sec = ctx.pop("_nativeModelSec", model_total_sec)
-    model_total_sec += ctx.get("_compaction", {}).get("modelMs", 0) / 1000
+    compact_stats = ctx.get("_compaction", {})
+    model_total_sec += compact_stats.get("foregroundMs", compact_stats.get("modelMs", 0)) / 1000
     tool_total_sec = ctx.pop("_nativeToolSec", tool_total_sec)
     timing = ctx.get("timing") or {}
     first_preview_ack_sec = (

@@ -155,7 +155,9 @@ def infer_read_query_key(
     project_id = str(ctx.get("projectId") or "").strip()
     studio_id = str(ctx.get("studioId") or "").strip()
 
-    if tool_key == "task.inspect":
+    if tool_key == "session.history":
+        scope = digest([ctx.get("sessionId"), args.get("query", ""), args.get("cursor", "")])
+    elif tool_key == "task.inspect":
         scope = digest([args.get("scope", "session"), args.get("taskId"), args.get("section"),
                         args.get("expectedVersion"), args.get("offset", 0)])
     elif tool_key == "scene.overview":

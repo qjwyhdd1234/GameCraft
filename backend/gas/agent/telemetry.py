@@ -282,7 +282,7 @@ class TurnMetricsAccumulator:
         if self.ttft_sec is None and sec is not None and sec >= 0:
             self.ttft_sec = round(float(sec), 2)
 
-    def add_cli_result(self, result: dict[str, Any]) -> None:
+    def add_cli_result(self, result: dict[str, Any], *, purpose: str = "primary") -> None:
         """Record a terminal CLI attempt (or all retry attempts) without double-counting."""
         attempts = result.get("cli_attempts")
         if isinstance(attempts, list) and len(attempts) > 1:
@@ -297,7 +297,7 @@ class TurnMetricsAccumulator:
                 if not isinstance(att, dict):
                     continue
                 self.add_usage(
-                    att.get("usage"), source=result.get("usage_source") or self.provider,
+                    att.get("usage"), source=result.get("usage_source") or self.provider, purpose=purpose,
                     model=att.get("resolved_model") or result.get("resolved_model") or "",
                     reported_model=att.get("reported_model"),
                     effective_effort=att.get("effective_effort") or result.get("effective_effort"),
@@ -311,7 +311,7 @@ class TurnMetricsAccumulator:
         if result.get("ok"):
             self.record_ttft(result.get("ttft_sec"))
         self.add_usage(
-            result.get("usage"), source=result.get("usage_source") or self.provider,
+            result.get("usage"), source=result.get("usage_source") or self.provider, purpose=purpose,
             model=result.get("resolved_model") or "", reported_model=result.get("reported_model"),
             effective_effort=result.get("effective_effort"), responded=bool(result.get("ok")),
             cli_process_started=result.get("cli_process_started"),
@@ -324,11 +324,11 @@ class TurnMetricsAccumulator:
         reported_model: str | None = None, effective_effort: str | None = None,
         responded: bool = True, cli_process_started: bool | None = None,
         inner_llm_calls: int | None = None, attempt_id: str | None = None,
-        provider_request_id: str | None = None,
+        provider_request_id: str | None = None, purpose: str = "primary",
     ) -> None:
         """One adapter outcome per call. Token availability is independent of success."""
         raw = raw_usage if isinstance(raw_usage, dict) else {}
-        if model:
+        if model and purpose == "primary":
             self.set_model(model)
         optional = normalize_usage_optional(raw, source=source)
         norm = _numeric_usage(optional)
@@ -357,6 +357,7 @@ class TurnMetricsAccumulator:
         self.llm_calls += 1
         self.attempts.append({
             "attemptId": attempt_id, "providerRequestId": provider_request_id,
+            "purpose": purpose, "consistent": consistent,
             "requestedModel": self.requested_model or None, "effectiveModel": model or None,
             "reportedModel": reported_model or None, "requestedEffort": self.effort or None,
             "effectiveEffort": effective_effort or None, "cliProcessStarted": cli_process_started,
@@ -380,6 +381,7 @@ class TurnMetricsAccumulator:
         else:
             call_model = (reported_model or model or self.requested_model or "").strip()
             c = estimate_cost_usd(call_model, norm)
+            self.attempts[-1]["costUsd"] = c.get("costUsd")
             self._has_per_call_cost = True
             self._cost_usd_acc += float(c.get("costUsd") or 0.0)
             self._cache_saved_acc += float(c.get("cacheSavedUsd") or 0.0)
@@ -442,7 +444,25 @@ class TurnMetricsAccumulator:
             cost_status = "usage_inconsistent"
         else:
             cost_status = "rate_unknown"
-        last = self.attempts[-1] if self.attempts else {}
+        last = next((a for a in reversed(self.attempts) if a["purpose"] == "primary"), {})
+        by_purpose = {}
+        for purpose in ("primary", "compaction"):
+            rows = [a for a in self.attempts if a["purpose"] == purpose]
+            if not rows:
+                continue
+            def known(key):
+                values = [(row["usage"] or {}).get(key) for row in rows]
+                return sum(values) if None not in values else None
+            values = {k: known(k) for k in ("inputTokens", "outputTokens", "totalTokens",
+                      "uncachedInputTokens", "cacheReadTokens", "cacheWriteTokens")}
+            cache, inputs = values["cacheReadTokens"], values["inputTokens"]
+            costs = [a.get("costUsd") for a in rows]
+            by_purpose[purpose] = {
+                **values, "requests": len(rows),
+                "cacheHitPct": round(cache * 100 / inputs, 1) if inputs and cache is not None
+                               and all(a["consistent"] for a in rows) else None,
+                "costUsd": round(sum(costs), 6) if None not in costs else None,
+            }
 
         def count_known(key: str) -> int | None:
             if not self.attempts or any(row[key] is None for row in self.attempts):
@@ -461,6 +481,9 @@ class TurnMetricsAccumulator:
             "requestedEffort": self.effort or None,
             "effectiveEffort": last.get("effectiveEffort"),
             "modelAttempts": list(self.attempts),
+            "usageByPurpose": by_purpose,
+            "completeTotalTokens": total_tok if self.attempts and all(
+                (row["usage"] or {}).get("totalTokens") is not None for row in self.attempts) else None,
             "llmCalls": self.llm_calls,
             "modelRequests": self.llm_calls,
             "modelResponses": sum(row["responded"] for row in self.attempts),
@@ -529,6 +552,7 @@ class AgentUsageLedger:
                                      "requestedEffort", "effectiveEffort", "modelRequests",
                                      "modelResponses", "usageReports", "outerCliCalls", "innerLlmCalls",
                                      "reportedTotalTokens", "processedTokens", "totalTokensBasis", "costStatus",
+                                     "usageByPurpose", "completeTotalTokens",
                                      "cacheReadTokens", "cacheReadStatus", "cacheHitPct", "cacheWriteTokens",
                                      "uncachedInputTokens", "thinkingTokens")},
             "toolCalls": int(tool_calls), "cacheHits": int(cache_hits), "cacheMisses": int(cache_misses),

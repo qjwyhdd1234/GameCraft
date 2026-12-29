@@ -13,6 +13,7 @@ from . import (
     memory_tools,
     mini as mini_tools,
     operations,
+    session_history,
     playtest,
     scripts,
     tasks as task_tools,
@@ -46,6 +47,7 @@ READS = frozenset(
         "skills.read",
         "tools.describe",
         "task.inspect",
+        "session.history",
         "operation.history",
         "script.check",
         "script.inspect",
@@ -130,6 +132,7 @@ LABELS = {
     "skills.read": "读取经验知识",
     "tools.describe": "查看当前可用工具能力",
     "task.inspect": "读取任务进度",
+    "session.history": "查阅本会话早期用户要求",
     "task.create": "创建新任务",
     "task.resume": "恢复历史任务",
     "task.revise": "修订任务目标",
@@ -206,6 +209,8 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     editors_reason = "worker_forbidden" if is_worker else ""
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
+        (session_history, not is_worker and not ctx.get("memoryExplicitlyDisabled"),
+         "worker_forbidden" if is_worker else "feature_disabled"),
         (evidence, True, ""),
         (editors, editors_enabled, editors_reason),
         (task_tools, not is_worker, "worker_forbidden" if is_worker else ""),

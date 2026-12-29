@@ -20,7 +20,8 @@ Use only source numbers present in compactSource. Prioritize enduring user const
 latest corrections, decisions and remaining questions. Use the user's language, max 550 characters.
 Do not infer permissions, success, project state or completed actions. No secrets or code."""
 _TAIL = 6
-_SUMMARY_WAIT_SECONDS = 8.0  # Foreground deadline, excluding provider cancellation cleanup.
+_SUMMARY_WAIT_SECONDS = 30.0  # Upper bound for concurrent work, never extends the main turn.
+_FOREGROUND_GRACE = 0.12
 
 
 def _clean(ctx, text):
@@ -136,7 +137,7 @@ async def _summarize(client, payload, cancel, acc, run_id, interrupted):
                     raise InterruptedError("Compaction superseded")
             result = task.result()
     except (Exception, asyncio.CancelledError):
-        acc.add_usage(None, responded=False, attempt_id=attempt)
+        acc.add_usage(None, responded=False, attempt_id=attempt, purpose="compaction")
         raise
     finally:
         if not task.done():
@@ -145,11 +146,11 @@ async def _summarize(client, payload, cancel, acc, run_id, interrupted):
     if b.provider.startswith("cli_"):
         # The summary is hidden, so it cannot set time-to-first-user-visible response.
         previous_ttft = acc.ttft_sec
-        acc.add_cli_result(result)
+        acc.add_cli_result(result, purpose="compaction")
         acc.ttft_sec = previous_ttft
     else:
         acc.add_usage(result.get("usage"), source=result.get("usage_source") or b.provider,
-                      model=b.model, reported_model=result.get("reported_model"), attempt_id=attempt)
+                      model=b.model, reported_model=result.get("reported_model"), attempt_id=attempt, purpose="compaction")
     value = json.loads(result["text"])
     if (not isinstance(value, dict) or set(value) != {"keep","summary"}
             or not isinstance(value["summary"], str) or not value["summary"].strip()
@@ -166,9 +167,11 @@ async def advance(agent, ctx, req, current, client, policy, acc, emit, status, a
     cancel = req.get("cancel_event") or req.get("cancelEvent")
     sid = ctx["sessionId"]
 
+    steering = ctx.get("steeringSeq", 0)
+
     def interrupted():
         return ((cancel is not None and cancel.is_set()) or agent.running.get(sid) != ctx["runId"]
-                or agent.steer_broker.has_pending(sid))
+                or agent.steer_broker.has_pending(sid) or ctx.get("steeringSeq", 0) != steering)
 
     def valid():
         return not interrupted() and ctx["context_ok"]()
@@ -202,36 +205,59 @@ async def advance(agent, ctx, req, current, client, policy, acc, emit, status, a
     await emit({"type":"context.compaction.started", "items":len(rows)})
     payload = encode({"compactSource":source, "priorSummary":previous})
     estimate = estimate_tokens_conservative(_SYSTEM + payload)
-    summary, chosen = "", []
+    task = None
+    started = time.monotonic()
     if fits:
         report.update(mode="verbatim", modelMs=0, requests=0)
-    elif (source and valid() and isinstance(client, Provider) and req.get("provider_adapter") is None and estimate <= allowance
-            and not getattr(policy, "max_tokens_per_turn", 0) and not req.get("providerAdapter")):
-        started = time.monotonic()
-        first = len(acc.attempts)
-        try:
-            value = await _summarize(client, payload, cancel, acc, ctx["runId"], interrupted)
-            if not set(value["keep"]) <= {row["n"] for row in source}:
-                raise ValueError("Unrecognized source")
-            summary, chosen = value["summary"], value["keep"]
-            report["mode"] = "model"
-        except Exception as exc:
-            # A failed optional summary cannot execute a tool or block the primary turn.
-            report["fallback"] = type(exc).__name__
-        finally:
-            report["modelMs"] = round((time.monotonic()-started)*1000)
-            attempts = acc.attempts[first:]
+    elif (source and valid() and isinstance(client, Provider) and req.get("provider_adapter") is None
+            and estimate <= allowance and not getattr(policy, "max_tokens_per_turn", 0)
+            and not req.get("providerAdapter")):
+        task = asyncio.create_task(_summarize(client, payload, cancel, acc, ctx["runId"], interrupted),
+                                   name="gc-compact-" + ctx["runId"])
+        task.add_done_callback(lambda _: report.update(modelMs=round((time.monotonic()-started)*1000)))
+
+    async def finish():
+        # Owned by this turn. No untracked billable work after the turn exits.
+        summary, chosen = "", []
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, BaseException):
+                report["fallback"] = "primary_finished" if task.cancelled() else type(result).__name__
+            elif set(result["keep"]) <= {row["n"] for row in source}:
+                summary, chosen = result["summary"], result["keep"]
+                report["mode"] = "model"
+            else:
+                report["fallback"] = "ValueError"
+            attempts = [a for a in acc.attempts if a.get("purpose") == "compaction"]
             report["requests"] = len(attempts)
             report["usageKnown"] = bool(attempts) and all(
                 (a.get("usage") or {}).get("totalTokens") is not None for a in attempts)
             if report["usageKnown"]:
-                report["tokens"] = sum(int(a["usage"].get("totalTokens") or 0) for a in attempts)
-    if valid() and source:
-        candidate = await asyncio.to_thread(_clean, ctx, compact_text if fits else
-                                            _render(previous, source, chosen, summary))
-        if candidate and valid():
-            report["installed"] = await asyncio.to_thread(_install, db, ctx, snapshot, candidate, valid)
-    report["superseded"] = interrupted()
-    report["elapsedMs"] = round((time.monotonic()-start_time)*1000)
-    await emit({"type":"context.compaction.finished", **report})
+                report["tokens"] = sum(a["usage"]["totalTokens"] for a in attempts)
+        if valid() and source:
+            candidate = await asyncio.to_thread(_clean, ctx, compact_text if fits else
+                                                _render(previous, source, chosen, summary))
+            if candidate and valid():
+                report["installed"] = await asyncio.to_thread(_install, db, ctx, snapshot, candidate, valid)
+        report["superseded"] = interrupted()
+        report["elapsedMs"] = round((time.monotonic()-start_time)*1000)
+        await emit({"type":"context.compaction.finished", **report})
+
+    if task is not None:
+        try:
+            await asyncio.wait([task], timeout=_FOREGROUND_GRACE)
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        report["foregroundMs"] = round((time.monotonic()-started)*1000)
+        if not task.done():
+            report["background"] = True
+            ctx["_finishCompaction"] = finish
+            # This request sees only a bounded extract. The next turn may see
+            # a richer checkpoint if the optional worker finishes in time.
+            return _render(previous, source)
+    await finish()
     return None
