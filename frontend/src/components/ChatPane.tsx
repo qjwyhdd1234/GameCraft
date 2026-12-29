@@ -1167,22 +1167,61 @@ export const ChatPane: React.FC<Props> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const lastSnappedSessionRef = useRef<string>("");
+  const prevSessionIdRef = useRef<string>(activeSession?.id || "");
+  const isSelectingFeedRef = useRef<boolean>(false);
+
+  const hasActiveFeedSelection = React.useCallback(() => {
+    if (isSelectingFeedRef.current) return true;
+    const el = feedRef.current;
+    if (!el || typeof window === "undefined" || typeof window.getSelection !== "function") {
+      return false;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+    const anchor = sel.anchorNode;
+    const focus = sel.focusNode;
+    if ((anchor && el.contains(anchor)) || (focus && el.contains(focus))) {
+      return true;
+    }
+    try {
+      return sel.getRangeAt(0).intersectsNode(el);
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const clearSelecting = () => {
+      isSelectingFeedRef.current = false;
+    };
+    window.addEventListener("pointerup", clearSelecting);
+    window.addEventListener("pointercancel", clearSelecting);
+    window.addEventListener("mouseup", clearSelecting);
+    window.addEventListener("blur", clearSelecting);
+    return () => {
+      window.removeEventListener("pointerup", clearSelecting);
+      window.removeEventListener("pointercancel", clearSelecting);
+      window.removeEventListener("mouseup", clearSelecting);
+      window.removeEventListener("blur", clearSelecting);
+    };
+  }, []);
 
   const scrollRafRef = useRef<number | null>(null);
-  const scrollFeedToBottom = React.useCallback(() => {
+  const scrollFeedToBottom = React.useCallback((force = false) => {
     const el = feedRef.current;
     if (!el) return;
+    if (!force && hasActiveFeedSelection()) return;
     el.scrollTop = el.scrollHeight;
     setShowScrollBottom(false);
-  }, []);
+  }, [hasActiveFeedSelection]);
 
   const scheduleScrollBottom = React.useCallback(() => {
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
-      if (stickToBottomRef.current) scrollFeedToBottom();
+      if (stickToBottomRef.current && !hasActiveFeedSelection()) scrollFeedToBottom();
     });
-  }, [scrollFeedToBottom]);
+  }, [hasActiveFeedSelection, scrollFeedToBottom]);
 
   const composerColRef = useRef<HTMLDivElement | null>(null);
   const feedInnerRef = useRef<HTMLDivElement | null>(null);
@@ -1220,7 +1259,7 @@ export const ChatPane: React.FC<Props> = ({
     const prevCenter = lastColCenterRef.current;
     lastColCenterRef.current = newCenter;
 
-    if (stickToBottomRef.current) {
+    if (stickToBottomRef.current && !hasActiveFeedSelection()) {
       feed.scrollTop = feed.scrollHeight;
     }
 
@@ -1261,7 +1300,7 @@ export const ChatPane: React.FC<Props> = ({
       if (!stickToBottomRef.current || rafId !== null) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = null;
-        if (stickToBottomRef.current && feedRef.current) {
+        if (stickToBottomRef.current && !hasActiveFeedSelection() && feedRef.current) {
           feedRef.current.scrollTop = feedRef.current.scrollHeight;
         }
       });
@@ -1334,11 +1373,14 @@ export const ChatPane: React.FC<Props> = ({
     [messages]
   );
 
-  // Per-session draft persistence + bottom-lock reset whenever switching sessions
+  // Per-session draft persistence + bottom-lock reset only when actually switching sessions
   useEffect(() => {
-    stickToBottomRef.current = true;
-    lastSnappedSessionRef.current = "";
     const sid = activeSession?.id || "";
+    if (prevSessionIdRef.current !== sid) {
+      prevSessionIdRef.current = sid;
+      stickToBottomRef.current = true;
+      lastSnappedSessionRef.current = "";
+    }
     if (sid && sid !== lastDraftSessionRef.current) {
       lastDraftSessionRef.current = sid;
       try {
@@ -1401,7 +1443,7 @@ export const ChatPane: React.FC<Props> = ({
     if (isInitialLoadForSession) {
       lastSnappedSessionRef.current = sid;
       stickToBottomRef.current = true;
-      scrollFeedToBottom();
+      scrollFeedToBottom(true);
       const raf = window.requestAnimationFrame(() => {
         if (stickToBottomRef.current) scrollFeedToBottom();
       });
@@ -1413,18 +1455,19 @@ export const ChatPane: React.FC<Props> = ({
         window.clearTimeout(t);
       };
     }
-    if (stickToBottomRef.current) {
+    if (stickToBottomRef.current && !hasActiveFeedSelection()) {
       scheduleScrollBottom();
     }
   }, [activeSession?.id, messages, activity, liveTools.length, liveText.length,
-      effectiveModelState?.modelCommentary, effectiveModelState?.answerDraft, effectiveModelState?.streamedText.length]);
+      effectiveModelState?.modelCommentary, effectiveModelState?.answerDraft, effectiveModelState?.streamedText.length,
+      hasActiveFeedSelection, scheduleScrollBottom, scrollFeedToBottom]);
 
   useEffect(() => {
     if (sending) {
       stickToBottomRef.current = true;
       scrollFeedToBottom();
     }
-  }, [sending]);
+  }, [sending, scrollFeedToBottom]);
 
   useEffect(() => {
     if (input.startsWith("/") && !input.includes(" ")) {
@@ -2440,6 +2483,16 @@ export const ChatPane: React.FC<Props> = ({
         <div
           className={`chat-feed ${turnAnchors.length >= 2 ? "has-turn-dots" : ""}`}
           ref={feedRef}
+          onPointerDown={(e) => {
+            if (e.button === 0 && !(e.target as HTMLElement | null)?.closest("button, a, input, textarea, select")) {
+              isSelectingFeedRef.current = true;
+            }
+          }}
+          onMouseDown={(e) => {
+            if (e.button === 0 && !(e.target as HTMLElement | null)?.closest("button, a, input, textarea, select")) {
+              isSelectingFeedRef.current = true;
+            }
+          }}
           onScroll={() => {
             handleFeedScroll();
             syncActiveAnchor();

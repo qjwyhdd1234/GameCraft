@@ -990,6 +990,7 @@ def main(argv: list[str] | None = None) -> None:
             resizable=True,
             frameless=is_win,
             easy_drag=False,
+            text_select=True,
             shadow=True,
             hidden=is_win,
             background_color="#090a0d" if init_dark else "#f2f4f7",

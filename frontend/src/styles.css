@@ -14564,3 +14564,36 @@ html.is-macos .qpt-err-badge {
 @media (max-width: 640px) {
   .web-export-choice-bar { flex-direction: column; align-items: flex-start; }
 }
+
+/* Chat dialog text selection & copy protection (works cleanly with pywebview text_select=True) */
+.chat-feed,
+.chat-feed .msg-block,
+.chat-feed .msg-block.user,
+.chat-feed .msg-block.assistant,
+.chat-feed .md-body,
+.chat-feed .md-body *,
+.chat-feed .dc-live-stream,
+.chat-feed .dc-live-stream *,
+.chat-feed .gc-model-streamed-text,
+.chat-feed .gc-model-streamed-text *,
+.chat-feed .gc-turn-summary,
+.chat-feed .gc-turn-summary *,
+.chat-feed .gc-receipt-card,
+.chat-feed .gc-receipt-card *,
+.chat-feed .decision-card,
+.chat-feed .decision-card *,
+.chat-feed pre,
+.chat-feed code {
+  user-select: text;
+  -webkit-user-select: text;
+}
+.chat-feed .msg-hover-bar,
+.chat-feed .msg-author-dot,
+.chat-feed .welcome-glass-card,
+.chat-feed .msg-block button,
+.chat-feed .md-body button,
+.chat-feed .gc-receipt-card button,
+.chat-feed .decision-card button {
+  user-select: none;
+  -webkit-user-select: none;
+}
