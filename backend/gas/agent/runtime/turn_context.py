@@ -18,11 +18,11 @@ PLATFORM = {
     "mini_tt": ("mini.check_portable","mini.export","mini.inspect_target"),
 }
 INDEX = {
-    "cloud":"云端素材", "effect":"特效时间线", "entity":"实体属性", "evidence":"截图对比",
-    "map":"地图区域与布置", "material":"材质", "media":"媒体检查", "memory":"项目记忆",
+    "cloud":"云端素材", "effect":"特效时间线", "entity":"实体属性", "evidence":"截图对比", "exec":"工程命令沙箱",
+    "map":"地图区域与布置", "material":"材质", "mcp":"外部MCP工具", "media":"媒体检查", "memory":"项目记忆",
     "mesh":"网格建模", "mini":"小游戏导出", "model":"模型草稿", "operation":"历史与恢复",
-    "playtest":"运行与输出", "project":"文件与暂存", "reference":"参考资源", "scene":"场景定位与编辑",
-    "script":"脚本检查与同步", "session":"会话历史", "skills":"经验", "sprite2d":"精灵、图集与瓦片", "stage":"工作台",
+    "playtest":"运行与输出", "progress":"跨会话进度", "project":"文件与暂存", "reference":"参考资源", "scene":"场景定位与编辑",
+    "script":"脚本检查与同步", "session":"会话历史", "sfx":"程序化音效", "skills":"经验", "sprite2d":"精灵、图集与瓦片", "stage":"工作台",
     "task":"多步任务", "vfx":"实机特效", "web":"网页预览与交互",
 }
 ALIASES = {"sprite2d":"sprite"}
@@ -54,7 +54,10 @@ def wait_for_studio(name, args):
     """Local domain lookups do not depend on the asynchronous Studio probe."""
     if name != "tools.describe":
         return False
-    return (args or {}).get("domain") not in ("mesh", "sprite", "sprite2d", "project", "skills", "memory")
+    return (args or {}).get("domain") not in (
+        "mesh", "sprite", "sprite2d", "project", "skills", "memory",
+        "mcp", "progress", "sfx", "exec", "effect", "media",
+    )
 
 
 def decode_call(name, args, loaded):

@@ -116,7 +116,7 @@ def strip_sensitive_payload(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, str):
         if _SECRET_VALUE_RE.search(value):
             return "[REDACTED]"
-        if value.startswith(("meshundo:", "effectundo:", "spriteundo:", "undo:")):
+        if value.startswith(("meshundo:", "effectundo:", "spriteundo:", "progundo:", "sfxundo:", "undo:")):
             return "[REDACTED]"
         return value
     return value

@@ -1179,6 +1179,14 @@ async def undo_in_lock(
                 from . import sprite2d
 
                 fn, name = sprite2d.invoke, "sprite.undo"
+            elif op["tool"] in authz.PROGRESS_WRITES or (isinstance(key, str) and key.startswith("progundo:")):
+                from . import progress_tools
+
+                fn, name = progress_tools.invoke, "progress.undo"
+            elif op["tool"] in authz.SFX_WRITES or (isinstance(key, str) and key.startswith("sfxundo:")):
+                from . import sfx2d
+
+                fn, name = sfx2d.invoke, "sfx.undo"
             elif op["tool"] in ("mesh.generate", "material.patch"):
                 from . import mesh as mesh_tools
 

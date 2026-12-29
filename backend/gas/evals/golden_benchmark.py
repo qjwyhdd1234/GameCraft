@@ -268,7 +268,7 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
                 writes = sorted(n for n in reg if n not in tools.READS)
                 assert not writes, f"{ek} leaked write tools in ask mode: {writes}"
                 all_names = {e["name"] for e in tools.catalog(ro_ctx, include_unavailable=True)}
-                private_undos = {"sprite.undo", "mesh.undo", "effect.undo", "project.undo"}
+                private_undos = {"sprite.undo", "mesh.undo", "effect.undo", "project.undo", "progress.undo", "sfx.undo"}
                 leaked_undos = sorted(all_names & private_undos)
                 assert not leaked_undos, f"{ek} leaked private undo tools: {leaked_undos}"
             return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"platformsChecked": 4}}
@@ -458,7 +458,7 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
             return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"staticExportHonest": True, "undoUnblocked": True}}
 
         if case_id == "E09_native_schema_provider_validity":
-            ctx = {
+            ctx_core = {
                 "mode": "agent",
                 "engineKind": "roblox",
                 "projectId": "p1",
@@ -467,9 +467,23 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
                 "studioMode": "Edit",
                 "studioEditBound": True,
             }
-            defs = native_tool_schema.build_catalog_tool_definitions(ctx)
-            by_name = {d["name"]: d["parameters"] for d in defs}
-            for must_have_props in ("scene.create", "scene.patch", "scene.overview", "evidence.read", "sprite.render_spec"):
+            core_defs = native_tool_schema.build_catalog_tool_definitions(ctx_core)
+            core_names = {d["name"] for d in core_defs}
+            assert len(core_defs) <= 18, f"deferred core bloated: {len(core_defs)}"
+            assert "tools.load" in core_names and "tools.call" in core_names
+            full_defs = native_tool_schema.build_catalog_tool_definitions({**ctx_core, "deferredTools": False})
+            by_name = {d["name"]: d["parameters"] for d in full_defs}
+            for must_have_props in (
+                "scene.create",
+                "scene.patch",
+                "scene.overview",
+                "evidence.read",
+                "sprite.render_spec",
+                "mcp.call",
+                "progress.plan",
+                "sfx.generate",
+                "exec.run",
+            ):
                 assert must_have_props in by_name, f"missing {must_have_props}"
                 assert by_name[must_have_props].get("properties"), f"empty properties on {must_have_props}"
             for provider_name, conv in (
@@ -478,9 +492,13 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
                 ("anthropic", native_tool_schema.to_anthropic_tools),
                 ("gemini", native_tool_schema.to_gemini_tools),
             ):
-                proj = conv(defs)
-                assert proj, f"{provider_name} empty projection"
-            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"checkedTools": len(defs)}}
+                assert conv(core_defs), f"{provider_name} empty core projection"
+                assert conv(full_defs), f"{provider_name} empty full projection"
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"coreTools": len(core_defs), "fullTools": len(full_defs)},
+            }
 
         if case_id == "E10_commit_boundary_steer_abort_zero_residue":
             h = _make_offline_harness(tmp, engine_kind="web")

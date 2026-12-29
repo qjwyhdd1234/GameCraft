@@ -11,15 +11,19 @@ from . import (
     editors,
     evidence,
     memory_tools,
+    mcp_bridge,
     mini as mini_tools,
     operations,
+    progress_tools,
     session_history,
+    sfx2d,
     sprite2d,
     playtest,
     scripts,
     tasks as task_tools,
     vfx_entities,
     web as web_tools,
+    workspace_exec,
 )
 from .context_budget import _compact_structural_ws
 from .g0_contracts import normalize_engine_kind, resolve_engine_feature_flags
@@ -79,10 +83,18 @@ READS = frozenset(
         "memory.query",
         "memory.continuity",
         *sprite2d.READS,
+        *mcp_bridge.READS,
+        *progress_tools.READS,
+        *sfx2d.READS,
+        *workspace_exec.READS,
     )
 )
 LABELS = {
     **sprite2d.LABELS,
+    **mcp_bridge.LABELS,
+    **progress_tools.LABELS,
+    **sfx2d.LABELS,
+    **workspace_exec.LABELS,
     "model.inspect": "检查模型草稿与版本",
     "model.list": "列出工程模型草稿",
     "model.reopen": "打开模型草稿或历史快照",
@@ -218,6 +230,10 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
         (sprite2d, True, ""),
+        (mcp_bridge, True, ""),
+        (progress_tools, not is_worker, "worker_forbidden" if is_worker else ""),
+        (sfx2d, True, ""),
+        (workspace_exec, True, ""),
         (session_history, not is_worker and not ctx.get("memoryExplicitlyDisabled"),
          "worker_forbidden" if is_worker else "feature_disabled"),
         (evidence, True, ""),
@@ -298,6 +314,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                 tool_reason = edit_reason
             elif is_worker and name in (
                 *authz.SPRITE_WRITES,
+                *authz.DEFERRED_EXTRA_WRITES,
                 "memory.remember",
                 "memory.forget",
                 "project.stage",

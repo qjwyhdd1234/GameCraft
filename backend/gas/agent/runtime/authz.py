@@ -7,9 +7,14 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import digest
-from . import sprite2d
+from . import mcp_bridge, progress_tools, sfx2d, sprite2d, workspace_exec
 
 SPRITE_WRITES = frozenset(sprite2d.SCHEMAS) - sprite2d.READS
+PROGRESS_WRITES = frozenset(progress_tools.SCHEMAS) - progress_tools.READS
+SFX_WRITES = frozenset(sfx2d.SCHEMAS) - sfx2d.READS
+MCP_WRITES = frozenset(mcp_bridge.SCHEMAS) - mcp_bridge.READS
+EXEC_WRITES = frozenset(workspace_exec.SCHEMAS) - workspace_exec.READS
+DEFERRED_EXTRA_WRITES = PROGRESS_WRITES | SFX_WRITES | MCP_WRITES | EXEC_WRITES
 
 READS: frozenset[str] = frozenset(
     (
@@ -64,11 +69,19 @@ READS: frozenset[str] = frozenset(
         "memory.query",
         "memory.continuity",
         *sprite2d.READS,
+        *mcp_bridge.READS,
+        *progress_tools.READS,
+        *sfx2d.READS,
+        *workspace_exec.READS,
     )
 )
 
 _EFFECTS: dict[str, str] = {
     **sprite2d.EFFECTS,
+    **mcp_bridge.EFFECTS,
+    **progress_tools.EFFECTS,
+    **sfx2d.EFFECTS,
+    **workspace_exec.EFFECTS,
     # Opening the current draft changes the active preview, never the saved version.
     "model.reopen": "open",
     "operation.recover": "modify",
@@ -227,6 +240,17 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
     if tool.startswith("sprite."):
         return str(args.get("assetId") or args.get("path") or args.get("exportDir")
                    or args.get("outputDir") or args.get("title") or "").strip()
+    if tool.startswith("sfx."):
+        return str(args.get("assetId") or args.get("path") or args.get("exportDir") or args.get("title") or "").strip()
+    if tool.startswith("progress."):
+        return str(args.get("featureId") or args.get("goal") or "progress_ledger").strip()
+    if tool.startswith("mcp."):
+        sid = str(args.get("serverId") or "").strip()
+        tn = str(args.get("tool") or args.get("uri") or "").strip()
+        return f"{sid}:{tn}".strip(":")
+    if tool.startswith("exec."):
+        argv = args.get("argv")
+        return str(argv[0]).strip() if isinstance(argv, list) and argv else "exec"
     if tool.startswith("effect."):
         return str(args.get("vfxId") or "").strip()
     if tool.startswith("media."):
@@ -527,6 +551,7 @@ def authorize_operation(
         "project.commit_stage",
         "project.discard_stage",
         *SPRITE_WRITES,
+        *DEFERRED_EXTRA_WRITES,
         "operation.recover",
         "mesh.generate",
         "material.patch",
