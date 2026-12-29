@@ -545,6 +545,7 @@ def authorize_operation(
                 )
     elif tool.startswith(("model.", "stage.", "task.", "web.", "mini.")) or tool in (
         "operation.undo",
+        "user.ask",
         "memory.remember",
         "memory.forget",
         "project.stage",
