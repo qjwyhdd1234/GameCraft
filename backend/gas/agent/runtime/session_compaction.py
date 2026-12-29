@@ -20,6 +20,7 @@ Use only source numbers present in compactSource. Prioritize enduring user const
 latest corrections, decisions and remaining questions. Use the user's language, max 550 characters.
 Do not infer permissions, success, project state or completed actions. No secrets or code."""
 _TAIL = 6
+_SUMMARY_WAIT_SECONDS = 8.0  # Foreground deadline, excluding provider cancellation cleanup.
 
 
 def _clean(ctx, text):
@@ -104,10 +105,18 @@ def _render(previous, source, chosen=(), summary=""):
     if previous:
         lines.append(preserve_history_turn_bounds(previous, 440))
     if users:
-        for row in (users[0], users[-1], *(u for u in users if u["n"] in chosen)):
+        # On fallback, fill remaining space with recent corrections instead
+        # of retaining only the endpoints. Keep the original order in the prompt.
+        priority = [users[0], users[-1], *(u for u in users if u["n"] in chosen)]
+        priority.extend(reversed(users[1:-1]))
+        snippets = {}
+        size = len("\n".join(lines))
+        for row in priority:
             item = "用户原文片段 " + preserve_history_turn_bounds(row["text"], 175)
-            if item not in lines and len("\n".join(lines)) + len(item) < 970:
-                lines.append(item)
+            if item not in snippets.values() and size + len(item) < (970 if summary else 1550):
+                snippets[row["n"]] = item
+                size += len(item) + 1
+        lines.extend(snippets[k] for k in sorted(snippets))
     if summary:
         lines.append("模型摘要（待核实） " + summary[:550])
     return "\n".join(lines)[:1600]
@@ -120,7 +129,7 @@ async def _summarize(client, payload, cancel, acc, run_id, interrupted):
     attempt = run_id + "_compact"
     task = asyncio.create_task(worker.ask(_SYSTEM, payload, attempt_id=attempt, cancel_event=cancel))
     try:
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(_SUMMARY_WAIT_SECONDS):
             while not task.done():
                 await asyncio.wait([task], timeout=0.1)
                 if interrupted() and not task.done():

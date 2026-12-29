@@ -190,3 +190,23 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output["workflow"]["metrics"]["modelRequests"], 1)
         for i in range(16):
             self.assertIn(f"qa_{i:02}", json.dumps(self.prompts[-1]))
+
+    async def test_slow_summary_yields_to_main_turn_and_keeps_intermediate_correction(self):
+        from gas.agent.runtime import session_compaction
+        self.history()
+        cancelled = asyncio.Event()
+
+        async def slow():
+            try:
+                await asyncio.sleep(1)
+            finally:
+                cancelled.set()
+        self.respond = slow
+        with patch.object(session_compaction, "_SUMMARY_WAIT_SECONDS", 0.04, create=True):
+            out = await self.run_one("slow")
+        info = out["workflow"]["metrics"]["compaction"]
+        self.assertEqual(info.get("fallback"), "TimeoutError")
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(out["ok"])
+        self.assertIn("Keep plaza", self.prompts[-1]["memory"])
+        self.assertNotIn("PRIVATE_123456", self.prompts[-1]["memory"])
