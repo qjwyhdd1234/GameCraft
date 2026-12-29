@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .request_state import PreparedHistory, RequestRejected, fit_body
+
 from .. import native_tool_schema as schema
 
 import asyncio
@@ -177,12 +179,13 @@ class AnthropicProviderAdapter:
         self,
         session: ModelSessionHandle,
         request: ModelRequest,
+        *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        st = self._state(session.handle_id)
+        st = (prepared or PreparedHistory(self._state(session.handle_id))).state
         if st["pending_tool_results"]:
             st["messages"].append({"role": "user", "content": list(st["pending_tool_results"])})
             st["pending_tool_results"].clear()
-        elif request.user_text:
+        if request.user_text:
             st["messages"].append({"role": "user", "content": request.user_text})
 
         body: dict[str, Any] = {
@@ -199,7 +202,7 @@ class AnthropicProviderAdapter:
             tools = proj["tools"]
             body["tools"] = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
         base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
-        return f"{base}/messages", body
+        return f"{base}/messages", fit_body(body, st, request, "anthropic")
 
     async def run_turn(
         self,
@@ -222,7 +225,6 @@ class AnthropicProviderAdapter:
 
         tid = request.turn_id
         sid = request.session_id or session.gamecraft_session_id
-        st = self._state(hid)
 
         yield make_session_started(
             turn_id=tid,
@@ -241,7 +243,6 @@ class AnthropicProviderAdapter:
             seq=_next_seq(),
         )
 
-        url, body = self._build_request_body(session, request)
         headers = self._build_headers()
         emitted_any_tool = False
         attempt = 0
@@ -249,6 +250,9 @@ class AnthropicProviderAdapter:
         pool = self._pool or get_http_pool()
         client = None
         try:
+            prepared = PreparedHistory(self._state(hid))
+            st = prepared.state
+            url, body = self._build_request_body(session, request, prepared=prepared)
             client, _reused, _acq_ms = await pool.acquire_client(
                 self.provider_id,
                 self.base_url,
@@ -393,13 +397,15 @@ class AnthropicProviderAdapter:
                                 yield make_error(turn_id=tid, session_id=sid, message=msg, seq=_next_seq())
                                 return
 
-                        if assistant_content:
-                            st["messages"].append({"role": "assistant", "content": assistant_content})
+                        if active_blocks or not assistant_content:
+                            raise RequestRejected("Anthropic 返回空流或未闭合的内容块，保留上一份历史。")
+                        st["messages"].append({"role": "assistant", "content": assistant_content})
                         if usage_snapshot:
                             yield make_provider_usage(
                                 source="anthropic", usage=usage_snapshot, turn_id=tid, session_id=sid,
                                 seq=_next_seq(),
                             )
+                        prepared.commit()
                         yield make_turn_completed(
                             turn_id=tid,
                             session_id=sid,
@@ -434,6 +440,10 @@ class AnthropicProviderAdapter:
                         seq=_next_seq(),
                     )
                     return
+        except RequestRejected as exc:
+            yield make_error(turn_id=tid, session_id=sid, message=str(exc),
+                             code="CONTEXT_EXPIRED", seq=_next_seq())
+            return
         except asyncio.CancelledError:
             yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
             return

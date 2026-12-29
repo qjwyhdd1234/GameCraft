@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .. import models as models_mod
 from ..telemetry import TurnMetricsAccumulator
+from .adapters.request_state import input_allowance
 from . import (
     adapters as adapters_mod,
     commentary,
@@ -1840,6 +1841,7 @@ async def _run_native_adapter_loop(
             effort=model_binding.effort,
             max_output_tokens=int(getattr(policy, "output_reserve_tokens", 8192) or 8192),
             continuation=step > 1,
+            input_limit_tokens=input_allowance(policy, model_binding.model_id, model_binding.provider_id),
         )
 
         pending_calls: list[ToolCallEnvelope] = []
@@ -1939,6 +1941,8 @@ async def _run_native_adapter_loop(
             model_total_sec += time.monotonic() - m_mono
             # Even timeouts and providers without usage metadata cost wall time.
             ctx["_nativeModelSec"] = model_total_sec
+            if model_req.wire_metrics:
+                ctx["_wireBudget"] = dict(model_req.wire_metrics)
             acc.add_usage(usage or None, source="normalized", model=model_binding.model_id,
                           responded=provider_ok, attempt_id=f"{rid}_s{step}")
             turn_tel.record_provider(
@@ -5374,6 +5378,8 @@ async def run(agent, req):
     turn_tel_summary = turn_tel.summary()
     timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
+    if ctx.get("_wireBudget"):
+        metrics["wireBudget"] = ctx["_wireBudget"]
     transport_stats = getattr(client, "transport_stats", None)
     if isinstance(transport_stats, dict) and transport_stats.get("sentChars"):
         metrics["transportStats"] = dict(transport_stats)

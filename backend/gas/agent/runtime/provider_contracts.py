@@ -208,6 +208,8 @@ class ModelRequest:
     effort: str | None = None
     max_output_tokens: int | None = None
     continuation: bool = False
+    input_limit_tokens: int | None = None
+    wire_metrics: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.response_mode not in VALID_TOOL_MODES:

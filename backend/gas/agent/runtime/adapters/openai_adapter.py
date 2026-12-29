@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .request_state import PreparedHistory, RequestRejected, fit_body
+
 from .. import native_tool_schema as schema
 
 import asyncio
@@ -173,8 +175,9 @@ class OpenAIProviderAdapter:
         self,
         session: ModelSessionHandle,
         request: ModelRequest,
+        *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        st = self._state(session.handle_id)
+        st = (prepared or PreparedHistory(self._state(session.handle_id))).state
         proto = session.binding.protocol or self.protocol
         tools = request.context_projection.get("tools") if isinstance(request.context_projection, dict) else None
         catalog = bool(tools and "providerName" in tools[0])
@@ -215,12 +218,10 @@ class OpenAIProviderAdapter:
                 body["reasoning"] = {"effort": effort}
             if request.max_output_tokens:
                 body["max_output_tokens"] = int(request.max_output_tokens)
-            return url, body
+            return url, fit_body(body, st, request, "responses")
 
         # openai_chat / openai_compat
         url = f"{self.base_url}/chat/completions"
-        if request.user_text and not request.continuation:
-            st["messages"].append({"role": "user", "content": request.user_text})
         if st["pending_tool_results"]:
             for tr in st["pending_tool_results"]:
                 st["messages"].append(
@@ -231,6 +232,8 @@ class OpenAIProviderAdapter:
                     }
                 )
             st["pending_tool_results"].clear()
+        if request.user_text and not request.continuation:
+            st["messages"].append({"role": "user", "content": request.user_text})
         body = {
             "model": session.binding.model_id or self.model_id,
             "messages": list(st["messages"]),
@@ -243,7 +246,7 @@ class OpenAIProviderAdapter:
             body["messages"].insert(0, {"role": "system", "content": context})
         if request.max_output_tokens:
             body["max_tokens"] = int(request.max_output_tokens)
-        return url, body
+        return url, fit_body(body, st, request, "openai")
 
     async def run_turn(
         self,
@@ -285,15 +288,16 @@ class OpenAIProviderAdapter:
             seq=_next_seq(),
         )
 
-        url, body = self._build_request_body(session, request)
         headers = self._build_headers()
-        st = self._state(hid)
 
         emitted_any_tool = False
         attempt = 0
         pool = self._pool or get_http_pool()
         client = None
         try:
+            prepared = PreparedHistory(self._state(hid))
+            st = prepared.state
+            url, body = self._build_request_body(session, request, prepared=prepared)
             client, _reused, _acq_ms = await pool.acquire_client(
                 self.provider_id,
                 self.base_url,
@@ -367,7 +371,6 @@ class OpenAIProviderAdapter:
                                     rid = str((chunk.get("response") or {}).get("id") or "")
                                     if rid:
                                         st["previous_response_id"] = rid
-                                        session.native_session_id = rid
                                 elif etype == "response.output_text.delta":
                                     delta = str(chunk.get("delta") or "")
                                     if delta:
@@ -410,13 +413,16 @@ class OpenAIProviderAdapter:
                                     rid = str(resp_obj.get("id") or "")
                                     if rid:
                                         st["previous_response_id"] = rid
-                                        session.native_session_id = rid
                                     usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
                                     if usage:
                                         yield make_provider_usage(
                                             source="openai", usage=usage, turn_id=tid, session_id=sid,
                                             seq=_next_seq(),
                                         )
+                                    st["_response_tokens"] = int(usage.get("total_tokens") or (
+                                        int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)))
+                                    prepared.commit()
+                                    session.native_session_id = st["previous_response_id"]
                                     yield make_turn_completed(
                                         turn_id=tid,
                                         session_id=sid,
@@ -494,6 +500,11 @@ class OpenAIProviderAdapter:
                             st["messages"].append({"role": "assistant", "content": "".join(assistant_text_parts)})
 
                         if not completed_emitted:
+                            if proto == "openai_responses":
+                                raise RequestRejected("Responses 未收到完成事件，保留上一份历史。")
+                            if not (assistant_text_parts or chat_tool_calls):
+                                raise RequestRejected("Chat 返回空流，保留上一份历史。")
+                            prepared.commit()
                             yield make_turn_completed(
                                 turn_id=tid,
                                 session_id=sid,
@@ -528,6 +539,10 @@ class OpenAIProviderAdapter:
                         seq=_next_seq(),
                     )
                     return
+        except RequestRejected as exc:
+            yield make_error(turn_id=tid, session_id=sid, message=str(exc),
+                             code="CONTEXT_EXPIRED", seq=_next_seq())
+            return
         except asyncio.CancelledError:
             yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
             return

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .request_state import PreparedHistory, RequestRejected, fit_body
+
 from .. import native_tool_schema as schema
 
 import asyncio
@@ -176,12 +178,13 @@ class GeminiProviderAdapter:
         self,
         session: ModelSessionHandle,
         request: ModelRequest,
+        *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        st = self._state(session.handle_id)
+        st = (prepared or PreparedHistory(self._state(session.handle_id))).state
         if st["pending_fn_responses"]:
             st["contents"].append({"role": "user", "parts": list(st["pending_fn_responses"])})
             st["pending_fn_responses"].clear()
-        elif request.user_text:
+        if request.user_text:
             st["contents"].append({"role": "user", "parts": [{"text": request.user_text}]})
 
         model = session.binding.model_id or self.model_id
@@ -206,7 +209,7 @@ class GeminiProviderAdapter:
             gen_cfg["maxOutputTokens"] = int(request.max_output_tokens)
         if gen_cfg:
             body["generationConfig"] = gen_cfg
-        return url, body
+        return url, fit_body(body, st, request, "gemini")
 
     async def run_turn(
         self,
@@ -229,7 +232,6 @@ class GeminiProviderAdapter:
 
         tid = request.turn_id
         sid = request.session_id or session.gamecraft_session_id
-        st = self._state(hid)
 
         yield make_session_started(
             turn_id=tid,
@@ -248,7 +250,6 @@ class GeminiProviderAdapter:
             seq=_next_seq(),
         )
 
-        url, body = self._build_request_body(session, request)
         headers = self._build_headers()
         emitted_any_tool = False
         attempt = 0
@@ -256,6 +257,9 @@ class GeminiProviderAdapter:
         pool = self._pool or get_http_pool()
         client = None
         try:
+            prepared = PreparedHistory(self._state(hid))
+            st = prepared.state
+            url, body = self._build_request_body(session, request, prepared=prepared)
             client, _reused, _acq_ms = await pool.acquire_client(
                 self.provider_id,
                 self.base_url,
@@ -358,13 +362,15 @@ class GeminiProviderAdapter:
                                             seq=_next_seq(),
                                         )
 
-                        if model_parts:
-                            st["contents"].append({"role": "model", "parts": model_parts})
+                        if not model_parts:
+                            raise RequestRejected("Gemini 返回空流，保留上一份历史。")
+                        st["contents"].append({"role": "model", "parts": model_parts})
                         if usage_snapshot:
                             yield make_provider_usage(
                                 source="gemini", usage=usage_snapshot, turn_id=tid, session_id=sid,
                                 seq=_next_seq(),
                             )
+                        prepared.commit()
                         yield make_turn_completed(
                             turn_id=tid,
                             session_id=sid,
@@ -399,6 +405,10 @@ class GeminiProviderAdapter:
                         seq=_next_seq(),
                     )
                     return
+        except RequestRejected as exc:
+            yield make_error(turn_id=tid, session_id=sid, message=str(exc),
+                             code="CONTEXT_EXPIRED", seq=_next_seq())
+            return
         except asyncio.CancelledError:
             yield make_cancelled(turn_id=tid, session_id=sid, seq=_next_seq())
             return
