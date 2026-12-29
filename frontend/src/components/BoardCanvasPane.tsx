@@ -38,6 +38,7 @@ import {
 import { useDraggablePanel } from "../hooks/useDraggablePanel";
 import { PopoverMenu } from "./PopoverMenu";
 import type { CanvasCreation, GenexBoardData, GenexBoardItem, GenexSticky } from "../types";
+import { ImagePreviewStage } from "./ImagePreviewStage";
 
 interface Props {
   creations?: CanvasCreation[];
@@ -238,7 +239,6 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const [draggingStickyId, setDraggingStickyId] = useState<string | null>(null);
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
   const [lightboxLoaded, setLightboxLoaded] = useState(false);
-  const [lightboxZoomed, setLightboxZoomed] = useState(false);
 
   const vpRef = useRef<HTMLDivElement | null>(null);
   const camRef = useRef(cam);
@@ -686,7 +686,6 @@ export const BoardCanvasPane: React.FC<Props> = ({
   const lightboxItem = lightboxIdx >= 0 ? lightboxImages[lightboxIdx] || null : null;
   useEffect(() => {
     setLightboxLoaded(false);
-    setLightboxZoomed(false);
   }, [lightboxItem?.path]);
 
   useEffect(() => {
@@ -1575,26 +1574,27 @@ export const BoardCanvasPane: React.FC<Props> = ({
               </button>
             )}
 
-            <div style={{ flex: 1, position: "relative", background: "#090a0d", display: "flex", alignItems: "center", justifyContent: "center", padding: 18, overflow: "auto" }}>
+            <div style={{ flex: 1, position: "relative", minHeight: 0, display: "flex", flexDirection: "column" }}>
               {!lightboxLoaded && (
-                <div className="shimmer-box" style={{ position: "absolute", width: "62%", height: "62%", borderRadius: 10 }} />
+                <div
+                  className="shimmer-box"
+                  style={{
+                    position: "absolute",
+                    inset: "54px 18% 18%",
+                    borderRadius: 10,
+                    pointerEvents: "none",
+                    zIndex: 1,
+                  }}
+                />
               )}
-              <img
+              <ImagePreviewStage
                 key={lightboxItem.path}
-                src={api.rawFileUrl(lightboxItem.path, projectId) + "&v=" + (lightboxItem.revision || lightboxItem.mtime || "")}
+                imagePath={lightboxItem.path}
+                imageUrl={api.rawFileUrl(lightboxItem.path, projectId) + "&v=" + (lightboxItem.revision || lightboxItem.mtime || "")}
+                projectId={projectId}
                 alt={lightboxItem.name}
-                decoding="async" className={`lightbox-img ${lightboxZoomed ? "zoomed" : ""}`}
-                onLoad={() => setLightboxLoaded(true)}
-                onError={() => setLightboxLoaded(true)}
-                onClick={() => setLightboxZoomed((z) => !z)}
-                title={lightboxZoomed ? "点击还原尺寸" : "点击放大 1.75× 查看细节"}
-                style={{
-                  maxWidth: "100%",
-                  maxHeight: "100%",
-                  objectFit: "contain",
-                  borderRadius: 6,
-                  opacity: lightboxLoaded ? 1 : 0,
-                }}
+                darkStage
+                onLoaded={() => setLightboxLoaded(true)}
               />
             </div>
           </div>
