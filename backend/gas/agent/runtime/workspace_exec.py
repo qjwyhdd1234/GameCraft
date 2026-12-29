@@ -7,6 +7,9 @@ strict executable allowlist, secret env scrubbing, cwd containment, and read-onl
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,7 @@ from ...engines.workspace_exec import (
     run_sandboxed_command,
 )
 from .. import editor_tasks as tasks
+from .provider_contracts import strip_sensitive_payload
 
 SCHEMA_VERSION = "1.0"
 
@@ -123,6 +127,73 @@ def _check_commit_boundary(ctx: dict[str, Any], stage: str) -> dict[str, Any] | 
     return None
 
 
+_CHUNK_CHARS = 2048
+_STREAM_CHARS = 16_384
+_STREAM_EVENTS = 64
+
+
+def _streams_output(runner):
+    try:
+        param = inspect.signature(runner).parameters.get("on_output_chunk")
+        return param is not None and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+    except (TypeError, ValueError):
+        return False
+
+
+async def _run_command(ctx, **kwargs):
+    """Bridge the runner's synchronous pipe callback to one bounded, ordered async sender."""
+    emit = ctx.get("emit")
+    runner = run_sandboxed_command
+    if not callable(emit) or not _streams_output(runner):
+        return await runner(**kwargs)
+
+    argv = kwargs["argv"]
+    command = (shlex.join([arg[:256] for arg in argv[:64] if isinstance(arg, str)])[:256]
+               if isinstance(argv, list) else "")
+    command = strip_sensitive_payload(command)
+    call_id = ctx.get("toolCallId") or ctx.get("callId")
+    queue = asyncio.Queue(maxsize=_STREAM_EVENTS + 1)  # one slot reserved for EOF
+    chars_left, events_left = _STREAM_CHARS, _STREAM_EVENTS
+    cancel = ctx.get("_cancelEvent")
+
+    def on_output_chunk(stream, chunk):
+        nonlocal chars_left, events_left
+        if (not events_left or not chars_left or stream not in ("stdout", "stderr")
+                or not isinstance(chunk, str) or not chunk or (cancel and cancel.is_set())):
+            return
+        text = strip_sensitive_payload(chunk[:chars_left])[:chars_left]
+        for start in range(0, len(text), _CHUNK_CHARS):
+            if not events_left:
+                break
+            piece = text[start:start + _CHUNK_CHARS]
+            queue.put_nowait(dict(type="exec_output", stream=stream, chunk=piece,
+                                  command=command, toolCallId=call_id))
+            chars_left -= len(piece)
+            events_left -= 1
+
+    async def send():
+        while (event := await queue.get()) is not None:
+            if cancel and cancel.is_set():
+                return
+            try:
+                result = emit(event)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                # A disconnected consumer must not change a command's outcome.
+                return
+
+    sender = asyncio.create_task(send())
+    try:
+        return await runner(**kwargs, on_output_chunk=on_output_chunk)
+    finally:
+        queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(sender, timeout=1.0)
+        except asyncio.TimeoutError:
+            pass  # wait_for cancelled and joined the stalled sender.
+
+
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if name == "exec.capabilities":
         data = {
@@ -156,9 +227,10 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return berr
 
     mode = str(ctx.get("mode") or "agent").strip().lower()
-    ro = bool(mode != "agent" or ctx.get("previewOnly") is True or ctx.get("worker") is True)
+    ro = bool(mode != "agent" or ctx.get("readOnly") or ctx.get("previewOnly") or ctx.get("worker"))
     try:
-        res = await run_sandboxed_command(
+        res = await _run_command(
+            ctx,
             project_root=proj_root,
             argv=args.get("argv"),
             rel_cwd=args.get("cwd"),

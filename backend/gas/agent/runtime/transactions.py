@@ -460,7 +460,12 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 }
             )
         try:
-            r = await fn(agent, tool, args, ctx)
+            invoke_ctx = ctx
+            if tool == "exec.run":
+                # Use the same public correlation ID as tool_start/end. Keep
+                # the journal's callId private to the transaction.
+                invoke_ctx = dict(ctx, toolCallId=getattr(decision, "tool_event_id", None) or f"{rid}_{step}")
+            r = await fn(agent, tool, args, invoke_ctx)
             if not isinstance(r, dict):
                 state = "unknown"
                 r = {"ok": False, "verified": False, "summary": f"工具返回无效结果：{type(r).__name__}"}

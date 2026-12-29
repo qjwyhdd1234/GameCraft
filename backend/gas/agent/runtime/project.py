@@ -132,7 +132,8 @@ SCHEMAS: dict[str, str] = {
     "project.read_many": "{paths: string[] (1..4), startLine?:1, endLine?:200, maxChars?:16000} -> sequential multi-file read within shared JSON budget",
     "project.search": "{query, path?:'dir or single relative file (default .)', glob?:'*.js', regex?:bool, caseSensitive?:bool, maxResults?:50} -> matches[{path,line,column,preview}], fileVersions[path] for up to 8 matching files",
     "project.create": "{path, content} create a new text/code file (Roblox: .lua/.luau/.txt; Web/Mini: .js/.mjs/.ts/.html/.css/.json/.svg/.glsl/.txt/.md), max 32 KiB",
-    "project.patch": "{path, baseVersion: read.version or search.fileVersions[path], oldText, newText} unique exact replacement, 32 KiB each",
+    "project.patch": "{path,baseVersion,oldText,newText,startLine?:int,endLine?:int} "
+                     "unique exact match in 1-based inclusive range, 32 KiB each. Use read.version or search.fileVersions[path]",
     "project.replace_file": "{path, baseVersion: read.version, content} replace an existing file atomically with version guard (max 32 KiB); prefer for full-file rewrites",
     "project.check": "{path, version?} verify UTF-8, version if given and JSON syntax for .json; no execution",
     "project.undo": "{undoToken} reverse one unchanged create or patch in this project/session",
@@ -809,6 +810,51 @@ def _build_write_change_metadata(op, path, before_text, after_text, base_version
     return changed_lines_str, summary
 
 
+def _patch_span(content, old, args):
+    """Return a unique exact offset within the requested inclusive lines, never search beyond them."""
+    lo, hi = 0, len(content)
+    if "startLine" in args or "endLine" in args:
+        lines = content.splitlines(keepends=True)
+        height = len(old.splitlines())
+        first = args.get("startLine")
+        last = args.get("endLine")
+        if first is None:
+            first = last - height + 1
+        if last is None:
+            last = first + height - 1
+        if first < 1 or last > len(lines):
+            return -1
+        lo = sum(map(len, lines[:first - 1]))
+        hi = lo + sum(map(len, lines[first - 1:last]))
+    pos = content.find(old, lo, hi)
+    return pos if pos == content.rfind(old, lo, hi) else -1
+
+
+def _patch_conflict(content, version, args, *, stale=False):
+    """Use the authorized snapshot, not a second read that could race a save."""
+    lines = content.splitlines()
+    focus = args.get("startLine") or args.get("endLine")
+    if focus is None:
+        # For a missing unanchored match, locate a surviving line or prefix.
+        old = args["oldText"]
+        fragments = [old, *old.splitlines()[:4], old[:24], old[:8]]
+        offset = next((pos for part in fragments if part.strip() and (pos := content.find(part)) >= 0), 0)
+        focus = _line_number_at(content, offset)
+    first = max(1, min(focus, len(lines)) - 3)
+    last = min(len(lines), first + 6)
+    rows = []
+    for number in range(first, last + 1):
+        line = lines[number - 1]
+        rows.append(f"{number}: {line[:240]}" + ("…" if len(line) > 240 else ""))
+    code = "VERSION_CONFLICT" if stale else "PATCH_MISMATCH"
+    return dict(ok=False, verified=False, mutated=False, status="conflict", code=code, errorCode=code,
+                path=args["path"], version=version,
+                summary=("Version conflict; file unchanged" if stale else
+                         "oldText must match exactly once in the requested range; file unchanged"),
+                data=dict(path=args["path"], version=version, startLine=first, endLine=last,
+                          totalLines=len(lines), contextExcerpt="\n".join(rows)))
+
+
 def _write(name, args, ctx, pending, stack):
     use_posix = _use_posix_dirfd()
     root, data = ctx["root"], ctx["dataDir"]
@@ -819,7 +865,8 @@ def _write(name, args, ctx, pending, stack):
         "project.patch": {"path", "baseVersion", "oldText", "newText"},
         "project.replace_file": {"path", "baseVersion", "content"},
     }
-    _require(args.keys() == fields[name])
+    optional = {"startLine", "endLine"} if name == "project.patch" else set()
+    _require(args.keys() - optional == fields[name])
     _require(ctx.get("mode", "agent") == "agent", "Read-only context")
     ids = [ctx[k] for k in ("projectId", "sessionId", "runId", "callId")]
     _require(all(x is not None and str(x).strip() for x in ids), "Missing operation identifiers")
@@ -927,7 +974,10 @@ def _write(name, args, ctx, pending, stack):
         _require(args["content"] != content, "content must differ from existing file")
         updated = args["content"]
     else:
-        _require(args["baseVersion"] == version, "Version conflict; read again")
+        _require(content is not None, "Path does not exist; use project.create")
+        if args["baseVersion"] != version:
+            _require(ctx["context_ok"](), "Project context changed")
+            return _patch_conflict(content, version, args, stale=True)
         old, new = args["oldText"], args["newText"]
         _require(bool(old) and bool(new), "oldText and newText must be non-empty strings")
         # Range and batch reads expose LF. Map only an unambiguous LF edit into
@@ -943,12 +993,12 @@ def _write(name, args, ctx, pending, stack):
             max(len(old.encode()), len(new.encode())) <= _LIMIT,
             f"oldText/newText exceeds {_LIMIT} byte limit; split into smaller patches or modules",
         )
-        _require(
-            content.find(old) >= 0 and content.find(old) == content.rfind(old),
-            "oldText must match exactly once",
-        )
-        updated = content.replace(old, new, 1)
-        patch_meta = _build_patch_meta(content, updated, old, new)
+        start = _patch_span(content, old, args)
+        if start < 0:
+            _require(ctx["context_ok"](), "Project context changed")
+            return _patch_conflict(content, version, args)
+        updated = content[:start] + new + content[start + len(old):]
+        patch_meta = _build_patch_meta(content, updated, old, new, start=start)
 
     temp, after = (None, None) if updated is None else _stage(directory, updated, mode, stack, max_bytes=limit)
     record_payload = dict(
@@ -2720,9 +2770,10 @@ def _bounded_context_lines(text: str, *, from_end: bool, max_lines: int = 2, max
     return chunk
 
 
-def _build_patch_meta(before: str, after: str, old: str, new: str) -> dict:
+def _build_patch_meta(before: str, after: str, old: str, new: str, *, start=None) -> dict:
     """Minimal trusted reverse-patch metadata stored inside private .project-ops record."""
-    start = before.find(old)
+    if start is None:
+        start = before.find(old)
     end_before = start + len(old)
     end_after = start + len(new)
     return {
@@ -3878,9 +3929,18 @@ def _invoke(name, args, ctx, pending):
             _require(size <= limit,
                      f"content exceeds {limit} byte limit ({size} UTF-8 bytes); split into smaller modules")
     if name not in ("project.read_range", "project.read_many", "project.search", "project.stage", "project.stage_info", "project.commit_stage", "project.discard_stage"):
+        # Keep numeric anchors in the transaction digest, separate from text validation.
+        text_args = args
+        if name == "project.patch":
+            anchors = {"startLine", "endLine"} & args.keys()
+            _require(all(type(args[k]) is int and args[k] >= 1 for k in anchors),
+                     "Line anchors must be positive integers")
+            _require(args.get("startLine", 1) <= args.get("endLine", args.get("startLine", 1)),
+                     "endLine must be >= startLine")
+            text_args = {k: v for k, v in args.items() if k not in anchors}
         _require(
-            len(args) <= 4
-            and all(isinstance(v, str) and len(v) <= (limit if k == "content" else _LIMIT) for k, v in args.items())
+            len(text_args) <= 4
+            and all(isinstance(v, str) and len(v) <= (limit if k == "content" else _LIMIT) for k, v in text_args.items())
         )
     root, data = ctx["root"], ctx["dataDir"]
     text_types = _text_types(ctx)

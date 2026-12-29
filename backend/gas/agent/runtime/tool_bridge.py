@@ -269,6 +269,7 @@ class ToolBridge:
             kind="observe" if is_read else "call",
             tool=call.name,
             args=call.arguments,
+            tool_event_id=f"{ctx.get('runId')}_{step}_{call.call_id}",
         )
         try:
             raw_res = await transactions.execute(
