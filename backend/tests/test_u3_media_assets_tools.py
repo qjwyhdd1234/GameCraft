@@ -210,7 +210,8 @@ class TestMediaAssetsTools(unittest.TestCase):
         from gas.agent.runtime import authz, contracts, tools as rtools
 
         self.assertEqual(rtools.READS, authz.READS)
-        self.assertEqual(len(rtools.READS), 49)
+        self.assertIn("session.history", rtools.READS)
+        self.assertEqual(len(rtools.READS - {"session.history"}), 49)
         media_names = ("media.inspect_2d", "media.inspect_audio", "media.inspect_animation")
         for name in media_names:
             self.assertIn(name, rtools.READS)

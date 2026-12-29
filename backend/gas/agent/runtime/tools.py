@@ -20,6 +20,7 @@ from . import (
     vfx_entities,
     web as web_tools,
 )
+from .context_budget import _compact_structural_ws
 from .g0_contracts import normalize_engine_kind, resolve_engine_feature_flags
 
 SCHEMA_VERSION = "1.0"
@@ -479,19 +480,18 @@ def compact_prompt_tools(
     """
     out: dict[str, str] = {}
     for name, (desc, _handler) in reg.items():
-        text = " ".join(str(desc or "").split())
+        text = str(desc or "").strip()
         end = _balanced_arg_block_end(text)
         if end >= 0:
-            arg_block = text[: end + 1]
-            prose = text[end + 1 :].strip()
+            arg_block = _compact_structural_ws(text[: end + 1])
+            prose = " ".join(text[end + 1 :].split())
             allowed_prose = min(max_prose_chars, max(0, max_desc_chars - len(arg_block) - 1)) if max_desc_chars < 260 else max_prose_chars
             if len(prose) > allowed_prose:
                 prose = (prose[: allowed_prose - 1].rstrip(" ,;.") + "…") if allowed_prose > 1 else ""
             out[name] = f"{arg_block} {prose}".strip() if prose else arg_block
-        elif len(text) > max_desc_chars:
-            out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
         else:
-            out[name] = text
+            text = " ".join(text.split())
+            out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…" if len(text) > max_desc_chars else text
     return out
 
 
