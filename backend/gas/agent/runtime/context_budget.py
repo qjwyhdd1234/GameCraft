@@ -16,6 +16,7 @@ Safety invariants:
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -851,7 +852,7 @@ _SEMANTIC_PROSE_OVERRIDES: dict[str, str] = {
         "discard uncommitted stage without touching project files"
     ),
     "task.inspect": (
-        "read active/specified task progress; scope='project': read-only cross-session summary and "
+        "read active/specified task progress; session pages require taskId+expectedVersion+section, offset from 0; scope='project': read-only cross-session summary and "
         "short-lived continuationRef without exposing foreign session/task/operation handles"
     ),
     "task.resume": (
@@ -1348,6 +1349,32 @@ def verify_tool_catalog_equivalence(
         "mismatches": mismatches,
         "perTool": per_tool,
     }
+
+
+class _UnverifiedCatalog(Exception):
+    pass
+
+
+@lru_cache(maxsize=16)
+def _verified_catalog(descriptions: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str], ...]:
+    result = compact_tools_equivalent(dict(descriptions), enabled=True)
+    if not result.get("equivalent"):
+        # lru_cache never stores exceptions. Retry the verifier on the next request.
+        raise _UnverifiedCatalog
+    return tuple(result["tools"].items())
+
+
+def render_public_catalog(registry: dict[str, Any]) -> dict[str, str]:
+    """Only for enabled compaction, after recalculating the live tool set.
+
+    Keys and values contain public descriptions only, never handlers or tool state.
+    Return a fresh map even for identical contracts across independent runs.
+    """
+    raw = _normalize_reg_map(registry)
+    try:
+        return dict(_verified_catalog(tuple(raw.items())))
+    except _UnverifiedCatalog:
+        return raw
 
 
 def compact_tools_equivalent(

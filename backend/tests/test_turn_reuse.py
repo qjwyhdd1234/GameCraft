@@ -84,6 +84,8 @@ for i,line in enumerate(sys.stdin):
                 for items in ([], ["NEW_ITEM"]):
                     value = await p.ask("system", json.dumps(dict(user="same", tools={"project.list":"CATALOG"*3800},results=items)))
                 self.assertEqual(len(processes), 1)
+                self.assertEqual(p.transport_stats["plannerStarts"], 1)
+                self.assertEqual(p.transport_stats["plannerStops"], {"finish": 1})
                 self.assertTrue(value["session_reused"])
                 self.assertEqual(value["usage"]["total_tokens"], 2600)
                 self.assertEqual(value["cli_attempts"][0]["usage"]["total_tokens"], 2600)

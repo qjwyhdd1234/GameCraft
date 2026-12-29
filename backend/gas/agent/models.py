@@ -2456,6 +2456,14 @@ async def _execute_cli(
                     return await invoke(folder, transport.profile)
                 finally:
                     if not attempt.get("planner_paused"):
+                        if transport.process is not None:
+                            reason = attempt.pop("_planner_stop", "interrupted")
+                            if attempt.get("planner_tool_attempted"):
+                                reason = "tool_guard"
+                            elif attempt.get("timeout_phase"):
+                                reason = "timeout"
+                            stops = transport.stats.setdefault("plannerStops", {})
+                            stops[reason] = stops.get(reason, 0) + 1
                         await transport.close()
 
             from .runtime.turn_directory import TurnDirectory
@@ -2600,6 +2608,8 @@ async def _stream_cli_process(
     suffix = _AGY_MODEL_EFFORT_SUFFIX_RE.fullmatch(model) if provider == "cli_agy" else None
     if live:
         live.process = proc
+        if not reused:
+            live.stats["plannerStarts"] = live.stats.get("plannerStarts", 0) + 1
     paused = False
     attempt.update(cli_process_started=not reused, process_reused=reused, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
                    resolved_model=model or None, effective_effort=effort or (suffix.group(2) if suffix else None))
@@ -2889,18 +2899,26 @@ async def _stream_cli_process(
                     if res.get("error"):
                         result_error = str(res["error"])[:240]
                     if live:
-                        from .runtime.turn_transport import readonly
+                        from .runtime.turn_transport import planner_decision
                         if reused and live.cid and found_cid != live.cid:
                             raise RuntimeError("模型会话标识已变化，已丢弃本次回复。")
                         # Only an approved read-only observation can keep stdin open.
                         # Writes and final replies still require clean EOF + exit 0.
+                        decision = planner_decision(final_response, live.previous["tools"]) if final_response else "empty"
                         if (completed and not invalid_output and not result_error and not denied_actions
                                 and found_cid and final_response and cli_first_input_sec is not None
                                 and attempt.get("reported_model") in (None, "", model)
-                                and readonly(final_response, live.previous["tools"])):
+                                and decision == "readonly"):
                             live.cid = found_cid
                             paused = True
                             return
+                        if not completed or invalid_output or result_error or denied_actions:
+                            decision = "invalid_result"
+                        elif not found_cid or cli_first_input_sec is None:
+                            decision = "missing_boundary"
+                        elif attempt.get("reported_model") not in (None, "", model):
+                            decision = "model_mismatch"
+                        attempt["_planner_stop"] = decision
                         proc.stdin.close()
             elif provider == "cli_codex":
                 etype = str(ev.get("type") or "")

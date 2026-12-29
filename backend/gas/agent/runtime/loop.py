@@ -611,32 +611,11 @@ def _merge_goals(existing, incoming):
     return merged
 
 
-_MAX_PROMPT_COMPLETED_OPS = 20
+_MAX_PROMPT_COMPLETED_OPS = tasks_mod.MAX_PROMPT_COMPLETED_OPS
 
 
 def _task_prompt_view(task):
-    if not isinstance(task, dict):
-        return None
-    raw_completed = task.get("completedOps") or []
-    completed_count = len(raw_completed)
-    truncated_completed = completed_count > _MAX_PROMPT_COMPLETED_OPS
-    shown_completed = raw_completed[-_MAX_PROMPT_COMPLETED_OPS:] if truncated_completed else raw_completed
-    out = _strip_internal_fields(
-        {
-            "id": task.get("id"),
-            "status": task.get("status"),
-            "title": task.get("title"),
-            "goals": task.get("goals") or [],
-            "completedOps": shown_completed,
-            "completedCount": completed_count,
-            "failedOps": task.get("failedOps") or [],
-            "openQuestion": task.get("openQuestion") or "",
-            "version": task.get("version"),
-        }
-    )
-    if truncated_completed:
-        out["completedOpsTruncated"] = True
-    return out
+    return tasks_mod._build_same_session_prompt_view(task) if isinstance(task, dict) else None
 
 
 def _is_explicit_cancel(notes):
@@ -2633,7 +2612,6 @@ async def run(agent, req):
     model_total_sec = 0.0
     tool_total_sec = 0.0
     prompt_steps = 0
-    last_catalog = catalog_key = None
     prompt_max_chars = 0
     prompt_sum_chars = 0
     last_prompt_breakdown: dict = {}
@@ -3976,21 +3954,12 @@ async def run(agent, req):
                 break
             registry = tools.registry(ctx)
             ctx_budget_enabled = context_budget.is_context_budget_enabled()
-            # Always recalculate live authorization. Only reuse a verified rendering
-            # of the exact same public catalog within this run, never tool results.
-            next_catalog_key = (ctx_budget_enabled, tuple((k, str(v[0])) for k, v in registry.items()))
-            if last_catalog is not None and next_catalog_key == catalog_key:
-                base["tools"] = dict(last_catalog)
-            elif ctx_budget_enabled:
-                compacted_tools_res = context_budget.compact_tools_equivalent(registry)
-                base["tools"] = (
-                    compacted_tools_res["tools"]
-                    if isinstance(compacted_tools_res, dict) and isinstance(compacted_tools_res.get("tools"), dict)
-                    else _safe_compact_prompt_tools(registry)
-                )
-            else:
-                base["tools"] = _safe_compact_prompt_tools(registry)
-            catalog_key, last_catalog = next_catalog_key, dict(base["tools"])
+            # Authorization is live on every step. Only verified descriptions are reusable.
+            base["tools"] = (
+                context_budget.render_public_catalog(registry)
+                if ctx_budget_enabled
+                else _safe_compact_prompt_tools(registry)
+            )
             base["readOnly"] = intake.read_only(ctx)
             if "web.status" in registry and (preview_hint := web_mod.preview_context(pid)):
                 base["webPreview"] = preview_hint

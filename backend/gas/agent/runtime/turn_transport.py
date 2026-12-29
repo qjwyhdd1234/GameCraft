@@ -27,14 +27,20 @@ def _credentials():
                                     agy / "antigravity-oauth-token", agy / "settings.json"))
 
 
-def readonly(text, available):
+def planner_decision(text, available):
     from .tools import READS
     try:
         d = Decision.parse(text)
         names = [c["tool"] for c in d.calls] if d.calls else [d.tool]
-        return d.kind == "observe" and all(n in READS and n in available for n in names)
+        if d.kind == "observe":
+            return "readonly" if all(n in READS and n in available for n in names) else "unavailable_read"
+        return d.kind if d.kind in ("finish", "clarify", "propose", "call") else "other_decision"
     except (ValueError, TypeError, KeyError, RecursionError):
-        return False
+        return "invalid_decision"
+
+
+def readonly(text, available):
+    return planner_decision(text, available) == "readonly"
 
 
 class TurnTransport:
@@ -88,6 +94,11 @@ class TurnTransport:
                                       "memory", "capabilityAdvice", "capabilitySelection",
                                       "capabilitySelectionPrompt", "resumeContext")
                           if k in obj and obj[k] == old.get(k) and k in old}
+                task = obj.get("task")
+                if (isinstance(task, dict) and task.get("id") and type(task.get("version")) is int
+                        and json.dumps(task, ensure_ascii=False) == json.dumps(old.get("task"), ensure_ascii=False)):
+                    # Never infer equality solely from a version. Same-turn projections can change.
+                    shared.add("task")
                 delta = {k: v for k, v in obj.items() if k not in shared}
                 lead = ("继续同一任务，仍只输出一个 JSON。沿用上次的 " + ",".join(sorted(shared))
                         + "。其余字段全部由下方当前快照替换，以最新工具结果为准。")

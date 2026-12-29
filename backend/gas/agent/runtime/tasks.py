@@ -7,12 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from .delivery import evaluate_goals
-from .contracts import INACTIVE_GOAL_STATUSES, revise_goals, validate_goal_binding
+from .contracts import INACTIVE_GOAL_STATUSES, encode, revise_goals, validate_goal_binding
 from .journal import CONTINUABLE_TASK_STATUSES, _collect_task_foreign_ids, _scrub_task_text
 
 SCHEMAS: dict[str, str] = {
     "task.inspect": (
-        "{taskId?:string,scope?:'session'|'project'} read the active or specified task progress "
+        "{taskId?:string,scope?:'session'|'project',section?:'goals'|'completedOps'|'failedOps',offset?:int,expectedVersion?:int} "
+        "read active or specified task progress. Page session history with taskId+expectedVersion+section, offset starts at 0. "
         "(use scope='project' to get a read-only cross-session summary and short-lived continuationRef "
         "without exposing foreign session/task/operation handles)"
     ),
@@ -69,22 +70,135 @@ def _sanitize_task_payload(obj: Any) -> Any:
     return obj
 
 
+# Keep full rows in Journal and in host-side goal/undo checks. Only project at model boundaries.
+MAX_PROMPT_COMPLETED_OPS = 20
+_WINDOWS = {
+    "goals": ("goalCount", 16, 2900),
+    "completedOps": ("completedCount", MAX_PROMPT_COMPLETED_OPS, 3400),
+    "failedOps": ("failedCount", 8, 2400),
+}
+_ROW_FIELDS = (
+    "id", "goalId", "target", "effect", "status", "versionId", "expectedVersion",
+    "label", "description", "requiresEngine", "requiresEnginePlayback", "enginePlayback",
+    "mode", "cancelReason", "supersededBy", "replaces", "revisedAt",
+    "callId", "tool", "runId", "version", "operationId", "conflictOperationId",
+    "candidateId", "mutated", "verified", "verifiedAt", "undoable", "errorCode", "summary",
+)
+
+
+def _public_row(task: dict, row: Any, *, detail: bool) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        return {"invalidRow": True}
+    if any(row.get(k) and row[k] != task.get(owner)
+           for k, owner in (("projectId", "project"), ("sessionId", "session"))):
+        # Preserve page positions without forwarding foreign references.
+        return {"unavailable": True}
+    out: dict[str, Any] = {}
+    omitted = []
+    for key in _ROW_FIELDS:
+        val = row.get(key)
+        if key == "summary" and not val:
+            val = row.get("reason")
+        if val is None or val == "":
+            continue
+        if not isinstance(val, (str, bool, float, int)):
+            omitted.append(key)
+            continue
+        if isinstance(val, str) and len(val) > (4096 if detail else 512):
+            # Never turn a clipped identifier or target into a usable one.
+            omitted.append(key)
+            continue
+        if key in ("summary", "description", "label") and not detail and len(str(val)) > 160:
+            val = str(val)[:159] + "…"
+        out[key] = val
+    if "undoToken" in row:
+        out.setdefault("undoable", bool(row["undoToken"]))
+    if omitted:
+        out["omittedFields"] = omitted
+    return out
+
+
+def _window(task, rows, limit, budget, *, detail=False):
+    shown = []
+    for raw in rows:
+        row = _public_row(task, raw, detail=detail)
+        cost = len(encode(row)) + 1
+        if cost > budget:
+            if detail and not shown:
+                # Advance past a single pathological record without implying a complete read.
+                shown.append({"rowTooLarge": True})
+            break
+        budget -= cost
+        shown.append(row)
+        if len(shown) >= limit:
+            break
+    return shown
+
+
+def _background_view(bg):
+    """Background is prior context, never evidence of completed work in this session."""
+    out = {"requiresReverify": True}
+    for k in ("completedCount", "failedCount", "pendingCount"):
+        if type(bg.get(k)) is int:
+            out[k] = bg[k]
+    for k in ("title", "status", "openQuestion"):
+        if isinstance(bg.get(k), str):
+            out[k] = bg[k][:160]
+    for k in ("pendingItems", "goalSummaries"):
+        rows = bg.get(k)
+        if isinstance(rows, list):
+            out[k] = [item[:120] for item in rows[:3] if isinstance(item, str)]
+            if len(rows) > len(out[k]) or any(len(item) > 120 for item in rows[:3] if isinstance(item, str)):
+                out["truncated"] = True
+    return out
+
+
 def _build_same_session_prompt_view(task: dict[str, Any]) -> dict[str, Any]:
-    raw_completed = task.get("completedOps") or []
-    view: dict[str, Any] = {
-        "id": task.get("id"),
-        "status": task.get("status"),
-        "title": task.get("title"),
-        "goals": _sanitize_task_payload(task.get("goals") or []),
-        "completedOps": _sanitize_task_payload(raw_completed),
-        "failedOps": _sanitize_task_payload(task.get("failedOps") or []),
-        "openQuestion": task.get("openQuestion") or "",
-        "version": task.get("version"),
-    }
+    view = {key: task.get(key) for key in ("id", "status", "version")}
+    for field, cap in (("title", 160), ("openQuestion", 640)):
+        value = str(task.get(field) or "")
+        view[field] = value[:cap]
+        if len(value) > cap:
+            view[field + "Truncated"] = True
+    for section, (count, limit, budget) in _WINDOWS.items():
+        rows = task.get(section) or []
+        if section == "goals":
+            # Prefer active goals over superseded history, retaining order within each group.
+            ordered = sorted(rows, key=lambda g: isinstance(g, dict) and g.get("status") in INACTIVE_GOAL_STATUSES)
+            shown = _window(task, ordered, limit, budget)
+        else:
+            shown = _window(task, reversed(rows), limit, budget)[::-1]
+        view[section] = shown
+        view[count] = len(rows)
+        if len(shown) < len(rows):
+            view[section + "Truncated"] = True
+            view["historyHint"] = "task.inspect(taskId=id,expectedVersion=version,section,offset=0)"
     bg = task.get("backgroundSummary")
     if isinstance(bg, dict) and bg:
-        view["backgroundSummary"] = _sanitize_task_payload(bg)
+        view["backgroundSummary"] = _background_view(bg)
     return view
+
+
+def _history_page(task, args):
+    section = args.get("section")
+    offset = args.get("offset", 0)
+    expected = args.get("expectedVersion")
+    if not isinstance(section, str) or section not in _WINDOWS:
+        raise ValueError("section 必须为 goals、completedOps 或 failedOps。")
+    if type(expected) is not int or expected != task["version"]:
+        raise ValueError("任务版本不一致，请重新调用 task.inspect 获取当前 version。")
+    rows = task.get(section) or []
+    if type(offset) is not int or not 0 <= offset <= len(rows):
+        raise ValueError("offset 超出任务记录范围。")
+    page = _window(task, rows[offset:offset + 32], 32, 9000, detail=True)
+    end = offset + len(page)
+    return _ok(
+        "已按任务原始顺序读取当前会话记录。",
+        {"id": task["id"], "version": expected, section: page}, "inspect",
+        extra={"section": section, "offset": offset, "total": len(rows), "hasMore": end < len(rows),
+               "nextOffset": end if end < len(rows) else None},
+        task_already_view=True,
+    )
 
 
 def build_cross_session_task_view(
@@ -188,9 +302,16 @@ def _ok(
     extra: dict[str, Any] | None = None,
     task_already_view: bool = False,
 ) -> dict[str, Any]:
-    safe_task = task if task_already_view else _sanitize_task_payload(task)
+    safe_task = task
+    if task and not task_already_view:
+        safe_task = _build_same_session_prompt_view(task)
+        for key in ("session", "project", "lastRunId", "createdAt", "updatedAt"):
+            if key in task:
+                safe_task[key] = task[key]
     data: dict[str, Any] = {"task": safe_task, "action": action}
     if extra:
+        if isinstance(extra.get("continuedFromSummary"), dict):
+            extra = {**extra, "continuedFromSummary": _background_view(extra["continuedFromSummary"])}
         data.update(_sanitize_task_payload(extra))
     return {
         "ok": True,
@@ -494,12 +615,20 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _err("缺少会话或工程标识。")
     try:
         if name == "task.inspect":
-            if set(args) - {"taskId", "scope"}:
-                raise ValueError("task.inspect 仅接受可选 taskId 与 scope。")
+            page_args = {"section", "offset", "expectedVersion"}
+            if set(args) - {"taskId", "scope"} - page_args:
+                raise ValueError("task.inspect 参数无效。")
             scope = str(args.get("scope") or "session").strip().lower()
             if scope not in ("session", "project"):
                 raise ValueError("scope 必须为 session 或 project。")
             explicit = str(args.get("taskId") or "").strip()
+            if page_args.intersection(args):
+                if not explicit or scope != "session":
+                    raise ValueError("分页只允许当前会话，必须提供 taskId。")
+                own = journal.get_task(explicit, session=sid, project=pid)
+                if not is_same_session_task(own, pid, sid):
+                    raise ValueError("未找到当前工程与会话下的指定任务。")
+                return _history_page(own, args)
             if scope == "project":
                 if explicit:
                     same_task = journal.get_task(explicit, session=sid, project=pid)
