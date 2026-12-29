@@ -447,7 +447,8 @@ def native_projection(ctx, history, base, tool_defs, index):
         ctx_proj["memorySummary"] = base["memory"]
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
-            "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext") if base.get(k)}
+            "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",
+            "progressSummary") if base.get(k)}
     view["studioMode"] = ctx.get("studioMode")
     if index and ctx.get("allowStudio"):
         # A late Studio binding may add whole domains after the prefix has frozen.
