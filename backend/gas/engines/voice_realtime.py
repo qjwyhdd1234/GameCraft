@@ -102,23 +102,28 @@ def extract_custom_wake_word(text: str) -> tuple[str, str]:
 
 def parse_onboarding_intent(text: str, *, phase: str = "pick_name", expected_name: str = "") -> dict[str, Any]:
     raw = (text or "").strip()
-    nt = _norm_wake_text(raw)
+    cleaned_raw = _clean_jarvi_bpe_bleed(raw)
+    nt = _norm_wake_text(cleaned_raw)
     matched_preset = ""
     if nt:
         for pid, words in WAKE_WORD_PRESETS.items():
-            if match_wake_word(raw, words):
+            if match_wake_word(cleaned_raw, words):
                 matched_preset = pid
                 break
+        if not matched_preset and phase == "pick_name" and _matches_jarvi_onboarding_relaxed(cleaned_raw):
+            matched_preset = "jarvi"
     is_confirm = bool(nt and (nt in _ONB_CONFIRM or any(k in nt for k in ("同意","确认","确定","授权","就这个","没错","没问题"))))
     is_retry = bool(nt and (nt in _ONB_RETRY or any(k in nt for k in ("不对","重来","换一个","错了"))))
     is_next = bool(nt and (nt in _ONB_NEXT or any(k in nt for k in ("下一步","跳过","继续","进入工作台"))))
     wake_matched = False
-    if expected_name and raw:
+    if expected_name and cleaned_raw:
         # Accept either variant, including the bilingual labels sent by older clients.
         variants = [v.strip().lower() for v in expected_name.split(" / ")]
         expected = next((words for pid, words in WAKE_WORD_PRESETS.items()
                          if any(v == pid or v in {w.lower() for w in words} for v in variants)), [expected_name])
-        wake_matched = bool(match_wake_word(raw, expected))
+        wake_matched = bool(match_wake_word(cleaned_raw, expected))
+        if not wake_matched and phase == "test_wake" and any(v in ("jarvi", "贾维", "贾维斯", "jarvis") for v in variants):
+            wake_matched = _matches_jarvi_onboarding_relaxed(cleaned_raw)
     extracted, reject_reason = ("", "")
     if phase == "pick_name" and raw and not matched_preset and not is_confirm and not is_retry and not is_next:
         extracted, reject_reason = extract_custom_wake_word(raw)
@@ -127,18 +132,78 @@ def parse_onboarding_intent(text: str, *, phase: str = "pick_name", expected_nam
 VALID_ENGINES = ("fusion_auto", "local_hybrid", "gemini_live")
 VALID_LISTEN_MODES = ("always_on", "push_to_talk")
 WAKE_WORD_PRESETS: dict[str, list[str]] = {
-    "jarvi": ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"],
+    "jarvi": ["贾维", "嘿贾维", "你好贾维", "贾维斯", "嘿贾维斯", "Jarvi", "Hey Jarvi", "Hi Jarvi"],
     "steve": ["史蒂夫", "嘿史蒂夫", "你好史蒂夫", "Steve", "Hey Steve", "Hi Steve"],
     "gamecraft": ["GameCraft", "嘿GameCraft", "Hey GameCraft", "Hi GameCraft", "Game Craft"],
 }
 DEFAULT_WAKE_PRESET = "jarvi"
 DEFAULT_WAKE_WORDS = list(WAKE_WORD_PRESETS[DEFAULT_WAKE_PRESET])
+_WAKE_PREFIX_HOMOPHONES: dict[str, tuple[str, ...]] = {
+    "嘿": ("黑", "嗨", "哈", "海", "哎", "诶"),
+}
 _WAKE_HOMOPHONE_MAP: dict[str, tuple[str, ...]] = {
-    "贾维": ("佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"),
+    "贾维": (
+        "佳维", "家维", "嘉维", "加维", "甲维", "假维",
+        "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为", "贾位", "贾炜", "贾玮",
+        "佳伟", "嘉伟", "家伟", "加伟", "甲伟", "假伟",
+        "佳威", "嘉威", "家威", "加威", "甲威", "假威",
+        "嘉为", "佳为", "加为", "甲为", "家为",
+        "佳卫", "嘉卫", "家卫", "甲卫",
+        "贾维斯", "佳维斯", "家维斯", "嘉维斯", "加维斯", "甲维斯", "假维斯",
+        "贾威斯", "贾伟斯", "贾为斯", "价维斯",
+    ),
     "jarvi": ("jarvy", "jarvee", "jarvie", "javi", "jarvis"),
     "史蒂夫": ("斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙", "是蒂夫", "石蒂夫", "司蒂夫", "时蒂夫", "史迪夫", "斯迪夫", "史弟夫", "斯提夫", "斯地夫", "狮蒂夫"),
     "steve": ("steev", "steeve", "stiv", "stev", "steef", "stieve", "steave"),
 }
+_JARVI_GREETING_PREFIX_RE = r"(?:嘿|黑|嗨|哈|海|哎|诶|你好|您好|hey|hi)"
+_JARVI_ACTION_LOOKAHEAD_RE = (
+    r"(?=请|帮我|帮|打开|关闭|关掉|切换|切到|看看|看下|展开|进入|调出|把|能听|你能|你可以|"
+    r"新建|创建|修改|调整|运行|测试|保存|导出|撤销|停|给我|来个|做个|写个|查一下|检查)"
+)
+_JARVI_NEAR_PAIR_RE = r"(?:价为|价位|解为|姐为|姐维|姐喂|解喂|嘉位|佳位|家位|甲位|加位|假位|贾违|贾围|贾尾|假微|甲微)"
+
+
+def _clean_jarvi_bpe_bleed(text: str) -> str:
+    """Repair known SenseVoice `language=auto` single-token Latin bleed inside Chinese '贾维'."""
+    s = (text or "").strip()
+    if not s:
+        return s
+    # e.g. '贾ia为' -> '贾为', '贾ia维' -> '贾维', '甲ia为' -> '甲为'
+    s = re.sub(
+        r"([贾假甲加嘉家佳嫁驾价夹])(?:ia|ya|a)\s*([维为威伟卫微唯危味位尾韦围违])",
+        r"\1\2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # e.g. '你好，贾ia wei。' -> '你好，贾维。'
+    s = re.sub(
+        r"([贾假甲加嘉家佳嫁驾价夹])(?:ia|ya|a)?\s*wei\b",
+        "贾维",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # e.g. '嘿y贾为' -> '嘿贾为', '黑e甲为' -> '黑甲为'
+    s = re.sub(
+        r"([嘿黑嗨哈海])[yie]\s*([贾假甲加嘉家佳嫁驾价夹])",
+        r"\1\2",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
+def _matches_jarvi_onboarding_relaxed(text: str) -> bool:
+    """Relaxed Jarvi matcher ONLY for dedicated onboarding name-pick / wake-test prompts."""
+    nf = _norm_wake_text(_clean_jarvi_bpe_bleed(text))
+    if not nf:
+        return False
+    return bool(
+        re.fullmatch(
+            rf"{_JARVI_GREETING_PREFIX_RE}?(?:[贾假甲加嘉家佳嫁驾价夹解姐][维为威伟卫微唯危味位尾韦围违喂][斯丝思师]?|小位|甲鱼|贾鱼|驾鱼|驾驭|jarv(?:is|i|y|ee|ie)?|jharv|javi?|jv|jiaw(?:ei|i)|xiawei)",
+            nf,
+        )
+    )
 # Only explicit sleep/standby/exit-voice phrases may close the voice session locally.
 # Task stop/cancel/pause/negation utterances belong to the model, never local sleep-word interceptors.
 _SLEEP_EXACT_WORDS = set([
@@ -160,10 +225,14 @@ def _norm_wake_text(text: str) -> str:
     return re.sub(r"[\s,，。！？!?、;；:：'“”‘’\-_.~～\"]+", "", (text or "").strip().lower())
 
 def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str, str] | None:
-    raw = (text or "").strip()
+    raw = _clean_jarvi_bpe_bleed(text)
     if not raw:
         return None
     words = [str(w).strip() for w in (wake_words or DEFAULT_WAKE_WORDS) if str(w).strip()] or list(DEFAULT_WAKE_WORDS)
+    nf_raw = _norm_wake_text(raw)
+    # Guard against common everyday false positives like "加微信"
+    if "加微信" in nf_raw:
+        return None
     # SenseVoice may transcribe “嘿贾维” as “黑甲为”. Ambiguous syllables
     # require an explicit action, and must respect the selected wake name.
     if "史蒂夫" in words or "Steve" in words:
@@ -176,14 +245,20 @@ def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str
     # Short Chinese names can be decoded as pinyin or mixed script. Limit
     # these aliases to a complete greeting, never a fragment in ordinary speech.
     if "贾维" in words or "甲鱼" in words:
-        if re.fullmatch(r"(?:嘿|黑|你好|hey)?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)", _norm_wake_text(raw)):
+        if re.fullmatch(rf"{_JARVI_GREETING_PREFIX_RE}?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)", nf_raw):
             return ("甲鱼" if "甲鱼" in words else "贾维", "")
     if "贾维" in words:
-        if re.fullmatch(r"(?:嘿|黑|你好|hey)?(?:jiawei|xiawei)", _norm_wake_text(raw)):
+        # Complete standalone greeting forms (bare '假为' intentionally excluded to preserve false-positive guard).
+        if re.fullmatch(rf"{_JARVI_GREETING_PREFIX_RE}?(?:jiawei|xiawei|jarv(?:is)?|jharv|(?:{_JARVI_NEAR_PAIR_RE})[斯丝思师]?)", nf_raw):
             return ("贾维", "")
-        if re.fullmatch(r"(?:嘿|黑|你好|hey)(?:假为|甲为|佳为|嘉为|家为)", _norm_wake_text(raw)):
+        if re.fullmatch(rf"{_JARVI_GREETING_PREFIX_RE}(?:(?:假为|甲为|佳为|嘉为|家为|加为)[斯丝思师]?|小位|jav|jv)", nf_raw):
             return ("贾维", "")
-        alias = re.match(r"^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为|甲鱼|贾鱼|驾驭)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出|把界面|能听|你能听)", raw)
+        # Prefixed or bare near-homophone immediately followed by an explicit assistant action verb.
+        alias = re.match(
+            rf"^(?:{_JARVI_GREETING_PREFIX_RE})?[\s,，]*(?:(?:假为|甲为|佳为|嘉为|家为|加为|{_JARVI_NEAR_PAIR_RE})[斯丝思师]?|甲鱼|贾鱼|驾驭)[\s,，。!！]*{_JARVI_ACTION_LOOKAHEAD_RE}",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if alias:
             return ("贾维", raw[alias.end():].strip())
     cands: list[tuple[str, str]] = []
@@ -192,13 +267,20 @@ def match_wake_word(text: str, wake_words: list[str] | None = None) -> tuple[str
         if nw and nw not in seen_nw:
             seen_nw.add(nw)
             cands.append((nw, orig))
+    def _add_with_prefixes(nw: str, orig: str) -> None:
+        _add(nw, orig)
+        for pfx, alt_pfxs in _WAKE_PREFIX_HOMOPHONES.items():
+            if nw.startswith(pfx):
+                rest = nw[len(pfx):]
+                for ap in alt_pfxs:
+                    _add(ap + rest, orig)
     for w in words:
         nw = _norm_wake_text(w)
-        _add(nw, w)
+        _add_with_prefixes(nw, w)
         for base, homos in _WAKE_HOMOPHONE_MAP.items():
             if base in nw:
                 for h in homos:
-                    _add(nw.replace(base, h), w)
+                    _add_with_prefixes(nw.replace(base, h), w)
     cands.sort(key=lambda x: len(x[0]), reverse=True)
     cleaned = re.sub(r"^[\s,，。！？!?、]+", "", raw)
     nf = _norm_wake_text(cleaned)
@@ -468,7 +550,7 @@ def _rms_energy(pcm_bytes: bytes) -> float:
 
 
 def _prepare_speech(pcm: bytes) -> tuple[bytes, int]:
-    """Trim quiet edges and apply bounded gain. Count 20 ms of voiced audio per block."""
+    """Trim quiet edges, apply bounded gain, and pad clean silence context for short clips."""
     if len(pcm) < 640 or len(pcm) % 2:
         return b"", 0
     x = _pcm16_to_float32(pcm)
@@ -480,7 +562,13 @@ def _prepare_speech(pcm: bytes) -> tuple[bytes, int]:
     x = x[max(0, int(voiced[0]) - 6) * 320:(int(voiced[-1]) + 7) * 320]
     peak = float(np.max(np.abs(x)))
     gain = min(24.0, max(1.0, 0.72 / max(peak, 1e-6)))
-    return (x * (32768 * gain)).clip(-32768, 32767).astype("<i2").tobytes(), len(voiced) * 20
+    normed = (x * (32768 * gain)).clip(-32768, 32767).astype("<i2")
+    # Pad 160 ms of clean zero silence on both edges of short (< 2 s) clips so SenseVoice
+    # receives full onset/offset acoustic context on 2-syllable wake words like "贾维".
+    if len(normed) < 32000:
+        pad = np.zeros(2560, dtype="<i2")
+        normed = np.concatenate((pad, normed, pad))
+    return normed.tobytes(), len(voiced) * 20
 
 
 _VOICEPRINT_MISS = "声纹未匹配，未执行指令。请在灵动岛重新录入 5 秒声纹。"
@@ -606,6 +694,7 @@ class VoiceRealtimeEngine:
         # Lazy-loaded sherpa-onnx engines
         self._asr_lock = threading.Lock()
         self._sherpa_asr: Any = None
+        self._sherpa_asr_zh: Any = None
         self._sherpa_spk: Any = None
         self._sherpa_vad: Any = None
         self._tts_epoch: int = 0
@@ -870,6 +959,7 @@ class VoiceRealtimeEngine:
 
             self._download_state = {"downloading": False, "stage": "本地语音模型已全部就绪", "progress": 100, "error": ""}
             self._sherpa_asr = None
+            self._sherpa_asr_zh = None
             self._sherpa_spk = None
         except Exception as exc:
             self._download_state = {"downloading": False, "stage": "", "progress": 0, "error": str(exc)[:180]}
@@ -1043,8 +1133,46 @@ class VoiceRealtimeEngine:
         except Exception:
             return None
 
+    def _load_sensevoice_zh(self) -> Any:
+        if self._sherpa_asr_zh is not None:
+            return self._sherpa_asr_zh
+        paths = self._model_paths()
+        if not (paths["asr_model"].is_file() and paths["asr_tokens"].is_file()):
+            return None
+        try:
+            import sherpa_onnx
+
+            self._sherpa_asr_zh = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                model=str(paths["asr_model"]),
+                tokens=str(paths["asr_tokens"]),
+                num_threads=4,
+                use_itn=True,
+                debug=False,
+                language="zh",
+            )
+            return self._sherpa_asr_zh
+        except Exception:
+            return None
+
     def _transcribe_local_sync(self, pcm_bytes: bytes) -> tuple[str, str]:
         rec = self._ensure_sensevoice()
+        if rec is None:
+            return ("", "")
+        trimmed, _ = _prepare_speech(pcm_bytes)
+        if not trimmed:
+            return ("", "")
+        samples = _pcm16_to_float32(trimmed)
+        stream = rec.create_stream()
+        stream.accept_waveform(16000, samples.tolist())
+        rec.decode_stream(stream)
+        res = stream.result
+        text = str(getattr(res, "text", "") or "").strip()
+        emotion = str(getattr(res, "emotion", "") or "").strip()
+        return (text, emotion)
+
+    def _transcribe_local_zh_sync(self, pcm_bytes: bytes) -> tuple[str, str]:
+        with self._asr_lock:
+            rec = self._load_sensevoice_zh()
         if rec is None:
             return ("", "")
         trimmed, _ = _prepare_speech(pcm_bytes)
@@ -1554,13 +1682,28 @@ class VoiceRealtimeEngine:
     # WebSocket Live Session Runner (`fusion_auto` | `local_hybrid` | `gemini_live`)
     # ------------------------------------------------------------------
     async def probe_wake_pcm(self, pcm16: bytes) -> dict[str, Any]:
-        if not pcm16 or len(pcm16) < 4800:
+        if not pcm16 or len(pcm16) < 3200:
             return {"ok": True, "text": "", "woke": False, "wakeWord": "", "remainder": ""}
         settings = self.get_settings()
         allow_fb = bool(settings.get("wakeCloudFallback", False))
+        wake_words = settings.get("wakeWords")
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
         clean = (text or "").strip()
-        wm = match_wake_word(clean, settings.get("wakeWords")) if clean else None
+        wm = match_wake_word(clean, wake_words) if clean else None
+        # Dual-pass Chinese fallback on local SenseVoice when `language=auto` missed a short wake word
+        # (prevents BPE mixed-script glitches like "贾ia为" or "解为" on real human "贾维").
+        if not wm and backend in ("sensevoice_local", "sensevoice_empty"):
+            zh_text, _ = await asyncio.to_thread(self._transcribe_local_zh_sync, pcm16)
+            zh_clean = (zh_text or "").strip()
+            if zh_clean:
+                zh_wm = match_wake_word(zh_clean, wake_words)
+                if zh_wm:
+                    clean = zh_clean
+                    wm = zh_wm
+                    backend = "sensevoice_local_zh"
+                elif not clean:
+                    clean = zh_clean
+                    backend = "sensevoice_local_zh"
         if wm and wm[1] and settings.get("engine") != "gemini_live" and getattr(self, "_owner_embedding", None):
             speaker, _ = await self.identify_speaker(pcm16)
             if speaker != "owner":
@@ -1570,13 +1713,36 @@ class VoiceRealtimeEngine:
         return {"ok": True, "text": clean, "woke": bool(wm), "wakeWord": wm[0] if wm else "", "remainder": wm[1] if wm else "", "asrBackend": backend, "cloudFallback": allow_fb}
 
     async def onboarding_listen_pcm(self, pcm16: bytes, *, phase: str = "pick_name", expected_name: str = "") -> dict[str, Any]:
-        if not pcm16 or len(pcm16) < 4800:
+        if not pcm16 or len(pcm16) < 3200:
             return {"ok": True, **parse_onboarding_intent("", phase=phase, expected_name=expected_name)}
         allow_fb = bool(self.get_settings().get("onboardingCloudFallback", False))
         text, _, backend = await self.transcribe_pcm(pcm16, allow_cloud_fallback=allow_fb)
+        parsed = parse_onboarding_intent(text or "", phase=phase, expected_name=expected_name)
+        needs_zh_retry = (
+            backend in ("sensevoice_local", "sensevoice_empty")
+            and (
+                (phase == "pick_name" and not parsed["matchedPreset"])
+                or (phase == "test_wake" and not parsed["wakeMatched"])
+                or not (text or "").strip()
+            )
+        )
+        if needs_zh_retry:
+            zh_text, _ = await asyncio.to_thread(self._transcribe_local_zh_sync, pcm16)
+            zh_clean = (zh_text or "").strip()
+            if zh_clean:
+                zh_parsed = parse_onboarding_intent(zh_clean, phase=phase, expected_name=expected_name)
+                improved = (
+                    (phase == "pick_name" and zh_parsed["matchedPreset"] and not parsed["matchedPreset"])
+                    or (phase == "test_wake" and zh_parsed["wakeMatched"] and not parsed["wakeMatched"])
+                    or (not (text or "").strip())
+                )
+                if improved:
+                    text = zh_clean
+                    parsed = zh_parsed
+                    backend = "sensevoice_local_zh"
         if not text and self._last_asr_error:
             return {"ok": False, "error": self._last_asr_error}
-        return {"ok": True, "asrBackend": backend, "cloudFallback": allow_fb, **parse_onboarding_intent(text or "", phase=phase, expected_name=expected_name)}
+        return {"ok": True, "asrBackend": backend, "cloudFallback": allow_fb, **parsed}
 
     async def handle_live_websocket(self, websocket: Any) -> None:
         await websocket.accept()

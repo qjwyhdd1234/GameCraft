@@ -448,7 +448,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
       const qs = new URLSearchParams({ phase: p, expected_name: displayNameRef.current });
       const res = await fetch(`/api/voice-live/onboarding-listen?${qs.toString()}`, {
         method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
+        headers: getAuthHeaders({ "Content-Type": "application/octet-stream" }),
         body: new Blob([pcm.buffer as ArrayBuffer]),
       }).then((r) => r.json());
       if (phaseRef.current !== p || !micRef.current) return;
@@ -497,7 +497,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
           const merged = concatInt16(enrollClipsRef.current);
           const er = await fetch("/api/voice-live/voiceprint/enroll", {
             method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
+            headers: getAuthHeaders({ "Content-Type": "application/octet-stream" }),
             body: new Blob([merged.buffer as ArrayBuffer]),
           }).then((r) => r.json());
           if (phaseRef.current !== p || !micRef.current) return;

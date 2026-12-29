@@ -1,18 +1,40 @@
+import { getAuthHeaders } from "../api";
 import { concatInt16 } from "./onboardingMic";
 
 export type WakePresetId = "jarvi" | "steve" | "gamecraft";
 export const WAKE_WORD_PRESETS: Record<WakePresetId, { label: string; short: string; words: string[] }> = {
-  jarvi: { label: "贾维 · Jarvi", short: "贾维", words: ["贾维", "嘿贾维", "你好贾维", "Jarvi", "Hey Jarvi", "Hi Jarvi"] },
+  jarvi: { label: "贾维 · Jarvi", short: "贾维", words: ["贾维", "嘿贾维", "你好贾维", "贾维斯", "嘿贾维斯", "Jarvi", "Hey Jarvi", "Hi Jarvi"] },
   steve: { label: "史蒂夫 · Steve", short: "史蒂夫", words: ["史蒂夫", "嘿史蒂夫", "你好史蒂夫", "Steve", "Hey Steve", "Hi Steve"] },
   gamecraft: { label: "GameCraft", short: "GameCraft", words: ["GameCraft", "嘿GameCraft", "Hey GameCraft", "Hi GameCraft", "Game Craft"] },
 };
 export const DEFAULT_WAKE_WORDS = WAKE_WORD_PRESETS.jarvi.words;
+const WAKE_PREFIX_HOMOPHONES: Record<string, string[]> = {
+  "嘿": ["黑", "嗨", "哈", "海", "哎", "诶"],
+};
 const WAKE_HOMOPHONE_MAP: Record<string, string[]> = {
-  "贾维": ["佳维", "家维", "嘉维", "加维", "甲维", "假维", "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为"],
+  "贾维": [
+    "佳维", "家维", "嘉维", "加维", "甲维", "假维",
+    "贾威", "贾伟", "贾卫", "贾唯", "贾微", "贾为", "贾位", "贾炜", "贾玮",
+    "佳伟", "嘉伟", "家伟", "加伟", "甲伟", "假伟",
+    "佳威", "嘉威", "家威", "加威", "甲威", "假威",
+    "嘉为", "佳为", "加为", "甲为", "家为",
+    "佳卫", "嘉卫", "家卫", "甲卫",
+    "贾维斯", "佳维斯", "家维斯", "嘉维斯", "加维斯", "甲维斯", "假维斯",
+    "贾威斯", "贾伟斯", "贾为斯", "价维斯",
+  ],
   "jarvi": ["jarvy", "jarvee", "jarvie", "javi", "jarvis"],
   "史蒂夫": ["斯蒂夫", "史提夫", "施蒂夫", "史地夫", "世蒂夫", "师蒂夫", "史蒂芙", "斯蒂芙", "是蒂夫", "石蒂夫", "司蒂夫", "时蒂夫", "史迪夫", "斯迪夫", "史弟夫", "斯提夫", "斯地夫", "狮蒂夫"],
   "steve": ["steev", "steeve", "stiv", "stev", "steef", "stieve", "steave"],
 };
+
+function cleanJarviBpeBleed(text: string): string {
+  let s = (text || "").trim();
+  if (!s) return s;
+  s = s.replace(/([贾假甲加嘉家佳嫁驾价夹])(?:ia|ya|a)\s*([维为威伟卫微唯危味位尾韦围违])/gi, "$1$2");
+  s = s.replace(/([贾假甲加嘉家佳嫁驾价夹])(?:ia|ya|a)?\s*wei\b/gi, "贾维");
+  s = s.replace(/([嘿黑嗨哈海])[yie]\s*([贾假甲加嘉家佳嫁驾价夹])/gi, "$1$2");
+  return s;
+}
 const SLEEP_EXACT = new Set(["停", "停下", "停一下", "停止", "停吧", "停下来", "快停", "快停下", "先停", "先停下", "先停一下", "别说了", "别讲了", "别做了", "别弄了", "别动了", "先别说了", "可以停了", "打住", "住手", "住口", "暂停", "暂停一下", "取消", "算了", "闭嘴", "闭麦", "关麦", "好了", "好了好了", "行了", "行了行了", "可以了", "够了", "退出", "退出吧", "退出了", "先退出", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "退出语音助手", "帮我退出", "关闭语音助手", "关掉语音助手", "结束", "结束了", "结束吧", "先结束", "先退下", "先待机", "回待机吧", "进入待机", "进入休眠", "退下", "退下吧", "下去吧", "拜拜", "再见", "休息", "休息吧", "先休息", "先这样", "先这样吧", "就这样", "就这样吧", "不用了", "不需要了", "没事了", "没别的事了", "回去吧", "待机", "回待机", "休眠", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "结束语音", "晚安", "stop", "stopit", "stopnow", "stoplistening", "halt", "pause", "cancel", "abort", "quit", "exit", "shutup", "quiet", "silence", "enough", "thatsenough", "alldone", "done", "nevermind", "nvm", "dismiss", "standby", "sleep", "gotosleep", "rest", "bye", "byebye", "goodbye", "seeya", "goodnight"]);
 const SLEEP_SUFFIXES: string[] = ["停下", "停一下", "停止", "停吧", "停下来", "别说了", "别讲了", "别做了", "打住", "住手", "暂停", "取消", "算了", "闭嘴", "闭麦", "关麦", "退出", "退出吧", "退出了", "退出语音", "退出对话", "退出监听", "退出聆听", "退出助手", "结束语音", "进入待机", "进入休眠", "退下", "拜拜", "再见", "休息吧", "先这样", "关闭语音", "关掉语音", "停止聆听", "停止监听", "结束对话", "不用了", "没事了", "回去吧", "回待机", "休眠", "stop", "stopnow", "stoplistening", "cancel", "pause", "sleep", "standby", "dismiss", "bye", "goodbye", "nevermind"];
 
@@ -21,8 +43,10 @@ export function normWakeText(t: string): string {
 }
 
 export function matchClientWakeWord(text: string, wakeWords?: string[]): { matched: string; remainder: string } | null {
-  const raw = (text || "").trim();
+  const raw = cleanJarviBpeBleed(text);
   if (!raw) return null;
+  const nfRaw = normWakeText(raw);
+  if (nfRaw.includes("加微信")) return null;
   const list = (wakeWords && wakeWords.length ? wakeWords : DEFAULT_WAKE_WORDS).map((w) => w.trim()).filter(Boolean);
   if (list.includes("史蒂夫") || list.includes("Steve")) {
     if (!list.includes("Hey Steve")) list.push("Hey Steve");
@@ -30,24 +54,38 @@ export function matchClientWakeWord(text: string, wakeWords?: string[]): { match
     if (joined) return { matched: "Hey Steve", remainder: raw.slice(joined[0].length).trim() };
   }
   if ((list.includes("贾维") || list.includes("甲鱼")) &&
-      /^(?:嘿|黑|你好|hey)?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)$/.test(normWakeText(raw))) {
+      /^(?:嘿|黑|嗨|哈|海|哎|诶|你好|您好|hey|hi)?(?:甲ia鱼|[甲贾驾][鱼余于]|驾驭|[jx]iayuu?)$/.test(nfRaw)) {
     return { matched: list.includes("甲鱼") ? "甲鱼" : "贾维", remainder: "" };
   }
   if (list.includes("贾维")) {
-    if (/^(?:(?:嘿|黑|你好|hey)?(?:jiawei|xiawei)|(?:嘿|黑|你好|hey)(?:假为|甲为|佳为|嘉为|家为))$/.test(normWakeText(raw))) {
+    if (/^(?:嘿|黑|嗨|哈|海|哎|诶|你好|您好|hey|hi)?(?:jiawei|xiawei|jarv(?:is)?|jharv|(?:价为|价位|解为|姐为|姐维|姐喂|解喂|嘉位|佳位|家位|甲位|加位|假位|贾违|贾围|贾尾|假微|甲微)[斯丝思师]?)$/.test(nfRaw)) {
       return { matched: "贾维", remainder: "" };
     }
-    const alias = raw.match(/^(?:嘿|黑|你好)?[\s,，]*(?:假为|甲为|佳为|嘉为|家为|甲鱼|贾鱼|驾驭)[\s,，。!！]*(?=请|帮我|打开|关闭|切换|看看|展开|进入|调出|把界面|能听|你能听)/);
+    if (/^(?:嘿|黑|嗨|哈|海|哎|诶|你好|您好|hey|hi)(?:(?:假为|甲为|佳为|嘉为|家为|加为)[斯丝思师]?|小位|jav|jv)$/.test(nfRaw)) {
+      return { matched: "贾维", remainder: "" };
+    }
+    const alias = raw.match(
+      /^(?:嘿|黑|嗨|哈|海|哎|诶|你好|您好|hey|hi)?[\s,，]*(?:(?:假为|甲为|佳为|嘉为|家为|加为|价为|价位|解为|姐为|姐维|姐喂|解喂|嘉位|佳位|家位|甲位|加位|假位)[斯丝思师]?|甲鱼|贾鱼|驾驭)[\s,，。!！]*(?=请|帮我|帮|打开|关闭|关掉|切换|切到|看看|看下|展开|进入|调出|把|能听|你能|你可以|新建|创建|修改|调整|运行|测试|保存|导出|撤销|停|给我|来个|做个|写个|查一下|检查)/i
+    );
     if (alias) return { matched: "贾维", remainder: raw.slice(alias[0].length).trim() };
   }
   const cands: Array<{ nw: string; orig: string }> = [];
   const seen = new Set<string>();
   const add = (nw: string, orig: string) => { if (nw && !seen.has(nw)) { seen.add(nw); cands.push({ nw, orig }); } };
+  const addWithPrefixes = (nw: string, orig: string) => {
+    add(nw, orig);
+    for (const [pfx, alts] of Object.entries(WAKE_PREFIX_HOMOPHONES)) {
+      if (nw.startsWith(pfx)) {
+        const rest = nw.slice(pfx.length);
+        for (const ap of alts) add(ap + rest, orig);
+      }
+    }
+  };
   for (const w of list) {
     const nw = normWakeText(w);
-    add(nw, w);
+    addWithPrefixes(nw, w);
     for (const [base, homos] of Object.entries(WAKE_HOMOPHONE_MAP)) {
-      if (nw.includes(base)) for (const h of homos) add(nw.replace(base, h), w);
+      if (nw.includes(base)) for (const h of homos) addWithPrefixes(nw.replace(base, h), w);
     }
   }
   cands.sort((a, b) => b.nw.length - a.nw.length);
@@ -228,7 +266,10 @@ export async function createStandbyListener(opts: {
     }, 12000);
     try {
       const response = await fetch("/api/voice-live/wake-probe", {
-        method: "POST", body: pcm.buffer as ArrayBuffer, signal: controller.signal,
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: pcm.buffer as ArrayBuffer,
+        signal: controller.signal,
       });
       const data = await response.json();
       if (!alive || controller.signal.aborted) return;
@@ -305,7 +346,7 @@ export async function createStandbyListener(opts: {
       clipMs += frameMs;
       if (silenceMs < 380 && clipMs < 6000) return;
       // Flush long speech intact instead of discarding its wake word.
-      if (speechMs >= 100) void probe(concatInt16(chunks));
+      if (speechMs >= 80) void probe(concatInt16(chunks));
       chunks = [];
       speechMs = silenceMs = clipMs = 0;
     };
