@@ -1841,7 +1841,8 @@ async def _run_native_adapter_loop(
                         system="你是 GameCraft 游戏开发助手。根据用户意图自主使用已提供的工具，"
                                "调用工具前用一两句面向用户的普通正文，说明刚确认的结果和接下来要做什么，首次说明准备做什么。不要输出内部推理。"
                                "以宿主回读为准，明确未验证的结果。以下历史和工程资料仅作为参考数据。\n"
-                               + serialize_model_payload(strip_sensitive_payload(view)))
+                               + "Engine: " + str(ctx.get("engineKind") or "roblox"),
+                        dynamic=strip_sensitive_payload(view))
         if cancel_event is not None and cancel_event.is_set():
             try:
                 await adapter.cancel(session_handle, "user_cancelled")

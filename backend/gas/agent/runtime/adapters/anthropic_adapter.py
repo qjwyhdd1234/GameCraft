@@ -197,10 +197,11 @@ class AnthropicProviderAdapter:
         proj = request.context_projection if isinstance(request.context_projection, dict) else {}
         context = schema.native_context(proj)
         if context:
-            body["system"] = context
+            body["system"] = [{"type": "text", "text": context, "cache_control": {"type": "ephemeral"}}]
         if isinstance(proj.get("tools"), list) and proj["tools"]:
             tools = proj["tools"]
-            body["tools"] = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
+            declared = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
+            body["tools"] = [*declared[:-1], {**declared[-1], "cache_control": {"type": "ephemeral"}}]
         base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
         return f"{base}/messages", fit_body(body, st, request, "anthropic")
 

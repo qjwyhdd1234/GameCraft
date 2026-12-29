@@ -216,6 +216,7 @@ class OpenAIProviderAdapter:
                 body["reasoning"] = {"effort": effort}
             if request.max_output_tokens:
                 body["max_output_tokens"] = int(request.max_output_tokens)
+            body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
             return url, fit_body(body, st, request, "responses")
 
         # openai_chat / openai_compat
@@ -244,6 +245,7 @@ class OpenAIProviderAdapter:
             body["messages"].insert(0, {"role": "system", "content": context})
         if request.max_output_tokens:
             body["max_tokens"] = int(request.max_output_tokens)
+        body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
         return url, fit_body(body, st, request, "openai")
 
     async def run_turn(

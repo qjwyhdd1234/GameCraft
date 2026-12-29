@@ -47,7 +47,16 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
     """Account for provider-owned history in addition to the host's prompt projection."""
     limit = request.input_limit_tokens
     key = {"gemini":"contents", "responses":"input"}.get(protocol, "messages")
+    from ..native_tool_schema import dynamic_context
+
     wire = body[key]
+    # Ephemeral tail belongs to this wire request only, never to retained history.
+    tail_message = dynamic_context(request.context_projection)
+    suffix = []
+    if tail_message:
+        suffix = [{"role": "user", "parts": [{"text": tail_message}]}] if protocol == "gemini" else [
+            {"role": "user", "content": tail_message}]
+        body[key] = wire + suffix
     items = state[key] if protocol != "responses" else wire
     external = body.get("previous_response_id") if protocol == "responses" else None
     if not external and not validate_tool_call_pairs(items, protocol=protocol)[0]:
@@ -90,7 +99,7 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
                 required.add(newest_user)
             if tail:
                 required.add(len(tail) - 1)
-            available = limit - estimate_tokens_conservative(encode({**body, key: fixed}))
+            available = limit - estimate_tokens_conservative(encode({**body, key: fixed + suffix}))
             for block in anchor + [tail[i] for i in required]:
                 available -= estimate_tokens_conservative(encode(block))
             for i in reversed(range(len(tail))):
@@ -105,7 +114,7 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
             dropped = len(items) - len(selected)
             if dropped:
                 state[key] = selected
-                body[key] = fixed + selected
+                body[key] = fixed + selected + suffix
         serialized = encode(body)
         estimate = estimate_tokens_conservative(serialized)
     request.wire_metrics.update(inputLimit=limit, requestBytes=len(serialized.encode()),
