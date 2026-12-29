@@ -4,19 +4,43 @@
    in both dark and light themes without breaking non-editorial callers.
    ========================================================================== */
 
+.ag-assistant-msg .md-body.md-editorial,
+.chat-feed .md-body.md-editorial,
 .md-body.md-editorial {
-  font-size: 14.5px;
-  line-height: 1.75;
-  letter-spacing: 0.005em;
-  color: var(--ink);
-  word-break: break-word;
-  overflow-wrap: anywhere;
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  --md-prose-ink: #d7dbe3;
+  --md-heading-ink: #f4f6fa;
+  font-family: var(--font-sans);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.78;
+  letter-spacing: 0.008em;
+  color: var(--md-prose-ink);
+  word-break: normal;
+  overflow-wrap: break-word;
+  -webkit-font-smoothing: antialiased;
 }
 
+:root[data-theme="light"] .ag-assistant-msg .md-body.md-editorial,
+:root[data-theme="light"] .chat-feed .md-body.md-editorial,
+:root[data-theme="light"] .md-body.md-editorial {
+  --md-prose-ink: #24292f;
+  --md-heading-ink: #0d1117;
+}
+
+@container chatpane (max-width: 520px) {
+  .ag-assistant-msg .md-body.md-editorial,
+  .chat-feed .md-body.md-editorial,
+  .md-body.md-editorial {
+    font-size: 14px;
+    line-height: 1.74;
+  }
+}
+
+.ag-assistant-msg .md-body.md-editorial.is-compact,
+.chat-feed .md-body.md-editorial.is-compact,
 .md-body.md-editorial.is-compact {
   font-size: 13.5px;
-  line-height: 1.65;
+  line-height: 1.66;
 }
 
 .md-body.md-editorial > :first-child {
@@ -29,7 +53,7 @@
 
 /* Paragraphs & Inline Emphasis */
 .md-body.md-editorial p {
-  margin: 0 0 10px;
+  margin: 0 0 12px;
 }
 
 .md-body.md-editorial.is-compact p {
@@ -41,8 +65,8 @@
 }
 
 .md-body.md-editorial strong {
-  font-weight: 640;
-  color: var(--ink);
+  font-weight: 620;
+  color: var(--md-heading-ink);
 }
 
 .md-body.md-editorial em {
@@ -61,42 +85,53 @@
 .md-body.md-editorial h4,
 .md-body.md-editorial h5,
 .md-body.md-editorial h6 {
-  color: var(--ink);
-  letter-spacing: -0.014em;
+  color: var(--md-heading-ink);
+  letter-spacing: -0.012em;
   text-wrap: balance;
 }
 
 .md-body.md-editorial h1 {
-  font-size: 17.5px;
+  font-size: 18px;
   font-weight: 650;
-  line-height: 1.38;
-  margin: 18px 0 8px;
+  line-height: 1.4;
+  margin: 22px 0 10px;
   padding-bottom: 0;
   border-bottom: none;
 }
 
 .md-body.md-editorial h2 {
-  font-size: 15.5px;
-  font-weight: 620;
-  line-height: 1.4;
-  margin: 16px 0 7px;
-  padding-bottom: 5px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-}
-
-.md-body.md-editorial h3 {
-  font-size: 14.5px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 630;
   line-height: 1.42;
-  margin: 13px 0 5px;
+  margin: 20px 0 9px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
 }
 
-.md-body.md-editorial h4 {
+.md-body.md-editorial h3,
+.md-body.md-editorial .md-bracket-heading {
+  font-size: 14.8px;
+  font-weight: 620;
+  line-height: 1.45;
+  margin: 18px 0 7px;
+  color: var(--md-heading-ink);
+}
+
+.md-body.md-editorial .md-lead-heading {
   font-size: 13.5px;
   font-weight: 600;
   line-height: 1.45;
-  margin: 11px 0 4px;
-  color: var(--ink-2);
+  margin: 14px 0 5px;
+  color: var(--md-heading-ink);
+  letter-spacing: 0.01em;
+}
+
+.md-body.md-editorial h4 {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 14px 0 5px;
+  color: var(--md-heading-ink);
 }
 
 .md-body.md-editorial h5,
@@ -144,28 +179,28 @@
 
 /* Lists & Task Lists */
 .md-body.md-editorial .md-list {
-  margin: 4px 0 11px;
-  padding-left: 20px;
+  margin: 6px 0 14px;
+  padding-left: 22px;
 }
 
 .md-body.md-editorial.is-compact .md-list {
-  margin: 3px 0 7px;
+  margin: 3px 0 8px;
   padding-left: 18px;
 }
 
 .md-body.md-editorial .md-list .md-list {
-  margin: 3px 0 3px;
-  padding-left: 18px;
+  margin: 5px 0 3px;
+  padding-left: 20px;
 }
 
 .md-body.md-editorial .md-list li {
-  margin-bottom: 4px;
-  line-height: 1.72;
+  margin-bottom: 6px;
+  line-height: 1.76;
 }
 
 .md-body.md-editorial.is-compact .md-list li {
-  margin-bottom: 2.5px;
-  line-height: 1.62;
+  margin-bottom: 3px;
+  line-height: 1.64;
 }
 
 .md-body.md-editorial .md-list li:last-child {

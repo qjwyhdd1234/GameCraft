@@ -78,8 +78,8 @@
   --shimmer-base: rgba(255, 255, 255, 0.04);
   --shimmer-glow: rgba(255, 255, 255, 0.095);
 
-  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, "Cascadia Code", Consolas, monospace;
 }
 
 :root[data-theme="light"] {
@@ -160,7 +160,9 @@ body,
   font-size: 13px;
   line-height: 1.5;
   overflow: hidden;
-  -webkit-font-smoothing: auto;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 ::-webkit-scrollbar {
@@ -7496,13 +7498,13 @@ body,
 }
 .chat-feed-inner {
   width: 100%;
-  max-width: 820px;
+  max-width: 720px;
   margin-inline: auto;
   min-width: 0;
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 24px;
 }
 .chat-feed-inner > .msg-block,
 .chat-feed-inner > .welcome-wrap {
@@ -7518,7 +7520,8 @@ body,
 .chat-feed .decision-card {
   min-width: 0;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .chat-feed .md-body img,
 .chat-feed .msg-block img {

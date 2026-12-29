@@ -676,6 +676,30 @@ function renderMarkdownBlocks(
       continue;
     }
 
+    // Legacy Chinese bracket section headers on their own line: 【一、总体技术架构】
+    const bracketHeadingMatch = trimmed.match(/^【([^【】\n]{2,44})】$/);
+    if (bracketHeadingMatch) {
+      nodes.push(
+        <h3 key={`${keyBase}_bh_${i}`} className="md-bracket-heading">
+          {renderInline(bracketHeadingMatch[1].trim(), onClickFileLink)}
+        </h3>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Short standalone lead-in label ending with colon immediately before a list: e.g. 改动内容：
+    const leadHeadingMatch = trimmed.match(/^([^：:\s#*`>|-][^：:\n]{0,16})[：:]$/);
+    if (leadHeadingMatch && i + 1 < lines.length && parseListLine(lines[i + 1]) !== null) {
+      nodes.push(
+        <h4 key={`${keyBase}_lh_${i}`} className="md-lead-heading">
+          {renderInline(leadHeadingMatch[1].trim(), onClickFileLink)}
+        </h4>
+      );
+      i += 1;
+      continue;
+    }
+
     // Blockquote / GitHub-Antigravity Callout (> [!NOTE], > [!WARNING], etc.)
     if (trimmed.startsWith(">")) {
       const qLines: string[] = [];
