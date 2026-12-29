@@ -32,7 +32,7 @@ from ..provider_events import (
     make_tool_call,
     make_turn_completed,
     make_turn_started,
-    make_usage,
+    make_provider_usage,
 )
 from .http_pool import ProviderHttpPool, get_http_pool, account_key
 
@@ -294,9 +294,7 @@ class GeminiProviderAdapter:
                             return
 
                         model_parts: list[dict[str, Any]] = []
-                        input_tokens: int | None = None
-                        output_tokens: int | None = None
-                        cache_read_tokens: int | None = None
+                        usage_snapshot = {}
                         stop_reason = "end_turn"
 
                         async for line in resp.aiter_lines():
@@ -322,12 +320,7 @@ class GeminiProviderAdapter:
 
                             usage = chunk.get("usageMetadata") if isinstance(chunk.get("usageMetadata"), dict) else None
                             if usage:
-                                if usage.get("promptTokenCount") is not None:
-                                    input_tokens = int(usage["promptTokenCount"])
-                                if usage.get("candidatesTokenCount") is not None:
-                                    output_tokens = int(usage["candidatesTokenCount"])
-                                if usage.get("cachedContentTokenCount") is not None:
-                                    cache_read_tokens = int(usage["cachedContentTokenCount"])
+                                usage_snapshot.update({k: v for k, v in usage.items() if v is not None})
 
                             for cand in chunk.get("candidates") or []:
                                 if not isinstance(cand, dict):
@@ -367,13 +360,9 @@ class GeminiProviderAdapter:
 
                         if model_parts:
                             st["contents"].append({"role": "model", "parts": model_parts})
-                        if input_tokens is not None or output_tokens is not None or cache_read_tokens is not None:
-                            yield make_usage(
-                                turn_id=tid,
-                                session_id=sid,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                                cache_read_tokens=cache_read_tokens,
+                        if usage_snapshot:
+                            yield make_provider_usage(
+                                source="gemini", usage=usage_snapshot, turn_id=tid, session_id=sid,
                                 seq=_next_seq(),
                             )
                         yield make_turn_completed(

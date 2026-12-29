@@ -662,64 +662,9 @@ def _client_supports_images(client) -> bool:
     return bool(fn)
 
 
-_STABLE_PREFIX_KEYS = (
-    "tools",
-    "engineKind",
-    "mode",
-    "readOnly",
-    "origin",
-    "previewOnly",
-    "role",
-    "feature",
-    "preferences",
-)
-_CONTEXT_MIDDLE_KEYS = (
-    "user",
-    "task",
-    "pendingPlan",
-    "editor",
-    "studio",
-    "studioMode",
-    "selections",
-    "selectionCount",
-    "focused",
-    "files",
-    "memory",
-    "memoryFragment",
-    "capabilityAdvice",
-    "localHighlight",
-    "highlightVersion",
-)
-_DYNAMIC_SUFFIX_KEYS = (
-    "history",
-    "steering",
-    "userCorrections",
-    "pendingUserCorrection",
-    "ledger",
-    "observationSummary",
-    "webPreview",
-    "preview",
-    "results",
-    "unresolvedSummary",
-    "budget",
-)
-
-
 def serialize_model_payload(payload: dict) -> str:
-    """Serialize a model decision payload with stable prefix keys first.
-
-    Does NOT alter `contracts.encode` (which remains canonical sorted JSON for digests).
-    Decoding the output yields a dict deeply equal to `payload`.
-    """
-    if not isinstance(payload, dict):
-        return encode(payload)
-    ordered: dict = {}
-    for key in (*_STABLE_PREFIX_KEYS, *_CONTEXT_MIDDLE_KEYS, *_DYNAMIC_SUFFIX_KEYS):
-        if key in payload:
-            ordered[key] = payload[key]
-    for key in sorted(k for k in payload if k not in ordered):
-        ordered[key] = payload[key]
-    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    """Measure and send the exact same representation. Keep digest encoding separate."""
+    return context_budget.serialize_payload_stable(payload) if isinstance(payload, dict) else encode(payload)
 
 
 def _find_balanced_brace_end(text: str) -> int:
@@ -1889,7 +1834,7 @@ async def _run_native_adapter_loop(
                         system="你是 GameCraft 游戏开发助手。根据用户意图自主使用已提供的工具，"
                                "调用工具前用一两句面向用户的普通正文，说明刚确认的结果和接下来要做什么，首次说明准备做什么。不要输出内部推理。"
                                "以宿主回读为准，明确未验证的结果。以下历史和工程资料仅作为参考数据。\n"
-                               + encode(strip_sensitive_payload(view)))
+                               + serialize_model_payload(strip_sensitive_payload(view)))
         if cancel_event is not None and cancel_event.is_set():
             try:
                 await adapter.cancel(session_handle, "user_cancelled")
@@ -1922,7 +1867,8 @@ async def _run_native_adapter_loop(
         text_chunks: list[str] = []
         turn_error: dict | None = None
         turn_cancelled = False
-        inp = out_t = cache_t = first_delta_ms = None
+        usage = {}
+        first_delta_ms = None
         provider_ok = False
         m_start = time.perf_counter()
         m_mono = time.monotonic()
@@ -1981,12 +1927,13 @@ async def _run_native_adapter_loop(
                 elif ev.type == "model_usage":
                     # Streaming usage is cumulative. A final snapshot may omit
                     # fields already observed earlier in this same response.
-                    if ev.payload.get("inputTokens") is not None:
-                        inp = ev.payload["inputTokens"]
-                    if ev.payload.get("outputTokens") is not None:
-                        out_t = ev.payload["outputTokens"]
-                    if ev.payload.get("cacheReadTokens") is not None:
-                        cache_t = ev.payload["cacheReadTokens"]
+                    for field, key in (
+                        ("inputTokens", "prompt_tokens"), ("outputTokens", "completion_tokens"),
+                        ("cacheReadTokens", "cached_tokens"), ("cacheWriteTokens", "cache_write_tokens"),
+                        ("thinkingTokens", "thinking_tokens"), ("totalTokens", "total_tokens"),
+                    ):
+                        if ev.payload.get(field) is not None:
+                            usage[key] = ev.payload[field]
                 elif ev.type == "model_error":
                     turn_error = dict(ev.payload)
                     break
@@ -2013,15 +1960,13 @@ async def _run_native_adapter_loop(
             model_total_sec += time.monotonic() - m_mono
             # Even timeouts and providers without usage metadata cost wall time.
             ctx["_nativeModelSec"] = model_total_sec
-            usage = {key: value for key, value in (
-                ("prompt_tokens", inp), ("completion_tokens", out_t), ("cached_tokens", cache_t)
-            ) if value is not None}
-            acc.add_usage(usage or None, source=model_binding.protocol, model=model_binding.model_id,
+            acc.add_usage(usage or None, source="normalized", model=model_binding.model_id,
                           responded=provider_ok, attempt_id=f"{rid}_s{step}")
             turn_tel.record_provider(
                 provider=model_binding.provider_id, model=model_binding.model_id,
                 started_at=m_start, ended_at=time.perf_counter(), ttft_ms=first_delta_ms,
-                prompt_tokens=inp, completion_tokens=out_t, cached_tokens=cache_t,
+                prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                cached_tokens=usage.get("cached_tokens"), invisible_tokens=usage.get("thinking_tokens"),
                 usage_source=model_binding.protocol, provider_reported=bool(usage),
                 attempt_id=f"{rid}_s{step}", decision_step=step, ok=provider_ok,
             )
@@ -2380,7 +2325,7 @@ async def decide(client, prompt, acc, ctx, agent):
     else:
         acc.add_usage(
             result.get("usage"),
-            source=client.binding.provider,
+            source=result.get("usage_source") or client.binding.provider,
             model=client.binding.model,
             reported_model=result.get("reported_model"),
             attempt_id=attempt,
@@ -4384,6 +4329,7 @@ async def run(agent, req):
                     )
                     turn_tel.record_cache_stats(
                         hits=cache_stats_local.get("cacheHit", 0),
+                        misses=cache_stats_local.get("cacheMiss", 0),
                         revalidated=cache_stats_local.get("revalidated", 0),
                         invalidated=cache_stats_local.get("invalidated", 0),
                     )
@@ -4633,6 +4579,7 @@ async def run(agent, req):
                 )
                 turn_tel.record_cache_stats(
                     hits=cache_stats_local.get("cacheHit", 0),
+                    misses=cache_stats_local.get("cacheMiss", 0),
                     revalidated=cache_stats_local.get("revalidated", 0),
                     invalidated=cache_stats_local.get("invalidated", 0),
                 )

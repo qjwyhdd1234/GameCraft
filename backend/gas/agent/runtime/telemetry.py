@@ -191,7 +191,7 @@ class TurnTelemetry:
         self.tool_spans: list[ToolSpan] = []
         self.provider_spans: list[ProviderSpan] = []
         self.events_at: dict[str, float] = {"requestAccepted": self.started_at}
-        self.cache_stats: dict[str, int] = {"hits": 0, "revalidated": 0, "invalidated": 0}
+        self.cache_stats: dict[str, int] = {"hits": 0, "misses": 0, "revalidated": 0, "invalidated": 0}
         self.max_no_new_info_streak: int = 0
         self.post_reject_model_wait_ms: float | None = None
         self.post_reject_decisions: int = 0
@@ -414,9 +414,10 @@ class TurnTelemetry:
         if name in ev_map:
             self.mark_event(ev_map[name], at=ts)
 
-    def record_cache_stats(self, *, hits: int = 0, revalidated: int = 0, invalidated: int = 0) -> None:
+    def record_cache_stats(self, *, hits: int = 0, misses: int = 0, revalidated: int = 0, invalidated: int = 0) -> None:
         if not self.enabled:
             return
+        self.cache_stats["misses"] += max(0, int(misses))
         self.cache_stats["hits"] += max(0, int(hits))
         self.cache_stats["revalidated"] += max(0, int(revalidated))
         self.cache_stats["invalidated"] += max(0, int(invalidated))

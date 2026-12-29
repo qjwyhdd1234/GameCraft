@@ -144,6 +144,8 @@ class TestB01ReadFreshness(unittest.TestCase):
                     stats=stats,
                 )
             )
+            self.assertEqual(stats.get("cacheMiss"), 1)
+            self.assertEqual(stats.get("cacheHit"), 1)
             self.assertTrue(hit2)
             self.assertTrue(r2.get("reusedObservation"))
             self.assertEqual(calls, 1)

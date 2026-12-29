@@ -2057,16 +2057,22 @@ def normalize_provider_usage(usage_raw: dict[str, Any] | None, source: str) -> d
             try:
                 if isinstance(val, str) and not val.strip():
                     continue
-                return max(0, int(val))
-            except (TypeError, ValueError):
+                if isinstance(val, float) and not val.is_integer():
+                    continue
+                count = int(val)
+                if count >= 0:
+                    return count
+            except (TypeError, ValueError, OverflowError):
                 continue
         return None
 
-    if src == "gemini" or "promptTokenCount" in usage_raw:
+    if src in ("gemini", "gemini_api", "gemini_native") or "promptTokenCount" in usage_raw:
         pt = _opt_int(usage_raw.get("promptTokenCount"))
         ct = _opt_int(usage_raw.get("candidatesTokenCount"))
         cat = _opt_int(usage_raw.get("cachedContentTokenCount"))
         inv = _opt_int(usage_raw.get("thoughtsTokenCount"))
+        if ct is not None:
+            ct += inv or 0
         uncached = max(0, pt - cat) if (pt is not None and cat is not None) else (pt if cat is None else None)
         cw = None
     elif src == "cli_agy":
@@ -2080,12 +2086,19 @@ def normalize_provider_usage(usage_raw: dict[str, Any] | None, source: str) -> d
         # Codex CLI reports input_tokens inclusive of cached_input_tokens.
         pt = _opt_int(usage_raw.get("input_tokens"))
         raw_cat = _opt_int(usage_raw.get("cached_input_tokens"), usage_raw.get("cache_read_tokens"))
-        cat = min(pt, raw_cat) if (pt is not None and raw_cat is not None) else raw_cat
+        cat = raw_cat
         cw = _opt_int(usage_raw.get("cache_write_tokens"))
-        uncached = max(0, pt - (cat or 0)) if pt is not None else None
+        uncached = max(0, pt - (cat or 0) - (cw or 0)) if pt is not None else None
         ct = _opt_int(usage_raw.get("output_tokens"))
         inv = _opt_int(usage_raw.get("reasoning_output_tokens"), usage_raw.get("thinking_tokens"))
-    elif src in ("anthropic", "cli_claude"):
+    elif src == "cli_gemini":
+        pt = _opt_int(usage_raw.get("input_tokens"), usage_raw.get("prompt_tokens"), usage_raw.get("input"))
+        cat = _opt_int(usage_raw.get("cached"), usage_raw.get("cached_tokens"), usage_raw.get("cache_read_tokens"))
+        cw = _opt_int(usage_raw.get("cache_write_tokens"))
+        uncached = max(0, pt - (cat or 0) - (cw or 0)) if pt is not None else None
+        ct = _opt_int(usage_raw.get("output_tokens"), usage_raw.get("completion_tokens"), usage_raw.get("output"))
+        inv = _opt_int(usage_raw.get("thoughts"), usage_raw.get("thinking_tokens"))
+    elif src in ("anthropic", "cli_claude", "anthropic_messages"):
         uncached = _opt_int(usage_raw.get("input_tokens"))
         cat = _opt_int(usage_raw.get("cache_read_input_tokens"), usage_raw.get("cache_read_tokens"))
         cw = _opt_int(usage_raw.get("cache_creation_input_tokens"), usage_raw.get("cache_write_tokens"))
@@ -2106,7 +2119,7 @@ def normalize_provider_usage(usage_raw: dict[str, Any] | None, source: str) -> d
             usage_raw.get("cache_read_input_tokens"),
             usage_raw.get("cache_read_tokens"),
         )
-        cat = min(pt, raw_cat) if (pt is not None and raw_cat is not None) else raw_cat
+        cat = raw_cat
         cw = _opt_int(pd.get("cache_write_tokens"), usage_raw.get("cache_write_tokens"))
         uncached = max(0, pt - (cat or 0) - (cw or 0)) if pt is not None else None
         ct = _opt_int(usage_raw.get("completion_tokens"), usage_raw.get("output_tokens"))
@@ -2868,7 +2881,9 @@ async def _stream_cli_process(
                     if isinstance(res.get("usage"), dict):
                         usage_info = live.request_usage(res["usage"], step_usage.values()) if live else res["usage"]
                         if peak_single_input_tokens == 0:
-                            _record_single_usage(res["usage"])
+                            _record_single_usage(usage_info)
+                    elif live:
+                        live.usage = {}
                     if isinstance(res.get("denied_actions"), list):
                         denied_actions = [a for a in res["denied_actions"] if isinstance(a, dict)]
                     if res.get("error"):

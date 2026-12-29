@@ -32,7 +32,7 @@ from ..provider_events import (
     make_tool_call,
     make_turn_completed,
     make_turn_started,
-    make_usage,
+    make_provider_usage,
 )
 from .http_pool import ProviderHttpPool, get_http_pool, account_key
 
@@ -288,9 +288,7 @@ class AnthropicProviderAdapter:
 
                         active_blocks: dict[int, dict[str, Any]] = {}
                         assistant_content: list[dict[str, Any]] = []
-                        input_tokens: int | None = None
-                        output_tokens: int | None = None
-                        cache_read_tokens: int | None = None
+                        usage_snapshot = {}
                         stop_reason = "end_turn"
                         event_name = ""
 
@@ -320,10 +318,7 @@ class AnthropicProviderAdapter:
                             if etype == "message_start":
                                 msg = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
                                 usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-                                if usage.get("input_tokens") is not None:
-                                    input_tokens = int(usage["input_tokens"])
-                                if usage.get("cache_read_input_tokens") is not None:
-                                    cache_read_tokens = int(usage["cache_read_input_tokens"])
+                                usage_snapshot.update({k: v for k, v in usage.items() if v is not None})
                             elif etype == "content_block_start":
                                 idx = int(chunk.get("index") or 0)
                                 cb = chunk.get("content_block") if isinstance(chunk.get("content_block"), dict) else {}
@@ -391,8 +386,7 @@ class AnthropicProviderAdapter:
                                 if delta.get("stop_reason"):
                                     stop_reason = str(delta["stop_reason"])
                                 usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else {}
-                                if usage.get("output_tokens") is not None:
-                                    output_tokens = int(usage["output_tokens"])
+                                usage_snapshot.update({k: v for k, v in usage.items() if v is not None})
                             elif etype == "error":
                                 err_obj = chunk.get("error") if isinstance(chunk.get("error"), dict) else {}
                                 msg = str(err_obj.get("message") or "Anthropic stream error")
@@ -401,13 +395,9 @@ class AnthropicProviderAdapter:
 
                         if assistant_content:
                             st["messages"].append({"role": "assistant", "content": assistant_content})
-                        if input_tokens is not None or output_tokens is not None or cache_read_tokens is not None:
-                            yield make_usage(
-                                turn_id=tid,
-                                session_id=sid,
-                                input_tokens=input_tokens,
-                                output_tokens=output_tokens,
-                                cache_read_tokens=cache_read_tokens,
+                        if usage_snapshot:
+                            yield make_provider_usage(
+                                source="anthropic", usage=usage_snapshot, turn_id=tid, session_id=sid,
                                 seq=_next_seq(),
                             )
                         yield make_turn_completed(

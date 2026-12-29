@@ -67,14 +67,26 @@ class TurnTransport:
             return system, prompt, False
         if self.process is not None:
             old = self.previous
-            if (self.process.returncode is None and self.identity == identity and old
-                    and self.accumulated < 2 * (len(system) + len(prompt))
-                    and all((k in old) == (k in obj) and old.get(k) == obj.get(k) for k in (
-                        "tools", "engineKind", "user", "role", "readOnly", "mode", "steering",
-                        "userCorrections", "selections", "highlightVersion", "studio", "studioMode"))):
+            # Count only fixed reason codes. No payloads, paths or login data.
+            if self.process.returncode is not None or not old:
+                reset = "process_exit"
+            elif self.identity != identity:
+                reset = "binding_or_credentials"
+            elif self.accumulated >= 2 * (len(system) + len(prompt)):
+                reset = "context_limit"
+            else:
+                reset = next((k for k in (
+                    "tools", "engineKind", "user", "role", "readOnly", "mode", "steering",
+                    "userCorrections", "pendingUserCorrection", "previewOnly", "origin",
+                    "focused", "editor", "localHighlight", "selections", "highlightVersion",
+                    "studio", "studioMode",
+                ) if (k in old) != (k in obj) or old.get(k) != obj.get(k)), None)
+            if not reset:
                 # Replace the entire dynamic state, including missing fields. Never
                 # carry results, ledger, budget or corrections across frames.
-                shared = {k for k in ("tools", "user", "history", "preferences", "memoryFragment")
+                shared = {k for k in ("tools", "user", "history", "preferences", "memoryFragment",
+                                      "memory", "capabilityAdvice", "capabilitySelection",
+                                      "capabilitySelectionPrompt", "resumeContext")
                           if k in obj and obj[k] == old.get(k) and k in old}
                 delta = {k: v for k, v in obj.items() if k not in shared}
                 lead = ("继续同一任务，仍只输出一个 JSON。沿用上次的 " + ",".join(sorted(shared))
@@ -84,6 +96,8 @@ class TurnTransport:
                 self.previous = obj
                 self.accumulated += len(lead) + len(encoded)
                 return lead, encoded, True
+            resets = self.stats.setdefault("plannerResets", {})
+            resets[reset] = resets.get(reset, 0) + 1
             await self.close()
         self.previous = obj
         self.identity = identity
@@ -93,18 +107,25 @@ class TurnTransport:
     def request_usage(self, total, steps):
         """AGY result carries session totals. Cross-check against this input's step events."""
         prev, self.usage = self.usage, dict(total)
-        if not prev:
+        if not prev and not self.cid:
             return total
-        # Missing event boundaries cannot safely be attributed to this request.
-        if not steps:
+        # Only count counters independently present in every step. A missing
+        # cache field is not a zero, even when the terminal reports a zero.
+        rows = list(steps)
+        if not rows:
             return {}
-        numeric = {k for k, v in total.items() if type(v) is int}
-        latest = {k: sum(row.get(k, 0) for row in steps if type(row.get(k, 0)) is int) for k in numeric}
-        if not {"input_tokens", "output_tokens"} <= numeric:
+        latest = {
+            k: sum(row[k] for row in rows)
+            for k, v in total.items()
+            if k.endswith("_tokens") and type(v) is int and v >= 0
+            and all(type(row.get(k)) is int and row[k] >= 0 for row in rows)
+        }
+        if not {"input_tokens", "output_tokens"} <= latest.keys():
             return {}
-        if all(latest[k] == total[k] for k in numeric):
-            return total
-        if all(type(prev.get(k, 0)) is int and prev.get(k, 0) + latest[k] == total[k] for k in numeric):
+        if all(value == total[k] for k, value in latest.items()):
+            return latest
+        if prev and all(type(prev.get(k)) is int and prev[k] + value == total[k]
+                        for k, value in latest.items()):
             return latest
         return {}
 

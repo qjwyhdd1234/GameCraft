@@ -27,44 +27,16 @@ from ..runtime_policy import AgentRuntimePolicy
 
 OPT_CONTEXT_BUDGET_ENV = "GAMECRAFT_OPT_CONTEXT_BUDGET"
 
-# Exact key order aligned with loop.serialize_model_payload for stable KV prefixes.
-_STABLE_PREFIX_KEYS = (
-    "tools",
-    "mode",
-    "readOnly",
-    "origin",
-    "previewOnly",
-    "role",
-    "feature",
-    "preferences",
-)
-_CONTEXT_MIDDLE_KEYS = (
-    "user",
-    "task",
-    "pendingPlan",
-    "editor",
-    "studio",
-    "studioMode",
-    "selections",
-    "selectionCount",
-    "focused",
-    "files",
-    "memory",
-    "memoryFragment",
-    "capabilityAdvice",
-    "localHighlight",
-    "highlightVersion",
-)
-_DYNAMIC_SUFFIX_KEYS = (
-    "history",
-    "steering",
-    "userCorrections",
-    "pendingUserCorrection",
-    "ledger",
-    "preview",
-    "results",
-    "unresolvedSummary",
-    "budget",
+# Stable catalog and bounded turn context precede changing task state.
+# Keep growing results before the per-step ledger and budget.
+_PAYLOAD_ORDER = (
+    "tools", "engineKind", "mode", "readOnly", "origin", "previewOnly", "role",
+    "feature", "preferences", "user", "history", "files", "memory", "memoryFragment",
+    "capabilityAdvice", "capabilitySelection", "capabilitySelectionPrompt", "resumeContext",
+    "editor", "studio", "studioMode", "selections", "selectionCount", "focused",
+    "localHighlight", "highlightVersion", "task", "pendingPlan",
+    "steering", "userCorrections", "pendingUserCorrection", "results", "ledger",
+    "observationSummary", "webPreview", "preview", "unresolvedSummary", "budget",
 )
 
 SEGMENT_NAMES: tuple[str, ...] = (
@@ -257,11 +229,14 @@ def serialize_payload_stable(payload: dict[str, Any]) -> str:
     if not isinstance(payload, dict):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
     ordered: dict[str, Any] = {}
-    for key in (*_STABLE_PREFIX_KEYS, *_CONTEXT_MIDDLE_KEYS, *_DYNAMIC_SUFFIX_KEYS):
+    for key in _PAYLOAD_ORDER:
         if key in payload:
             ordered[key] = payload[key]
     for key in sorted(k for k in payload if k not in ordered):
         ordered[key] = payload[key]
+    tools = ordered.get("tools")
+    if isinstance(tools, dict) and all(isinstance(k, str) for k in tools):
+        ordered["tools"] = dict(sorted(tools.items()))
     return _json_compact(ordered)
 
 

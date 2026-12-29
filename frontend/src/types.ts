@@ -714,6 +714,11 @@ export interface TurnMetrics {
   outputTokens?: number | null;
   thinkingTokens?: number | null;
   totalTokens?: number | null;
+  processedTokens?: number | null;
+  reportedTotalTokens?: number | null;
+  totalTokensBasis?: string;
+  costStatus?: "estimated" | "rate_unknown" | "usage_incomplete" | "usage_inconsistent";
+  cacheReadStatus?: "known" | "partial" | "unknown";
   cacheHitPct?: number | null;
   costUsd?: number | null;
   cacheSavedUsd?: number;

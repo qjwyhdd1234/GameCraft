@@ -383,6 +383,9 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
 
     cost_val = metrics.get("costUsd")
     cost_str = f"${cost_val:.4f}" if isinstance(cost_val, (int, float)) else "-"
+    if cost_val is None:
+        cost_str = {"rate_unknown": "未配置费率", "usage_inconsistent": "用量待核对",
+                    "usage_incomplete": "用量不完整"}.get(metrics.get("costStatus"), "-")
     requested = metrics.get("requestedModel") or record.get("model") or metrics.get("model") or "未记录"
     effective = metrics.get("effectiveModel") or "未记录"
     reported = metrics.get("reportedModel") or "服务端未报告"
@@ -396,6 +399,18 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
                       f" / 内部模型 {_number(metrics.get('innerLlmCalls'))}")
     cache = metrics.get("cacheHitPct")
     cache_label = f"{cache}%" if cache is not None else "未报告"
+    if metrics.get("cacheReadStatus") == "partial":
+        cache_label = "部分请求未报告"
+    basis = metrics.get("totalTokensBasis")
+    token_label = {"partial": "已知部分", "mixed": "混合口径", "inconsistent": "待核对"}.get(basis, "总")
+    if metrics.get("reportedTotalTokens") is not None:
+        token_label = "通道报告" if basis != "inconsistent" else "通道报告（待核对）"
+    totals = f"{token_label} `{_number(metrics.get('totalTokens'))}`"
+    processed = metrics.get("processedTokens")
+    if processed is not None and processed != metrics.get("totalTokens"):
+        totals += f" · 累计处理 `{_number(processed)}`"
+    if metrics.get("cacheReadTokens") is not None:
+        cache_label += f" · 读取 {_number(metrics['cacheReadTokens'])}"
     recovered_failures, final_failed_tools = _split_tool_failures(tool_events)
     union_sec = metrics.get("toolWallUnionSec")
     if not isinstance(union_sec, (int, float)):
@@ -431,7 +446,7 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         + " |",
         f"| 耗时 / 首字 / 首预览 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` / `{_fmt_sec(first_prev) if first_prev is not None else '-'}` |",
         f"| 路由完成 / 准备完成（自请求起） | `{_fmt_sec(route_sec) if route_sec is not None else '-'}` / `{_fmt_sec(setup_sec) if setup_sec is not None else '-'}` |",
-        f"| Token / 缓存 / 费用 | 总 `{_number(metrics.get('totalTokens'))}`（累计↑`{in_tok_val}`{ctx_suffix} ↓`{_number(metrics.get('outputTokens'))}`）· 缓存 `{cache_label}` · 估算 `{cost_str}` |",
+        f"| Token / 缓存 / 费用 | {totals}（累计↑`{in_tok_val}`{ctx_suffix} ↓`{_number(metrics.get('outputTokens'))}`）· 缓存 `{cache_label}` · 估算 `{cost_str}` |",
         f"| LLM / 工具次数 | {llm_label} · 工具 `{len(tool_events)}` 次（并集壁钟 `{_fmt_sec(union_sec)}` · 已恢复 `{len(recovered_failures)}` · 最终失败 `{len(final_failed_tools)}`） |",
         "",
         "## 用户指令",

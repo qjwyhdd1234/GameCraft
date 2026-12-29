@@ -860,6 +860,10 @@ function modelSummary(metrics: TurnMetrics) {
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
   const attempts = Array.isArray(metrics.attempts) ? metrics.attempts.length : metrics.attempts;
   const isAgy = metrics.provider === "cli_agy";
+  const totalLabel = metrics.totalTokensBasis === "partial" ? "已知部分 "
+    : metrics.totalTokensBasis === "mixed" ? "混合口径 "
+    : metrics.totalTokensBasis === "inconsistent" ? "待核对 "
+    : metrics.reportedTotalTokens != null || (isAgy && !metrics.totalTokensBasis) ? "通道报告 " : "总计 ";
   const hasTokens = metrics.totalTokens != null || metrics.inputTokens != null || metrics.outputTokens != null;
   const costStr = fmtUsd(metrics.costUsd);
   const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
@@ -873,7 +877,7 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
       : "";
 
   const rateTip = metrics.pricingRate
-    ? `估算依据 ${metrics.pricingRate.model} 官方 API 标价：输入 $${metrics.pricingRate.input}/1M · 缓存 $${metrics.pricingRate.cache}/1M · 输出 $${metrics.pricingRate.output}/1M（订阅制按配额计费，此为折合额度参考）`
+    ? `估算依据 ${metrics.pricingRate.model} 本地参考费率：输入 $${metrics.pricingRate.input}/1M · 缓存 $${metrics.pricingRate.cache}/1M · 输出 $${metrics.pricingRate.output}/1M（仅供估算，实际扣费以服务商账单为准）`
     : "按模型估算折合 API 额度（订阅制以实际配额为准）";
 
   return (
@@ -893,18 +897,21 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
         {metrics.transportStats.loginReuses > 0 && <span>复用登录检查 {metrics.transportStats.loginReuses} 次</span>}
       </>}
       {metrics.outerCliCalls != null && <span>CLI 调用 {metrics.outerCliCalls} 次</span>}
-      {metrics.cacheHitPct != null && (
+      {metrics.cacheReadStatus === "partial" && <span>缓存数据不全</span>}
+      {metrics.cacheHitPct != null && metrics.cacheReadStatus !== "partial" && (
         <span className="ag-tel-item mono" title={savedStr ? "节省 ≈ " + savedStr : undefined}>
-          缓存 {metrics.cacheHitPct}%
+          输入缓存 {metrics.cacheHitPct}%
         </span>
       )}
       {hasTokens && (
         <span className="ag-tel-item mono" title={isAgy ? "通道报告取自 CLI 用量。缓存读取单列，推理已含在输出中。各次请求的输入会累计，不能直接换算成费用。" : undefined}>
-          {metrics.totalTokens != null && (isAgy ? "通道报告 " : "总计 ") + fmtTokens(metrics.totalTokens)}
+          {metrics.totalTokens != null && totalLabel + fmtTokens(metrics.totalTokens)}
+          {metrics.processedTokens != null && metrics.processedTokens !== metrics.totalTokens && " · 累计处理 " + fmtTokens(metrics.processedTokens)}
           {isAgy && metrics.uncachedInputTokens != null
             ? " · 未缓存输入 " + fmtTokens(metrics.uncachedInputTokens)
             : metrics.inputTokens != null && " · 输入 " + fmtTokens(metrics.inputTokens)}
           {metrics.cacheReadTokens != null && metrics.cacheReadTokens > 0 && " · 缓存读取 " + fmtTokens(metrics.cacheReadTokens)}
+          {metrics.cacheWriteTokens != null && metrics.cacheWriteTokens > 0 && " · 缓存写入 " + fmtTokens(metrics.cacheWriteTokens)}
           {metrics.outputTokens != null && " · 输出 " + fmtTokens(metrics.outputTokens)}
           {(metrics.thinkingTokens ?? 0) > 0 && (isAgy ? "（含推理 " : "（推理 ") + fmtTokens(metrics.thinkingTokens) + "）"}
         </span>
@@ -915,6 +922,7 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
         </span>
       )}
 
+      {!costStr && metrics.costStatus === "rate_unknown" && <span>未配置费率</span>}
       {costStr && (
         <span className="ag-tel-item mono" title={rateTip}>
           {metrics.costUsd === 0 ? "$0" : costStr}

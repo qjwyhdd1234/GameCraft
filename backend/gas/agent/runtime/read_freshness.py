@@ -450,6 +450,11 @@ async def lookup_or_execute(
                 stats["revalidated"] = stats.get("revalidated", 0) + 1
             return _clone_cached_result(cache[result_key]), True, 0.0, ""
 
+    # Count actual cache lookups only. Live probes and unprovable dependencies
+    # bypass memoization entirely and are not misses.
+    if result_key is not None and stats is not None:
+        stats["cacheMiss"] = stats.get("cacheMiss", 0) + 1
+
     if not context_active_before:
         _drop_stale_entries_for_slot(cache, slot_prefix, None)
         invalidated_reason = "scope_changed"

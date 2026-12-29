@@ -33,7 +33,7 @@ from ..provider_events import (
     make_tool_call,
     make_turn_completed,
     make_turn_started,
-    make_usage,
+    make_provider_usage,
 )
 from .http_pool import ProviderHttpPool, get_http_pool, account_key
 
@@ -413,12 +413,8 @@ class OpenAIProviderAdapter:
                                         session.native_session_id = rid
                                     usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
                                     if usage:
-                                        yield make_usage(
-                                            turn_id=tid,
-                                            session_id=sid,
-                                            input_tokens=usage.get("input_tokens"),
-                                            output_tokens=usage.get("output_tokens"),
-                                            cache_read_tokens=(usage.get("input_tokens_details") or {}).get("cached_tokens"),
+                                        yield make_provider_usage(
+                                            source="openai", usage=usage, turn_id=tid, session_id=sid,
                                             seq=_next_seq(),
                                         )
                                     yield make_turn_completed(
@@ -437,12 +433,8 @@ class OpenAIProviderAdapter:
                                 # openai_chat SSE format
                                 usage = chunk.get("usage") if isinstance(chunk.get("usage"), dict) else None
                                 if usage:
-                                    yield make_usage(
-                                        turn_id=tid,
-                                        session_id=sid,
-                                        input_tokens=usage.get("prompt_tokens"),
-                                        output_tokens=usage.get("completion_tokens"),
-                                        cache_read_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                                    yield make_provider_usage(
+                                        source="openai", usage=usage, turn_id=tid, session_id=sid,
                                         seq=_next_seq(),
                                     )
                                 choices = chunk.get("choices") or []

@@ -256,6 +256,22 @@ def make_usage(
     )
 
 
+def make_provider_usage(*, source: str, usage: dict, turn_id: str, session_id: str, seq: int) -> ModelEvent:
+    """Stream inclusive input/output once. Thinking is a subset of output."""
+    from ..telemetry import normalize_usage_optional
+
+    n = normalize_usage_optional(usage, source=source)
+    event = make_usage(turn_id=turn_id, session_id=session_id, seq=seq,
+                       input_tokens=n["inputTokens"], output_tokens=n["outputTokens"],
+                       cache_read_tokens=n["cacheReadTokens"])
+    for key in ("cacheWriteTokens", "thinkingTokens", "totalTokens"):
+        if key == "totalTokens" and usage.get("total_tokens") is None and usage.get("totalTokenCount") is None:
+            continue
+        if n[key] is not None:
+            event.payload[key] = n[key]
+    return event
+
+
 def make_turn_completed(
     *,
     turn_id: str,

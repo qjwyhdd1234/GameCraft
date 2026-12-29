@@ -99,15 +99,28 @@ describe("Inline activity in the conversation", () => {
   });
 
   it("shows a usable cache breakdown and labels AGY output without adding reasoning twice", () => {
-    const metrics={provider:"cli_agy",totalTokens:20238,uncachedInputTokens:17744,cacheReadTokens:48883,
+    const metrics={provider:"cli_agy",totalTokens:20238,reportedTotalTokens:20238,processedTokens:69121,uncachedInputTokens:17744,cacheReadTokens:48883,
       inputTokens:66627,outputTokens:2494,thinkingTokens:2329,cacheReadStatus:"known" as const};
     const view=renderLiveChatPane({sending:false,messages:[{id:"reply",role:"assistant",session_id:"sess_stream",
       content:"读好了。",created_at:"",tool_events:[],pick_ids:[],meta:{metrics}}]});
     const text=view.container.querySelector(".ag-telemetry")?.textContent;
     expect(text).toContain("通道报告 20.2k");
+    expect(text).toContain("累计处理 69.1k");
     expect(text).toContain("未缓存输入 17.7k");
     expect(text).toContain("缓存读取 48.9k");
     expect(text).toContain("含推理 2.33k");
+  });
+
+  it("distinguishes incomplete cache reports from zero hits and missing prices", () => {
+    const metrics={provider:"cli_agy",cacheReadStatus:"partial" as const,cacheHitPct:null,
+      costStatus:"rate_unknown" as const,costUsd:null};
+    const view=renderLiveChatPane({sending:false,messages:[{id:"reply",role:"assistant",session_id:"sess_stream",
+      content:"已完成。",created_at:"",tool_events:[],pick_ids:[],meta:{metrics}}]});
+    const text=view.container.querySelector(".ag-telemetry")?.textContent;
+    expect(text).toContain("缓存数据不全");
+    expect(text).toContain("未配置费率");
+    expect(text).not.toContain("0%");
+    expect(text).not.toContain("$0");
   });
 
   it("uses one transient line for thinking, real tool execution, and waiting after the last parallel result", () => {

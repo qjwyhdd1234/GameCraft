@@ -104,7 +104,7 @@ class TestOpenAIProviderAdapter(unittest.TestCase):
                     'data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"project.read","arguments":"{\\"path\\":\\"main.luau\\"}"}}',
                     "",
                     "event: response.completed",
-                    'data: {"type":"response.completed","response":{"id":"resp_001","usage":{"input_tokens":120,"output_tokens":34,"input_tokens_details":{"cached_tokens":40}}}}',
+                    'data: {"type":"response.completed","response":{"id":"resp_001","usage":{"input_tokens":120,"output_tokens":34,"output_tokens_details":{"reasoning_tokens":7},"input_tokens_details":{"cached_tokens":40}}}}',
                 ]
                 return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_SseStream(lines))
             # Second continuation turn verifies previous_response_id + stripped undoToken
@@ -137,6 +137,7 @@ class TestOpenAIProviderAdapter(unittest.TestCase):
                 self.assertIn("model_text_delta", types1)
                 self.assertIn("model_tool_call", types1)
                 self.assertIn("model_usage", types1)
+                self.assertEqual(next(e.payload for e in events1 if e.type == "model_usage")["thinkingTokens"], 7)
                 self.assertIn("model_turn_completed", types1)
                 tc = next(e for e in events1 if e.type == "model_tool_call")
                 self.assertEqual(tc.payload["callId"], "call_1")
@@ -267,7 +268,7 @@ class TestAnthropicAndGeminiAdapters(unittest.TestCase):
             captured.append(json.loads(request.content.decode("utf-8")))
             if len(captured) == 1:
                 lines = [
-                    'data: {"type":"message_start","message":{"usage":{"input_tokens":80,"cache_read_input_tokens":20}}}',
+                    'data: {"type":"message_start","message":{"usage":{"input_tokens":80,"cache_read_input_tokens":20,"cache_creation_input_tokens":10}}}',
                     'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
                     'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}}',
                     'data: {"type":"content_block_stop","index":0}',
@@ -295,7 +296,8 @@ class TestAnthropicAndGeminiAdapters(unittest.TestCase):
                 self.assertEqual(tc.payload["callId"], "toolu_42")
                 self.assertEqual(tc.payload["name"], "mesh.capabilities")
                 usage = next(e for e in evs1 if e.type == "model_usage")
-                self.assertEqual(usage.payload["inputTokens"], 80)
+                self.assertEqual(usage.payload["inputTokens"], 110)
+                self.assertEqual(usage.payload["cacheWriteTokens"], 10)
                 self.assertEqual(usage.payload["cacheReadTokens"], 20)
 
                 await adapter.submit_tool_result(
@@ -320,7 +322,7 @@ class TestAnthropicAndGeminiAdapters(unittest.TestCase):
             captured.append(json.loads(request.content.decode("utf-8")))
             if len(captured) == 1:
                 lines = [
-                    'data: {"candidates":[{"content":{"parts":[{"text":"Inspecting..."},{"functionCall":{"id":"gc_7","name":"project.list","args":{"dir":"."}}}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":15}}',
+                    'data: {"candidates":[{"content":{"parts":[{"text":"Inspecting..."},{"functionCall":{"id":"gc_7","name":"project.list","args":{"dir":"."}}}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":15,"thoughtsTokenCount":6,"totalTokenCount":61}}',
                 ]
             else:
                 lines = [
@@ -345,6 +347,8 @@ class TestAnthropicAndGeminiAdapters(unittest.TestCase):
                 session = await adapter.open_session(ModelBinding(provider_id="gemini", model_id="gemini-2.5-pro", protocol="gemini_native", session_id="sg", tool_mode="native"))
                 evs1 = await _collect(adapter, session, ModelRequest(turn_id="g1", project_id="p1", session_id="sg", user_text="list files", engine_kind="web", response_mode="native"))
                 tc = next(e for e in evs1 if e.type == "model_tool_call")
+                usage = next(e.payload for e in evs1 if e.type == "model_usage")
+                self.assertEqual((usage["outputTokens"], usage["thinkingTokens"], usage["totalTokens"]), (21, 6, 61))
                 self.assertEqual(tc.payload["callId"], "gc_7")
                 self.assertEqual(tc.payload["name"], "project.list")
                 self.assertEqual(tc.payload["arguments"], {"dir": "."})

@@ -141,7 +141,7 @@ def resolve_model_rate(model: str) -> dict[str, Any] | None:
 
 
 def _has_nonneg_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0
+    return (type(val) is int or (isinstance(val, float) and val.is_integer())) and val >= 0
 
 
 def _first_present_num(mapping: dict[str, Any], *keys: str) -> int | None:
@@ -165,239 +165,50 @@ def _aggregate_field_status(statuses: list[str]) -> str:
     return "partial"
 
 
-def _resolve_usage_source(raw_usage: dict[str, Any] | None, source: str = "generic") -> str:
-    u = raw_usage if isinstance(raw_usage, dict) else {}
-    if source == "gemini_api" or "promptTokenCount" in u:
-        return "gemini"
-    if source in ("cli_claude", "anthropic") or "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
-        return "anthropic"
-    return str(source or "generic")
+def normalize_usage_optional(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, int | None]:
+    """Same provider semantics as the runtime spans. Unknown fields stay unknown."""
+    from .models import normalize_provider_usage
+
+    raw = raw_usage if isinstance(raw_usage, dict) else {}
+    if source == "generic" and ("cache_read_input_tokens" in raw or "cache_creation_input_tokens" in raw):
+        source = "anthropic"
+    n = normalize_provider_usage(raw, source)
+    prompt, output = n["prompt_tokens"], n["completion_tokens"]
+    total = _first_present_num(raw, "total_tokens", "totalTokenCount")
+    if total is None and prompt is not None and output is not None:
+        total = prompt + output
+    return {
+        "uncachedInputTokens": n["uncached_input_tokens"],
+        "cacheReadTokens": n["cached_tokens"],
+        "cacheWriteTokens": n["cache_write_tokens"],
+        "inputTokens": prompt,
+        "outputTokens": output,
+        "thinkingTokens": n["invisible_tokens"],
+        "totalTokens": total,
+    }
+
+
+def _field_status(n: dict[str, int | None]) -> dict[str, str]:
+    return {key: "known" if n[field] is not None else "unknown" for key, field in (
+        ("promptTokens", "inputTokens"), ("completionTokens", "outputTokens"),
+        ("cachedTokens", "cacheReadTokens"), ("invisibleTokens", "thinkingTokens"),
+        ("cacheWriteTokens", "cacheWriteTokens"), ("totalTokens", "totalTokens"),
+    )}
 
 
 def inspect_usage_field_status(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, str]:
-    """Classify each normalized usage field as 'known' (including explicit 0) or 'unknown' (absent/None)."""
-    u = raw_usage if isinstance(raw_usage, dict) else {}
-    if not u:
-        return {
-            "promptTokens": "unknown",
-            "completionTokens": "unknown",
-            "cachedTokens": "unknown",
-            "invisibleTokens": "unknown",
-            "cacheWriteTokens": "unknown",
-            "totalTokens": "unknown",
-        }
-    src = _resolve_usage_source(u, source)
-    if src == "cli_agy":
-        p_ok = _first_present_num(u, "input_tokens") is not None
-        c_ok = _first_present_num(u, "cache_read_tokens") is not None
-        cw_ok = _first_present_num(u, "cache_write_tokens", "cache_creation_input_tokens") is not None
-        out_ok = _first_present_num(u, "output_tokens") is not None
-        inv_ok = _first_present_num(u, "thinking_tokens") is not None
-        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
-    elif src == "cli_codex":
-        p_ok = _first_present_num(u, "input_tokens") is not None
-        c_ok = _first_present_num(u, "cached_input_tokens", "cache_read_tokens") is not None
-        cw_ok = _first_present_num(u, "cache_write_tokens") is not None
-        out_ok = _first_present_num(u, "output_tokens") is not None
-        inv_ok = _first_present_num(u, "reasoning_output_tokens", "thinking_tokens") is not None
-        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
-    elif src == "anthropic":
-        out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
-        p_ok = _first_present_num(u, "input_tokens") is not None
-        c_ok = _first_present_num(u, "cache_read_input_tokens", "cache_read_tokens") is not None
-        cw_ok = _first_present_num(u, "cache_creation_input_tokens", "cache_write_tokens") is not None
-        out_ok = _first_present_num(u, "output_tokens") is not None
-        inv_ok = (_first_present_num(u, "thinking_tokens") is not None) or (_first_present_num(out_details, "thinking_tokens") is not None)
-        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
-    elif src == "cli_gemini":
-        p_ok = _first_present_num(u, "input_tokens", "prompt_tokens", "input") is not None
-        c_ok = _first_present_num(u, "cached", "cached_tokens", "cache_read_tokens") is not None
-        cw_ok = _first_present_num(u, "cache_write_tokens") is not None
-        out_ok = _first_present_num(u, "output_tokens", "completion_tokens", "output") is not None
-        inv_ok = _first_present_num(u, "thoughts", "thinking_tokens") is not None
-        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
-    elif src == "gemini":
-        p_ok = _first_present_num(u, "promptTokenCount") is not None
-        c_ok = _first_present_num(u, "cachedContentTokenCount") is not None
-        cw_ok = False
-        out_ok = _first_present_num(u, "candidatesTokenCount") is not None
-        inv_ok = _first_present_num(u, "thoughtsTokenCount") is not None
-        tot_ok = _first_present_num(u, "totalTokenCount") is not None or (p_ok and out_ok)
-    else:
-        prompt_details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
-        comp_details = u.get("completion_tokens_details") or u.get("output_tokens_details") or {}
-        pd = prompt_details if isinstance(prompt_details, dict) else {}
-        cd = comp_details if isinstance(comp_details, dict) else {}
-        p_ok = _first_present_num(u, "prompt_tokens", "input_tokens") is not None
-        c_ok = (_first_present_num(pd, "cached_tokens") is not None) or (_first_present_num(u, "cache_read_tokens", "cached_tokens", "cached_input_tokens") is not None)
-        cw_ok = (_first_present_num(pd, "cache_write_tokens") is not None) or (_first_present_num(u, "cache_write_tokens") is not None)
-        out_ok = _first_present_num(u, "completion_tokens", "output_tokens") is not None
-        inv_ok = (_first_present_num(cd, "reasoning_tokens", "thinking_tokens") is not None) or (_first_present_num(u, "thinking_tokens", "reasoning_tokens", "reasoning_output_tokens") is not None)
-        tot_ok = _first_present_num(u, "total_tokens") is not None or (p_ok and out_ok)
-    return {
-        "promptTokens": "known" if p_ok else "unknown",
-        "completionTokens": "known" if out_ok else "unknown",
-        "cachedTokens": "known" if c_ok else "unknown",
-        "invisibleTokens": "known" if inv_ok else "unknown",
-        "cacheWriteTokens": "known" if cw_ok else "unknown",
-        "totalTokens": "known" if tot_ok else "unknown",
-    }
+    return _field_status(normalize_usage_optional(raw_usage, source=source))
 
 
-def normalize_usage_optional(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, int | None]:
-    """Normalize usage while preserving None for unknown fields and 0 for explicitly reported zero."""
-    status = inspect_usage_field_status(raw_usage, source=source)
-    norm = normalize_usage(raw_usage, source=source)
-    return {
-        "uncachedInputTokens": norm["uncachedInputTokens"] if status["promptTokens"] == "known" else None,
-        "cacheReadTokens": norm["cacheReadTokens"] if status["cachedTokens"] == "known" else None,
-        "cacheWriteTokens": norm["cacheWriteTokens"] if status["cacheWriteTokens"] == "known" else None,
-        "inputTokens": norm["inputTokens"] if status["promptTokens"] == "known" else None,
-        "outputTokens": norm["outputTokens"] if status["completionTokens"] == "known" else None,
-        "thinkingTokens": norm["thinkingTokens"] if status["invisibleTokens"] == "known" else None,
-        "totalTokens": norm["totalTokens"] if status["totalTokens"] == "known" else None,
-    }
+def _numeric_usage(n: dict[str, int | None]) -> dict[str, int]:
+    counts = {key: value or 0 for key, value in n.items()}
+    counts["totalTokens"] = counts["inputTokens"] + counts["outputTokens"]
+    return counts
 
 
 def normalize_usage(raw_usage: dict[str, Any] | None, *, source: str = "generic") -> dict[str, int]:
-    """Normalize heterogeneous CLI/API usage dicts into unified token counters."""
-    u = raw_usage if isinstance(raw_usage, dict) else {}
-    if not u:
-        return {
-            "uncachedInputTokens": 0,
-            "cacheReadTokens": 0,
-            "cacheWriteTokens": 0,
-            "inputTokens": 0,
-            "outputTokens": 0,
-            "thinkingTokens": 0,
-            "totalTokens": 0,
-        }
-
-    def _int(val: Any) -> int:
-        try:
-            return max(0, int(val or 0))
-        except (TypeError, ValueError):
-            return 0
-
-    if source == "cli_agy":
-        # agy reports input_tokens as uncached input and cache_read_tokens separately; output_tokens includes thinking.
-        uncached = _int(u.get("input_tokens"))
-        cache_read = _int(u.get("cache_read_tokens"))
-        cache_write = _int(u.get("cache_write_tokens") or u.get("cache_creation_input_tokens"))
-        out = _int(u.get("output_tokens"))
-        thinking = _int(u.get("thinking_tokens"))
-        total_in = uncached + cache_read + cache_write
-        return {
-            "uncachedInputTokens": uncached,
-            "cacheReadTokens": cache_read,
-            "cacheWriteTokens": cache_write,
-            "inputTokens": total_in,
-            "outputTokens": out,
-            "thinkingTokens": thinking,
-            "totalTokens": total_in + out,
-        }
-
-    if source == "cli_codex":
-        # Codex CLI reports input_tokens inclusive of cached_input_tokens
-        total_in = _int(u.get("input_tokens"))
-        cache_read = min(total_in, _int(u.get("cached_input_tokens") or u.get("cache_read_tokens")))
-        uncached = max(0, total_in - cache_read)
-        out = _int(u.get("output_tokens"))
-        thinking = _int(u.get("reasoning_output_tokens") or u.get("thinking_tokens"))
-        return {
-            "uncachedInputTokens": uncached,
-            "cacheReadTokens": cache_read,
-            "cacheWriteTokens": 0,
-            "inputTokens": total_in,
-            "outputTokens": out,
-            "thinkingTokens": thinking,
-            "totalTokens": total_in + out,
-        }
-
-    if source in ("cli_claude", "anthropic"):
-        uncached = _int(u.get("input_tokens"))
-        cache_read = _int(u.get("cache_read_input_tokens") or u.get("cache_read_tokens"))
-        cache_write = _int(u.get("cache_creation_input_tokens") or u.get("cache_write_tokens"))
-        out = _int(u.get("output_tokens"))
-        out_details = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
-        thinking = _int(u.get("thinking_tokens") or out_details.get("thinking_tokens"))
-        total_in = uncached + cache_read + cache_write
-        return {
-            "uncachedInputTokens": uncached,
-            "cacheReadTokens": cache_read,
-            "cacheWriteTokens": cache_write,
-            "inputTokens": total_in,
-            "outputTokens": out,
-            "thinkingTokens": thinking,
-            "totalTokens": total_in + out,
-        }
-
-    if source == "cli_gemini":
-        total_in = _int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input"))
-        cache_read = min(total_in, _int(u.get("cached") or u.get("cached_tokens") or u.get("cache_read_tokens")))
-        uncached = max(0, total_in - cache_read)
-        out = _int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output"))
-        thinking = _int(u.get("thoughts") or u.get("thinking_tokens"))
-        return {
-            "uncachedInputTokens": uncached,
-            "cacheReadTokens": cache_read,
-            "cacheWriteTokens": 0,
-            "inputTokens": total_in,
-            "outputTokens": out,
-            "thinkingTokens": thinking,
-            "totalTokens": total_in + out,
-        }
-
-    if source == "gemini":
-        # Gemini usageMetadata: promptTokenCount includes cachedContentTokenCount; candidatesTokenCount excludes thoughtsTokenCount
-        total_in = _int(u.get("promptTokenCount"))
-        cache_read = min(total_in, _int(u.get("cachedContentTokenCount")))
-        uncached = max(0, total_in - cache_read)
-        cand = _int(u.get("candidatesTokenCount"))
-        thinking = _int(u.get("thoughtsTokenCount"))
-        out = cand + thinking
-        return {
-            "uncachedInputTokens": uncached,
-            "cacheReadTokens": cache_read,
-            "cacheWriteTokens": 0,
-            "inputTokens": total_in,
-            "outputTokens": out,
-            "thinkingTokens": thinking,
-            "totalTokens": total_in + out,
-        }
-
-    # OpenAI Chat / Responses API / generic
-    prompt_details = u.get("prompt_tokens_details") or u.get("input_tokens_details") or {}
-    comp_details = u.get("completion_tokens_details") or u.get("output_tokens_details") or {}
-    total_in = _int(u.get("prompt_tokens") if "prompt_tokens" in u else u.get("input_tokens"))
-    cache_read = min(
-        total_in,
-        _int(
-            (prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else 0)
-            or u.get("cache_read_tokens")
-            or u.get("cached_tokens")
-        ),
-    )
-    cache_write = _int(
-        (prompt_details.get("cache_write_tokens") if isinstance(prompt_details, dict) else 0)
-        or u.get("cache_write_tokens")
-    )
-    uncached = max(0, total_in - cache_read - cache_write)
-    out = _int(u.get("completion_tokens") if "completion_tokens" in u else u.get("output_tokens"))
-    thinking = _int(
-        (comp_details.get("reasoning_tokens") if isinstance(comp_details, dict) else 0)
-        or (comp_details.get("thinking_tokens") if isinstance(comp_details, dict) else 0)
-        or u.get("thinking_tokens")
-    )
-    return {
-        "uncachedInputTokens": uncached,
-        "cacheReadTokens": cache_read,
-        "cacheWriteTokens": cache_write,
-        "inputTokens": total_in,
-        "outputTokens": out,
-        "thinkingTokens": thinking,
-        "totalTokens": total_in + out,
-    }
+    """Legacy arithmetic view. totalTokens here includes cache reads."""
+    return _numeric_usage(normalize_usage_optional(raw_usage, source=source))
 
 
 def estimate_cost_usd(model: str, usage: dict[str, int]) -> dict[str, Any]:
@@ -448,6 +259,11 @@ class TurnMetricsAccumulator:
         self.attempts: list[dict[str, Any]] = []
         self.usage_reports = 0
         self.total_tokens = 0
+        self._input_tokens = 0
+        self._reported_count = 0
+        self._reported_total = 0
+        self._excludes_cache_read = False
+        self._inconsistent = False
         self._unpriced = False
         self._cost_usd_acc = 0.0
         self._cache_saved_acc = 0.0
@@ -512,28 +328,32 @@ class TurnMetricsAccumulator:
     ) -> None:
         """One adapter outcome per call. Token availability is independent of success."""
         raw = raw_usage if isinstance(raw_usage, dict) else {}
-        if source == "gemini_api" or "promptTokenCount" in raw:
-            source = "gemini"
-        elif "cache_read_input_tokens" in raw or "cache_creation_input_tokens" in raw:
-            source = "anthropic"
         if model:
             self.set_model(model)
-        norm = normalize_usage(raw, source=source)
-        field_status = inspect_usage_field_status(raw, source=source)
+        optional = normalize_usage_optional(raw, source=source)
+        norm = _numeric_usage(optional)
+        field_status = _field_status(optional)
         self._field_statuses.append(field_status)
         if field_status["cachedTokens"] == "known":
             self._cache_read_has_known = True
             self._cache_read_known_sum += norm["cacheReadTokens"]
         # Providers may explicitly report zero. Empty or unrelated stats are unknown.
-        has_usage = any(
-            isinstance(raw.get(key), (int, float)) and not isinstance(raw[key], bool) and raw[key] >= 0
-            for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens",
-                        "total_tokens", "promptTokenCount", "candidatesTokenCount", "totalTokenCount",
-                        "thinking_tokens", "thoughtsTokenCount", "input", "output")
-        )
-        total = raw.get("total_tokens", raw.get("totalTokenCount"))
-        if isinstance(total, int) and total >= 0:
+        has_usage = any(value is not None for value in optional.values())
+        total = _first_present_num(raw, "total_tokens", "totalTokenCount")
+        complete = optional["inputTokens"] is not None and optional["outputTokens"] is not None
+        consistent = norm["inputTokens"] >= norm["cacheReadTokens"] + norm["cacheWriteTokens"]
+        if total is not None:
+            self._reported_total += total
+            self._reported_count += 1
+            difference = norm["totalTokens"] - total
+            if complete and difference:
+                if source == "cli_agy" and difference == norm["cacheReadTokens"]:
+                    self._excludes_cache_read = True
+                else:
+                    consistent = False
             norm["totalTokens"] = total
+        if not consistent and optional["inputTokens"] is not None:
+            self._inconsistent = True
         self.llm_calls += 1
         self.attempts.append({
             "attemptId": attempt_id, "providerRequestId": provider_request_id,
@@ -541,7 +361,7 @@ class TurnMetricsAccumulator:
             "reportedModel": reported_model or None, "requestedEffort": self.effort or None,
             "effectiveEffort": effective_effort or None, "cliProcessStarted": cli_process_started,
             "innerLlmCalls": inner_llm_calls, "responded": responded,
-            "usage": norm if has_usage else None,
+            "usage": optional if has_usage else None,
             "usageFieldStatus": dict(field_status),
             "cacheReadStatus": field_status["cachedTokens"],
         })
@@ -549,12 +369,13 @@ class TurnMetricsAccumulator:
             return
         self.usage_reports += 1
         self.total_tokens += norm["totalTokens"]
+        self._input_tokens += norm["inputTokens"]
         self.uncached_in += norm["uncachedInputTokens"]
         self.cache_read += norm["cacheReadTokens"]
         self.cache_write += norm["cacheWriteTokens"]
         self.output += norm["outputTokens"]
         self.thinking += norm["thinkingTokens"]
-        if norm["totalTokens"] != norm["inputTokens"] + norm["outputTokens"]:
+        if not complete or not consistent:
             self._unpriced = True
         else:
             call_model = (reported_model or model or self.requested_model or "").strip()
@@ -570,7 +391,7 @@ class TurnMetricsAccumulator:
 
     def finalize(self, *, duration_sec: float | None = None) -> dict[str, Any]:
         dur = round(duration_sec if duration_sec is not None else (time.perf_counter() - self.t0), 2)
-        total_in = self.uncached_in + self.cache_read + self.cache_write
+        total_in = self._input_tokens
         total_tok = self.total_tokens
         usage_field_status = {
             k: _aggregate_field_status([s[k] for s in self._field_statuses])
@@ -579,16 +400,27 @@ class TurnMetricsAccumulator:
         cache_read_status = usage_field_status["cachedTokens"]
         cache_hit_pct = (
             round((self.cache_read / total_in) * 100.0, 1)
-            if (total_in > 0 and cache_read_status in ("known", "partial"))
+            if (total_in > 0 and cache_read_status == "known"
+                and usage_field_status["promptTokens"] == "known" and not self._inconsistent)
             else None
         )
+        complete = all(usage_field_status[k] == "known" for k in ("promptTokens", "completionTokens"))
+        reported = self._reported_total if self._reported_count == self.llm_calls and self.llm_calls else None
+        if not complete:
+            basis = "partial" if self.usage_reports else "unknown"
+        elif self._inconsistent:
+            basis = "inconsistent"
+        elif reported is None:
+            basis = "mixed" if self._reported_count else "normalized"
+        else:
+            basis = "provider_reported_excludes_cache_read" if self._excludes_cache_read else "provider_reported"
         usage_dict: dict[str, int | None] = {
-            "uncachedInputTokens": self.uncached_in,
-            "cacheReadTokens": self.cache_read,
-            "cacheWriteTokens": self.cache_write,
-            "inputTokens": total_in,
-            "outputTokens": self.output,
-            "thinkingTokens": self.thinking,
+            "uncachedInputTokens": self.uncached_in if usage_field_status["promptTokens"] != "unknown" else None,
+            "cacheReadTokens": self.cache_read if self._cache_read_has_known else None,
+            "cacheWriteTokens": self.cache_write if usage_field_status["cacheWriteTokens"] != "unknown" else None,
+            "inputTokens": total_in if usage_field_status["promptTokens"] != "unknown" else None,
+            "outputTokens": self.output if usage_field_status["completionTokens"] != "unknown" else None,
+            "thinkingTokens": self.thinking if usage_field_status["invisibleTokens"] != "unknown" else None,
             "totalTokens": total_tok,
         }
         if not self.usage_reports:
@@ -602,6 +434,14 @@ class TurnMetricsAccumulator:
             }
         else:
             cost_info = {"costUsd": None, "cacheSavedUsd": None, "pricingMatched": False, "rate": None}
+        if cost_info["costUsd"] is not None:
+            cost_status = "estimated"
+        elif not complete:
+            cost_status = "usage_incomplete"
+        elif self._inconsistent:
+            cost_status = "usage_inconsistent"
+        else:
+            cost_status = "rate_unknown"
         last = self.attempts[-1] if self.attempts else {}
 
         def count_known(key: str) -> int | None:
@@ -629,12 +469,16 @@ class TurnMetricsAccumulator:
             "innerLlmCalls": count_known("innerLlmCalls"),
             "usage": usage_dict if self.usage_reports else None,
             **usage_dict,
+            "reportedTotalTokens": reported,
+            "processedTokens": total_in + self.output if complete else None,
+            "totalTokensBasis": basis,
             "usageFieldStatus": usage_field_status,
             "cacheFieldStatus": cache_read_status,
             "cacheReadStatus": cache_read_status,
             "cacheReadTokensKnown": self._cache_read_known_sum if self._cache_read_has_known else None,
             "cacheHitPct": cache_hit_pct,
             "costUsd": cost_info["costUsd"],
+            "costStatus": cost_status,
             "cacheSavedUsd": cost_info["cacheSavedUsd"],
             "pricingMatched": cost_info["pricingMatched"],
             "pricingRate": cost_info["rate"],
@@ -650,7 +494,7 @@ class AgentUsageLedger:
 
     def record_turn(
         self, metrics: dict[str, Any] | None, *, session_id: str = "",
-        tool_calls: int = 0, cache_hits: int = 0, cache_misses: int = 0,
+        tool_calls: int = 0, cache_hits: int | None = None, cache_misses: int | None = None,
         retries: int = 0, error_code: str = "", policy_version: int = 1,
     ) -> dict[str, Any]:
         m = metrics if isinstance(metrics, dict) else {}
@@ -665,6 +509,13 @@ class AgentUsageLedger:
         tot_tok = value("totalTokens", "total_tokens")
         if tot_tok is None and in_tok is not None and out_tok is not None:
             tot_tok = int(in_tok) + int(out_tok)
+        turn_summary = m.get("turnTelemetry")
+        stats = turn_summary.get("cacheStats") if isinstance(turn_summary, dict) else None
+        stats = stats if isinstance(stats, dict) else {}
+        if cache_hits is None:
+            cache_hits = stats.get("hits", 0)
+        if cache_misses is None:
+            cache_misses = stats.get("misses", 0)
         amount = value("totalUsd", "total_usd", "costUsd", "cost_usd")
         row = {
             "ts": round(time.time(), 3), "sessionId": str(session_id or ""),
@@ -676,7 +527,10 @@ class AgentUsageLedger:
             "costUsd": round(float(amount), 6) if amount is not None else None,
             **{k: m.get(k) for k in ("requestedModel", "effectiveModel", "reportedModel",
                                      "requestedEffort", "effectiveEffort", "modelRequests",
-                                     "modelResponses", "usageReports", "outerCliCalls", "innerLlmCalls")},
+                                     "modelResponses", "usageReports", "outerCliCalls", "innerLlmCalls",
+                                     "reportedTotalTokens", "processedTokens", "totalTokensBasis", "costStatus",
+                                     "cacheReadTokens", "cacheReadStatus", "cacheHitPct", "cacheWriteTokens",
+                                     "uncachedInputTokens", "thinkingTokens")},
             "toolCalls": int(tool_calls), "cacheHits": int(cache_hits), "cacheMisses": int(cache_misses),
             "retries": int(retries), "errorCode": str(error_code or ""), "policyVersion": int(policy_version),
         }
@@ -720,6 +574,7 @@ class AgentUsageLedger:
             return {
                 "turnCount": 0, "avgDurationSec": 0.0, "totalTokens": 0, "avgTokensPerTurn": 0,
                 "totalCostUsd": 0.0, "cacheHits": 0, "cacheMisses": 0, "cacheHitRate": 0.0,
+                "modelCacheHitPct": None, "toolCacheHitRate": None,
                 "totalRetries": 0, "errorCount": 0, "byModel": {},
             }
         n = len(rows)
@@ -730,6 +585,13 @@ class AgentUsageLedger:
         tot_cost = sum(float(r.get("costUsd") or 0.0) for r in rows)
         hits = sum(int(r.get("cacheHits") or 0) for r in rows)
         misses = sum(int(r.get("cacheMisses") or 0) for r in rows)
+        # Tool memoization and model prefix caching have different denominators.
+        model_cache_pct = None
+        if all(r.get("cacheHitPct") is not None and r.get("cacheReadTokens") is not None
+               and r.get("inputTokens") is not None for r in rows):
+            inputs = sum(r["inputTokens"] for r in rows)
+            if inputs:
+                model_cache_pct = round(100 * sum(r["cacheReadTokens"] for r in rows) / inputs, 1)
         retries = sum(int(r.get("retries") or 0) for r in rows)
         errs = sum(1 for r in rows if r.get("errorCode"))
         by_model: dict[str, dict[str, Any]] = {}
@@ -748,6 +610,8 @@ class AgentUsageLedger:
             "avgTokensPerTurn": int(round(tot_tok / n)) if len(token_rows) == n else None,
             "totalCostUsd": round(tot_cost, 6) if len(cost_rows) == n else None,
             "turnsWithUsage": len(token_rows), "turnsWithCost": len(cost_rows), "cacheHits": hits, "cacheMisses": misses,
+            "modelCacheHitPct": model_cache_pct,
+            "toolCacheHitRate": round(hits / (hits + misses), 4) if hits + misses else None,
             "cacheHitRate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0,
             "totalRetries": retries, "errorCount": errs, "byModel": by_model,
         }
