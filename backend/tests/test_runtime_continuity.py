@@ -75,7 +75,15 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(primary["cacheHitPct"], 60)
         self.assertIsNone(info["cacheHitPct"])
         self.assertIsNone(info["usageByPurpose"]["compaction"]["costUsd"])
-        self.assertEqual(info["completeTotalTokens"], None)
+        self.assertIsNone(info["completeTotalTokens"])
+        from gas.agent.telemetry import AgentUsageLedger
+        ledger = AgentUsageLedger(self.data)
+        item = ledger.record_turn(info)
+        self.assertIsNone(item["totalTokens"])
+        self.assertEqual(item["knownTokens"], 104)
+        self.assertIsNone(ledger.summarize()["totalTokens"])
+        self.assertIsNone(ledger.summarize()["totalCostUsd"])
+        self.assertEqual(ledger.summarize()["turnsWithUsage"], 0)
 
 class ContinuityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

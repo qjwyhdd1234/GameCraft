@@ -532,6 +532,11 @@ class AgentUsageLedger:
         tot_tok = value("totalTokens", "total_tokens")
         if tot_tok is None and in_tok is not None and out_tok is not None:
             tot_tok = int(in_tok) + int(out_tok)
+        known_tokens = tot_tok
+        if "completeTotalTokens" in m:
+            tot_tok = m["completeTotalTokens"]
+        elif m.get("totalTokensBasis") == "partial":
+            tot_tok = None
         turn_summary = m.get("turnTelemetry")
         stats = turn_summary.get("cacheStats") if isinstance(turn_summary, dict) else None
         stats = stats if isinstance(stats, dict) else {}
@@ -546,7 +551,7 @@ class AgentUsageLedger:
             "lane": str(m.get("lane") or ""),
             "durationSec": round(float(m.get("durationSec") or m.get("duration_sec") or 0.0), 3),
             "ttftSec": m.get("ttftSec"), "inputTokens": in_tok, "outputTokens": out_tok,
-            "totalTokens": tot_tok,
+            "totalTokens": tot_tok, "knownTokens": known_tokens,
             "costUsd": round(float(amount), 6) if amount is not None else None,
             **{k: m.get(k) for k in ("requestedModel", "effectiveModel", "reportedModel",
                                      "requestedEffort", "effectiveEffort", "modelRequests",
@@ -603,6 +608,9 @@ class AgentUsageLedger:
             }
         n = len(rows)
         tot_dur = sum(float(r.get("durationSec") or 0.0) for r in rows)
+        # Older ledgers may have saved a partial subtotal as the whole turn.
+        rows = [dict(r, totalTokens=None) if r.get("totalTokensBasis") == "partial"
+                and r.get("completeTotalTokens") is None else r for r in rows]
         token_rows = [r for r in rows if r.get("totalTokens") is not None]
         cost_rows = [r for r in rows if r.get("costUsd") is not None]
         tot_tok = sum(int(r["totalTokens"]) for r in token_rows)
