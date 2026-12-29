@@ -447,8 +447,6 @@ export default function App() {
   const [projectMemorySettingsError, setProjectMemorySettingsError] = useState<string | null>(null);
   const projectMemorySettingsGenRef = useRef<number>(0);
   const [sessionMemoryForPanel, setSessionMemoryForPanel] = useState<SessionMemory | null>(null);
-  const [hostActionInFlight, setHostActionInFlight] = useState<"build" | "export" | "preview" | null>(null);
-  const [exportedRevByProject, setExportedRevByProject] = useState<Record<string, string>>({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [maximizeWorkbench, setMaximizeWorkbench] = useState(false);
   const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
@@ -760,11 +758,6 @@ export default function App() {
     }
     if (incomingGen >= 0) {
       webGenByProjectRef.current[pid] = incomingGen;
-    }
-    if (next.lastExportZipPath && next.sourceRevision) {
-      setExportedRevByProject((prev) =>
-        prev[pid] === next.sourceRevision ? prev : { ...prev, [pid]: next.sourceRevision }
-      );
     }
     setWebPreviewState((prev) => (merge ? { ...(prev || {}), ...next } : next));
   };
@@ -5119,57 +5112,6 @@ export default function App() {
           aria-hidden={wbPhase === "collapsed"}
         >
           <div className="workbench-pop-inner">
-          {(() => {
-            const lastAssistantWithReceipt = [...messages]
-              .reverse()
-              .find((m) => m.role === "assistant" && m.meta?.operationReceipt);
-            const latestReceipt = lastAssistantWithReceipt?.meta?.operationReceipt ?? null;
-            const showStrip =
-              isWebProject ||
-              Boolean(
-                latestReceipt &&
-                  (latestReceipt.status === "cancelled" ||
-                    latestReceipt.status === "partial" ||
-                    latestReceipt.status === "stale")
-              );
-            if (!showStrip) return null;
-            const summary = deriveHostLifecycleSummary({
-              projectId: activeProjectId,
-              webState:
-                webPreviewState && (!webPreviewState.projectId || webPreviewState.projectId === activeProjectId)
-                  ? webPreviewState
-                  : null,
-              latestReceipt,
-              exportedRevision: exportedRevByProject[activeProjectId] || null,
-              inFlightAction: hostActionInFlight,
-            });
-            return (
-              <HostLifecycleStrip
-                summary={summary}
-                canUndo={Boolean(latestReceipt && canUndoReceipt(latestReceipt))}
-                onLocateArtifact={
-                  isWebProject
-                    ? () => {
-                        if (hostActionInFlight) return;
-                        setHostActionInFlight("export");
-                        api.openWebExportDir(activeProjectId)
-                          .then((res) => {
-                            if (res?.path) showToast(`已打开导出目录：${res.path}`);
-                          })
-                          .catch((e: any) => showToast(`打开导出目录失败：${e?.message || String(e)}`))
-                          .finally(() => setHostActionInFlight(null));
-                      }
-                    : undefined
-                }
-                onUndo={
-                  latestReceipt && canUndoReceipt(latestReceipt)
-                    ? () => void executeReceiptUndo(liveIntentResolution, latestReceipt)
-                    : undefined
-                }
-              />
-            );
-          })()}
-
           {drawerTab && (
             <div className="workbench-drawer-bar">
               <div className="seg-pill">
