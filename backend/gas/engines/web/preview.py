@@ -15,6 +15,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +43,118 @@ _TEMPORAL_KEYS: frozenset[str] = frozenset(
 
 
 from urllib.parse import parse_qs, unquote, urlsplit
+from .verification import (
+    DEFAULT_LEASE_MANAGER,
+    WebVerificationLease,
+    WebVerificationLeaseManager,
+    active_verification_leases,
+    cleanup_profile_dir,
+    terminate_process_tree as _terminate_process_tree,
+)
+
+_DEFAULT_MAX_ASSET_BYTES = int(os.environ.get("GAMECRAFT_WEB_MAX_ASSET_BYTES") or (16 * 1024 * 1024))
+_STREAM_CHUNK_BYTES = 65536
+_PREVIEW_METRICS_LOCK = threading.Lock()
+_ACTIVE_PREVIEW_REQUESTS = 0
+_ACTIVE_PREVIEW_SERVERS = 0
+
+
+def active_preview_requests() -> int:
+    with _PREVIEW_METRICS_LOCK:
+        return _ACTIVE_PREVIEW_REQUESTS
+
+
+def active_preview_servers() -> int:
+    with _PREVIEW_METRICS_LOCK:
+        return _ACTIVE_PREVIEW_SERVERS
+
+
+class _BoundedPreviewHTTPServer(http.server.ThreadingHTTPServer):
+    """Loopback ThreadingHTTPServer with bounded in-flight requests, disconnect safety, and byte accounting."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: Any,
+        *,
+        max_asset_bytes: int | None = None,
+        max_concurrent_requests: int = 32,
+    ) -> None:
+        self.max_asset_bytes = max(1024, int(max_asset_bytes or _DEFAULT_MAX_ASSET_BYTES))
+        self.max_concurrent_requests = max(2, int(max_concurrent_requests or 32))
+        self.bytes_served = 0
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_count = 0
+        self._gc_thread: threading.Thread | None = None
+        super().__init__(server_address, RequestHandlerClass)
+        global _ACTIVE_PREVIEW_SERVERS
+        with _PREVIEW_METRICS_LOCK:
+            _ACTIVE_PREVIEW_SERVERS += 1
+        self._server_closed_counted = False
+
+    def add_bytes_served(self, count: int) -> None:
+        if count > 0:
+            with self._inflight_lock:
+                self.bytes_served += int(count)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        global _ACTIVE_PREVIEW_REQUESTS
+        with self._inflight_cond:
+            if self._inflight_count >= self.max_concurrent_requests:
+                try:
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b'{"ok":false,"code":"WEB_PREVIEW_OVERLOADED","error":"Too many concurrent preview requests."}'
+                    )
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            self._inflight_count += 1
+        with _PREVIEW_METRICS_LOCK:
+            _ACTIVE_PREVIEW_REQUESTS += 1
+        try:
+            super().process_request_thread(request, client_address)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            with _PREVIEW_METRICS_LOCK:
+                _ACTIVE_PREVIEW_REQUESTS = max(0, _ACTIVE_PREVIEW_REQUESTS - 1)
+            with self._inflight_cond:
+                self._inflight_count = max(0, self._inflight_count - 1)
+                self._inflight_cond.notify_all()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+    def wait_inflight(self, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._inflight_cond:
+            while self._inflight_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._inflight_cond.wait(timeout=min(remaining, 0.1))
+            return True
+
+    def server_close(self) -> None:
+        global _ACTIVE_PREVIEW_SERVERS
+        try:
+            super().server_close()
+        finally:
+            if not getattr(self, "_server_closed_counted", False):
+                self._server_closed_counted = True
+                with _PREVIEW_METRICS_LOCK:
+                    _ACTIVE_PREVIEW_SERVERS = max(0, _ACTIVE_PREVIEW_SERVERS - 1)
 
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
@@ -938,6 +1051,60 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
             return
         self._send_json(404, {"ok": False, "error": "Unknown bridge endpoint."})
 
+    def _max_asset_bytes(self) -> int:
+        return int(getattr(self.server, "max_asset_bytes", _DEFAULT_MAX_ASSET_BYTES))
+
+    def _resolve_static_file(self) -> Path | None:
+        req_path = unquote(urlsplit(self.path).path).lstrip("/")
+        target = (Path(self.directory) / req_path).resolve()
+        if target.is_dir():
+            idx = target / "index.html"
+            if idx.is_file():
+                return idx
+            return None
+        return target if target.is_file() else None
+
+    def _reject_if_oversized(self, target: Path | None) -> bool:
+        if target is None:
+            return False
+        try:
+            size = int(target.stat().st_size)
+        except OSError:
+            return False
+        limit = self._max_asset_bytes()
+        if size > limit:
+            self._send_json(
+                413,
+                {
+                    "ok": False,
+                    "code": "WEB_ASSET_TOO_LARGE",
+                    "maxBytes": limit,
+                    "actualBytes": size,
+                    "error": f"Static asset exceeds limit ({size} > {limit} bytes).",
+                },
+            )
+            return True
+        return False
+
+    def copyfile(self, source: Any, outputfile: Any) -> None:
+        limit = self._max_asset_bytes()
+        copied = 0
+        try:
+            while True:
+                chunk = source.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > limit:
+                    break
+                outputfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            adder = getattr(self.server, "add_bytes_served", None)
+            if callable(adder):
+                adder(copied)
+
     def do_HEAD(self) -> None:
         if self._is_forbidden_path():
             self.send_error(403, "Forbidden")
@@ -949,7 +1116,12 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(bridge_bytes)))
             self.end_headers()
             return
-        super().do_HEAD()
+        if self._reject_if_oversized(self._resolve_static_file()):
+            return
+        try:
+            super().do_HEAD()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def do_GET(self) -> None:
         if self._is_forbidden_path():
@@ -959,11 +1131,17 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
         req_path = parsed.path
         if req_path in self._BRIDGE_SCRIPTS and self.inject_preview_bridge:
             bridge_bytes = self._bridge_payload()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/javascript; charset=utf-8")
-            self.send_header("Content-Length", str(len(bridge_bytes)))
-            self.end_headers()
-            self.wfile.write(bridge_bytes)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(bridge_bytes)))
+                self.end_headers()
+                self.wfile.write(bridge_bytes)
+                adder = getattr(self.server, "add_bytes_served", None)
+                if callable(adder):
+                    adder(len(bridge_bytes))
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
             return
         if req_path == "/__gamecraft_bridge/poll" and self.inject_preview_bridge and self.bridge_controller is not None:
             qs = parse_qs(parsed.query)
@@ -994,6 +1172,8 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
         if self.inject_preview_bridge and req_path in ("/", "/index.html"):
             idx = Path(self.directory) / "index.html"
             if idx.is_file():
+                if self._reject_if_oversized(idx):
+                    return
                 html_text = idx.read_text(encoding="utf-8", errors="replace")
                 tag = '<script src="/__gamecraft_bridge.js"></script>\n  <script src="/__gc_preview_bridge.js"></script>'
                 if "<head>" in html_text:
@@ -1003,13 +1183,24 @@ class _QuietPreviewHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     html_text = tag + "\n" + html_text
                 payload = html_text.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    adder = getattr(self.server, "add_bytes_served", None)
+                    if callable(adder):
+                        adder(len(payload))
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
                 return
-        super().do_GET()
+        if self._reject_if_oversized(self._resolve_static_file()):
+            return
+        try:
+            super().do_GET()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -1362,7 +1553,12 @@ def evaluate_verify_verdict(
     return {"ok": True, "code": "", "reason": "", "verifiedLevel": "interaction_verified"}
 
 
-def start_ephemeral_preview(serve_dir: str | Path) -> tuple[str, http.server.ThreadingHTTPServer]:
+def start_ephemeral_preview(
+    serve_dir: str | Path,
+    *,
+    max_asset_bytes: int | None = None,
+    max_concurrent_requests: int = 32,
+) -> tuple[str, _BoundedPreviewHTTPServer]:
     """Spin up an isolated, ephemeral loopback HTTP server solely for AI background verification.
 
     Never touches or stops the user's running preview session in WebPreviewManager.
@@ -1374,12 +1570,46 @@ def start_ephemeral_preview(serve_dir: str | Path) -> tuple[str, http.server.Thr
         {"log_sink": None, "inject_preview_bridge": False},
     )
     bound_handler = functools.partial(handler_cls, directory=str(root))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bound_handler)
-    server.daemon_threads = True
+    server = _BoundedPreviewHTTPServer(
+        ("127.0.0.1", 0),
+        bound_handler,
+        max_asset_bytes=max_asset_bytes,
+        max_concurrent_requests=max_concurrent_requests,
+    )
     port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    server._gc_thread = thread
     thread.start()
     return f"http://127.0.0.1:{port}/index.html", server
+
+
+def stop_ephemeral_preview(server: Any, *, inflight_timeout: float = 2.0) -> dict[str, Any]:
+    """Deterministically shut down an ephemeral preview server and wait for active requests."""
+    if server is None:
+        return {"ok": True, "bytesServed": 0, "inflightDrained": True}
+    drained = True
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    waiter = getattr(server, "wait_inflight", None)
+    if callable(waiter):
+        try:
+            drained = bool(waiter(timeout=inflight_timeout))
+        except Exception:
+            drained = False
+    try:
+        server.server_close()
+    except Exception:
+        pass
+    thr = getattr(server, "_gc_thread", None)
+    if isinstance(thr, threading.Thread) and thr.is_alive():
+        thr.join(timeout=1.5)
+    return {
+        "ok": True,
+        "bytesServed": int(getattr(server, "bytes_served", 0)),
+        "inflightDrained": drained,
+    }
 
 
 class WebPreviewManager:
@@ -2859,10 +3089,10 @@ class WebPreviewManager:
                 },
             )
             bound_handler = functools.partial(handler_cls, directory=str(root))
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bound_handler)
-            server.daemon_threads = True
+            server = _BoundedPreviewHTTPServer(("127.0.0.1", 0), bound_handler)
             port = int(server.server_address[1])
-            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            server._gc_thread = thread
             thread.start()
             sess = _PreviewSession(
                 project_id=pid,
@@ -3504,10 +3734,14 @@ def verify_web_preview(
     expect: dict[str, str] | None = None,
     observe_selector: str | None = None,
     project_id: str = "",
+    artifact_id: str = "",
     artifact_digest: str = "",
     preview_generation: int = 1,
     expected_artifact_digest: str = "",
     expected_preview_generation: int | None = None,
+    http_port: int | None = None,
+    busy_policy: str = "wait",
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run honest real headless Chromium/Edge verification against a local Web preview URL.
 
@@ -3545,6 +3779,33 @@ def verify_web_preview(
             "error": "No local Chromium/Edge executable found for real browser verification.",
         }
 
+    lease, lease_err = DEFAULT_LEASE_MANAGER.acquire(
+        project_id=project_id,
+        artifact_id=artifact_id,
+        artifact_digest=artifact_digest,
+        timeout_seconds=timeout_seconds,
+        busy_policy=busy_policy,
+        cancel_event=cancel_event,
+    )
+    if lease is None:
+        return {
+            "ok": False,
+            "code": lease_err or "WEB_VERIFY_BUSY",
+            "stage": "web.verify",
+            "phase": "lease",
+            "verifiedLevel": "none",
+            "browserBinary": Path(browser_bin).name,
+            "url": url,
+            "cleanupStatus": "clean",
+            "jsErrors": [],
+            "consoleErrors": [],
+            "error": (
+                "Web verification cancelled before browser launch."
+                if lease_err == "WEB_VERIFY_CANCELLED"
+                else f"Project '{project_id}' already has an active headless verification lease."
+            ),
+        }
+
     requested_key = str(input_key)
     norm_key, key_code, key_vk = _normalize_cdp_key(requested_key)
     target_selector = ""
@@ -3555,47 +3816,136 @@ def verify_web_preview(
     elif observe_selector:
         target_selector = str(observe_selector).strip()
 
+    parsed_port = http_port
+    if parsed_port is None:
+        try:
+            parsed_port = urlsplit(url).port
+        except Exception:
+            parsed_port = None
+
     debug_port = _pick_free_port()
-    tmp_profile = tempfile.mkdtemp(prefix="gc_web_verify_")
+    tmp_profile = tempfile.mkdtemp(prefix=f"gc_web_verify_{lease.verification_id}_")
+    lease.browser_binary = Path(browser_bin).name
+    lease.profile_dir = tmp_profile
+    lease.debug_port = debug_port
+    lease.http_port = parsed_port
     phase = "launch"
-    proc = subprocess.Popen(
-        [
-            browser_bin,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--no-proxy-server",
-            "--disable-background-networking",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-component-update",
-            "--mute-audio",
-            f"--remote-debugging-port={debug_port}",
-            f"--user-data-dir={tmp_profile}",
-            "--window-size=800,600",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    lease.phase = phase
+    stderr_log_path = Path(tmp_profile) / "_edge_stderr.log"
+    stderr_file: Any = None
+    proc: Any = None
     cdp: _MinimalCDPClient | None = None
     no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    result: dict[str, Any] = {}
+
+    def _read_stderr_tail() -> str:
+        if proc is not None and getattr(proc, "stderr", None) is not None:
+            try:
+                raw_err = proc.stderr.read(600)
+                if raw_err:
+                    return raw_err.decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+        try:
+            if stderr_file is not None:
+                stderr_file.flush()
+            if stderr_log_path.is_file():
+                return stderr_log_path.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+        except Exception:
+            pass
+        return ""
+
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            lease.error_code = "WEB_VERIFY_CANCELLED"
+            result = {
+                "ok": False,
+                "code": "WEB_VERIFY_CANCELLED",
+                "stage": "web.verify",
+                "phase": phase,
+                "verifiedLevel": "none",
+                "browserBinary": Path(browser_bin).name,
+                "url": url,
+                "jsErrors": [],
+                "consoleErrors": [],
+                "error": "Headless browser verification cancelled before launch.",
+            }
+            return result
+
+        spawn_t0 = time.perf_counter()
+        try:
+            stderr_file = open(stderr_log_path, "wb")
+        except OSError:
+            stderr_file = subprocess.DEVNULL
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": stderr_file,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(
+            [
+                browser_bin,
+                "--headless=new",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-proxy-server",
+                "--no-service-autorun",
+                "--disable-crash-reporter",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-component-update",
+                "--disable-features=msEdgeAccountConsistency,Translate",
+                "--mute-audio",
+                f"--remote-debugging-port={debug_port}",
+                f"--user-data-dir={tmp_profile}",
+                "--window-size=800,600",
+                "about:blank",
+            ],
+            **popen_kwargs,
+        )
+        lease.browser_spawn_sec = max(0.0, time.perf_counter() - spawn_t0)
+        lease.browser_pid = getattr(proc, "pid", None)
+
         phase = "discover"
+        lease.phase = phase
+        discover_t0 = time.perf_counter()
         ws_url = ""
-        deadline = time.time() + min(10.0, timeout_seconds)
+        deadline = time.time() + min(10.0, float(timeout_seconds))
         while time.time() < deadline:
-            if proc.poll() is not None:
-                stderr_tail = ""
-                try:
-                    raw_err = proc.stderr.read(600) if proc.stderr else b""
-                    stderr_tail = raw_err.decode("utf-8", errors="replace").strip()
-                except Exception:
-                    pass
-                return {
+            if cancel_event is not None and cancel_event.is_set():
+                lease.cdp_discover_sec = max(0.0, time.perf_counter() - discover_t0)
+                lease.error_code = "WEB_VERIFY_CANCELLED"
+                result = {
                     "ok": False,
-                    "code": "PROBE_FAILED",
+                    "code": "WEB_VERIFY_CANCELLED",
+                    "stage": "web.verify",
+                    "phase": phase,
+                    "verifiedLevel": "none",
+                    "browserBinary": Path(browser_bin).name,
+                    "url": url,
+                    "jsErrors": [],
+                    "consoleErrors": [],
+                    "error": "Headless browser verification cancelled during discover.",
+                }
+                return result
+            if proc.poll() is not None:
+                lease.cdp_discover_sec = max(0.0, time.perf_counter() - discover_t0)
+                lease.browser_exit_code = int(proc.returncode) if isinstance(proc.returncode, int) else None
+                lease.error_code = "BROWSER_EXITED_EARLY"
+                stderr_tail = _read_stderr_tail()
+                result = {
+                    "ok": False,
+                    "code": "BROWSER_EXITED_EARLY",
                     "stage": "web.verify",
                     "phase": phase,
                     "verifiedLevel": "none",
@@ -3605,6 +3955,7 @@ def verify_web_preview(
                     "consoleErrors": [],
                     "error": f"Headless browser exited early (code={proc.returncode}) at phase '{phase}': {stderr_tail[:240]}",
                 }
+                return result
             try:
                 with no_proxy_opener.open(f"http://{_LOOPBACK_HOSTS[0]}:{debug_port}/json", timeout=1.0) as resp:
                     targets = json.loads(resp.read().decode("utf-8"))
@@ -3615,11 +3966,13 @@ def verify_web_preview(
                 if ws_url:
                     break
             except Exception:
-                time.sleep(0.15)
+                time.sleep(0.1)
+        lease.cdp_discover_sec = max(0.0, time.perf_counter() - discover_t0)
         if not ws_url:
-            return {
+            lease.error_code = "CDP_TARGET_MISSING"
+            result = {
                 "ok": False,
-                "code": "PROBE_FAILED",
+                "code": "CDP_TARGET_MISSING",
                 "stage": "web.verify",
                 "phase": phase,
                 "verifiedLevel": "none",
@@ -3629,17 +3982,23 @@ def verify_web_preview(
                 "consoleErrors": [],
                 "error": "Headless browser failed to expose CDP page target.",
             }
+            return result
 
         phase = "connect"
+        lease.phase = phase
         call_to = max(8.0, min(20.0, float(timeout_seconds)))
         cdp = _MinimalCDPClient(ws_url, timeout=call_to)
         cdp.call("Page.enable", timeout=call_to)
         cdp.call("Runtime.enable", timeout=call_to)
         cdp.call("Log.enable", timeout=call_to)
         phase = "navigate"
+        lease.phase = phase
+        nav_t0 = time.perf_counter()
         cdp.call("Page.navigate", {"url": url}, timeout=call_to)
         phase = "evaluate"
+        lease.phase = phase
         cdp.drain_events(0.7)
+        lease.page_load_sec = max(0.0, time.perf_counter() - nav_t0)
 
         selector_json = json.dumps(target_selector)
         attr_json = json.dumps(target_attr)
@@ -4179,7 +4538,9 @@ def verify_web_preview(
             "orientation": "landscape",
         }
 
-        return {
+        lease.error_code = err_code or None
+        lease.first_interaction_sec = max(0.0, time.time() - lease.started_at) if passed else 0.0
+        result = {
             "ok": passed,
             "code": err_code,
             "reason": str(verdict.get("reason") or ""),
@@ -4264,10 +4625,28 @@ def verify_web_preview(
                 )
             ),
         }
-    except (TimeoutError, socket.timeout, OSError, RuntimeError, EOFError) as exc:
-        return {
+        return result
+    except MemoryError as exc:
+        lease.error_code = "BROWSER_RESOURCE_EXHAUSTED"
+        result = {
             "ok": False,
-            "code": "PROBE_TIMEOUT" if isinstance(exc, (TimeoutError, socket.timeout)) else "PROBE_FAILED",
+            "code": "BROWSER_RESOURCE_EXHAUSTED",
+            "stage": "web.verify",
+            "phase": phase,
+            "verifiedLevel": "none",
+            "browserBinary": Path(browser_bin).name,
+            "url": url,
+            "jsErrors": [],
+            "consoleErrors": [],
+            "error": f"Headless browser verification exhausted memory at phase '{phase}': {exc}",
+        }
+        return result
+    except (TimeoutError, socket.timeout, OSError, RuntimeError, EOFError) as exc:
+        code = "BROWSER_TIMEOUT" if isinstance(exc, (TimeoutError, socket.timeout)) else "PROBE_FAILED"
+        lease.error_code = code
+        result = {
+            "ok": False,
+            "code": code,
             "stage": "web.verify",
             "phase": phase,
             "verifiedLevel": "none",
@@ -4277,21 +4656,57 @@ def verify_web_preview(
             "consoleErrors": [],
             "error": f"Headless browser verification failed at phase '{phase}': {exc}",
         }
+        return result
     finally:
+        cleanup_t0 = time.perf_counter()
+        cdp_ok = True
         if cdp is not None:
-            cdp.close()
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except Exception:
             try:
-                proc.kill()
-                proc.wait(timeout=2)
+                cdp.close()
+            except Exception:
+                cdp_ok = False
+        proc_ok = True
+        if proc is not None:
+            try:
+                term_res = _terminate_process_tree(proc)
+                if isinstance(term_res, tuple) and len(term_res) == 2:
+                    proc_ok, rc_out = bool(term_res[0]), term_res[1]
+                    if lease.browser_exit_code is None and isinstance(rc_out, int):
+                        lease.browser_exit_code = rc_out
+                else:
+                    polled = proc.poll() if hasattr(proc, "poll") else 0
+                    proc_ok = polled is not None
+                    if lease.browser_exit_code is None and isinstance(polled, int):
+                        lease.browser_exit_code = polled
+            except Exception:
+                proc_ok = False
+            try:
+                if getattr(proc, "stderr", None) is not None:
+                    proc.stderr.close()
             except Exception:
                 pass
-        try:
-            if proc.stderr is not None:
-                proc.stderr.close()
-        except Exception:
-            pass
-        shutil.rmtree(tmp_profile, ignore_errors=True)
+        if stderr_file not in (None, subprocess.DEVNULL):
+            try:
+                stderr_file.close()
+            except Exception:
+                pass
+        prof_ok, prof_err = cleanup_profile_dir(tmp_profile)
+        lease.cleanup_sec = max(0.0, time.perf_counter() - cleanup_t0)
+        lease.cleanup_details = {
+            "cdpClosed": cdp_ok,
+            "browserStopped": proc_ok,
+            "profileRemoved": prof_ok,
+            **({"profileError": prof_err} if prof_err else {}),
+        }
+        lease.cleanup_status = "clean" if (cdp_ok and proc_ok and prof_ok) else ("partial" if (cdp_ok or proc_ok or prof_ok) else "failed")
+        DEFAULT_LEASE_MANAGER.release(lease)
+        if isinstance(result, dict):
+            meta = lease.to_metadata()
+            for k, v in meta.items():
+                if k not in result or result[k] in ("", None):
+                    result[k] = v
+            result["cleanupStatus"] = lease.cleanup_status
+            result["cleanupDetails"] = dict(lease.cleanup_details)
+            result["browserExitCode"] = lease.browser_exit_code
+            result["verificationId"] = lease.verification_id
+            result["leaseId"] = lease.lease_id

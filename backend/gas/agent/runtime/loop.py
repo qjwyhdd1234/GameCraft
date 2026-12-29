@@ -3147,6 +3147,16 @@ async def run(agent, req):
         elif tname == "web.input":
             _record_user_preview(turn_tel, res, ledger_web.get("latestVerify"))
         elif tname == "web.verify":
+            turn_tel.record_web_verification(
+                verification_id=str(res.get("verificationId") or "") or None,
+                result=str(res.get("verifiedLevel") or ("interaction_verified" if res.get("ok") else "none")),
+                error_code=str(res.get("errorCode") or res.get("code") or "") or None,
+                browser_exit_code=res.get("browserExitCode") if isinstance(res.get("browserExitCode"), int) else None,
+                cleanup_status=str(res.get("cleanupStatus") or "") or None,
+                browser_spawn_sec=res.get("browserSpawnSec") if isinstance(res.get("browserSpawnSec"), (int, float)) else None,
+                cdp_discover_sec=res.get("cdpDiscoverSec") if isinstance(res.get("cdpDiscoverSec"), (int, float)) else None,
+                ok=bool(res.get("ok")),
+            )
             if res.get("artifactId") and not (targs or {}).get("artifactId") and first_build_sec is None:
                 first_build_sec = now_rel
                 turn_tel.mark_milestone("build")
@@ -5472,6 +5482,14 @@ async def run(agent, req):
         "postRejectToolCalls": post_reject_tool_calls,
         "postRejectKnownTokens": post_reject_tokens_out,
         "cacheReadStatus": metrics.get("cacheReadStatus") or turn_tel_summary.get("cacheReadStatus") or "unknown",
+        "verificationAttempted": turn_tel_summary.get("verificationAttempted", False),
+        "verificationId": turn_tel_summary.get("verificationId"),
+        "verificationResult": turn_tel_summary.get("verificationResult"),
+        "verificationErrorCode": turn_tel_summary.get("verificationErrorCode"),
+        "browserExitCode": turn_tel_summary.get("browserExitCode"),
+        "cleanupStatus": turn_tel_summary.get("cleanupStatus"),
+        "browserSpawnSec": turn_tel_summary.get("browserSpawnSec"),
+        "cdpDiscoverSec": turn_tel_summary.get("cdpDiscoverSec"),
     }
     metrics.update(
         validResponses=valid,

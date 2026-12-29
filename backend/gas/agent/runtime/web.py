@@ -17,7 +17,7 @@ from ...engines.web import (
     verify_web_preview,
 )
 from ...engines.web.builder import verify_artifact_integrity
-from ...engines.web.preview import start_ephemeral_preview
+from ...engines.web.preview import start_ephemeral_preview, stop_ephemeral_preview
 from .g0_contracts import ScopeRef, make_error, make_receipt
 
 _PREVIEW_MGR = WebPreviewManager()
@@ -394,6 +394,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         ephemeral_url, ephemeral_srv = await asyncio.to_thread(start_ephemeral_preview, serve_dir)
         exp_gen_raw = args.get("expectedPreviewGeneration")
         exp_gen = int(exp_gen_raw) if isinstance(exp_gen_raw, int) and not isinstance(exp_gen_raw, bool) else None
+        cancel_ev = threading.Event()
         try:
             ver = await asyncio.to_thread(
                 verify_web_preview,
@@ -405,11 +406,15 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 expect=args.get("expect"),
                 observe_selector=args.get("observeSelector"),
                 project_id=pid,
+                artifact_id=artifact_id,
                 artifact_digest=artifact_digest,
                 preview_generation=1,
                 expected_artifact_digest=str(args.get("expectedArtifactDigest") or "").strip(),
                 expected_preview_generation=exp_gen,
+                http_port=int(ephemeral_srv.server_address[1]),
+                cancel_event=cancel_ev,
             )
+            ver["resourceBytes"] = int(getattr(ephemeral_srv, "bytes_served", ver.get("resourceBytes") or 0))
             ev_refs = [ver["screenshotPath"]] if ver.get("screenshotPath") else []
             if ev_refs and ctx.get("dataDir") and ctx.get("sessionId") and ctx.get("runId"):
                 from .evidence import save_screenshot_evidence
@@ -449,15 +454,11 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                     else f"真实浏览器验证未通过（{ver.get('verifiedLevel')}）：{ver.get('error', '')}"
                 ),
             )
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
         finally:
-            def _stop_ephemeral() -> None:
-                try:
-                    ephemeral_srv.shutdown()
-                    ephemeral_srv.server_close()
-                except Exception:
-                    pass
-
-            await asyncio.to_thread(_stop_ephemeral)
+            await asyncio.to_thread(stop_ephemeral_preview, ephemeral_srv)
 
     if name == "web.export":
         res = export_web_project(root, artifact_id=str(args.get("artifactId") or "").strip(), project_id=pid)

@@ -211,6 +211,44 @@ class TurnTelemetry:
         self.extra_model_round_trips: int = 0
         self.error_category: str | None = None
         self.stage_ms: dict[str, float | None] = {k: None for k in _R1_STAGE_KEYS}
+        # W2 Web verification telemetry fields
+        self.verification_attempted: bool = False
+        self.verification_id: str | None = None
+        self.verification_result: str | None = None
+        self.verification_error_code: str | None = None
+        self.browser_exit_code: int | None = None
+        self.cleanup_status: str | None = None
+        self.browser_spawn_sec: float | None = None
+        self.cdp_discover_sec: float | None = None
+
+    def record_web_verification(
+        self,
+        *,
+        verification_id: str | None = None,
+        result: str | None = None,
+        error_code: str | None = None,
+        browser_exit_code: int | None = None,
+        cleanup_status: str | None = None,
+        browser_spawn_sec: float | None = None,
+        cdp_discover_sec: float | None = None,
+        ok: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.verification_attempted = True
+        if verification_id:
+            self.verification_id = str(verification_id)[:64]
+        if result:
+            self.verification_result = str(result)[:64]
+        self.verification_error_code = None if ok else (str(error_code)[:64] if error_code else None)
+        if isinstance(browser_exit_code, int) and not isinstance(browser_exit_code, bool):
+            self.browser_exit_code = browser_exit_code
+        if cleanup_status:
+            self.cleanup_status = str(cleanup_status)[:32]
+        if isinstance(browser_spawn_sec, (int, float)) and not isinstance(browser_spawn_sec, bool):
+            self.browser_spawn_sec = round(max(0.0, float(browser_spawn_sec)), 4)
+        if isinstance(cdp_discover_sec, (int, float)) and not isinstance(cdp_discover_sec, bool):
+            self.cdp_discover_sec = round(max(0.0, float(cdp_discover_sec)), 4)
 
     def record_model_binding(
         self,
@@ -629,6 +667,14 @@ class TurnTelemetry:
             "firstTextEmittedMs": events_ms.get("firstModelText"),
             "extraModelRoundTrips": self.extra_model_round_trips,
             "errorCategory": self.error_category,
+            "verificationAttempted": self.verification_attempted,
+            "verificationId": self.verification_id,
+            "verificationResult": self.verification_result,
+            "verificationErrorCode": self.verification_error_code,
+            "browserExitCode": self.browser_exit_code,
+            "cleanupStatus": self.cleanup_status,
+            "browserSpawnSec": self.browser_spawn_sec,
+            "cdpDiscoverSec": self.cdp_discover_sec,
             "stageMs": dict(self.stage_ms),
             **self.stage_ms,
         }
