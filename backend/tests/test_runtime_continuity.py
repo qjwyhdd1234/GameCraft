@@ -89,6 +89,38 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         base.V01012DesktopJourneyAcceptanceTests.setUp(self)
 
+    async def test_read_only_backlog_keeps_recent_correction_without_charging_a_summary(self):
+        for i in range(102):
+            self.db.add_message(self.sid_a,"user" if i%2==0 else "assistant",
+                                f"note_{i:03} " + "long text "*18)
+        self.db.upsert_session_memory(session_id=self.sid_a, project_id=self.pid_a,
+                                      summary_md="original decision", facts={}, compacted_count=10)
+        checkpoint = self.db.get_session_memory(self.sid_a)
+        requests = []
+        async def answer(system, prompt, images=(), **kwargs):
+            data = json.loads(prompt)
+            requests.append(data)
+            value = ({"summary":"automatic","keep":[1]} if "compactSource" in data
+                     else base._finish("ok","answer"))
+            return {"text":json.dumps(value)}
+        self.ask_mock.side_effect = answer
+        for mode, preview in [("ask",False),("agent",True)]:
+            start = len(requests)
+            result = await self.agent.run_turn(session_id=self.sid_a, mode=mode, preview_only=preview,
+                                               user_text="look up previous decision", allow_studio=False)
+            self.assertTrue(result["ok"])
+            self.assertEqual(len(requests)-start,1)
+            memory = requests[-1]["memory"]
+            self.assertIn("original decision",memory)
+            self.assertIn("note_010",memory)
+            self.assertIn("note_094",memory)
+            self.assertLessEqual(len(memory),1600)
+            self.assertEqual(self.db.get_session_memory(self.sid_a),checkpoint)
+            self.assertFalse(result["workflow"]["memoryCompacted"])
+        await self.agent.run_turn(session_id=self.sid_a,mode="agent",allow_studio=False,user_text="continue")
+        self.assertTrue(any("compactSource" in p for p in requests))
+        self.assertEqual(self.db.get_session_memory(self.sid_a)["compacted_count"],58)
+
     async def test_hundred_turns_restart_recall_first_middle_and_latest(self):
         from gas.agent.runtime import tools
         from gas.agent.runtime.loop import summarize

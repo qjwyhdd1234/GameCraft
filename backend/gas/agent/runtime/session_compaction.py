@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from ...db import StudioDB
 from ...memory.store import build_auto_memory_projection
+from .authz import is_read_only
 from .context_budget import estimate_tokens_conservative, preserve_history_turn_bounds
 from .contracts import encode
 from .provider_contracts import strip_sensitive_payload
@@ -55,8 +56,13 @@ def _snapshot(db, ctx, current, threshold, pressure):
         if total <= _TAIL + start:
             return None
         end = min(total - _TAIL, start + 48)
-        rows = _rows(con, sid, start, end-start)
         previous = old["summary_md"] if old else ""
+        if is_read_only(ctx) and not pressure and end < total - _TAIL:
+            # A bounded noncontiguous view cannot advance a prefix checkpoint.
+            # Include the most recent pre-tail corrections even on a big backlog.
+            recent = total - _TAIL - 46
+            return ("preview", _rows(con, sid, start, 2) + _rows(con, sid, recent, 46), previous)
+        rows = _rows(con, sid, start, end-start)
     if total - start < threshold and not pressure:
         # Bridge the interval between the last checkpoint and the six verbatim turns.
         return ("gap", rows, previous)
@@ -193,6 +199,12 @@ async def advance(agent, ctx, req, current, client, policy, acc, emit, status, a
     compact_text = previous or "早期对话片段，仅作历史参考，以最新用户要求和实际回读为准。"
     compact_text += "\n" + "\n".join(row["role"] + " | " + row["text"] for row in source)
     fits = len(compact_text) <= 1500 and all(row[3] <= 520 for row in rows)
+    if kind == "preview" or (not fits and not pressure and is_read_only(ctx)):
+        # A read-only turn can consult session.history. Leave the full prefix
+        # available for the next editing turn rather than pay for a second call.
+        ctx["_compaction"] = dict(mode="local_view", installed=False, items=len(rows),
+                                  reason="read_only", requests=0, modelMs=0)
+        return _render(previous, source) if source else None
     if kind == "gap":
         if fits:
             return compact_text
