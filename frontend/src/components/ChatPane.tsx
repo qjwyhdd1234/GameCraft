@@ -31,8 +31,6 @@ import {
   Sparkles,
   Square,
   Terminal,
-  SquareTerminal,
-  ThumbsUp,
   Undo2,
   Users,
   Wand2,
@@ -64,7 +62,6 @@ import type {
   LiveToolItem,
   ModelCatalogGroup,
   ModelTurnLiveState,
-  ModelCommentary,
   QuestionCard,
   QuestionCardOption,
   SearchFileItem,
@@ -93,6 +90,12 @@ import {
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 import { ChatQuestionCard, QuestionCardHistoryTag } from "./ChatQuestionCard";
 import { pickNextCreativeIdea } from "./creativeIdeas";
+import {
+  AgentModelUpdates,
+  AgentTurnActivity,
+  AgentTurnHistory,
+  summarizeToolDiffStats,
+} from "./AgentTimeline";
 
 interface Props {
   projectId: string;
@@ -237,12 +240,6 @@ const webActions: Record<string, string> = {
   status: "检查试玩状态", logs: "读取运行日志", observe_frame: "查看游戏画面",
   input: "测试游戏操作", verify: "验证游戏操作", export: "导出游戏包",
 };
-function toolCaption(item: { tool: string; detail?: string }) {
-  const detail = item.detail?.trim();
-  if (/^web[._]/i.test(item.tool)) return describeToolAction(item.tool).label;
-  return detail && detail !== item.tool && !/\b(?:web[._]|user_preview\b)/i.test(detail)
-    ? detail : describeToolAction(item.tool).label;
-}
 
 function describeToolAction(rawTool: string): { label: string; icon: React.ReactNode } {
   const t = (rawTool || "").trim();
@@ -308,31 +305,6 @@ function describeToolAction(rawTool: string): { label: string; icon: React.React
   if (low.startsWith("build_")) return { label: "同步构建进度", icon: <Wand2 size={11} /> };
   if (low.startsWith("studio_")) return { label: "操作 Studio", icon: <Zap size={11} /> };
   return { label: /^[a-z0-9]+[._]/i.test(t) ? "执行操作" : t || "执行操作", icon: <Terminal size={11} /> };
-}
-
-function summarizeToolOutput(raw?: string): string {
-  const s = (raw || "").trim();
-  if (!s) return "";
-  if (s.startsWith("{") && s.endsWith("}")) {
-    try {
-      const obj = JSON.parse(s);
-      if (typeof obj?.error === "string" && obj.error.trim()) return obj.error.trim().slice(0, 140);
-      if (typeof obj?.summary === "string" && obj.summary.trim()) return obj.summary.trim().slice(0, 140);
-      if (typeof obj?.result === "string" && obj.result.trim() && !/\b(web[._]|user_preview\b)/i.test(obj.result)) return obj.result.trim().slice(0, 140);
-      if (obj?.saved === true) return "已保存";
-      if (obj?.visionAttached === true) {
-        const cnt = typeof obj?.object_count === "number" ? ` · ${obj.object_count} 对象` : "";
-        return `画面已回传视觉上下文${cnt}`;
-      }
-      if (obj?.mutated === true) return "已写入场景改动";
-      if (obj?.mutated === false) return "只读查询完成";
-      if (obj?.ok === true) return "执行完成";
-    } catch {
-      // fall through
-    }
-  }
-  if (/\b(web[._]|user_preview\b)/i.test(s)) return "";
-  return s.length > 140 ? `${s.slice(0, 140)}…` : s;
 }
 
 function fmtTokens(n: number | undefined | null): string {
@@ -528,286 +500,6 @@ function DecisionCard({
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-function cleanStepDetail(label: string, detail?: string, summary?: string): string {
-  let text = (detail || summarizeToolOutput(summary) || "").trim();
-  if (!text) return "";
-  // Strip repeated leading label (handles accidental double-prefixed MCP step text)
-  const cleanLabel = (label || "").trim();
-  if (cleanLabel) {
-    for (let i = 0; i < 2; i++) {
-      if (text.startsWith(cleanLabel)) {
-        text = text.slice(cleanLabel.length).replace(/^[\s·:：-]+/, "").trim();
-      } else {
-        break;
-      }
-    }
-  }
-  // Unwrap clean parenthesized notes like "(current)" or "（只读查询）"
-  const parenMatch = text.match(/^[（(]([^()（）]{1,40})[）)]$/);
-  if (parenMatch) {
-    text = parenMatch[1].trim();
-  }
-  if (text.toLowerCase() === "current") return "当前视角";
-  return text;
-}
-
-// Shared by the live conversation and the saved, expandable timeline.
-function actionCaption(group: (LiveToolItem | ToolEventItem)[]) {
-  const failed = group.filter(a => "status" in a ? a.status === "err" : !a.ok).length;
-  const item = group[0];
-  if (!item) return "";
-  if (group.length > 1) {
-    return failed ? group.length + " 项操作，" + failed + " 项未通过" : "已完成 " + group.length + " 项操作";
-  }
-  const label = toolCaption(item);
-  if (failed) return label + "未通过";
-  switch (item.tool) {
-    case "project.read": case "project.read_range": case "project.read_many": return "已读取项目文件";
-    case "project.patch": case "project.replace_file": return "已编辑项目文件";
-    case "project.create": return "已创建项目文件";
-    case "project.list": return "已查看项目目录";
-    case "project.search": return "已搜索项目文件";
-    default: return "已执行 · " + label;
-  }
-}
-
-function TurnActivity({ label, state, actions, model }: {
-  label: string; state: ModelTurnLiveState | null; actions: LiveToolItem[]; model: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const regionId = React.useId();
-  if (!label && !open) return null;
-  if (label === "正在停止") return <div className="gc-turn-activity" role="status" data-testid="turn-activity">{label}</div>;
-  // Only user-visible commentary and host tool events enter the disclosure.
-  // A connection event is not an explanation of what the model is thinking.
-  const rows: React.ReactNode[] = [];
-  if (open) {
-    const steps = [...actions];
-    const unmatched = actions.filter(a => a.status === "running");
-    for (const call of state?.activeModelTools ?? []) {
-      const index = unmatched.findIndex(a => a.id === call.id || a.tool === call.name);
-      if (index >= 0) unmatched.splice(index, 1);
-      else steps.push({id:call.id, tool:call.name, status:"running"});
-    }
-    let cursor = 0;
-    const appendActions = (end: number) => {
-      while (cursor < Math.min(steps.length, end)) {
-        const a = steps[cursor++];
-        const status = a.status === "running" ? "进行中" : a.status === "ok" ? "完成" : "未通过";
-        const summary = a.summary && summarizeToolOutput(sanitizeModelStreamDelta(a.summary));
-        rows.push(<li key={"action-" + (a.id || cursor)} className={"gc-step-" + a.status}>
-          <div><strong>{sanitizeModelStreamDelta(toolCaption(a))}</strong>
-            <small>{status}{a.duration_sec != null && " · " + fmtDuration(a.duration_sec)}</small></div>
-          {summary && <p>{summary}</p>}
-        </li>);
-      }
-    };
-    for (const note of state?.modelCommentary ?? []) {
-      if (Number.isSafeInteger(note.afterTools)) appendActions(note.afterTools ?? 0);
-      const text = sanitizeModelStreamDelta(note.text);
-      if (text) rows.push(<li key={"note-" + note.step} className="gc-step-note">{text}</li>);
-    }
-    appendActions(steps.length);
-  }
-  return <div className="gc-activity-disclosure">
-    <button type="button" className="gc-turn-activity" data-testid="turn-activity"
-      aria-expanded={open} aria-controls={open ? regionId : undefined} onClick={() => setOpen(v => !v)}>
-      {label === "正在执行" && <SquareTerminal size={15} aria-hidden="true" />}
-      <span>{label || "本轮步骤"}</span>
-      {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-    </button>
-    {open && <section id={regionId} data-testid="activity-steps" className="gc-step-list" aria-label="本轮步骤">
-      {model && <header>{model}</header>}
-      {rows.length ? <ol>{rows}</ol> : <p>尚无公开步骤。模型发出说明或调用工具后会在这里显示。</p>}
-    </section>}
-  </div>;
-}
-
-function ModelUpdates({ notes, actions = [], live = false }: {
-  notes?: ModelCommentary[]; actions?: (LiveToolItem | ToolEventItem)[]; live?: boolean;
-}) {
-  const lines = Array.isArray(notes) ? notes : [];
-  if (!lines.length && !(live && actions.length)) return null;
-  const blocks: React.ReactNode[] = [];
-  let offset = 0;
-  function showActions(until: number) {
-    if (until <= offset) return;
-    const group = actions.slice(offset, until);
-    const active = group.some(a => "status" in a && a.status === "running");
-    // The single activity line owns in-flight tools, including parallel batches.
-    if (live && active) { offset = until; return; }
-    blocks.push(
-      <details key={`tools-${offset}`} className="gc-inline-actions">
-        <summary><SquareTerminal size={15} aria-hidden="true" />{actionCaption(group)}</summary>
-        {group.map((item, i) => {
-          const state = "status" in item ? item.status : item.ok ? "ok" : "err";
-          return <div key={i}>
-            <span>{state === "running" ? "进行中" : state === "ok" ? "完成" : "未通过"} · {toolCaption(item)}</span>
-            {item.summary && <span>{sanitizeModelStreamDelta(summarizeToolOutput(item.summary))}</span>}
-          </div>;
-        })}
-      </details>
-    );
-    offset = until;
-  }
-  for (const note of lines) {
-    if (typeof note?.text !== "string") continue;
-    if (Number.isSafeInteger(note.afterTools)) showActions(Math.min(actions.length, note.afterTools ?? 0));
-    blocks.push(<p key={note.step}>{sanitizeModelStreamDelta(note.text)}</p>);
-  }
-  showActions(actions.length);
-  if (!blocks.length) return null;
-  return (
-    <div className="gc-model-updates" aria-live={live ? "polite" : "off"} aria-relevant="additions"
-      data-testid="model-updates">
-      {blocks}
-    </div>
-  );
-}
-
-function TurnHistory({ message, sync }: { message: ChatMessage; sync?: boolean }) {
-  const notes = message.meta?.modelCommentary;
-  const events = message.tool_events ?? [];
-  const seconds = (message.meta?.metrics ?? message.meta?.workflow?.metrics)?.durationSec;
-  const duration = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? "用时 " + fmtDuration(seconds) : "";
-  if (!notes?.length) {
-    return events.length ? <ToolTimeline events={events} duration={duration} titlePrefix={sync ? "Gemini 网页同步" : ""} /> : null;
-  }
-  if (!message.content.trim() && !events.length) return <ModelUpdates notes={notes} />;
-  return (
-    <details className="gc-turn-history">
-      <summary>
-        <span>{events.length ? "执行了 " + events.length + " 项操作" : "查看过程"}</span>
-        {duration && <span>{duration}</span>}
-        <ChevronRight size={14} aria-hidden />
-      </summary>
-      <ModelUpdates notes={notes} actions={events} />
-    </details>
-  );
-}
-
-function ToolTimeline({
-  events,
-  defaultOpen = false,
-  titlePrefix = "",
-  duration,
-}: {
-  duration?: string;
-  events: ToolEventItem[];
-  defaultOpen?: boolean;
-  titlePrefix?: string;
-}) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [showAll, setShowAll] = useState(false);
-  const [expandedStep, setExpandedStep] = useState<number | null>(null);
-  const [copiedStep, setCopiedStep] = useState<number | null>(null);
-
-  useEffect(() => {
-    if (defaultOpen) setOpen(true);
-  }, [defaultOpen]);
-
-  const totalToolSec = events.reduce((acc, e) => acc + (typeof e.duration_sec === "number" ? e.duration_sec : 0), 0);
-  const maxVisible = 6;
-  const hiddenCount = !showAll && events.length > maxVisible ? events.length - maxVisible : 0;
-  const visibleSlice = hiddenCount > 0 ? events.slice(hiddenCount) : events;
-
-  return (
-    <div className={`ag-activity ${open ? "open" : ""}`}>
-      <button type="button" className="ag-activity-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-        <SquareTerminal size={15} aria-hidden="true" />
-        <span>{titlePrefix && titlePrefix + " · "}{actionCaption(events)}</span>
-        {duration && <span className="ag-activity-meta">{duration}</span>}
-        {open && totalToolSec > 0 && <span className="ag-activity-meta">工具合计 {fmtDuration(totalToolSec)}</span>}
-        {open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
-      </button>
-      <div className={`tool-timeline-collapse ${open ? "open" : ""}`}>
-        <div>
-          <div className="ag-step-rail">
-            {hiddenCount > 0 && (
-              <button
-                type="button"
-                className="ag-live-more"
-                style={{ marginLeft: 24, marginBottom: 2 }}
-                onClick={() => setShowAll(true)}
-              >
-                展开更早的 {hiddenCount} 步（共 {events.length} 步）
-              </button>
-            )}
-            {showAll && events.length > maxVisible && (
-              <button
-                type="button"
-                className="ag-live-more"
-                style={{ marginLeft: 24, marginBottom: 2 }}
-                onClick={() => setShowAll(false)}
-              >
-                收起更早步骤，仅看最近 {maxVisible} 步
-              </button>
-            )}
-            {visibleSlice.map((te, idxInSlice) => {
-              const realIdx = hiddenCount + idxInSlice;
-              const meta = describeToolAction(te.tool);
-              const hasRaw = Boolean(te.summary && te.summary.trim());
-              const isExp = expandedStep === realIdx;
-              const secondaryText = cleanStepDetail(meta.label, te.detail, te.summary);
-              return (
-                <div key={realIdx} className={`ag-step-row ${te.ok ? "ok" : "err"}`}>
-                  <div
-                    className={`ag-step-main ${hasRaw ? "is-clickable" : ""}`}
-                    onClick={() => hasRaw && setExpandedStep(isExp ? null : realIdx)}
-                  >
-                    <span className={`ag-step-dot ${te.ok ? "ok" : "err"}`}>
-                      {te.ok ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
-                    </span>
-                    <span className="ag-step-ico">{meta.icon}</span>
-                    <span className="ag-step-label">{meta.label}</span>
-                    {secondaryText && (
-                      <span className="ag-step-detail mono" title={secondaryText}>
-                        {secondaryText}
-                      </span>
-                    )}
-                    {typeof te.duration_sec === "number" && (
-                      <span className="ag-step-dur mono">{fmtDuration(te.duration_sec)}</span>
-                    )}
-                  </div>
-                  {isExp && hasRaw && (
-                    <div className="ag-step-raw-box">
-                      <div className="ag-step-raw-head">
-                        <span className="mono">{te.tool || "输出详情"}</span>
-                        <div className="ag-step-raw-acts">
-                          <button
-                            type="button"
-                            className="ag-step-raw-btn"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(te.summary || "").catch(() => {});
-                              setCopiedStep(realIdx);
-                              window.setTimeout(() => setCopiedStep((cur) => (cur === realIdx ? null : cur)), 1300);
-                            }}
-                          >
-                            {copiedStep === realIdx ? <Check size={10} color="var(--green)" /> : <Copy size={10} />}
-                            <span>{copiedStep === realIdx ? "已复制" : "复制"}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="ag-step-raw-btn"
-                            onClick={() => setExpandedStep(null)}
-                          >
-                            收起
-                          </button>
-                        </div>
-                      </div>
-                      <pre className="ag-step-raw">{te.summary}</pre>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </div>
     </div>
   );
 }
@@ -1061,7 +753,6 @@ export const ChatPane: React.FC<Props> = ({
   };
   const [showAdvancedBar, setShowAdvancedBar] = useState(false);
   const [expandedUserMsgs, setExpandedUserMsgs] = useState<Record<string, boolean>>({});
-  const [dismissedDecisionIds, setDismissedDecisionIds] = useState<Record<string, boolean>>({});
   const [asideByCardId, setAsideByCardId] = useState<Record<string, boolean>>({});
   const [submittingCardOptId, setSubmittingCardOptId] = useState<string | null>(null);
   const submittingCardRef = useRef(false);
@@ -2843,7 +2534,7 @@ export const ChatPane: React.FC<Props> = ({
             );
           })() : m.role === "system" ? (
             <React.Fragment key={entryKey}>
-              <TurnHistory message={m} />
+              <AgentTurnHistory message={m} onClickFileLink={handleFileLinkClick} />
               <div
                 ref={(el) => { msgNodeMapRef.current[entryKey] = el; }}
                 data-testid="system-message-card"
@@ -2861,7 +2552,7 @@ export const ChatPane: React.FC<Props> = ({
               }}
               className={`msg-block assistant ag-assistant-msg ${flashedAnchorKey === entryKey ? "dc-jump-flash" : ""}`}
             >
-              <TurnHistory message={m} sync={isPureMcpSync} />
+              <AgentTurnHistory message={m} sync={isPureMcpSync} onClickFileLink={handleFileLinkClick} />
 
               {m.meta?.deliverable && (() => {
                 const d = m.meta.deliverable!;
@@ -2883,71 +2574,63 @@ export const ChatPane: React.FC<Props> = ({
                   <div
                     className={`dc-deliverable-card ${isInvalid ? "is-invalid" : isSavedUnbound ? "is-saved-unbound" : "is-ready"}`}
                     data-testid="deliverable-card"
-                    style={{
-                      border: `1px solid ${isInvalid ? "rgba(248,113,113,0.45)" : isSavedUnbound ? "rgba(245,158,11,0.45)" : "rgba(56,189,248,0.35)"}`,
-                      background: isInvalid ? "rgba(248,113,113,0.08)" : isSavedUnbound ? "rgba(245,158,11,0.09)" : "rgba(56,189,248,0.08)",
-                      borderRadius: 10,
-                      padding: 10,
-                      marginBottom: 8,
-                      display: "grid",
-                      gap: 8,
-                    }}
                   >
-                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                    <div className="dc-deliverable-head">
                       {previewSrc && (
                         <img
+                          className="dc-deliverable-thumb"
                           src={previewSrc}
                           alt={`${d.name} 预览`}
-                          style={{ width: 76, height: 58, objectFit: "cover", borderRadius: 6, flexShrink: 0 }}
                         />
                       )}
-                      <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 4 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 13 }}>{d.name}</strong>
+                      <div className="dc-deliverable-body">
+                        <div className="dc-deliverable-title-row">
+                          <strong className="dc-deliverable-title">{d.name}</strong>
                           {isSavedUnbound && (
                             <span
-                              className="gc-asset-chip"
+                              className="gc-asset-chip is-warning"
                               data-testid="deliverable-saved-unbound-badge"
-                              style={{ fontSize: 10, color: "var(--amber, #fbbf24)", borderColor: "rgba(245,158,11,0.45)" }}
                             >
                               草稿已保存，画布连接失败
                             </span>
                           )}
                           {!isInvalid && !isSavedUnbound && (
-                            <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                            <span className="gc-asset-chip">
                               {d.previewType === "interactive_3d" ? "3D 交互预览" : "图片预览"}
                             </span>
                           )}
                           {isEditableDraft && (
-                            <span className="gc-asset-chip" style={{ fontSize: 10 }}>
+                            <span className="gc-asset-chip">
                               可编辑模型草稿
                             </span>
                           )}
-                          {canCaptureStudio && <span className="gc-asset-chip" style={{ fontSize: 10 }}>
-                            {d.placedInStudio ? "已投放 Studio" : "未投放 Studio"}
-                          </span>}
+                          {canCaptureStudio && (
+                            <span className="gc-asset-chip">
+                              {d.placedInStudio ? "已投放 Studio" : "未投放 Studio"}
+                            </span>
+                          )}
                           {criticSkipped && (
-                            <span className="gc-asset-chip" data-testid="critic-skipped-badge" style={{ fontSize: 10 }}>
+                            <span className="gc-asset-chip" data-testid="critic-skipped-badge">
                               独立评审跳过
                             </span>
                           )}
                         </div>
                         {statsParts.length > 0 && (
-                          <div style={{ fontSize: 11, opacity: 0.78 }}>{statsParts.join(" · ")}</div>
+                          <div className="dc-deliverable-stats">{statsParts.join(" · ")}</div>
                         )}
                         {isSavedUnbound && d.bindError && (
-                          <div role="status" style={{ fontSize: 11.5, color: "#fcd34d" }}>
+                          <div className="dc-deliverable-status is-warning" role="status">
                             画布连接失败：{d.bindError}
                           </div>
                         )}
                         {isInvalid && (
-                          <div role="alert" style={{ fontSize: 11.5, color: "#fca5a5" }}>
+                          <div className="dc-deliverable-status is-error" role="alert">
                             模型预览不可用：{d.error || "资产损坏或无法解析"}
                           </div>
                         )}
                       </div>
                     </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    <div className="dc-deliverable-actions">
                       {isSavedUnbound ? (
                         <>
                           <button
@@ -3019,7 +2702,6 @@ export const ChatPane: React.FC<Props> = ({
                   <button className="btn btn-sm" type="button" onClick={onManageProjects}>切换已有工程</button>
                 </div>
               )}
-              {!isPureMcpSync && renderReceipt(m, idx)}
               {m.meta?.questionCard && activeQuestionMsgId !== m.id && (
                 <QuestionCardHistoryTag card={m.meta.questionCard} />
               )}
@@ -3080,62 +2762,76 @@ export const ChatPane: React.FC<Props> = ({
               )}
 
               {(() => {
+                const receiptNode = !isPureMcpSync ? renderReceipt(m, idx) : null;
                 const changedFiles = extractChangedFiles(m.tool_events);
-                if (changedFiles.length === 0) return null;
+                const diffStats = summarizeToolDiffStats(m.tool_events);
+                const hasDiffStats = diffStats.added > 0 || diffStats.removed > 0;
+                if (!receiptNode && changedFiles.length === 0) return null;
                 const isFilesExp = Boolean(expandedFileCards[entryKey]);
                 return (
-                  <div className={`dc-files-changed-card ${isFilesExp ? "is-open" : ""}`}>
-                    <div className="dc-files-changed-row">
-                      <button
-                        type="button"
-                        className="dc-files-changed-left"
-                        onClick={() =>
-                          setExpandedFileCards((prev) => ({ ...prev, [entryKey]: !prev[entryKey] }))
-                        }
-                        title={isFilesExp ? "收起更改文件清单" : "展开查看所有更改的文件"}
-                      >
-                        <span className={`tool-timeline-chevron ${isFilesExp ? "open" : ""}`}>
-                          <ChevronRight size={12} />
-                        </span>
-                        <span className="dc-files-changed-count">{changedFiles.length} 个文件已更改</span>
-                        {!isFilesExp && (
-                          <span className="dc-files-changed-names mono" title={changedFiles.join("\n")}>
-                            {changedFiles.slice(0, 3).map((f) => f.split(/[\\/]/).pop() || f).join(" · ")}
-                            {changedFiles.length > 3 ? " 等" : ""}
-                          </span>
-                        )}
-                      </button>
-                      {onOpenDiff && (
-                        <button type="button" className="dc-files-review-btn" onClick={onOpenDiff}>
-                          <FileCode2 size={12} />
-                          <span>审查</span>
-                        </button>
-                      )}
-                    </div>
-                    {isFilesExp && (
-                      <div className="dc-files-changed-list">
-                        {changedFiles.map((fp) => {
-                          const parts = fp.split(/[\\/]/);
-                          const base = parts.pop() || fp;
-                          const dir = parts.join("/");
-                          return (
-                            <button
-                              key={fp}
-                              type="button"
-                              className="dc-files-changed-item"
-                              title={fp}
-                              onClick={() => {
-                                navigator.clipboard?.writeText(fp).catch(() => {});
-                                if (onOpenDiff) onOpenDiff();
-                                else handleFileLinkClick(fp);
-                              }}
-                            >
-                              <FileCode2 size={11} className="dc-files-item-ico" />
-                              <span className="dc-files-item-base mono">{base}</span>
-                              {dir && <span className="dc-files-item-dir mono">{dir}</span>}
+                  <div className="ag-msg-outcome-dock" data-testid="outcome-dock">
+                    {receiptNode}
+                    {changedFiles.length > 0 && (
+                      <div className={`dc-files-changed-card ${isFilesExp ? "is-open" : ""}`}>
+                        <div className="dc-files-changed-row">
+                          <button
+                            type="button"
+                            className="dc-files-changed-left"
+                            onClick={() =>
+                              setExpandedFileCards((prev) => ({ ...prev, [entryKey]: !prev[entryKey] }))
+                            }
+                            title={isFilesExp ? "收起更改文件清单" : "展开查看所有更改的文件"}
+                          >
+                            <span className={`tool-timeline-chevron ${isFilesExp ? "open" : ""}`}>
+                              <ChevronRight size={12} />
+                            </span>
+                            <span className="dc-files-changed-count">{changedFiles.length} 个文件已更改</span>
+                            {hasDiffStats && (
+                              <span className="ag-tl-diff dc-files-diff-stats" data-testid="files-diff-stats">
+                                {diffStats.added > 0 && <span className="ag-tl-diff-add">+{diffStats.added}</span>}
+                                {diffStats.removed > 0 && <span className="ag-tl-diff-del">-{diffStats.removed}</span>}
+                              </span>
+                            )}
+                            {!isFilesExp && (
+                              <span className="dc-files-changed-names mono" title={changedFiles.join("\n")}>
+                                {changedFiles.slice(0, 3).map((f) => f.split(/[\\/]/).pop() || f).join(" · ")}
+                                {changedFiles.length > 3 ? " 等" : ""}
+                              </span>
+                            )}
+                          </button>
+                          {onOpenDiff && (
+                            <button type="button" className="dc-files-review-btn" onClick={onOpenDiff}>
+                              <FileCode2 size={12} />
+                              <span>审查</span>
                             </button>
-                          );
-                        })}
+                          )}
+                        </div>
+                        {isFilesExp && (
+                          <div className="dc-files-changed-list">
+                            {changedFiles.map((fp) => {
+                              const parts = fp.split(/[\\/]/);
+                              const base = parts.pop() || fp;
+                              const dir = parts.join("/");
+                              return (
+                                <button
+                                  key={fp}
+                                  type="button"
+                                  className="dc-files-changed-item"
+                                  title={fp}
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(fp).catch(() => {});
+                                    if (onOpenDiff) onOpenDiff();
+                                    else handleFileLinkClick(fp);
+                                  }}
+                                >
+                                  <FileCode2 size={11} className="dc-files-item-ico" />
+                                  <span className="dc-files-item-base mono">{base}</span>
+                                  {dir && <span className="dc-files-item-dir mono">{dir}</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3154,6 +2850,41 @@ export const ChatPane: React.FC<Props> = ({
                   )}
                 </div>
                 <div className="ag-msg-footer-actions">
+                  {(() => {
+                    const result = receiptForDisplay(m);
+                    const cpEv = [...(m.tool_events || [])].reverse().find((e) => e.checkpoint_id);
+                    const cpId = cpEv?.checkpoint_id || "";
+                    const canUndoCp =
+                      Boolean(cpId) &&
+                      Boolean(onUndoCheckpoint) &&
+                      !sending &&
+                      !isPureMcpSync &&
+                      !result?.conflictDiagnostics &&
+                      !canUndoReceipt(result) &&
+                      (result?.mutationStatus ?? m.meta?.workflow?.mutationStatus) === "verified" &&
+                      ["committed", "completed", "verified"].includes(result?.status ?? m.meta?.workflow?.status ?? "");
+                    if (!canUndoCp) return null;
+                    return (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon sm ag-footer-undo-btn"
+                        data-testid="footer-btn-undo-checkpoint"
+                        disabled={undoingCpId === cpId}
+                        title="撤回本轮代码修改"
+                        aria-label="撤回本轮修改"
+                        onClick={async () => {
+                          setUndoingCpId(cpId);
+                          try {
+                            await onUndoCheckpoint?.(cpId);
+                          } finally {
+                            setUndoingCpId("");
+                          }
+                        }}
+                      >
+                        {undoingCpId === cpId ? <Loader2 size={12} className="spin" /> : <Undo2 size={12} />}
+                      </button>
+                    );
+                  })()}
                   <button
                     className="btn btn-ghost btn-icon sm"
                     title="复制本轮诊断报告（发给 Antigravity 查错优化）"
@@ -3198,63 +2929,6 @@ export const ChatPane: React.FC<Props> = ({
                   })()}
                 </div>
               </div>
-
-              {idx === displayEntries.length - 1 &&
-                !sending &&
-                !isPureMcpSync &&
-                !m.meta?.decision &&
-                (receiptForDisplay(m)?.mutationStatus ?? m.meta?.workflow?.mutationStatus) === "verified" &&
-                ["committed", "completed", "verified"].includes(receiptForDisplay(m)?.status ?? m.meta?.workflow?.status ?? "") &&
-                !receiptForDisplay(m)?.conflictDiagnostics &&
-                !dismissedDecisionIds[m.id] &&
-                ((m.tool_events && m.tool_events.length > 0) || Boolean(m.snapshot)) && (() => {
-                  const cpEv = [...(m.tool_events || [])].reverse().find((e) => e.checkpoint_id);
-                  const cpId = cpEv?.checkpoint_id || "";
-                  return (
-                    <div className="msg-decision-bar">
-                      <button
-                        type="button"
-                        className="decision-btn ok"
-                        onClick={() => {
-                          setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
-                          onToast("已确认本次效果");
-                        }}
-                      >
-                        <ThumbsUp size={11} /> 满意
-                      </button>
-                      <button
-                        type="button"
-                        className="decision-btn"
-                        onClick={() => {
-                          setInput("继续优化刚刚的修改：");
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <Pencil size={11} /> 继续微调
-                      </button>
-                      {cpId && onUndoCheckpoint && !canUndoReceipt(receiptForDisplay(m)) && (
-                        <button
-                          type="button"
-                          className="decision-btn undo"
-                          disabled={undoingCpId === cpId}
-                          onClick={async () => {
-                            setUndoingCpId(cpId);
-                            try {
-                              await onUndoCheckpoint(cpId);
-                              setDismissedDecisionIds((prev) => ({ ...prev, [m.id]: true }));
-                            } finally {
-                              setUndoingCpId("");
-                            }
-                          }}
-                          title="像 Ctrl+Z 一样一键撤回本轮代码修改"
-                        >
-                          {undoingCpId === cpId ? <Loader2 size={11} className="spin" /> : <Undo2 size={11} />}
-                          一键撤回
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
             </div>
           )
         )}
@@ -3270,25 +2944,54 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {sending && (hasNarration || hasStreamText || !!activity || liveTools.length > 0) && (
-          <div className="msg-block assistant ag-assistant-msg">
-            <ModelUpdates notes={effectiveModelState?.modelCommentary} actions={liveTools} live />
-            {hasStreamText && (
-              <div ref={streamNode} className="dc-live-md-wrap" data-testid="model-streamed-text">
-                {effectiveModelState?.answerDraft && !liveText && !effectiveModelState.streamedText ? (
-                  <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{effectiveModelState.answerDraft}</span>
-                ) : (
-                  <MarkdownRenderer
-                    text={liveText || effectiveModelState?.streamedText || ""}
-                    onClickFileLink={handleFileLinkClick}
-                  />
-                )}
-              </div>
-            )}
-            {active && <TurnActivity key={JSON.stringify([activeSession?.id, streamRequestId])}
-              label={activity} state={effectiveModelState} actions={liveTools} model={model} />}
-          </div>
-        )}
+        {sending && (hasNarration || hasStreamText || !!activity || liveTools.length > 0) && (() => {
+          const isAnswerDraftOnly = Boolean(
+            effectiveModelState?.answerDraft && !liveText && !effectiveModelState.streamedText
+          );
+          const streamBody = isAnswerDraftOnly
+            ? effectiveModelState?.answerDraft || ""
+            : liveText || effectiveModelState?.streamedText || "";
+          const normalizedStream = sanitizeModelStreamDelta(streamBody).trim();
+          const rawNotes = effectiveModelState?.modelCommentary;
+          const liveNotes =
+            rawNotes && rawNotes.length > 0 && normalizedStream
+              ? (() => {
+                  const last = rawNotes[rawNotes.length - 1];
+                  const lastText =
+                    typeof last?.text === "string" ? sanitizeModelStreamDelta(last.text).trim() : "";
+                  return lastText && lastText === normalizedStream ? rawNotes.slice(0, -1) : rawNotes;
+                })()
+              : rawNotes;
+          return (
+            <div className="msg-block assistant ag-assistant-msg">
+              <AgentModelUpdates
+                notes={liveNotes}
+                actions={liveTools}
+                live
+                onClickFileLink={handleFileLinkClick}
+              />
+              {hasStreamText && (
+                <div ref={streamNode} className="dc-live-md-wrap" data-testid="model-streamed-text">
+                  {isAnswerDraftOnly ? (
+                    <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{streamBody}</span>
+                  ) : (
+                    <MarkdownRenderer text={streamBody} onClickFileLink={handleFileLinkClick} />
+                  )}
+                </div>
+              )}
+              {active && (
+                <AgentTurnActivity
+                  key={JSON.stringify([activeSession?.id, streamRequestId])}
+                  label={activity}
+                  state={effectiveModelState}
+                  actions={liveTools}
+                  model={model}
+                  onClickFileLink={handleFileLinkClick}
+                />
+              )}
+            </div>
+          );
+        })()}
           <div ref={endRef} />
           </div>
         </div>

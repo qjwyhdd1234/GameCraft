@@ -12,10 +12,12 @@ import {
   Lightbulb,
   ShieldAlert,
 } from "lucide-react";
+import "./AgentMarkdown.css";
 
 interface MarkdownRendererProps {
   text: string;
   onClickFileLink?: (path: string) => void;
+  compact?: boolean;
 }
 
 type CalloutKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
@@ -37,6 +39,15 @@ const LANG_KEYWORDS: Record<string, Set<string>> = {
     "do", "while", "repeat", "until", "return", "break", "continue", "true",
     "false", "nil", "and", "or", "not", "export", "type", "typeof", "game",
     "workspace", "script", "pairs", "ipairs", "pcall", "xpcall", "task",
+  ]),
+  gdscript: new Set([
+    "extends", "class_name", "func", "var", "const", "signal", "enum", "export",
+    "onready", "if", "elif", "else", "for", "in", "while", "match", "break",
+    "continue", "pass", "return", "await", "yield", "and", "or", "not", "is",
+    "as", "self", "super", "true", "false", "null", "preload", "load", "static",
+    "tool", "void", "int", "float", "bool", "String", "Vector2", "Vector3",
+    "Color", "Node", "Node2D", "Node3D", "CharacterBody2D", "CharacterBody3D",
+    "RigidBody2D", "Area2D", "Sprite2D", "Control", "Resource",
   ]),
   python: new Set([
     "def", "class", "return", "import", "from", "as", "if", "elif", "else",
@@ -61,10 +72,16 @@ const LANG_KEYWORDS: Record<string, Set<string>> = {
 function normalizeLang(raw: string): string {
   const l = raw.trim().toLowerCase();
   if (l === "lua" || l === "luau") return "luau";
+  if (l === "gd" || l === "gdscript") return "gdscript";
   if (l === "py" || l === "python") return "python";
-  if (["ts", "tsx", "js", "jsx", "typescript", "javascript"].includes(l)) return "ts";
+  if (["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "typescript", "javascript"].includes(l)) {
+    return "ts";
+  }
   if (["sh", "bash", "zsh", "shell", "ps1", "powershell"].includes(l)) return "bash";
   if (l === "json" || l === "jsonc") return "json";
+  if (l === "css" || l === "scss") return "css";
+  if (l === "html" || l === "htm" || l === "xml" || l === "svg") return "html";
+  if (l === "diff" || l === "patch") return "diff";
   return l;
 }
 
@@ -79,17 +96,28 @@ function _getLangRegex(lang: string): RegExp {
   const tokenParts: string[] = [];
   if (lang === "luau") {
     tokenParts.push("--\\[\\[[\\s\\S]*?\\]\\]", "--[^\\n]*");
-  } else if (lang === "python" || lang === "bash") {
+  } else if (lang === "python" || lang === "bash" || lang === "gdscript") {
     tokenParts.push("#[^\\n]*");
-  } else if (lang === "ts" || lang === "json") {
+  } else if (lang === "ts" || lang === "json" || lang === "css") {
     tokenParts.push("\\/\\*[\\s\\S]*?\\*\\/", "\\/\\/[^\\n]*");
+  } else if (lang === "html") {
+    tokenParts.push("<!--[\\s\\S]*?-->");
   }
+
+  if (lang === "gdscript" || lang === "python") {
+    tokenParts.push("@[A-Za-z_][A-Za-z0-9_]*");
+  } else if (lang === "css") {
+    tokenParts.push("@[A-Za-z-]+", "#[0-9a-fA-F]{3,8}\\b");
+  } else if (lang === "html") {
+    tokenParts.push("<\\/?[A-Za-z][A-Za-z0-9:-]*");
+  }
+
   tokenParts.push(
     '"(?:\\\\.|[^"\\\\\\n])*"',
     "'(?:\\\\.|[^'\\\\\\n])*'",
     "`(?:\\\\.|[^`\\\\])*`",
-    "\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?\\b",
-    "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+    "\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?(?:px|em|rem|%|vh|vw|ms|s|deg)?\\b",
+    lang === "css" ? "(?:--[A-Za-z][A-Za-z0-9-]*|\\b[A-Za-z][A-Za-z0-9-]*)" : "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
   );
   const compiled = new RegExp(tokenParts.join("|"), "g");
   _LANG_REGEX_CACHE.set(lang, compiled);
@@ -98,7 +126,7 @@ function _getLangRegex(lang: string): RegExp {
 
 function highlightCode(code: string, rawLang: string): React.ReactNode {
   const lang = normalizeLang(rawLang);
-  if (!lang || (!LANG_KEYWORDS[lang] && lang !== "json")) {
+  if (!lang || (!LANG_KEYWORDS[lang] && lang !== "json" && lang !== "css" && lang !== "html")) {
     return code;
   }
 
@@ -117,14 +145,19 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
     const tok = m[0];
     let cls = "";
     if (
-      tok.startsWith("--") ||
-      tok.startsWith("#") ||
-      tok.startsWith("//") ||
-      tok.startsWith("/*")
+      tok.startsWith("--") && lang === "luau" ||
+      tok.startsWith("#") && (lang === "python" || lang === "bash" || lang === "gdscript") ||
+      (tok.startsWith("//") || tok.startsWith("/*")) && (lang === "ts" || lang === "json" || lang === "css") ||
+      tok.startsWith("<!--") && lang === "html"
     ) {
       cls = "tok-cmt";
+    } else if (tok.startsWith("@")) {
+      cls = lang === "css" ? "tok-kw" : "tok-ann";
+    } else if (lang === "html" && /^<\/?[A-Za-z]/.test(tok)) {
+      cls = "tok-kw";
+    } else if (lang === "css" && /^#[0-9a-fA-F]{3,8}$/.test(tok)) {
+      cls = "tok-num";
     } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
-      // For JSON, distinguish property keys from string values
       if (lang === "json" && /^\s*:/.test(code.slice(m.index + tok.length, m.index + tok.length + 12))) {
         cls = "tok-key";
       } else {
@@ -134,6 +167,8 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
       cls = "tok-num";
     } else if (lang === "json" && (tok === "true" || tok === "false" || tok === "null")) {
       cls = "tok-kw";
+    } else if (lang === "css" && /^\s*:/.test(code.slice(m.index + tok.length, m.index + tok.length + 8))) {
+      cls = "tok-key";
     } else if (kwSet && kwSet.has(tok)) {
       cls = "tok-kw";
     }
@@ -155,34 +190,95 @@ function highlightCode(code: string, rawLang: string): React.ReactNode {
   return out;
 }
 
-const CODE_COLLAPSE_THRESHOLD = 18;
+type DiffLineKind = "meta" | "hunk" | "add" | "del" | "ctx";
 
-const CodeCard = React.memo(function CodeCard({ lang, code }: { lang: string; code: string }) {
+function classifyDiffLine(line: string): DiffLineKind {
+  if (
+    line.startsWith("diff ") ||
+    line.startsWith("index ") ||
+    line.startsWith("+++") ||
+    line.startsWith("---")
+  ) {
+    return "meta";
+  }
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  return "ctx";
+}
+
+function countDiffLines(lines: string[]): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const ln of lines) {
+    const k = classifyDiffLine(ln);
+    if (k === "add") added += 1;
+    else if (k === "del") removed += 1;
+  }
+  return { added, removed };
+}
+
+const CODE_COLLAPSE_THRESHOLD = 18;
+const CODE_COLLAPSE_THRESHOLD_COMPACT = 12;
+
+const CodeCard = React.memo(function CodeCard({
+  lang,
+  code,
+  compact = false,
+}: {
+  lang: string;
+  code: string;
+  compact?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const [showLines, setShowLines] = useState(false);
   const cleanCode = code.replace(/\n$/, "");
+  const normalized = normalizeLang(lang);
+  const isDiff = normalized === "diff";
   const lines = React.useMemo(() => cleanCode.split("\n"), [cleanCode]);
-  const isLong = lines.length > CODE_COLLAPSE_THRESHOLD;
-  const [expanded, setExpanded] = useState(!isLong);
+  const diffStats = React.useMemo(() => (isDiff ? countDiffLines(lines) : null), [isDiff, lines]);
+  const collapseThreshold = compact ? CODE_COLLAPSE_THRESHOLD_COMPACT : CODE_COLLAPSE_THRESHOLD;
+  const isLong = lines.length > collapseThreshold;
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+  const expanded = expandedOverride ?? !isLong;
   const timerRef = React.useRef<number | null>(null);
-  const visibleCode = expanded || !isLong ? cleanCode : lines.slice(0, CODE_COLLAPSE_THRESHOLD).join("\n");
-  const visibleLines = expanded || !isLong ? lines : lines.slice(0, CODE_COLLAPSE_THRESHOLD);
-  const highlighted = React.useMemo(() => highlightCode(visibleCode, lang), [visibleCode, lang]);
-  React.useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
+  const visibleLines = expanded || !isLong ? lines : lines.slice(0, collapseThreshold);
+  const visibleCode = React.useMemo(() => visibleLines.join("\n"), [visibleLines]);
+  const highlighted = React.useMemo(
+    () => (isDiff ? null : highlightCode(visibleCode, lang)),
+    [isDiff, visibleCode, lang]
+  );
+
+  React.useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    []
+  );
+
   return (
-    <div className={`code-card ${isLong && !expanded ? "is-collapsed" : ""}`}>
+    <div
+      className={`code-card${isDiff ? " is-diff" : ""}${isLong && !expanded ? " is-collapsed" : ""}`}
+      data-lang={normalized || "text"}
+    >
       <div className="code-card-head">
         <div className="code-card-meta">
-          <span className="code-card-lang">{lang || "text"}</span>
+          <span className="code-card-lang">{lang.trim() || "text"}</span>
           <span className="code-card-lines mono">{lines.length} 行</span>
+          {diffStats && (diffStats.added > 0 || diffStats.removed > 0) && (
+            <span className="code-diff-stat" aria-label={`新增 ${diffStats.added} 行，删除 ${diffStats.removed} 行`}>
+              {diffStats.added > 0 && <span className="code-diff-stat-add">+{diffStats.added}</span>}
+              {diffStats.removed > 0 && <span className="code-diff-stat-del">-{diffStats.removed}</span>}
+            </span>
+          )}
         </div>
         <div className="code-card-actions">
           <button
             type="button"
             className={`code-copy-btn ${showLines ? "active" : ""}`}
             title={showLines ? "隐藏行号" : "显示行号"}
+            aria-label={showLines ? "隐藏行号" : "显示行号"}
+            aria-pressed={showLines}
             onClick={() => setShowLines((v) => !v)}
           >
             <Hash size={10} />
@@ -191,15 +287,17 @@ const CodeCard = React.memo(function CodeCard({ lang, code }: { lang: string; co
             <button
               type="button"
               className="code-copy-btn"
-              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={expanded}
+              onClick={() => setExpandedOverride((v) => !(v ?? !isLong))}
             >
               {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-              <span>{expanded ? "收起" : `展开`}</span>
+              <span>{expanded ? "收起" : "展开"}</span>
             </button>
           )}
           <button
             type="button"
             className="code-copy-btn"
+            aria-label={copied ? "已复制" : "复制代码"}
             onClick={() => {
               navigator.clipboard?.writeText(cleanCode).catch(() => {});
               setCopied(true);
@@ -221,25 +319,56 @@ const CodeCard = React.memo(function CodeCard({ lang, code }: { lang: string; co
           </div>
         )}
         <pre>
-          <code>{highlighted}</code>
+          <code>
+            {isDiff
+              ? visibleLines.map((ln, idx) => {
+                  const kind = classifyDiffLine(ln);
+                  return (
+                    <span
+                      key={idx}
+                      className={`code-diff-line is-${kind}`}
+                      data-diff-kind={kind}
+                    >
+                      {ln.length > 0 ? ln : " "}
+                    </span>
+                  );
+                })
+              : highlighted}
+          </code>
         </pre>
       </div>
       {isLong && !expanded && (
         <button
           type="button"
           className="code-expand-veil"
-          onClick={() => setExpanded(true)}
+          onClick={() => setExpandedOverride(true)}
         >
           <ChevronDown size={12} />
-          <span>展开剩余 {lines.length - CODE_COLLAPSE_THRESHOLD} 行（共 {lines.length} 行）</span>
+          <span>展开剩余 {lines.length - collapseThreshold} 行（共 {lines.length} 行）</span>
         </button>
       )}
     </div>
   );
 });
 
-const FILE_PATH_INLINE_RE =
-  /^(?:[A-Za-z]:[\\/]|[./]{0,2})(?:[\w.-]+[\\/])+[\w.-]+\.(?:luau|lua|tsx?|jsx?|py|css|scss|html|json|md|toml|ya?ml|rbxlx?|glb|gltf|png|jpe?g|webp|svg)(?:#L\d+(?:-L?\d+)?)?$/i;
+const FILE_EXT_GROUP =
+  "(?:luau|lua|gd|tscn|godot|tres|gdshader|cfg|tsx?|jsx?|mjs|cjs|mts|cts|py|css|scss|html|json|md|toml|ya?ml|rbxlx?|glb|gltf|png|jpe?g|webp|svg|wav|ogg|mp3|flac|m4a|sh|sql)";
+
+const FILE_PATH_INLINE_RE = new RegExp(
+  `^(?:res:\\/\\/|[A-Za-z]:[\\\\/]|[./]{0,2})(?:[\\w.-]+[\\\\/])+[\\w.-]+\\.${FILE_EXT_GROUP}(?:#L\\d+(?:-L?\\d+)?)?$`,
+  "i"
+);
+
+const BARE_GAME_FILE_RE =
+  /^[\w.-]+\.(?:gd|tscn|godot|tres|gdshader|wav|ogg|mp3|rbxlx?|glb|gltf)(?:#L\d+(?:-L?\d+)?)?$/i;
+
+function isClickableFilePath(inner: string): boolean {
+  return FILE_PATH_INLINE_RE.test(inner) || BARE_GAME_FILE_RE.test(inner);
+}
+
+function getFileBasename(path: string): string {
+  return path.replace(/#L\d+(?:-L?\d+)?$/, "").split(/[\\/]/).pop() || path;
+}
 
 function renderInline(
   text: string,
@@ -264,8 +393,8 @@ function renderInline(
     const tok = m[0];
     if (tok.startsWith("`") && tok.endsWith("`")) {
       const inner = tok.slice(1, -1);
-      if (onClickFileLink && FILE_PATH_INLINE_RE.test(inner)) {
-        const base = inner.replace(/#L\d+(?:-L?\d+)?$/, "").split(/[\\/]/).pop() || inner;
+      if (onClickFileLink && isClickableFilePath(inner)) {
+        const base = getFileBasename(inner);
         out.push(
           <button
             key={k++}
@@ -274,7 +403,7 @@ function renderInline(
             title={`点击打开/定位：${inner}`}
             onClick={() => onClickFileLink(inner)}
           >
-            <FileCode2 size={11} />
+            <FileCode2 size={11} aria-hidden="true" />
             <span>{base}</span>
           </button>
         );
@@ -311,7 +440,7 @@ function renderInline(
                 }
               }}
             >
-              <FileCode2 size={11} />
+              <FileCode2 size={11} aria-hidden="true" />
               <span>{label}</span>
             </button>
           );
@@ -322,7 +451,7 @@ function renderInline(
               className="md-link"
               href={href}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
             >
               {label}
             </a>
@@ -376,8 +505,26 @@ function renderInline(
 function splitTableRow(line: string): string[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  return s.split("|").map((c) => c.trim());
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+
+  const cells: string[] = [];
+  let buf = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && i + 1 < s.length && s[i + 1] === "|") {
+      buf += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(buf.trim());
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  cells.push(buf.trim());
+  return cells;
 }
 
 function isTableSeparator(line: string): boolean {
@@ -463,15 +610,26 @@ function renderListItems(
           className={g.item.checked !== null ? "md-task-item" : undefined}
         >
           {g.item.checked !== null && (
-            <span className={`md-task-box ${g.item.checked ? "done" : ""}`}>
-              {g.item.checked ? <Check size={9} strokeWidth={3} /> : null}
+            <span
+              className={`md-task-box ${g.item.checked ? "done" : ""}`}
+              role="checkbox"
+              aria-checked={g.item.checked}
+              aria-label={g.item.checked ? "已完成" : "未完成"}
+            >
+              {g.item.checked ? <Check size={9} strokeWidth={3} aria-hidden="true" /> : null}
             </span>
           )}
-          <span className={g.item.checked ? "md-task-done-text" : undefined}>
+          <span
+            className={
+              g.item.checked !== null
+                ? `md-task-content${g.item.checked ? " md-task-done-text" : ""}`
+                : undefined
+            }
+          >
             {renderInline(g.item.text, onClickFileLink)}
+            {g.children.length > 0 &&
+              renderListItems(g.children, `${keyPrefix}_${idx}_sub`, onClickFileLink)}
           </span>
-          {g.children.length > 0 &&
-            renderListItems(g.children, `${keyPrefix}_${idx}_sub`, onClickFileLink)}
         </li>
       ))}
     </Tag>
@@ -503,15 +661,17 @@ function renderMarkdownBlocks(
       continue;
     }
 
-    // Headings H1..H4
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    // Headings H1..H6
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
       const content = renderInline(hMatch[2].replace(/\s+#+$/, ""), onClickFileLink);
       if (level === 1) nodes.push(<h1 key={`${keyBase}_h1_${i}`}>{content}</h1>);
       else if (level === 2) nodes.push(<h2 key={`${keyBase}_h2_${i}`}>{content}</h2>);
       else if (level === 3) nodes.push(<h3 key={`${keyBase}_h3_${i}`}>{content}</h3>);
-      else nodes.push(<h4 key={`${keyBase}_h4_${i}`}>{content}</h4>);
+      else if (level === 4) nodes.push(<h4 key={`${keyBase}_h4_${i}`}>{content}</h4>);
+      else if (level === 5) nodes.push(<h5 key={`${keyBase}_h5_${i}`}>{content}</h5>);
+      else nodes.push(<h6 key={`${keyBase}_h6_${i}`}>{content}</h6>);
       i += 1;
       continue;
     }
@@ -604,7 +764,6 @@ function renderMarkdownBlocks(
       while (i < lines.length) {
         const nextRaw = lines[i];
         if (!nextRaw.trim()) {
-          // Allow single blank line between list items of the same list
           if (i + 1 < lines.length && parseListLine(lines[i + 1])) {
             i += 1;
             continue;
@@ -613,14 +772,12 @@ function renderMarkdownBlocks(
         }
         const parsed = parseListLine(nextRaw);
         if (parsed) {
-          // Split if top-level switches between ordered and unordered
           if (parsed.indent === listFirst.indent && parsed.ordered !== listFirst.ordered) {
             break;
           }
           entries.push(parsed);
           i += 1;
         } else if (/^\s{2,}/.test(nextRaw) && entries.length > 0) {
-          // Continuation line inside previous list item
           entries[entries.length - 1].text += " " + nextRaw.trim();
           i += 1;
         } else {
@@ -641,7 +798,7 @@ function renderMarkdownBlocks(
       if (
         !nt ||
         isHorizontalRule(nt) ||
-        /^#{1,4}\s+/.test(nt) ||
+        /^#{1,6}\s+/.test(nt) ||
         nt.startsWith(">") ||
         parseListLine(nxt) !== null ||
         (nt.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
@@ -725,13 +882,19 @@ function splitFencedSegments(text: string): TextOrCodeSegment[] {
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   text,
   onClickFileLink,
+  compact = false,
 }: MarkdownRendererProps) {
-  const segments = splitFencedSegments(text || "");
+  const segments = React.useMemo(() => splitFencedSegments(text || ""), [text]);
   return (
-    <div className="md-body">
+    <div className={`md-body md-editorial${compact ? " is-compact" : ""}`}>
       {segments.map((seg, idx) =>
         seg.type === "code" ? (
-          <CodeCard key={`code_${idx}`} lang={seg.lang || ""} code={seg.content} />
+          <CodeCard
+            key={`code_${idx}`}
+            lang={seg.lang || ""}
+            code={seg.content}
+            compact={compact}
+          />
         ) : (
           <React.Fragment key={`txt_${idx}`}>
             {renderMarkdownBlocks(seg.content, `b_${idx}`, onClickFileLink)}

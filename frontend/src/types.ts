@@ -668,6 +668,11 @@ export interface ToolEventItem {
   duration_sec?: number | null;
   summary?: string;
   checkpoint_id?: string;
+  target?: string;
+  effect?: string;
+  linesAdded?: number;
+  linesRemoved?: number;
+  diffStats?: { added?: number; removed?: number };
 }
 
 export interface LiveToolItem {
@@ -678,6 +683,11 @@ export interface LiveToolItem {
   duration_sec?: number | null;
   summary?: string;
   startedAt?: number;
+  target?: string;
+  effect?: string;
+  linesAdded?: number;
+  linesRemoved?: number;
+  diffStats?: { added?: number; removed?: number };
 }
 
 export interface TurnMetrics {
