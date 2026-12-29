@@ -172,6 +172,7 @@ from .engines.spatial_studio import (
 from .engines.studio_bridge import StudioBridge
 from .engines.entity_inspector import EntityInspector
 from .api_stage2_ui import create_stage2_ui_router
+from .api_stage3_pipelines import create_stage3_pipelines_router
 from .engines.visual_parser import (
     build_hybrid_studio_regions,
     classify_visual_asset,
@@ -8505,6 +8506,7 @@ def create_app(
             mcp_manager_getter=lambda: getattr(orchestrator, "_mcp_client_manager", None),
         )
     )
+    app.include_router(create_stage3_pipelines_router(cfg_store))
 
     brand_png = root_dir / "assets" / "gamecraft_app.png"
 

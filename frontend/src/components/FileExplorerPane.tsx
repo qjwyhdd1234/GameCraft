@@ -12,6 +12,7 @@ import {
   Folder,
   Loader2,
   RefreshCw,
+  Scissors,
   Volume2,
 } from "lucide-react";
 import { api, getAuthHeaders } from "../api";
@@ -28,6 +29,7 @@ import {
   type Stage2SfxAsset,
   type Stage2SpriteAsset,
 } from "./SpriteAssetMetaBar";
+import { SpritePostProcessModal } from "./SpritePostProcessModal";
 
 interface Props {
   projectId: string;
@@ -86,6 +88,7 @@ export const FileExplorerPane: React.FC<Props> = ({
   const [fileData, setFileData] = useState<FileReadResult | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showSpriteProcess, setShowSpriteProcess] = useState(false);
   const dirSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
   const assetsSeqRef = useRef(0);
@@ -130,6 +133,7 @@ export const FileExplorerPane: React.FC<Props> = ({
     const seq = ++fileSeqRef.current;
     setSelectedPath(relPath);
     setFileData(null);
+    setShowSpriteProcess(false);
 
     if (IMAGE_EXTS.has(ext)) {
       setSelectedKind("image");
@@ -172,6 +176,7 @@ export const FileExplorerPane: React.FC<Props> = ({
     setSelectedPath("");
     setSelectedKind("none");
     setFileData(null);
+    setShowSpriteProcess(false);
     setStage2Sprites([]);
     setStage2Sfx([]);
     loadDir(".");
@@ -341,12 +346,23 @@ export const FileExplorerPane: React.FC<Props> = ({
                 )}
 
                 {selectedKind === "image" && (
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={() => onImportImage(selectedPath, fileName)}
-                  >
-                    <Crosshair size={12} /> 导入到实机点选视口
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-sm${showSpriteProcess ? " active" : ""}`}
+                      data-testid="sprite-post-process-toggle"
+                      aria-expanded={showSpriteProcess}
+                      onClick={() => setShowSpriteProcess((v) => !v)}
+                    >
+                      <Scissors size={12} /> 去背 / 切帧打包
+                    </button>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => onImportImage(selectedPath, fileName)}
+                    >
+                      <Crosshair size={12} /> 导入到实机点选视口
+                    </button>
+                  </>
                 )}
 
                 {selectedKind === "glb" && (
@@ -391,6 +407,25 @@ export const FileExplorerPane: React.FC<Props> = ({
                     asset={matchedSprite}
                     filePath={selectedPath}
                     onSendPrompt={onSendPrompt}
+                  />
+                )}
+                {showSpriteProcess && (
+                  <SpritePostProcessModal
+                    projectId={projectId}
+                    sourcePath={selectedPath}
+                    onClose={() => setShowSpriteProcess(false)}
+                    onProcessed={() => {
+                      void loadDir(cwd);
+                      void loadStage2Assets(projectId);
+                    }}
+                    onOpenResultPath={(relPath) => {
+                      const targetDir = parentDirOf(relPath);
+                      if (targetDir && targetDir !== cwd) {
+                        void loadDir(targetDir);
+                      }
+                      void openFile(relPath);
+                    }}
+                    onToast={onToast}
                   />
                 )}
                 <ImagePreviewStage

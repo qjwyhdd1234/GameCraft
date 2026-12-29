@@ -33,6 +33,7 @@ from .engines.mcp_client.config import (
 from .engines.mcp_client.manager import McpClientManager
 from .engines.progress_ledger.store import ProgressLedgerStore
 from .engines.sfx2d.store import SfxAssetStore
+from .engines.sprite2d.mcp_ingest import process_external_image_to_sprite
 from .engines.sprite2d.store import Sprite2DAssetStore
 
 MAX_WAV_BYTES = 20 * 1024 * 1024  # 20 MB hard cap
@@ -453,6 +454,26 @@ class McpProbeToolsReq(BaseModel):
     refresh: bool = True
 
 
+class SpriteProcessExternalReq(BaseModel):
+    project_id: str | None = None
+    sourcePath: str
+    title: str | None = ""
+    exportDir: str | None = ""
+    cols: int = 1
+    rows: int = 1
+    removeBackground: bool = True
+    bgTolerance: int = 28
+    maxColors: int = 0
+    anchor: str = "bottom_center"
+    targetWidth: int = 0
+    targetHeight: int = 0
+    fps: int = 8
+    exportAseprite: bool = True
+    exportGodot: bool = False
+    assetId: str | None = None
+    expectedVersionId: str | None = None
+
+
 def create_stage2_ui_router(
     cfg_store: Any,
     *,
@@ -851,5 +872,46 @@ def create_stage2_ui_router(
                 "serverId": sid,
                 "error": err_text,
             }
+
+    # ------------------------------------------------------------------
+    # 4. External Image -> Sprite2D Deterministic Ingest API
+    # ------------------------------------------------------------------
+
+    @router.post("/api/stage2/sprite/process-external")
+    async def stage2_sprite_process_external(req: SpriteProcessExternalReq) -> dict[str, Any]:
+        pid, root = _resolve_project(req.project_id)
+        root_str = str(root)
+        try:
+            return await asyncio.to_thread(
+                process_external_image_to_sprite,
+                project_root=root,
+                project_id=pid,
+                data_dir=_data_dir(),
+                source_rel_path=req.sourcePath,
+                title=req.title or "",
+                export_dir=req.exportDir or "",
+                cols=req.cols,
+                rows=req.rows,
+                remove_background=req.removeBackground,
+                bg_tolerance=req.bgTolerance,
+                max_colors=req.maxColors,
+                anchor=req.anchor,
+                target_width=req.targetWidth,
+                target_height=req.targetHeight,
+                fps=req.fps,
+                export_aseprite=req.exportAseprite,
+                export_godot=req.exportGodot,
+                asset_id=req.assetId,
+                expected_version_id=req.expectedVersionId,
+            )
+        except PermissionError as exc:
+            detail = str(exc).replace(root_str, "<project>")
+            raise HTTPException(status_code=403, detail=detail) from exc
+        except FileNotFoundError as exc:
+            detail = str(exc).replace(root_str, "<project>")
+            raise HTTPException(status_code=404, detail=detail) from exc
+        except ValueError as exc:
+            detail = str(exc).replace(root_str, "<project>")
+            raise HTTPException(status_code=400, detail=detail) from exc
 
     return router

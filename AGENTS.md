@@ -28,3 +28,15 @@ This file defines the mandatory architectural principles and anti-regression con
 - **No keyword-based business branching**: Do not move keyword tables from Python into the frontend, prompts, config JSON, small classifiers, or skills to drive routing, approvals, tool selection, or rule injection. Conventional parsing remains allowed only for wire protocols, path validation, explicit UI commands, audio/VAD/wake detection, and non-decisional search.
 - **No verbal auto-grant of high-risk permissions**: Ambient voice fillers or short affirmations (e.g., "嗯", "好的") must never approve high-risk operations or bypass explicit UI/approval checks.
 - **Verify and record changes**: Whenever migrating or removing legacy classifiers, convert internal classifier assertions to external behavior assertions and record the mapping. Do not weaken checks or fake passing outputs.
+
+## Dual-AI Parallel Development & Continuous Merge Protocol
+
+When two AI agents (e.g., Codex and Antigravity) develop GameCraft concurrently on the same machine, follow these mandatory rules to guarantee zero file conflicts, continuous delivery, and host stability:
+
+1. **Git Worktree Physical Isolation**: Keep the primary checkout on its assigned track and run the second agent in an independent `git worktree` (sharing the single `.git` object store). Each worktree must use an isolated Python virtual environment (or read-only shared env without concurrent `pip install`) and separate temporary build directories so neither agent corrupts the other's working tree or imports.
+2. **Strict Zero-Overlap File Ownership Matrix**: Before editing, declare explicit, mutually exclusive file ownership per track:
+   - **Runtime Kernel Track**: `backend/gas/agent/runtime/**`, `backend/gas/api_stage2_ui.py` (when assigned), `frontend/**`, `golden_benchmark.py`.
+   - **Extension Engines & Peripheral Routes Track**: New isolated engine modules (e.g., `backend/gas/engines/portable2d/budget_audit.py`), new dedicated FastAPI routers (e.g., `backend/gas/api_stage3_pipelines.py`), dedicated unit tests, and minimal 2–4 line router mount edits in `backend/gas/app.py`.
+   - Neither agent may edit files owned by the other track. Shared entrypoints (`app.py`, `AGENTS.md`) receive only minimal append-only/mount-only edits coordinated by the task brief.
+3. **Micro-Milestone "First-Done, First-Merge"**: Never block waiting for the other agent to finish a large batch. As soon as a self-contained slice passes its targeted tests, integrate it immediately with `git fetch && git rebase github/main && git push github HEAD:main`. Resolve any trivial mount-point conflict at rebase time rather than deferring huge merges.
+4. **16GB RAM & Disk Protection Guardrails**: Run backend tests in a single serial process (`python -m unittest ...`), avoiding parallel test runners, multiple concurrent Electron/Vite builds, or lingering dev servers. After any packaging/build verification, remove temporary `dist/` and `build/` artifacts that are not intentionally tracked.

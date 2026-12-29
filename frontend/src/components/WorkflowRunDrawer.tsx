@@ -13,6 +13,7 @@ import {
 import { api, CancelableOp, isAbortError } from "../api";
 import type { AgentUsageLedgerResponse, SessionWorkflowState } from "../types";
 import { ProgressLedgerPanel } from "./ProgressLedgerPanel";
+import { MinigamePreflightPanel } from "./MinigamePreflightPanel";
 
 type UsageScope = "session" | "project" | "global";
 
@@ -589,6 +590,14 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
       </div>
       </>
       )}
+
+      {/* Section 4: Stage 3B WeChat / Douyin Minigame Preflight (collapsed by default) */}
+      <MinigamePreflightPanel
+        projectId={projectId}
+        refreshTick={refreshTick}
+        onToast={onToast}
+        onSendPrompt={onSendPrompt}
+      />
     </div>
   );
 };

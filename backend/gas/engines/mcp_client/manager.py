@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import os
+import re
+import tempfile
+import uuid
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from .config import (
     MAX_OUTPUT_CHARS,
@@ -41,10 +49,169 @@ def _classify_tool_annotations(raw_tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalize_mcp_content(raw_result: Any, secret_values: list[str], *, max_chars: int = MAX_OUTPUT_CHARS) -> dict[str, Any]:
+MAX_MCP_IMAGE_BYTES = 16 * 1024 * 1024
+_MAX_MCP_IMAGE_PIXELS = 4096 * 4096
+_ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, str]] = {
+    "PNG": ("png", "image/png"),
+    "JPEG": ("jpg", "image/jpeg"),
+    "WEBP": ("webp", "image/webp"),
+}
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _safe_artifact_token(raw: str, fallback: str) -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", str(raw or "").strip()).strip("_-")
+    return (cleaned or fallback)[:32]
+
+
+def _save_mcp_image_block(
+    blk: dict[str, Any],
+    *,
+    artifact_dir: Path,
+    project_root: Path | None,
+    server_id: str,
+    tool_name: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Validate and atomically persist a base64 MCP image block into artifact_dir."""
+    btype = str(blk.get("type") or "image")
+    raw_b64 = blk.get("data")
+    if raw_b64 is None:
+        raw_b64 = blk.get("blob")
+    raw_b64_str = str(raw_b64 or "")
+    clean_b64 = "".join(raw_b64_str.split())
+    if clean_b64.startswith("data:") and ";base64," in clean_b64:
+        clean_b64 = clean_b64.split(";base64,", 1)[1]
+
+    est_bytes = (len(clean_b64) * 3) // 4
+    base_omitted: dict[str, Any] = {
+        "type": btype,
+        "mimeType": str(blk.get("mimeType") or "application/octet-stream"),
+        "byteEstimate": est_bytes,
+        **({"uri": str(blk["uri"])} if "uri" in blk else {}),
+        "omittedBinary": True,
+    }
+    if not clean_b64:
+        base_omitted["omittedReason"] = "empty_image_data"
+        return base_omitted, None
+
+    max_b64_len = ((MAX_MCP_IMAGE_BYTES + 2) // 3) * 4 + 4
+    if len(clean_b64) > max_b64_len:
+        base_omitted["omittedReason"] = "exceeds_max_image_bytes"
+        return base_omitted, None
+
+    try:
+        raw = base64.b64decode(clean_b64, validate=True)
+    except (binascii.Error, ValueError):
+        base_omitted["omittedReason"] = "invalid_base64"
+        return base_omitted, None
+
+    if len(raw) > MAX_MCP_IMAGE_BYTES:
+        base_omitted["byteEstimate"] = len(raw)
+        base_omitted["omittedReason"] = "exceeds_max_image_bytes"
+        return base_omitted, None
+
+    old_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = _MAX_MCP_IMAGE_PIXELS
+    try:
+        with Image.open(BytesIO(raw)) as im_verify:
+            im_verify.verify()
+        with Image.open(BytesIO(raw)) as im_decode:
+            fmt = str(im_decode.format or "").upper()
+            fmt_info = _ALLOWED_IMAGE_FORMATS.get(fmt)
+            if fmt_info is None:
+                base_omitted["byteEstimate"] = len(raw)
+                base_omitted["omittedReason"] = "unsupported_image_format"
+                return base_omitted, None
+            width, height = im_decode.size
+            if width <= 0 or height <= 0 or width * height > _MAX_MCP_IMAGE_PIXELS:
+                base_omitted["byteEstimate"] = len(raw)
+                base_omitted["omittedReason"] = "invalid_image_dimensions"
+                return base_omitted, None
+            im_decode.load()
+    except Exception:
+        base_omitted["byteEstimate"] = len(raw)
+        base_omitted["omittedReason"] = "invalid_image"
+        return base_omitted, None
+    finally:
+        Image.MAX_IMAGE_PIXELS = old_limit
+
+    ext, norm_mime = fmt_info
+    safe_server = _safe_artifact_token(server_id, "mcp")
+    safe_tool = _safe_artifact_token(tool_name, "tool")
+    uid = uuid.uuid4().hex[:10]
+
+    art_root = Path(artifact_dir).resolve()
+    art_root.mkdir(parents=True, exist_ok=True)
+    filename = f"{safe_server}_{safe_tool}_{uid}.{ext}"
+    dest = (art_root / filename).resolve()
+    if dest.parent != art_root or not dest.is_relative_to(art_root):
+        base_omitted["byteEstimate"] = len(raw)
+        base_omitted["omittedReason"] = "invalid_artifact_path"
+        return base_omitted, None
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=".tmp", dir=str(art_root))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    entry: dict[str, Any] = {
+        "type": btype,
+        "mimeType": norm_mime,
+        "bytes": len(raw),
+        "byteEstimate": len(raw),
+        "width": width,
+        "height": height,
+        "format": fmt,
+        "savedPath": str(dest),
+        "omittedBinary": False,
+    }
+    if "uri" in blk:
+        entry["uri"] = str(blk["uri"])
+
+    rel_path = ""
+    if project_root is not None:
+        proj_res = Path(project_root).resolve()
+        if dest.is_relative_to(proj_res):
+            rel_path = dest.relative_to(proj_res).as_posix()
+            entry["relativePath"] = rel_path
+
+    summary_item: dict[str, Any] = {
+        "savedPath": str(dest),
+        "format": fmt,
+        "mimeType": norm_mime,
+        "width": width,
+        "height": height,
+        "bytes": len(raw),
+    }
+    if rel_path:
+        summary_item["relativePath"] = rel_path
+    return entry, summary_item
+
+
+def _normalize_mcp_content(
+    raw_result: Any,
+    secret_values: list[str],
+    *,
+    max_chars: int = MAX_OUTPUT_CHARS,
+    artifact_dir: Path | None = None,
+    project_root: Path | None = None,
+    server_id: str = "",
+    tool_name: str = "",
+) -> dict[str, Any]:
     """Normalize MCP `tools/call` or `resources/read` payloads with secret redaction & hard size bounds."""
     is_error = bool(isinstance(raw_result, dict) and raw_result.get("isError") is True)
     blocks_out: list[dict[str, Any]] = []
+    saved_images: list[dict[str, Any]] = []
     text_parts: list[str] = []
     used = 0
     truncated = False
@@ -80,16 +247,28 @@ def _normalize_mcp_content(raw_result: Any, secret_values: list[str], *, max_cha
             if truncated:
                 break
         elif btype == "image" or "blob" in blk:
-            b64 = str(blk.get("data") or blk.get("blob") or "")
-            blocks_out.append(
-                {
-                    "type": btype,
-                    "mimeType": str(blk.get("mimeType") or "application/octet-stream"),
-                    "byteEstimate": (len(b64) * 3) // 4,
-                    **({"uri": str(blk["uri"])} if "uri" in blk else {}),
-                    "omittedBinary": True,
-                }
-            )
+            if artifact_dir is not None and btype == "image":
+                img_entry, saved_meta = _save_mcp_image_block(
+                    blk,
+                    artifact_dir=artifact_dir,
+                    project_root=project_root,
+                    server_id=server_id,
+                    tool_name=tool_name,
+                )
+                blocks_out.append(img_entry)
+                if saved_meta is not None:
+                    saved_images.append(saved_meta)
+            else:
+                b64 = str(blk.get("data") or blk.get("blob") or "")
+                blocks_out.append(
+                    {
+                        "type": btype,
+                        "mimeType": str(blk.get("mimeType") or "application/octet-stream"),
+                        "byteEstimate": (len(b64) * 3) // 4,
+                        **({"uri": str(blk["uri"])} if "uri" in blk else {}),
+                        "omittedBinary": True,
+                    }
+                )
         else:
             dumped = redact_secrets_in_text(json.dumps(blk, ensure_ascii=False, default=str), secret_values)
             rem = max(0, max_chars - used)
@@ -124,6 +303,7 @@ def _normalize_mcp_content(raw_result: Any, secret_values: list[str], *, max_cha
         "isError": is_error,
         "text": combined_text,
         "blocks": blocks_out,
+        "savedImages": saved_images,
         **({"structuredContent": structured} if structured is not None else {}),
         "truncated": truncated,
         "returnedChars": len(combined_text),
@@ -243,6 +423,8 @@ class McpClientManager:
         tool_name: str,
         arguments: dict[str, Any],
         read_only_mode: bool,
+        artifact_dir: Path | None = None,
+        project_root: Path | None = None,
     ) -> dict[str, Any]:
         tname = str(tool_name or "").strip()
         if not tname:
@@ -273,7 +455,14 @@ class McpClientManager:
         tr = await self.get_transport(project_id, cfg)
         raw_res = await tr.request("tools/call", {"name": tname, "arguments": dict(arguments or {})})
         secrets = collect_secret_values(cfg)
-        norm = _normalize_mcp_content(raw_res, secrets)
+        norm = _normalize_mcp_content(
+            raw_res,
+            secrets,
+            artifact_dir=artifact_dir,
+            project_root=project_root,
+            server_id=cfg.server_id,
+            tool_name=tname,
+        )
         return {
             "serverId": cfg.server_id,
             "tool": tname,
