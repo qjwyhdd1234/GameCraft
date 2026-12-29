@@ -16,6 +16,8 @@ import time
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
+from .contracts import digest as operation_digest
+
 try:
     import fcntl as _fcntl
 except ImportError:
@@ -1769,7 +1771,7 @@ def verified_batch_diff(ctx, token, path):
     return detail["diff"] if detail.get("ok") else None
 
 
-def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None, *, live_ident: dict | None = None) -> bool:
+def _ownership_matches(item: dict, cur_ver: str | None, *, live_ident: dict | None = None) -> bool:
     """Return True only when the live file provably matches this batch's AI-written artifact.
 
     For `op == "create"`, content match alone is insufficient: when `afterIdentity` was recorded,
@@ -1777,7 +1779,6 @@ def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None,
     """
     expected_after_ver = item.get("afterVersion")
     expected_staged_ver = item.get("expectedAfterVersion")
-    expected_digest = item.get("expectedAfterDigest") or item.get("afterDigest")
     after_ident = item.get("afterIdentity")
     if item.get("op") == "create" and isinstance(after_ident, dict):
         if not isinstance(live_ident, dict):
@@ -1787,14 +1788,32 @@ def _ownership_matches(item: dict, cur_content: str | None, cur_ver: str | None,
             or live_ident.get("st_ino") != after_ident.get("st_ino")
         ):
             return False
-    if expected_after_ver and cur_ver == expected_after_ver:
-        return True
-    if expected_staged_ver and cur_ver == expected_staged_ver:
-        return True
-    if cur_content is not None and expected_digest and cur_ver != item.get("beforeVersion"):
-        if _hash(cur_content) == expected_digest:
-            return True
-    return False
+    # Matching bytes cannot establish ownership of a replacement file. The
+    # pre-publish version includes identity and is durable before the swap.
+    return bool(cur_ver and cur_ver == (expected_after_ver or expected_staged_ver))
+
+
+def _remove_interrupted_create_link(directory, filename, item):
+    """Finish only the temp unlink interrupted between link() and unlink()."""
+    temp = item.get("publishTemp")
+    if item.get("publishState") != "publishing" or not isinstance(temp, str) or not re.fullmatch(r"\.gc-[a-f0-9]{32}", temp):
+        return
+    try:
+        staged = _dir_entry_lstat(directory, temp)
+        target = _dir_entry_lstat(directory, filename)
+    except FileNotFoundError:
+        return
+    # Never weaken the normal no-hardlinks read guard. Only drop our private
+    # alias of the exact staged inode. Read back the actual bytes afterwards.
+    if (not stat.S_ISREG(staged.st_mode) or staged.st_nlink != 2 or target.st_nlink != 2
+            or not os.path.samestat(staged, target)
+            or _version(staged, item["afterContent"]) != item.get("expectedAfterVersion")):
+        return
+    if _use_posix_dirfd():
+        os.unlink(temp, dir_fd=directory)
+        os.fsync(directory)
+    else:
+        os.unlink(str(directory / temp))
 
 
 def _revert_applied_items(
@@ -1822,6 +1841,8 @@ def _revert_applied_items(
         try:
             with ExitStack() as rev_stack:
                 live_dir = _directory(rev_stack, root, parts[:-1], data)
+                if item["op"] == "create":
+                    _remove_interrupted_create_link(live_dir, parts[-1], item)
                 cur_content, cur_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
                 live_ident = None
                 if cur_ver is not None:
@@ -1836,7 +1857,7 @@ def _revert_applied_items(
                 ):
                     rolled_back.append({"path": p, "restoredAction": "already_original", "version": cur_ver})
                     continue
-                if not _ownership_matches(item, cur_content, cur_ver, live_ident=live_ident):
+                if not _ownership_matches(item, cur_ver, live_ident=live_ident):
                     conflicts.append(
                         {
                             "path": p,
@@ -1847,12 +1868,12 @@ def _revert_applied_items(
                     )
                     continue
                 if item["op"] == "create":
-                    re_content, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
+                    _, re_ver, _ = _snapshot(live_dir, parts[-1], max_bytes=limit)
                     re_ident = None
                     if re_ver is not None:
                         with suppress(OSError):
                             re_ident = _file_identity(_dir_entry_lstat(live_dir, parts[-1]))
-                    if not _ownership_matches(item, re_content, re_ver, live_ident=re_ident):
+                    if not _ownership_matches(item, re_ver, live_ident=re_ident):
                         conflicts.append(
                             {
                                 "path": p,
@@ -1921,6 +1942,8 @@ def reconcile_pending_stage_journals(
     session_id: str = "",
     run_id: str = "",
     stage_id: str = "",
+    operation_id: str = "",
+    fingerprint: str = "",
     engine_kind: str = "web",
 ) -> list[dict]:
     """Reconcile interrupted commit journals bound to explicit project/session/run/stage identity.
@@ -1936,7 +1959,9 @@ def reconcile_pending_stage_journals(
     expected_root_ident = (str(root_path), int(root_stat.st_dev), int(root_stat.st_ino))
     reports: list[dict] = []
     ctx = {"projectId": project_id, "sessionId": session_id, "engineKind": engine_kind, "root": root_path, "dataDir": Path(data_dir)}
-    entries = [storage / f"{stage_id}.json"] if stage_id and _STAGE_ID_RE.fullmatch(stage_id) else sorted(storage.glob("stage_*.json"))
+    if stage_id and not _STAGE_ID_RE.fullmatch(stage_id):
+        return []
+    entries = [storage / f"{stage_id}.json"] if stage_id else sorted(storage.glob("stage_*.json"))
     for entry in entries:
         if not entry.is_file() or _is_reparse_or_link(entry):
             continue
@@ -1950,15 +1975,30 @@ def reconcile_pending_stage_journals(
             continue
         if session_id and manifest.get("sessionId") != session_id:
             continue
-        if run_id and manifest.get("runId") and manifest.get("runId") != run_id:
+        if run_id and manifest.get("runId") != run_id:
             continue
         man_root_id = manifest.get("rootIdentity")
-        if isinstance(man_root_id, list) and tuple(man_root_id) != expected_root_ident:
+        if man_root_id != list(expected_root_ident):
+            continue
+        sid_val = entry.stem
+        if not _STAGE_ID_RE.fullmatch(sid_val) or manifest.get("stageId") != sid_val:
             continue
         state = str(manifest.get("state") or "")
         if state not in ("committing", "publishing", "rolling_back", "unknown"):
             continue
-        sid_val = str(manifest.get("stageId") or entry.stem)
+        # A pre-upgrade sent operation may lack its stageId. Never attribute
+        # other pending manifests from the same run to this operation.
+        if operation_id:
+            if manifest.get("commitOperationId", operation_id) != operation_id:
+                continue
+            args = {"stageId": sid_val, "manifestDigest": manifest.get("manifestDigest")}
+            if operation_digest(["project.commit_stage", args]) != fingerprint:
+                continue
+            try:
+                if _stage_manifest_digest(manifest["items"]) != args["manifestDigest"]:
+                    continue
+            except (KeyError, TypeError):
+                continue
         candidates = [
             it
             for it in (manifest.get("items") or [])
@@ -2321,6 +2361,13 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
 
     items = list(manifest.get("items") or [])
     _require(1 <= len(items) <= _STAGE_MAX_FILES, "Invalid staged item list")
+    claim = ctx.get("_claimStagePaths")
+    if claim:
+        blocked_path = claim(stage_id, [item["path"] for item in items])
+        if blocked_path:
+            return dict(ok=False, verified=False, mutated=False, status="conflict",
+                        code="WRITE_RECONCILIATION_REQUIRED", target=blocked_path,
+                        summary=f"请先用 project.read 核对 {blocked_path} 的未确认写入。本批未发布。")
     # Acquire per-file locks in deterministic sorted path order.
     op_storage = data / ".project-ops"
     op_storage.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2374,11 +2421,12 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     root_stat = root_resolved.stat()
     manifest["state"] = "committing"
     manifest["runId"] = str(ctx.get("runId") or "")
+    manifest["commitOperationId"] = str(ctx["callId"])
     manifest["rootIdentity"] = [str(root_resolved), int(root_stat.st_dev), int(root_stat.st_ino)]
     manifest["undoToken"] = commit_token
     _stage_file_write_atomic(storage, stage_id, manifest)
 
-    published_items: list[dict] = []
+    rollback_candidates: list[dict] = []
     verified_items: list[dict] = []
     failed_path = ""
     fail_error = ""
@@ -2412,9 +2460,13 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                 temp, staged_ver = _stage(live_dir, it["afterContent"], it.get("mode", 0o600), item_stack, max_bytes=limit)
 
                 it["publishState"] = "publishing"
+                if it["op"] == "create":
+                    it["publishTemp"] = temp
                 it["beforeIdentity"] = before_ident
                 it["expectedAfterVersion"] = staged_ver
                 it["expectedAfterDigest"] = _hash(it["afterContent"])
+                if ctx.get("_recordStageProof"):
+                    ctx["_recordStageProof"](it["path"], {"before": pre_ver, "after": staged_ver})
                 manifest["state"] = "publishing"
                 _stage_file_write_atomic(storage, stage_id, manifest)
 
@@ -2444,6 +2496,10 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         }
                         raise _ProjectError("STAGING_CONFLICT", f"File modified externally before publish: {it['path']}")
 
+                # A link/swap may have taken effect even when it raises. Treat
+                # that target as uncertain until rollback checks its version.
+                rollback_candidates.append(it)
+                pending["mutated"] = True
                 if it["op"] == "create":
                     if use_posix:
                         os.link(temp, filename, src_dir_fd=live_dir, dst_dir_fd=live_dir, follow_symlinks=False)
@@ -2479,6 +2535,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                             if backup_path.exists():
                                 os.unlink(str(backup_path))
                     if not swap_res.get("ok"):
+                        rollback_candidates.pop()  # Protected swap handled its own conflict.
                         conflict_before_publish = {
                             "path": it["path"],
                             "reason": "external_modification_during_protected_swap",
@@ -2493,8 +2550,6 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
 
                 it["published"] = True
                 it["publishState"] = "published"
-                published_items.append(it)
-                pending["mutated"] = True
                 _stage_file_write_atomic(storage, stage_id, manifest)
 
                 actual, observed, _ = _snapshot(live_dir, filename, max_bytes=limit)
@@ -2511,7 +2566,7 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         manifest["state"] = "rolling_back"
         _stage_file_write_atomic(storage, stage_id, manifest)
         rolled_back, rb_conflicts, read_errors = _revert_applied_items(
-            published_items,
+            rollback_candidates,
             root=root,
             data=data,
             limit=limit,
