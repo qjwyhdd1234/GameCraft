@@ -239,14 +239,29 @@ class ProgressLedgerStore:
         _atomic_write_text(self.markdown_path, render_progress_markdown(state))
 
     def read(self, *, status_filter: str = "") -> dict[str, Any]:
+        st_f = str(status_filter or "").strip().lower()
+        if st_f and st_f not in VALID_STATUSES:
+            return {"ok": False, "code": "INVALID_ARGUMENT", "message": f"不支持的状态筛选：{st_f!r}"}
+        if not self.ledger_path.is_file():
+            state = _empty_state(self.project_id)
+            return {
+                "ok": True,
+                "projectId": state["projectId"],
+                "goal": "",
+                "versionId": state["versionId"],
+                "revision": 0,
+                "updatedAt": state["updatedAt"],
+                "counts": _summarize_counts([]),
+                "nextReadyFeatureIds": [],
+                "features": [],
+                "ledgerPath": ".gamecraft/progress_ledger.json",
+                "markdownPath": ".gamecraft/PROGRESS.md",
+            }
         with _file_lock(self.ledger_path):
             state = self._load_unlocked()
             feats = list(state.get("features") or [])
             counts = _summarize_counts(feats)
-            st_f = str(status_filter or "").strip().lower()
             if st_f:
-                if st_f not in VALID_STATUSES:
-                    return {"ok": False, "code": "INVALID_ARGUMENT", "message": f"不支持的状态筛选：{st_f!r}"}
                 filtered = [f for f in feats if f.get("status") == st_f]
             else:
                 filtered = feats

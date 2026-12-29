@@ -483,7 +483,7 @@ class TestSprite2DP0Gates(unittest.TestCase):
         tool_names = [name for name, _ in sprite2d.TOOLS]
         self.assertEqual(
             set(tool_names),
-            {"sprite.capabilities", "sprite.qa", "sprite.render_spec", "sprite.process_sheet", "sprite.build_map_assets"},
+            {"sprite.capabilities", "sprite.qa", "sprite.render_spec", "sprite.process_sheet", "sprite.process_external", "sprite.build_map_assets"},
         )
         self.assertNotIn("sprite.undo", tool_names)
         self.assertNotIn("sprite.undo", sprite2d.SCHEMAS)

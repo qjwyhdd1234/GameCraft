@@ -391,7 +391,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (
             "tools.describe",
-            "{domain?:string, domains?:string[], name?:string, names?:string[], includeUnavailable?:boolean} inspect tools",
+            "{domain?:str,domains?:str[],name?:str,names?:str[],includeUnavailable?:bool} 查工具",
             describe_tools,
         ),
     )

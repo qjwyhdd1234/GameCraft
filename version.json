@@ -1,7 +1,7 @@
 {
-  "version": "0.10.13",
+  "version": "0.10.14",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-29",
-  "notes": "GameCraft v0.10.13：新增新建游戏显式引擎选择（Web / Roblox / 微信小游戏 / 抖音小游戏）与只读项目素材画布发现；全新 Codex 风格厂家分组模型选择器与动态思考强度滑块；升级运行时 ProviderAdapter/ToolBridge/ModelSession 持久连接复用与标准化流式状态机；完善跨会话任务隔离、三方冲突局部恢复、在途请求防抖及双端 CI 打包可靠性。"
+  "notes": "GameCraft v0.10.14：全面升级 Agent 底层架构（Anthropic 3 断点滚动缓存、续传去重、clear_tool_uses 微压缩、Token 成本账本精准闭环、流式首字指标与批量域发现、跨会话长程进度续接、受控只读并发 Worker）；上线 AI 原生双模创意选项卡（QuestionCard / 原生 user.ask）与「推荐创意」；完善 2D 精灵（sprite2d）/纯 Python 音效（sfx2d）及外部 MCP 生图入库闭环；新增特性进度账本面板、外部 MCP 可视化管理与预设、小游戏 4MB 首包体检、内置 Godot 4 结构化引擎与 8 维度环境体检/脱敏诊断 ZIP 包；Golden Eval 门禁扩至 16 项。"
 }

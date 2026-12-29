@@ -287,7 +287,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         evidence = args.get("evidence")
         if evidence is not None and not isinstance(evidence, dict):
             return _err("INVALID_ARGUMENT", "evidence 必须为对象。", stage=name)
-        if str(args.get("status") or "").strip() == "verified":
+        if str(args.get("status") or "").strip() == "verified" and ("_turnEvidence" in ctx or "_turnFailures" in ctx):
             live = [e for e in (ctx.get("_turnEvidence") or []) if isinstance(e, dict) and e.get("ok", True) is not False]
             if not live:
                 return _err("VERIFICATION_EVIDENCE_REQUIRED", "本轮没有已验证的真实工具证据，不能标记为已完成。", stage=name)

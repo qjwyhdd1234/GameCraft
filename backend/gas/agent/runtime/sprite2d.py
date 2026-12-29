@@ -134,37 +134,31 @@ _PROCESS_EXTERNAL_ALLOWED_KEYS = frozenset({
 TOOLS: list[tuple[str, str]] = [
     (
         "sprite.capabilities",
-        "{} read-only probe of local 2D sprite/atlas/autotile engine availability, limits, and platform budget",
+        "{}",
     ),
     (
         "sprite.qa",
-        "{path?:str,assetId?:str,profile?:'pixel'|'hd2d'|'tileset',maxColors?:int,tileSize?:int} "
-        "deterministic 2D PNG decode, palette, alpha halo, anchor stability, and seam QA",
+        "{path?,assetId?,profile?,maxColors?:int,tileSize?:int}",
     ),
     (
         "sprite.render_spec",
-        "{title?:str,width?:int,height?:int,palette?:map,layers?:Layer[],frames?:Frame[],outline?:obj,scale?:int,"
-        "exportDir?:str,runQa?:bool,assetId?:str,baseVersion?:str,candidateId?:str,layerPatches?:Patch[],"
-        "removeLayers?:(str|int)[],addLayers?:Layer[]} deterministic PixelSpec 2D renderer with QA & CAS versioning",
+        "{title?,width?:int,height?:int,palette?:map,layers?:arr,frames?:arr,outline?:obj,scale?:int,"
+        "exportDir?,runQa?:bool,assetId?,baseVersion?,candidateId?,layerPatches?:arr,removeLayers?:arr,addLayers?:arr}",
     ),
     (
         "sprite.process_sheet",
-        "{title:str,inputPaths?:str[],sourceAssetId?:str,frameGrid?:{cols,rows},keyBackground?:obj,maxColors?:int,"
-        "outline?:obj,alignAnchor?:'bottom_center'|'center'|'none',fps?:int,loop?:bool,"
-        "exportFormats?:('web_atlas'|'aseprite'|'godot')[],outputDir?:str,assetId?:str,baseVersion?:str} "
-        "keying, palette quantization, anchor registration, and multi-engine sprite-sheet packing",
+        "{title,inputPaths?:str[],sourceAssetId?,frameGrid?:obj,keyBackground?:obj,maxColors?:int,"
+        "outline?:obj,alignAnchor?,fps?:int,loop?:bool,exportFormats?:str[],outputDir?,assetId?,baseVersion?}",
     ),
     (
         "sprite.build_map_assets",
-        "{kind:'autotile'|'parallax'|'layout',title:str,tileSize?:int,scheme?:'wang16'|'blob47',materials?:obj,"
-        "width?:int,height?:int,layers?:obj[],grid?:int[][],exportFormats?:('web_json'|'tiled')[],outputDir?:str,"
-        "assetId?:str,baseVersion?:str} seam-proven autotiles, seamless parallax layers, and Tiled/Web layouts",
+        "{kind:'autotile'|'parallax'|'layout',title,tileSize?:int,scheme?,materials?:obj,"
+        "width?:int,height?:int,layers?:arr,grid?:arr,exportFormats?:str[],outputDir?,assetId?,baseVersion?}",
     ),
     (
         "sprite.process_external",
-        "{sourcePath:str,title?:str,exportDir?:str,cols?:int,rows?:int,removeBackground?:bool,bgTolerance?:int,maxColors?:int,"
-        "anchor?:'bottom_center'|'center'|'none',targetWidth?:int,targetHeight?:int,fps?:int,exportAseprite?:bool,"
-        "exportGodot?:bool,assetId?:str,expectedVersionId?:str} process a project-local MCP image into a QA-audited sprite",
+        "{sourcePath,title?,exportDir?,cols?,rows?,removeBackground?,bgTolerance?,maxColors?,"
+        "anchor?,targetWidth?,targetHeight?,fps?,exportAseprite?,exportGodot?,assetId?,expectedVersionId?}",
     ),
 ]
 

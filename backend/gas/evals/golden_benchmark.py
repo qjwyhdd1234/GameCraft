@@ -16,8 +16,10 @@ import argparse
 import asyncio
 import copy
 import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -26,6 +28,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -54,10 +57,16 @@ from ..agent.runtime.journal import Journal
 from ..agent.runtime.provider_adapter import ModelSessionHandle
 from ..agent.runtime.provider_capabilities import ProviderCapabilities, ProviderDiscoveryRequest
 from ..agent.runtime.provider_contracts import ModelBinding, ModelRequest, ToolCallEnvelope, ToolResultEnvelope
+from ..agent.runtime.readonly_worker import ReadOnlyWorkerPool, fanout_readonly
 from ..agent.runtime.telemetry import TurnTelemetry
 from ..agent.runtime.tool_bridge import ToolBridge
 from ..config import ConfigStore
 from ..db import StudioDB
+from ..engines.diagnostics_bundle import build_redacted_diagnostics_zip
+from ..engines.godot4.project_io import lint_godot_project_static, patch_tscn_scene, read_tscn_scene
+from ..engines.portable2d.budget_audit import audit_minigame_package
+from ..engines.sprite2d.mcp_ingest import process_external_image_to_sprite
+from ..engines.sprite2d.store import Sprite2DAssetStore
 from ..engines.studio_bridge import StudioBridge
 
 SCHEMA_VERSION = "gamecraft.golden_eval.v1"
@@ -78,6 +87,7 @@ GOLDEN_CASE_IDS: tuple[str, ...] = (
     "E13_usage_ledger_honest_known_aggregates",
     "E14_turn_telemetry_stage_ms_populated",
     "E15_creative_question_card_dual_mode",
+    "E16_stage2_to_4_vertical_closure",
 )
 
 
@@ -418,6 +428,204 @@ async def _eval_e15_creative_question_card_dual_mode(tmp: Path) -> dict[str, Any
             "compatStatus": r_compat["status"],
             "nativeStatus": r_native["status"],
             "nativeSubmittedCalls": len(adapter.submitted_results),
+        },
+    }
+
+
+async def _eval_e16_stage2_to_4_vertical_closure(tmp: Path) -> dict[str, Any]:
+    """Golden gate E16: Stage 2–4 vertical invariants (batch domains, MCP sprite ingest, minigame audit, readonly worker, Godot CAS+lint, redacted diagnostics ZIP)."""
+    t0 = time.perf_counter()
+
+    # 1. Stage 2A: Batch domain discovery via tools.describe while keeping default native catalog <= 18
+    h = _make_offline_harness(tmp / "s2a", engine_kind="web")
+    default_defs = native_tool_schema.build_catalog_tool_definitions(h["ctx"])
+    assert len(default_defs) <= 18, f"default native tool count exceeded 18: {len(default_defs)}"
+    desc = await _invoke_bridged(h, "tools.describe", {"domains": ["sprite", "sfx"]}, call_idx=1)
+    assert desc.ok, f"tools.describe batch domains failed: {desc}"
+    assert desc.data.get("domains") == ["sprite", "sfx"], desc.data
+    described_tools = desc.data.get("tools") or []
+    described_names = [t.get("name", "") for t in described_tools if isinstance(t, dict)]
+    assert any(n.startswith("sprite.") for n in described_names), f"missing sprite.* tools: {described_names}"
+    assert any(n.startswith("sfx.") for n in described_names), f"missing sfx.* tools: {described_names}"
+    assert len(described_names) == len(set(described_names)), f"duplicate tools returned: {described_names}"
+
+    # 2. Stage 3A/3C: External 2x2 colored-background PNG -> sprite2d atlas + QA + Sprite2DAssetStore
+    s3_proj = h["projDir"]
+    s3_data = h["dataDir"]
+    s3_pid = h["ctx"]["projectId"]
+    bg_rgba = (255, 0, 255, 255)
+    fg_colors = [
+        (240, 80, 60, 255),
+        (60, 200, 120, 255),
+        (70, 140, 240, 255),
+        (245, 210, 60, 255),
+    ]
+    sheet = Image.new("RGBA", (64, 64), bg_rgba)
+    for idx, color in enumerate(fg_colors):
+        cx = (idx % 2) * 32
+        cy = (idx // 2) * 32
+        for y in range(cy + 10, cy + 22):
+            for x in range(cx + 10, cx + 22):
+                sheet.putpixel((x, y), color)
+    sheet.save(s3_proj / "external_2x2.png", format="PNG")
+
+    ingest_res = process_external_image_to_sprite(
+        project_root=s3_proj,
+        project_id=s3_pid,
+        data_dir=s3_data,
+        source_rel_path="external_2x2.png",
+        title="EvalExternalHero",
+        cols=2,
+        rows=2,
+        remove_background=True,
+        bg_tolerance=28,
+        max_colors=16,
+        anchor="bottom_center",
+        fps=8,
+        export_aseprite=True,
+    )
+    assert ingest_res.get("ok") is True, ingest_res
+    assert ingest_res.get("frameCount") == 4, ingest_res
+    atlas_rel = str(ingest_res.get("atlasPath") or "")
+    anim_rel = str(ingest_res.get("animationJsonPath") or "")
+    assert atlas_rel and (s3_proj / atlas_rel).is_file(), ingest_res
+    assert anim_rel and (s3_proj / anim_rel).is_file(), ingest_res
+    assert (ingest_res.get("qa") or {}).get("passed") is True, ingest_res.get("qa")
+    sp_store = Sprite2DAssetStore(s3_data)
+    stored = sp_store.get_asset(str(ingest_res["assetId"]))
+    assert stored is not None and stored.get("versionId") == ingest_res.get("versionId"), stored
+    assert stored.get("projectId") == s3_pid, stored
+
+    # 3. Stage 3B: Mini-game 4MB main package audit without host absolute path leak
+    mg_dir = tmp / "mini_wx_eval"
+    (mg_dir / "assets").mkdir(parents=True, exist_ok=True)
+    (mg_dir / "game.json").write_text(json.dumps({"deviceOrientation": "portrait"}), encoding="utf-8")
+    (mg_dir / "game.js").write_text("console.log('mini eval');\n", encoding="utf-8")
+    Image.new("RGBA", (32, 32), (40, 120, 200, 255)).save(mg_dir / "assets" / "icon.png", format="PNG")
+    audit = audit_minigame_package(mg_dir, "mini_wx")
+    assert audit.get("ok") is True, audit
+    assert (audit.get("budget") or {}).get("status") == "ok", audit.get("budget")
+    cats = audit.get("categories") or {}
+    assert {"scripts", "images", "audio", "data", "other"}.issubset(cats.keys()), cats
+    top_files = audit.get("topFiles") or []
+    assert isinstance(top_files, list) and len(top_files) >= 1, audit
+    audit_json = json.dumps(audit, ensure_ascii=False)
+    mg_abs = str(mg_dir.resolve())
+    home_abs = str(Path.home())
+    assert mg_abs not in audit_json, f"host project path leaked in audit: {mg_abs}"
+    if len(home_abs) > 3:
+        assert home_abs not in audit_json, f"host home path leaked in audit: {home_abs}"
+
+    # 4. Stage 3D: Bounded strictly read-only worker pool & deterministic convergence
+    forced_ctx = ReadOnlyWorkerPool.context({"mode": "agent", "readOnly": False, "worker": False, "previewOnly": False})
+    assert forced_ctx["worker"] is True and forced_ctx["mode"] == "ask"
+    assert forced_ctx["readOnly"] is True and forced_ctx["previewOnly"] is True
+    worker_reg = set(tools.registry(forced_ctx).keys())
+    assert not (worker_reg - set(tools.READS)), f"readonly worker leaked write tools: {sorted(worker_reg - set(tools.READS))}"
+
+    active = 0
+    peak = 0
+
+    async def _ro_cb(item: int, wctx: dict[str, Any]) -> dict[str, Any]:
+        nonlocal active, peak
+        assert wctx["worker"] is True and wctx["mode"] == "ask" and wctx["readOnly"] is True
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return {"item": item, "doubled": item * 2}
+
+    w_results = await fanout_readonly([0, 1, 2, 3, 4], _ro_cb, context={"mode": "agent", "readOnly": False}, max_workers=2, timeout_sec=5.0)
+    assert [r.index for r in w_results] == [0, 1, 2, 3, 4], w_results
+    assert all(r.ok for r in w_results), w_results
+    assert peak <= 2, f"ReadOnlyWorkerPool exceeded max_workers=2: peak={peak}"
+    assert [r.value["doubled"] for r in w_results] == [0, 2, 4, 6, 8], w_results
+
+    # 5. Stage 4A: Godot 4 .tscn CAS (including VERSION_CONFLICT) + static broken-link lint
+    gd_dir = tmp / "godot_eval"
+    gd_dir.mkdir(parents=True, exist_ok=True)
+    (gd_dir / "project.godot").write_text(
+        '[application]\nconfig/name="EvalGodot"\nrun/main_scene="res://main.tscn"\n',
+        encoding="utf-8",
+    )
+    (gd_dir / "main.tscn").write_text(
+        '[gd_scene format=3]\n\n[ext_resource type="Texture2D" path="res://missing.png" id="1_miss"]\n\n[node name="Main" type="Node2D"]\n',
+        encoding="utf-8",
+    )
+    r1 = read_tscn_scene(gd_dir, "main.tscn")
+    assert r1.get("ok") is True and r1.get("version"), r1
+    v1 = str(r1["version"])
+    p_ok = patch_tscn_scene(
+        gd_dir,
+        "main.tscn",
+        expected_version=v1,
+        ops=[{"op": "add_node", "name": "Player", "type": "CharacterBody2D", "parent": "."}],
+    )
+    assert p_ok.get("ok") is True and str(p_ok.get("version") or "") != v1, p_ok
+    p_conflict = patch_tscn_scene(
+        gd_dir,
+        "main.tscn",
+        expected_version=v1,
+        ops=[{"op": "add_node", "name": "Enemy", "type": "Node2D", "parent": "."}],
+    )
+    assert p_conflict.get("ok") is False and p_conflict.get("code") == "VERSION_CONFLICT", p_conflict
+    r2 = read_tscn_scene(gd_dir, "main.tscn")
+    assert any(n.get("name") == "Player" for n in (r2.get("nodes") or [])), r2
+    gd_lint = lint_godot_project_static(gd_dir)
+    assert gd_lint.get("isGodotProject") is True and int(gd_lint.get("errorCount") or 0) >= 1, gd_lint
+    assert any(i.get("code") == "MISSING_RESOURCE" and i.get("resource") == "res://missing.png" for i in (gd_lint.get("issues") or [])), gd_lint
+
+    # 6. Stage 4B: One-click redacted diagnostics ZIP bundle
+    fake_sk = "sk-" + "z9y8x7w6" * 4
+    fake_bearer = "Bearer " + "m1n2b3v4" * 4
+    diag_data = tmp / "diag_data"
+    diag_proj = tmp / "diag_proj"
+    (diag_data / "logs").mkdir(parents=True, exist_ok=True)
+    diag_proj.mkdir(parents=True, exist_ok=True)
+    diag_cfg = ConfigStore(diag_data / "config.json")
+    added = diag_cfg.add_project(str(diag_proj), "DiagEval", "web")
+    diag_pid = str(added.get("activeProjectId") or "")
+    diag_cfg.save({
+        **diag_cfg.load(),
+        "activeProjectId": diag_pid,
+        "engine": {
+            "provider": "openai_compat",
+            "apiKey": fake_sk,
+            "authHeader": fake_bearer,
+            "model": "gpt-eval",
+        },
+    })
+    (diag_data / "logs" / "runtime.log").write_text(
+        f"home={home_abs} key={fake_sk} header={fake_bearer}\n",
+        encoding="utf-8",
+    )
+    zip_bytes, manifest = build_redacted_diagnostics_zip(diag_cfg, diag_data, project_id=diag_pid)
+    assert manifest.get("redacted") is True and zip_bytes, manifest
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        assert zf.testzip() is None, "diagnostics ZIP integrity check failed"
+        names = zf.namelist()
+        for required_entry in ("manifest.json", "environment_health.json", "config_sanitized.json"):
+            assert required_entry in names, f"missing {required_entry} in {names}"
+        for entry_name in names:
+            content = zf.read(entry_name).decode("utf-8", errors="replace")
+            assert fake_sk not in content, f"leaked sk- secret in {entry_name}"
+            assert fake_bearer not in content, f"leaked Bearer secret in {entry_name}"
+            assert not re.search(r"sk-[A-Za-z0-9]{16,}", content), f"raw sk- token pattern in {entry_name}"
+            assert not re.search(r"Bearer\s+[A-Za-z0-9._-]{16,}", content), f"raw Bearer token pattern in {entry_name}"
+            if len(home_abs) > 3:
+                assert home_abs not in content, f"leaked user home directory in {entry_name}"
+
+    return {
+        "passed": True,
+        "durationSec": round(time.perf_counter() - t0, 3),
+        "details": {
+            "defaultToolCount": len(default_defs),
+            "batchDescribedTools": len(described_names),
+            "ingestedFrames": ingest_res["frameCount"],
+            "minigameBudgetStatus": audit["budget"]["status"],
+            "workerPeakConcurrency": peak,
+            "godotLintErrors": gd_lint["errorCount"],
+            "diagnosticsZipEntries": len(names),
         },
     }
 
@@ -988,6 +1196,9 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
 
         if case_id == "E15_creative_question_card_dual_mode":
             return await _eval_e15_creative_question_card_dual_mode(tmp)
+
+        if case_id == "E16_stage2_to_4_vertical_closure":
+            return await _eval_e16_stage2_to_4_vertical_closure(tmp)
 
         raise ValueError(f"Unknown eval case: {case_id}")
 
