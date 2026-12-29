@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import copy
 from typing import Any
 
-from ...runtime_policy import _group_atomic_blocks, validate_tool_call_pairs
+from ...runtime_policy import AgentRuntimePolicy, _group_atomic_blocks, validate_tool_call_pairs
 from ..context_budget import estimate_tokens_conservative
 from ..contracts import encode
 
@@ -36,8 +36,11 @@ class PreparedHistory:
 
 
 def input_allowance(policy, model, provider):
-    window = policy.resolve_model_window_tokens(model, provider)
-    return max(0, window - policy.output_reserve_tokens - policy.safety_margin_tokens)
+    default = AgentRuntimePolicy()
+    resolver = getattr(policy, "resolve_model_window_tokens", None)
+    window = resolver(model, provider) if resolver else getattr(policy, "model_window_tokens", default.model_window_tokens)
+    return max(0, window - getattr(policy, "output_reserve_tokens", default.output_reserve_tokens)
+               - getattr(policy, "safety_margin_tokens", default.safety_margin_tokens))
 
 
 def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:

@@ -1606,6 +1606,7 @@ def finish(
         missingEvidenceDetails=missing_evidence_details_list,
     )
     data = dict(
+        memoryCompacted=bool((metrics.get("compaction") or {}).get("installed")),
         runId=rid,
         status=status,
         conversationStatus=summary["conversationStatus"],

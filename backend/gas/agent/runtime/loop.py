@@ -12,6 +12,7 @@ from pathlib import Path
 from .. import models as models_mod
 from ..telemetry import TurnMetricsAccumulator
 from .adapters.request_state import input_allowance
+from . import session_compaction
 from . import (
     adapters as adapters_mod,
     commentary,
@@ -3508,8 +3509,15 @@ async def run(agent, req):
             base["preview"] = _view(snapshot)
         policy = agent.policy_store.load()
         mem_explicitly_off = bool(ctx.get("memoryExplicitlyDisabled"))
+        gap_view = None
+        if not mem_explicitly_off:
+            gap_view = await session_compaction.advance(
+                agent, ctx, req, user_msg["id"], client, policy, acc, emit, status,
+                input_allowance(policy, binding.model, binding.provider))
         memory = None if mem_explicitly_off else agent.db.get_session_memory(sid)
         raw_mem_summary = (memory.get("summary_md") or memory.get("summary") or "") if memory else ""
+        if gap_view:
+            raw_mem_summary = gap_view
         # P1-03 + E01/E02: Host-driven memory projection (explicitly off=zero DB read & zero backfill;
         # unconfigured legacy project keeps projectFragment=None without breaking session-local summary_md).
         mem_disabled = mem_explicitly_off
@@ -4054,6 +4062,11 @@ async def run(agent, req):
                     "budgetDeficit": cb_budget.get("budgetDeficit"),
                 }
                 turn_tel.record_payload_segments(seg_metrics)
+                if cb_budget.get("budgetDeficit"):
+                    budget_report = dict(cb_budget["budgetDeficit"], stopReason="CONTEXT_LIMIT")
+                    exit_kind, state = "budget", "blocked"
+                    error_reason = reply = budget_report["message"]
+                    break
             latest_batch_size = 0
             prompt_steps += 1
             prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
@@ -5315,6 +5328,7 @@ async def run(agent, req):
             except Exception:
                 pass
     model_total_sec = ctx.pop("_nativeModelSec", model_total_sec)
+    model_total_sec += ctx.get("_compaction", {}).get("modelMs", 0) / 1000
     tool_total_sec = ctx.pop("_nativeToolSec", tool_total_sec)
     timing = ctx.get("timing") or {}
     first_preview_ack_sec = (
@@ -5378,6 +5392,8 @@ async def run(agent, req):
     turn_tel_summary = turn_tel.summary()
     timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
+    if ctx.get("_compaction"):
+        metrics["compaction"] = dict(ctx["_compaction"])
     if ctx.get("_wireBudget"):
         metrics["wireBudget"] = ctx["_wireBudget"]
     transport_stats = getattr(client, "transport_stats", None)

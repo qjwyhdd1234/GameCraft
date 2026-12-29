@@ -2162,6 +2162,8 @@ def update_session_facts_and_compact(
         compacted_total = max(prev_compacted, total_msgs - (len(msgs) - cutoff))
         lines = [f"### 早期对话压缩摘要（已压缩前 {compacted_total} 条，共 {total_msgs} 条）"]
         if user_goals:
+            if len(user_goals) > 6:
+                lines.append("早期需求片段（以之后修正为准） " + user_goals[0])
             lines.append("**核心需求脉络：**")
             for g in user_goals[-6:]:
                 lines.append(f"- {g}")
@@ -2177,7 +2179,9 @@ def update_session_facts_and_compact(
             lines.append("**用户硬性偏好/禁令：** " + "；".join(facts["userDecisions"][-5:]))
         if facts["openIssues"]:
             lines.append("**待跟进视觉/运行问题：** " + "；".join(facts["openIssues"]))
-        summary_md = "\n".join(lines)[:2400]
+        from ..memory.store import _sanitize_memory_text
+
+        summary_md = _sanitize_memory_text("\n".join(lines))[:2400]
         prev_compacted = compacted_total
         compacted_now = True
 
