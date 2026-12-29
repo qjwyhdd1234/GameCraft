@@ -157,6 +157,28 @@ class TestW4UnifiedEngineCapabilityManifest(unittest.IsolatedAsyncioTestCase):
         avail_edit = {t["name"] for t in runtime_tool_catalog(ctx_edit)}
         self.assertIn("scene.patch", avail_edit)
 
+    def test_active_manifest_cannot_outrank_authorized_catalog(self) -> None:
+        for engine, flags in (("web", {"mode": "ask"}), ("web", {"worker": True}),
+                              ("mini_wx", {"previewOnly": True}), ("mini_tt", {"mode": "ask"})):
+            with self.subTest(engine=engine, flags=flags):
+                snapshot = runtime_capabilities_snapshot({"engineKind": engine, **flags})
+                names = {row["name"] for row in snapshot["tools"] if row["available"]}
+                self.assertFalse(names & {"web.export", "mini.export"})
+                active = snapshot["engineManifest"]
+                self.assertEqual(active, snapshot["engineManifests"][engine])
+                self.assertEqual(active["capabilities"]["export"], "unsupported")
+                if engine == "web":
+                    self.assertEqual(active["capabilities"]["playtest"], "unsupported")
+        for flags in ({"studioId": "qa", "playtestCrossTurn": True}, {"studioId": ""}):
+            with self.subTest(flags=flags):
+                snapshot = runtime_capabilities_snapshot(dict(
+                    engineKind="roblox", allowStudio=True, studioBound=True, studioMode="Edit", **flags))
+                names = {row["name"] for row in snapshot["tools"] if row["available"]}
+                self.assertFalse(names & {"script.sync", "scene.patch"})
+                active = snapshot["engineManifest"]
+                self.assertFalse(active["liveEngineVerified"])
+                self.assertEqual(active["capabilities"]["sceneWrite"], "unsupported")
+
     def test_03_switching_project_updates_manifest_and_blocks_old_engine_tools(self) -> None:
         ctx_web = {
             "mode": "agent",

@@ -3823,19 +3823,11 @@ def verify_web_preview(
         except Exception:
             parsed_port = None
 
-    debug_port = _pick_free_port()
-    tmp_profile = tempfile.mkdtemp(prefix=f"gc_web_verify_{lease.verification_id}_")
-    lease.browser_binary = Path(browser_bin).name
-    lease.profile_dir = tmp_profile
-    lease.debug_port = debug_port
-    lease.http_port = parsed_port
-    phase = "launch"
-    lease.phase = phase
-    stderr_log_path = Path(tmp_profile) / "_edge_stderr.log"
+    phase = lease.phase = "setup"
+    tmp_profile = ""
     stderr_file: Any = None
     proc: Any = None
     cdp: _MinimalCDPClient | None = None
-    no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     result: dict[str, Any] = {}
 
     def _read_stderr_tail() -> str:
@@ -3856,6 +3848,16 @@ def verify_web_preview(
         return ""
 
     try:
+        no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        debug_port = _pick_free_port()
+        tmp_profile = tempfile.mkdtemp(prefix=f"gc_web_verify_{lease.verification_id}_")
+        lease.browser_binary = Path(browser_bin).name
+        lease.profile_dir = tmp_profile
+        lease.debug_port = debug_port
+        lease.http_port = parsed_port
+        phase = "launch"
+        lease.phase = phase
+        stderr_log_path = Path(tmp_profile) / "_edge_stderr.log"
         if cancel_event is not None and cancel_event.is_set():
             lease.error_code = "WEB_VERIFY_CANCELLED"
             result = {
@@ -4690,7 +4692,12 @@ def verify_web_preview(
                 stderr_file.close()
             except Exception:
                 pass
-        prof_ok, prof_err = cleanup_profile_dir(tmp_profile)
+        try:
+            prof_ok, prof_err = cleanup_profile_dir(tmp_profile) if tmp_profile else (True, "")
+        except OSError as exc:
+            prof_ok, prof_err = False, str(exc)
+        finally:
+            DEFAULT_LEASE_MANAGER.release(lease)
         lease.cleanup_sec = max(0.0, time.perf_counter() - cleanup_t0)
         lease.cleanup_details = {
             "cdpClosed": cdp_ok,
@@ -4699,7 +4706,6 @@ def verify_web_preview(
             **({"profileError": prof_err} if prof_err else {}),
         }
         lease.cleanup_status = "clean" if (cdp_ok and proc_ok and prof_ok) else ("partial" if (cdp_ok or proc_ok or prof_ok) else "failed")
-        DEFAULT_LEASE_MANAGER.release(lease)
         if isinstance(result, dict):
             meta = lease.to_metadata()
             for k, v in meta.items():

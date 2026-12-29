@@ -101,7 +101,7 @@ _INLINE_OP_SECRET_RE = re.compile(
     r"""leaseToken|lease_token|sourceTurnId|source_turn_id|opRef|op_ref|"""
     r"""access_token|accessToken|refresh_token|refreshToken|oauth_token|oauthToken|"""
     r"""api_key|apiKey|openaiKey|geminiKey|client_secret|clientSecret|password)"""
-    r"""(\s*[:=]\s*)(['"]?)([^\s'",;)}\]]+)\3"""
+    r"""(["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s'",;)}\]]+)"""
 )
 _AUTH_BEARER_RE = re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+|Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
 _RAW_API_KEY_RE = re.compile(r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,})\b")
@@ -2313,7 +2313,9 @@ def project_fragment(
         current_revision=cur_rev,
         limit=12,
         max_chars=max(320, int(budget_chars)),
-        max_tokens=max(100, int(budget_tokens)),
+        # The intermediate digest includes provenance and pagination overhead.
+        # Enforce the actual prompt budget after reducing it to compact entries.
+        max_tokens=max(320, int(budget_tokens)),
         dependency_versions=dependency_versions,
         deleted_refs=deleted_refs,
         project_root=eff_root,
@@ -2653,12 +2655,15 @@ def build_auto_memory_projection(
     """Host-level memory projection for loop.py (Phase 2.1 P1-03).
 
     Contract:
-    - off / disabled: zero DB reads, zero DB creation, fragment=None, summary untouched.
+    - off / disabled: zero DB reads, zero DB creation, fragment=None, secrets still redacted.
     - on_demand: zero auto fragment injection (fragment=None); read-only summary scrub if DB exists.
     - auto: read-only project_fragment() strictly limited to active project, state='fresh',
-      forgotten=0, authority='confirmed', within <=2400 chars / <=800 est tokens / <=8% context;
+      forgotten=0, authority='confirmed', within <=2400 chars / <=800 est tokens / <=5% context;
       plus summary scrub so forgotten decisions never resurrect through stale session summaries.
     """
+    # Session summaries can predate project memory and its write-time redaction.
+    if session_summary:
+        session_summary = _sanitize_memory_text(session_summary)
     enabled = bool(ctx.get("memoryEnabled"))
     raw_mode = str(ctx.get("memoryMode") or "").strip().lower()
     if raw_mode in ("off", "on_demand", "auto"):
@@ -2742,15 +2747,12 @@ def build_auto_memory_projection(
                 "excludedForgottenCount": excluded_count,
             }
 
-        # mode == "auto": budget <= min(5% of context window, DEFAULT_FRAGMENT_MAX_TOKENS) with floor for 1 entry on tiny windows.
+        # The smallest applicable window wins. Never lift a small window to fit an entry.
         token_cap = DEFAULT_FRAGMENT_MAX_TOKENS
         for key in ("contextBudgetTokens", "maxPromptTokens", "contextWindowTokens"):
-            raw_win = ctx.get(key)
-            if isinstance(raw_win, (int, float)) and raw_win > 0:
-                pct_cap = int(raw_win * 0.05)
-                floor_cap = min(int(raw_win * 0.08), 320) if raw_win >= 2000 else 120
-                token_cap = min(DEFAULT_FRAGMENT_MAX_TOKENS, max(floor_cap, pct_cap))
-                break
+            window = ctx.get(key)
+            if type(window) in (int, float) and 0 < window < token_cap * 20:
+                token_cap = int(window // 20)
 
         frag = project_fragment(
             {
@@ -2779,7 +2781,7 @@ def build_auto_memory_projection(
             "degraded": True,
             "degradedReason": "memory_db_corrupt",
         }
-    if not frag.get("entries"):
+    if not frag.get("entries") or frag.get("estimatedTokens", 0) > token_cap:
         frag = None
 
     return {

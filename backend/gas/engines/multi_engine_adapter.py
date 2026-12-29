@@ -282,6 +282,9 @@ local H=game:GetService("HttpService"); local oid={oid_j}
 local function response(t)
     return "@@GAS_JSON@@" .. H:JSONEncode(t) .. "@@END_GAS_JSON@@"
 end
+if not game:GetService("RunService"):IsEdit() then
+    return response({{ok=false,error="studio_not_in_edit_mode"}})
+end
 local target = nil
 for _,i in ipairs(workspace:GetDescendants()) do
     if i:GetAttribute("GameCraftObjectId")==oid then
@@ -542,7 +545,7 @@ class MultiEngineCommandRouter:
         payload = json.dumps(objs, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:16]
 
-    async def _resolve_engine_target(self, eng: str) -> Tuple[Optional[str], Optional[Dict[str, Any]], Dict[str, Any]]:
+    async def _resolve_engine_target(self, eng: str, *, writing: bool) -> Tuple[Optional[str], Optional[Dict[str, Any]], Dict[str, Any]]:
         target_id = str(self.godot.scene_path.resolve())
         if eng == "roblox":
             if not self.roblox:
@@ -555,8 +558,12 @@ class MultiEngineCommandRouter:
                 ]
                 if len(studios) != 1:
                     return (None, {"ok": False, "error": "studio_not_unique"}, {})
+                if writing and str(studios[0].get("mode") or "").lower() != "edit":
+                    return (None, {"ok": False, "error": "studio_not_in_edit_mode", "liveEngineVerified": False}, {})
                 target_id = str(studios[0]["id"])
                 self.roblox.studio_id = target_id
+            elif writing:
+                return (None, {"ok": False, "error": "studio_not_in_edit_mode", "liveEngineVerified": False}, {})
             else:
                 target_id = str(id(self.roblox.bridge))
         adapter_meta = {
@@ -617,7 +624,7 @@ class MultiEngineCommandRouter:
                 "message": f"引擎 {eng} 当前不支持 {cap_op}：{cap['explanation']}",
             }
 
-        target_id, err_res, adapter_meta = await self._resolve_engine_target(eng)
+        target_id, err_res, adapter_meta = await self._resolve_engine_target(eng, writing=act in ("move", "undo"))
         if err_res is not None or target_id is None:
             return err_res or {"ok": False, "error": "engine_unavailable"}
 

@@ -79,6 +79,19 @@ class TestCR1SessionMemoryProjection(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first_payload.get("memory"), marker)
                 self.assertIn(marker, loop_mod.serialize_model_payload(first_payload))
 
+                prompts.clear()
+                summary = 'Keep the map. {"access_token": "QA_PRIVATE_MARKER"} Authorization: Bearer QA_BEARER_MARKER'
+                db.upsert_session_memory(session_id=sid, project_id=pid, summary_md=summary, facts={}, compacted_count=1)
+                from gas.memory.store import build_auto_memory_projection
+                with patch("gas.memory.store.build_auto_memory_projection", wraps=build_auto_memory_projection) as projection:
+                    await agent.run_turn(session_id=sid, user_text="Inspect QA fixture only.", mode="agent",
+                                         allow_studio=False, request_id="cr1_redaction")
+                visible = prompts[0].get("memory") or ""
+                self.assertIn("Keep the map.", visible)
+                self.assertNotIn("QA_PRIVATE_MARKER", visible)
+                self.assertNotIn("QA_BEARER_MARKER", visible)
+                self.assertGreater(projection.call_args.args[0].get("contextWindowTokens", 0), 0)
+
                 # Backward-compatibility fallback when a mock returns legacy `summary` key.
                 prompts.clear()
                 with patch.object(db, "get_session_memory", return_value={"summary": "LEGACY_SUMMARY_OK"}):

@@ -1068,7 +1068,7 @@ export const CreatorWorkbenchPane: React.FC<{
   const lastAutoPulledRef = React.useRef<string>("");
   const [engineCaps, setEngineCaps] = useState<any>(null);
   const [targetEngine, setTargetEngine] = useState<"godot" | "roblox">("godot");
-  const [spokenCmd, setSpokenCmd] = useState("把中间那盏灯往右移2米");
+  const [engineObjectId, setEngineObjectId] = useState("");
   const [mustPreserve, setMustPreserve] = useState("雨夜暖光节奏, 三盏营地路灯");
   const [proposal, setProposal] = useState("把场景改成正午晴天强光");
   const [touches, setTouches] = useState("雨夜暖光节奏");
@@ -3366,8 +3366,8 @@ export const CreatorWorkbenchPane: React.FC<{
             <div style={{ display: "grid", gap: 10 }}>
               <div className="gc-row" style={{ flexWrap: "wrap" }}>
                 <select value={targetEngine} onChange={(e) => setTargetEngine(e.target.value as any)}><option value="godot">Godot 4 (.tscn)</option><option value="roblox">Roblox Studio</option></select>
-                <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} placeholder="对象 ID（例如 lamp_mid）" style={{ flex: 1, minWidth: 180 }} />
-                <button className="btn btn-primary sm" onClick={() => runAction("读取对象状态", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, action: "select", objectId: spokenCmd.trim() || "lamp_mid", sessionId: commandSession }) }))}>读取选中</button>
+                <input value={engineObjectId} onChange={(e) => setEngineObjectId(e.target.value)} placeholder="对象 ID（例如 lamp_mid）" style={{ flex: 1, minWidth: 180 }} />
+                <button className="btn btn-primary sm" disabled={!engineObjectId.trim()} onClick={() => runAction("读取对象状态", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, action: "select", objectId: engineObjectId.trim(), sessionId: commandSession }) }))}>读取选中</button>
                 <button className="btn btn-ghost sm" onClick={() => runAction("撤销命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, action: "undo", sessionId: commandSession }) }))}>撤销</button>
               </div>
               {engineCaps && <div style={{ fontSize: 12, color: "var(--ink-2)" }}>能力对齐声明 parityClaim={String(engineCaps.parityClaim)}</div>}

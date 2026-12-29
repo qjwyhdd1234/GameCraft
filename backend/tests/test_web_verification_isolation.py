@@ -52,6 +52,21 @@ class TestW2WebVerificationIsolation(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_setup_failure_releases_lease_before_retry(self) -> None:
+        args = dict(url="http://127.0.0.1:49100/index.html", project_id="setup_retry", timeout_seconds=2.0)
+        with (
+            patch.object(web_preview, "_find_chromium_binary", return_value="C:/fake/msedge.exe"),
+            patch.object(web_preview.subprocess, "Popen") as launch,
+        ):
+            for owner, name in ((web_preview, "_pick_free_port"), (web_preview.tempfile, "mkdtemp")):
+                with self.subTest(name=name), patch.object(owner, name, side_effect=OSError("setup unavailable")):
+                    result = web_preview.verify_web_preview(**args)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["phase"], "setup")
+                    self.assertEqual(result["cleanupStatus"], "clean")
+                    self.assertEqual(web_preview.active_verification_leases(), 0)
+            launch.assert_not_called()
+
     def test_01_browser_exits_early_returns_BROWSER_EXITED_EARLY_and_cleans_profile(self) -> None:
         created_profiles: list[Path] = []
         orig_mkdtemp = tempfile.mkdtemp

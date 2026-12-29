@@ -799,7 +799,7 @@ class Phase2TrackCMemoryTests(unittest.TestCase):
         self.assertEqual(e0["state"], "fresh")
         raw_frag = json.dumps(frag, ensure_ascii=False, separators=(",", ":"))
         self.assertLessEqual(len(raw_frag), 2400)
-        self.assertLessEqual(estimate_tokens(raw_frag), 320)  # <= 8% of 4000
+        self.assertLessEqual(estimate_tokens(raw_frag), 200)  # <= 5% of 4000
         self.assertNotIn("SECRET_B_ONLY", raw_frag)
         self.assertNotIn("候选建议_", raw_frag)
         self.assertNotIn("过期已确认决定", raw_frag)

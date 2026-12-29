@@ -157,6 +157,20 @@ describe("CreatorWorkbenchPane v0.10.8 (P1-06 manual overlay/autosave & P2-11 pl
     window.localStorage.clear();
   });
 
+  it("only reads an explicitly provided multi-engine object ID", async () => {
+    render(<CreatorWorkbenchPane tab="multi" project="proj-a" session="s1" pick={null}
+      connected={false} live={false} onLive={() => {}} onTabChange={() => {}}
+      agentRef={React.createRef()} onClose={() => {}} />);
+    const input = screen.getByPlaceholderText(/对象 ID/) as HTMLInputElement;
+    const button = screen.getByRole("button", {name: "读取选中"}) as HTMLButtonElement;
+    expect(input.value).toBe("");
+    expect(button.disabled).toBe(true);
+    fireEvent.change(input, {target: {value: "  Lamp_42  "}});
+    fireEvent.click(button);
+    await waitFor(() => expect(captured.find(c => c.url.endsWith("/multi-engine/execute"))?.body)
+      .toMatchObject({action: "select", objectId: "Lamp_42"}));
+  });
+
   it("P1-06: auto-persists manually added part via /versions/save (preserving draftId) BEFORE promote-to-map", async () => {
     render(
       <CreatorWorkbenchPane

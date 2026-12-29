@@ -300,14 +300,18 @@ def build_all_engine_manifests(
     }
 
 
-def manifests_from_runtime_ctx(ctx: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def manifests_from_runtime_ctx(
+    ctx: dict[str, Any], *, available_tools: set[str],
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Project (active_manifest, all_manifests) directly from Agent runtime context."""
     ek = _norm_engine(ctx.get("engineKind") or "roblox")
     is_ro = bool(ctx.get("mode", "agent") != "agent" or ctx.get("previewOnly") is True)
-    rbx_connected = bool(ek == "roblox" and ctx.get("allowStudio") and (ctx.get("studioBound") or ctx.get("studioId")))
+    rbx_connected = bool(ek == "roblox" and ctx.get("allowStudio") and ctx.get("studioId"))
     rbx_mode = str(ctx.get("studioMode") or ("Edit" if rbx_connected else "Disconnected"))
-    if rbx_connected and ctx.get("studioEditBound") is False and rbx_mode.lower() == "edit":
+    if rbx_connected and ctx.get("playtestCrossTurn"):
         rbx_mode = "Play"
+    elif rbx_connected and ctx.get("studioEditBound") is False and rbx_mode.lower() == "edit":
+        rbx_mode = "Unknown"
     rbx_reason = str(ctx.get("studioReason") or "")
     web_running = bool(ctx.get("webPreviewRunning"))
     web_vlevel = str(ctx.get("webVerifiedLevel") or "")
@@ -325,4 +329,15 @@ def manifests_from_runtime_ctx(ctx: dict[str, Any]) -> tuple[dict[str, Any], dic
         godot_scene_path=ctx.get("godotScenePath"),
     )
     active = manifests.get(ek) or build_engine_capability_manifest(ek, allow_write=not is_ro)
+    # The active entry describes what this caller can do now. Static adapter
+    # support alone cannot grant actions hidden by read-only or worker policy.
+    required = {
+        "web": {"export": "web.export", "playtest": "web.preview", "interactionVerify": "web.verify"},
+        "mini_wx": {"export": "mini.export"},
+        "mini_tt": {"export": "mini.export"},
+        "roblox": {"sceneWrite": "scene.patch", "playtest": "playtest.control"},
+    }
+    for capability, tool in required.get(ek, {}).items():
+        if tool not in available_tools:
+            active["capabilities"][capability] = "unsupported"
     return active, manifests

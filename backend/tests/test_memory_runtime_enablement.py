@@ -158,6 +158,16 @@ class TestW3MemoryRuntimeEnablement(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(int(frag.get("estimatedTokens") or 0), min(400, DEFAULT_FRAGMENT_MAX_TOKENS))
         self.assertLessEqual(int(frag.get("usedChars") or 0), DEFAULT_FRAGMENT_MAX_CHARS)
 
+    async def test_quoted_credentials_and_small_window(self) -> None:
+        from gas.memory.store import _sanitize_memory_text
+        raw = 'Keep this. {"access_token": "example123", "client_secret":"example456"}'
+        self.assertNotIn("example", _sanitize_memory_text(raw))
+        ctx = dict(projectId="p_a", projectRoot=str(self.proj_a), memoryMode="auto",
+                   memoryEnabled=True, contextWindowTokens=1000)
+        result = build_auto_memory_projection(ctx, session_summary=raw)
+        self.assertNotIn("example", result["sanitizedSummary"])
+        self.assertIn("Keep this.", result["sanitizedSummary"])
+
     async def test_03_secret_and_token_scrubbing_and_model_authority_guard(self) -> None:
         rev = resolve_revision({"projectId": "p_a", "engineKind": "web", "projectRoot": str(self.proj_a)})["revision"]
         ctx = {

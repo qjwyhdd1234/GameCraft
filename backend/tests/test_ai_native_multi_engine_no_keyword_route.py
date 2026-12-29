@@ -6,7 +6,7 @@ import ast
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -28,6 +28,23 @@ class TestW1AiNativeMultiEngineNoKeywordRoute(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    async def test_play_and_unknown_studio_modes_cannot_move_or_undo(self) -> None:
+        bridge = AsyncMock()
+        router = mea.MultiEngineCommandRouter(self.data_dir, roblox_bridge=bridge)
+        for mode in ("Play", "Paused", None):
+            bridge.list_studios.return_value = [{"id": "qa", "mode": mode}]
+            for action in ("move", "undo"):
+                result = await router.execute_structured_command(
+                    engine_id="roblox", action=action, object_id="lamp", delta=[1, 0, 0],
+                    expected_position=[0, 0, 0])
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "studio_not_in_edit_mode")
+        bridge.execute_luau.assert_not_awaited()
+        bridge.execute_luau.return_value = {"ok": False, "error": "studio_not_in_edit_mode"}
+        await router.roblox.set_position("lamp", [1, 0, 0], [0, 0, 0])
+        script = bridge.execute_luau.await_args.args[0]
+        self.assertLess(script.index(":IsEdit()"), script.index(":PivotTo("))
 
     async def test_01_production_tool_rejects_natural_language_with_zero_writes(self) -> None:
         before = self.router.godot.scene_path.read_text(encoding="utf-8")

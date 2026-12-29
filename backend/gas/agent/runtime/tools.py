@@ -402,7 +402,9 @@ def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: b
     for e in available:
         grp = e["group"]
         groups[grp] = groups.get(grp, 0) + 1
-    active_manifest, all_manifests = manifests_from_runtime_ctx(ctx)
+    active_manifest, all_manifests = manifests_from_runtime_ctx(
+        ctx, available_tools={e["name"] for e in available}
+    )
     return {
         "ok": True,
         "source": "agent_runtime",

@@ -3524,6 +3524,7 @@ async def run(agent, req):
             from .editors import _view
 
             base["preview"] = _view(snapshot)
+        policy = agent.policy_store.load()
         mem_explicitly_off = bool(ctx.get("memoryExplicitlyDisabled"))
         memory = None if mem_explicitly_off else agent.db.get_session_memory(sid)
         raw_mem_summary = (memory.get("summary_md") or memory.get("summary") or "") if memory else ""
@@ -3533,8 +3534,10 @@ async def run(agent, req):
         try:
             from ...memory.store import build_auto_memory_projection
 
+            window = (policy.resolve_model_window_tokens(binding.model, binding.provider)
+                      if hasattr(policy, "resolve_model_window_tokens") else getattr(policy, "model_window_tokens", None))
             mem_proj = build_auto_memory_projection(
-                ctx,
+                {**ctx, "contextWindowTokens": window},
                 session_summary=str(raw_mem_summary) if raw_mem_summary else None,
             )
             if isinstance(mem_proj, dict):
@@ -3559,9 +3562,9 @@ async def run(agent, req):
                     elif mem_proj.get("mode") == "on_demand":
                         ctx.pop("memoryFragment", None)
         except Exception:
-            if mem_explicitly_off:
-                raw_mem_summary = ""
-                ctx.pop("memoryFragment", None)
+            # Never forward a raw legacy summary when its projection failed.
+            raw_mem_summary = ""
+            ctx.pop("memoryFragment", None)
         if not mem_disabled and raw_mem_summary:
             base["memory"] = str(raw_mem_summary)[:1600]
         mem_fragment = ctx.get("memoryFragment")
@@ -3632,7 +3635,6 @@ async def run(agent, req):
         if rules:
             base["preferences"] = rules[:1500]
         turn_tel.mark_event("contextReady")
-        policy = agent.policy_store.load()
         invalid = 0
         vp_stream = getattr(agent, "viewport_stream", None)
         seen_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
