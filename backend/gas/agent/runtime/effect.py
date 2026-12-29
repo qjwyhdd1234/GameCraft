@@ -54,19 +54,19 @@ TOOLS: list[tuple[str, str]] = [
     (
         "effect.create",
         "{vfxId?:str,name:str,description?:str,layers:Layer[],timeline?:Timeline,cues?:Cue[]} "
-        "create a project-scoped local VFX preset atomically (rejects duplicate vfxId; never leaves residue)",
+        "create project-scoped local VFX preset atomically (rejects duplicate vfxId)",
     ),
     (
         "effect.patch_layer",
-        "{vfxId:str,layerId:str,expectedVersion?:str,baseVersion?:str,patch?:obj,enabled?:bool,delaySec?:num,"
+        "{vfxId:str,layerId:str,expectedVersion?:str,patch?:obj,enabled?:bool,delaySec?:num,"
         "loop?:bool,trigger?:str,windSensitive?:bool,params?:obj,keyframes?:arr,name?:str} "
-        "patch one layer in place while preserving all other layers",
+        "patch one layer in place, keeping other layers",
     ),
     (
         "effect.timeline",
-        "{vfxId:str,expectedVersion?:str,baseVersion?:str,durationSec?:num,loop?:bool,fps?:int,phases?:Phase[],"
+        "{vfxId:str,expectedVersion?:str,durationSec?:num,loop?:bool,fps?:int,phases?:Phase[],"
         "cues?:Cue[],eventBindings?:Binding[],replaceCues?:bool} "
-        "atomically configure local VFX timeline phases, cues and event binding metadata (no script mutation)",
+        "configure local VFX timeline phases, cues, bindings (no script edit)",
     ),
     (
         "effect.preview",
