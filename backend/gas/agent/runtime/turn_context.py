@@ -50,6 +50,13 @@ def domain_index(names, *, native):
     return how + " | " + " ".join(entries)
 
 
+def wait_for_studio(name, args):
+    """Local domain lookups do not depend on the asynchronous Studio probe."""
+    if name != "tools.describe":
+        return False
+    return (args or {}).get("domain") not in ("mesh", "sprite", "sprite2d", "project", "skills", "memory")
+
+
 def decode_call(name, args, loaded):
     if name == "tools.load":
         if set(args) != {"domain"} or not isinstance(args["domain"],str) or not args["domain"].strip():

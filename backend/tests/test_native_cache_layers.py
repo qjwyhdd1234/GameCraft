@@ -34,6 +34,11 @@ class PrefixTests(unittest.TestCase):
                                         b["prompt_cache_key"])
             self.assertEqual(len(set(prefixes)),1)
 
+    def test_nested_memory_is_cleaned_before_string_conversion(self):
+        tail = schema.dynamic_context({"memorySummary": [{"title":"demo", "undoToken":"private-marker"}]})
+        self.assertIn("demo",tail)
+        self.assertNotIn("private-marker",tail)
+
     def test_provider_accounting(self):
         for source,raw in [
             ("openai",dict(input_tokens=100,input_tokens_details={"cached_tokens":60},output_tokens=7)),
@@ -59,6 +64,17 @@ class LayerTests(unittest.IsolatedAsyncioTestCase):
                            schema.to_openai_chat_tools,schema.to_openai_responses_tools):
                 size = lambda defs: len(json.dumps(render(defs),ensure_ascii=False,separators=(",",":")).encode())
                 self.assertLessEqual(size(new),0.45*size(old))
+
+    async def test_discovery_scope(self):
+        from gas.agent.runtime import tools, turn_context
+        ctx = dict(engineKind="roblox", mode="agent", allowStudio=True, studioId="qa")
+        res = await tools.describe_tools(None, "tools.describe", {}, ctx)
+        self.assertEqual([d["name"] for d in res["data"]["tools"] if d["name"].endswith(".undo")],
+                         ["operation.undo"])
+        for domain in ("mesh","sprite2d","project"):
+            self.assertFalse(turn_context.wait_for_studio("tools.describe", {"domain":domain}))
+        for args in ({},{"domain":"scene"},{"name":"script.inspect"}):
+            self.assertTrue(turn_context.wait_for_studio("tools.describe", args))
 
     async def test_load_scope(self):
         from gas.agent.runtime import tools

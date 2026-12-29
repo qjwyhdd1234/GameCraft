@@ -370,7 +370,7 @@ async def _run_native_adapter_loop(
             continue
         if pending_calls:
             await commentary.publish(ctx, emit, turn_tel, step, "".join(text_chunks), len(events), promote=True)
-            if any(ce.name == "tools.describe" for ce in pending_calls):
+            if any(turn_context.wait_for_studio(ce.name, ce.arguments) for ce in pending_calls):
                 await collect_studio(wait=True)
             remaining_ok, limit_msg = policy.check_turn_budget(step, int(acc.finalize().get("totalTokens") or 0))
             if not remaining_ok:

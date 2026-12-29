@@ -506,15 +506,19 @@ def compact_prompt_tools(
 
 async def describe_tools(agent, name, args, ctx):
     include_unavail = bool((args or {}).get("includeUnavailable", False))
+    from . import turn_context
+
     all_raw = catalog(ctx, include_unavailable=True)
+    if turn_context.enabled(ctx):
+        # Token-taking handlers remain host-only even on unfiltered discovery.
+        all_raw = [e for e in all_raw if not e["name"].endswith(".undo") or e["name"] == "operation.undo"]
     all_entries = [_public_entry(e) for e in all_raw]
     detailed_by_name = {e["name"]: _public_entry(e, include_detailed=True) for e in all_raw}
     by_name = {e["name"]: e for e in all_entries}
 
     if "domain" in (args or {}):
-        from .turn_context import ALIASES
         group = str(args["domain"]).strip()
-        prefix = ALIASES.get(group, group) + "."
+        prefix = turn_context.ALIASES.get(group, group) + "."
         selected = [e for e in all_entries if e["available"] and e["name"].startswith(prefix)
                     and (not e["name"].endswith(".undo") or e["name"] == "operation.undo")]
         selected.sort(key=lambda e: e["name"])

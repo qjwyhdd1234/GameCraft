@@ -1419,7 +1419,8 @@ async def run(agent, req):
             valid += 1
             turn_tel.mark_event("decisionParsed")
             if studio_probe is not None and (
-                d.tool == "tools.describe" or any(c["tool"] == "tools.describe" for c in d.calls or [])
+                turn_context.wait_for_studio(d.tool, d.args) or
+                any(turn_context.wait_for_studio(c["tool"], c.get("args")) for c in d.calls or [])
             ):
                 await collect_studio(wait=True)
                 registry = tools.registry(ctx)
