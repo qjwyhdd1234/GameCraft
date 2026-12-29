@@ -682,6 +682,7 @@ export interface LiveToolItem {
   status: "running" | "ok" | "err";
   duration_sec?: number | null;
   summary?: string;
+  streamOutput?: string;
   startedAt?: number;
   target?: string;
   effect?: string;
@@ -1962,9 +1963,20 @@ export interface ProjectMemorySettingsResponse {
   error?: string;
 }
 
-// Phase 3 Track H1/C2/F2: Four-platform viewport kind & real Toon/Cel material contract
-export type GameEngine = "roblox" | "web" | "mini_wx" | "mini_tt";
+// Phase 3 Track H1/C2/F2: Multi-platform viewport kind & real Toon/Cel material contract
+export type GameEngine = "roblox" | "web" | "mini_wx" | "mini_tt" | "godot";
 export type ProjectViewportKind = GameEngine | "unsupported";
+
+export interface ActiveRunSnapshot {
+  ok: boolean;
+  sessionId: string;
+  running: boolean;
+  requestId: string;
+  projectId: string;
+  lastSeq: number;
+  terminal: boolean;
+  events: Array<Record<string, unknown>>;
+}
 
 export type StageRenderMode = "shaded" | "toon" | "clay" | "wireframe" | "normals";
 

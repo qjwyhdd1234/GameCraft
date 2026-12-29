@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Box, Check, FolderOpen, Globe, Smartphone, Music2, X } from "lucide-react";
+import { Box, Check, Cpu, FolderOpen, Globe, Smartphone, Music2, X } from "lucide-react";
 import type { GameEngine } from "../types";
 import "./EngineChoiceDialog.css";
 
@@ -8,6 +8,7 @@ const engines = [
   { kind: "web", title: "Web 网页游戏", note: "在工作台试玩，可导出离线包", Icon: Globe },
   { kind: "mini_wx", title: "微信小游戏", note: "本地预览，真机调试用微信开发者工具", Icon: Smartphone },
   { kind: "mini_tt", title: "抖音小游戏", note: "本地预览，真机调试用抖音开发者工具", Icon: Music2 },
+  { kind: "godot", title: "Godot 4", note: "创建 Godot 4 工程，支持本地场景与 GDScript 编辑", Icon: Cpu },
 ] as const;
 
 export interface EngineChoice {

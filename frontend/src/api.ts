@@ -1,5 +1,5 @@
-import type { GameEngine } from "./types";
-export type { TurnDeliverable, MessageMeta, ChatMessage } from "./types";
+import type { ActiveRunSnapshot, GameEngine } from "./types";
+export type { ActiveRunSnapshot, TurnDeliverable, MessageMeta, ChatMessage } from "./types";
 
 import type {
   AgentUsageLedgerResponse,
@@ -203,7 +203,18 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
   }
 }
 
+export function getSessionActiveRun(
+  sessionId: string,
+  afterSeq = 0
+): Promise<ActiveRunSnapshot> {
+  const safeSeq = Math.max(0, Math.floor(afterSeq));
+  return req<ActiveRunSnapshot>(
+    `/api/chat/sessions/${encodeURIComponent(sessionId)}/active-run?after_seq=${safeSeq}`
+  );
+}
+
 export const api = {
+  getSessionActiveRun,
   undoRuntime: (payload: {
     sessionId: string;
     projectId: string;

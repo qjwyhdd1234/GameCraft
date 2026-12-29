@@ -445,6 +445,41 @@ def resolve_role_model(engine_cfg: dict[str, Any], role: str) -> tuple[str, str,
     )
 
 
+def _init_godot_starter_skeleton(root: Path, project_name: str) -> None:
+    """Create a minimal Godot 4 starter skeleton only when project.godot is absent."""
+    project_file = root / "project.godot"
+    if project_file.exists():
+        return
+    safe_name = (
+        str(project_name or root.name or "Godot 4 Game")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+        or "Godot 4 Game"
+    )
+    scenes_dir = root / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+    main_scene = scenes_dir / "main.tscn"
+    if not main_scene.exists():
+        main_scene.write_text(
+            '[gd_scene format=3]\n\n[node name="Main" type="Node2D"]\n',
+            encoding="utf-8",
+        )
+    project_file.write_text(
+        (
+            "; Engine configuration file.\n"
+            "config_version=5\n\n"
+            "[application]\n"
+            f'config/name="{safe_name}"\n'
+            'run/main_scene="res://scenes/main.tscn"\n'
+            'config/features=PackedStringArray("4.3")\n'
+        ),
+        encoding="utf-8",
+    )
+
+
 class ConfigStore:
     """Thread-safe JSON configuration file store."""
 
@@ -542,6 +577,7 @@ class ConfigStore:
             "roblox": ("Roblox", "Roblox 游戏"),
             "mini_wx": ("WeChat", "微信小游戏"),
             "mini_tt": ("Douyin", "抖音小游戏"),
+            "godot": ("Godot", "Godot 4 游戏"),
         }
         if kind not in engines:
             raise ValueError("请选择已支持的游戏引擎。")
@@ -567,10 +603,25 @@ class ConfigStore:
             base.mkdir(parents=True, exist_ok=True)
             root = base / (prefix + "-" + uuid.uuid4().hex[:12])
             root.mkdir(mode=0o700)
+            display_name = name.strip() or f"{title} · {root.name[-6:]}"
             try:
-                return self.add_project(str(root), name.strip() or f"{title} · {root.name[-6:]}", kind)
+                if kind == "godot":
+                    _init_godot_starter_skeleton(root, display_name)
+                return self.add_project(str(root), display_name, kind)
             except Exception:
                 try:
+                    if kind == "godot":
+                        main_scene = root / "scenes" / "main.tscn"
+                        project_file = root / "project.godot"
+                        if main_scene.is_file():
+                            main_scene.unlink(missing_ok=True)
+                        if (root / "scenes").is_dir():
+                            try:
+                                (root / "scenes").rmdir()
+                            except OSError:
+                                pass
+                        if project_file.is_file():
+                            project_file.unlink(missing_ok=True)
                     root.rmdir()  # Never remove a nonempty directory.
                 except OSError:
                     pass
@@ -585,6 +636,8 @@ class ConfigStore:
         with self._lock:
             cfg = self.load()
             raw_name = (name or path.name).strip() or "project"
+            if kind == "godot" and not (path / "project.godot").exists() and not any(path.iterdir()):
+                _init_godot_starter_skeleton(path, raw_name)
             existing_projects = list(cfg.get("projects", []))
             pid = ""
             for p in existing_projects:

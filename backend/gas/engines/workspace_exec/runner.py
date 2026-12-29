@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ DEFAULT_TIMEOUT_SEC = 30.0
 MAX_TIMEOUT_SEC = 120.0
 MAX_OUTPUT_CHARS = 24_000
 MAX_ARGS = 64
+_READ_CHUNK_BYTES = 4096
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -80,6 +84,7 @@ ALLOWED_EXECUTABLES: frozenset[str] = frozenset(
         "stylua",
         "rojo",
         "godot",
+        "godot4",
         "cargo",
     }
 )
@@ -232,6 +237,84 @@ def _truncate_text(raw: bytes, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool
     return txt, False
 
 
+def _kill_process(proc: asyncio.subprocess.Process, *, hard: bool) -> None:
+    """Terminate or kill a subprocess (and its process group on POSIX when available)."""
+    sig = signal.SIGKILL if hard else signal.SIGTERM
+    if os.name != "nt" and proc.pid:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+    try:
+        if hard:
+            proc.kill()
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        pass
+    except Exception:
+        pass
+
+
+def _emit_chunk_safe(
+    on_output_chunk: Callable[[str, str], None] | None,
+    stream_name: str,
+    chunk_text: str,
+) -> None:
+    if on_output_chunk is None or not chunk_text:
+        return
+    try:
+        on_output_chunk(stream_name, chunk_text)
+    except Exception:
+        pass
+
+
+async def _drain_stream(
+    stream_name: str,
+    stream: asyncio.StreamReader | None,
+    collector: dict[str, Any],
+    *,
+    limit: int,
+    on_output_chunk: Callable[[str, str], None] | None = None,
+) -> None:
+    if stream is None:
+        return
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def _consume(text: str) -> None:
+        if not text or collector["truncated"]:
+            return
+        remaining = limit - int(collector["chars"])
+        if remaining <= 0:
+            collector["truncated"] = True
+            return
+        if len(text) > remaining:
+            piece = text[:remaining]
+            if piece:
+                collector["parts"].append(piece)
+                collector["chars"] = int(collector["chars"]) + len(piece)
+                _emit_chunk_safe(on_output_chunk, stream_name, piece)
+            collector["truncated"] = True
+            return
+        collector["parts"].append(text)
+        collector["chars"] = int(collector["chars"]) + len(text)
+        _emit_chunk_safe(on_output_chunk, stream_name, text)
+
+    while True:
+        chunk = await stream.read(_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if collector["truncated"]:
+            continue
+        _consume(decoder.decode(chunk, final=False))
+
+    if not collector["truncated"]:
+        _consume(decoder.decode(b"", final=True))
+
+
 async def run_sandboxed_command(
     *,
     project_root: Path,
@@ -240,6 +323,8 @@ async def run_sandboxed_command(
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     read_only_mode: bool = False,
     extra_allowed_executables: frozenset[str] = frozenset(),
+    max_output_chars: int = MAX_OUTPUT_CHARS,
+    on_output_chunk: Callable[[str, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one strictly validated, shell-free command inside `project_root`."""
     policy = classify_command_policy(argv, extra_allowed_executables=extra_allowed_executables)
@@ -250,6 +335,7 @@ async def run_sandboxed_command(
         )
     cwd = resolve_sandbox_cwd(project_root, rel_cwd)
     eff_timeout = max(1.0, min(MAX_TIMEOUT_SEC, float(timeout_sec or DEFAULT_TIMEOUT_SEC)))
+    eff_limit = max(1, int(max_output_chars))
 
     # Resolve executable safely (keep exact explicit path if it's sys.executable or exists, else PATH lookup)
     exe_token = policy["argv"][0]
@@ -270,29 +356,46 @@ async def run_sandboxed_command(
     }
     if os.name == "nt" and _NO_WINDOW:
         kwargs["creationflags"] = _NO_WINDOW
+    elif os.name != "nt":
+        kwargs["start_new_session"] = True
 
     t0 = time.perf_counter()
     proc = await asyncio.create_subprocess_exec(resolved_exe, *policy["argv"][1:], **kwargs)
+    out_state: dict[str, Any] = {"parts": [], "chars": 0, "truncated": False}
+    err_state: dict[str, Any] = {"parts": [], "chars": 0, "truncated": False}
+    wait_task = asyncio.create_task(proc.wait())
+    stdout_task = asyncio.create_task(
+        _drain_stream("stdout", proc.stdout, out_state, limit=eff_limit, on_output_chunk=on_output_chunk)
+    )
+    stderr_task = asyncio.create_task(
+        _drain_stream("stderr", proc.stderr, err_state, limit=eff_limit, on_output_chunk=on_output_chunk)
+    )
+    all_tasks = (wait_task, stdout_task, stderr_task)
     timed_out = False
     try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=eff_timeout)
-    except asyncio.TimeoutError:
-        timed_out = True
+        _, pending = await asyncio.wait(set(all_tasks), timeout=eff_timeout)
+        if pending:
+            timed_out = True
+            _kill_process(proc, hard=False)
+            _, pending = await asyncio.wait(pending, timeout=2.0)
+            if pending:
+                _kill_process(proc, hard=True)
+                _, pending = await asyncio.wait(pending, timeout=2.0)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+    except asyncio.CancelledError:
+        _kill_process(proc, hard=True)
         try:
-            proc.terminate()
+            await asyncio.wait({wait_task}, timeout=1.0)
         except Exception:
             pass
-        try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except Exception:
-                out_b, err_b = b"", b""
+        for task in all_tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*all_tasks, return_exceptions=True)
+        raise
     finally:
         raw_transport = getattr(proc, "_transport", None)
         if raw_transport is not None:
@@ -302,8 +405,10 @@ async def run_sandboxed_command(
                 pass
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    stdout_txt, out_trunc = _truncate_text(out_b or b"")
-    stderr_txt, err_trunc = _truncate_text(err_b or b"")
+    stdout_txt = "".join(out_state["parts"])
+    stderr_txt = "".join(err_state["parts"])
+    out_trunc = bool(out_state["truncated"])
+    err_trunc = bool(err_state["truncated"])
     exit_code = int(proc.returncode) if proc.returncode is not None else -1
 
     return {

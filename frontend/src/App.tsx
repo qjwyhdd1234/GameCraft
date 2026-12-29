@@ -206,6 +206,86 @@ export function deriveHostLifecycleSummary(input: {
   };
 }
 
+export const CHAT_RECONNECT_GRACE_MS = 12000;
+export const CHAT_RECONNECT_DELAYS_MS = [400, 800, 1500, 2000, 2500] as const;
+export const EXEC_OUTPUT_MAX_CHARS = 2000;
+
+export function acceptStreamSeq(
+  lastSeq: number,
+  rawSeq: unknown
+): { accept: boolean; nextSeq: number } {
+  if (typeof rawSeq !== "number" || !Number.isFinite(rawSeq) || rawSeq <= 0) {
+    return { accept: true, nextSeq: lastSeq };
+  }
+  const seq = Math.floor(rawSeq);
+  if (seq <= lastSeq) {
+    return { accept: false, nextSeq: lastSeq };
+  }
+  return { accept: true, nextSeq: seq };
+}
+
+export function nextReconnectDelayMs(
+  attempt: number,
+  elapsedMs: number,
+  graceMs = CHAT_RECONNECT_GRACE_MS
+): number | null {
+  if (elapsedMs >= graceMs) return null;
+  const remaining = graceMs - elapsedMs;
+  const idx = Math.max(0, Math.min(attempt, CHAT_RECONNECT_DELAYS_MS.length - 1));
+  return Math.min(CHAT_RECONNECT_DELAYS_MS[idx], remaining);
+}
+
+export function appendBoundedExecOutput(
+  prev: string,
+  chunk: string,
+  maxChars = EXEC_OUTPUT_MAX_CHARS
+): string {
+  const combined = `${prev || ""}${chunk || ""}`;
+  if (combined.length <= maxChars) return combined;
+  return combined.slice(combined.length - maxChars);
+}
+
+export interface ReconnectGraceState {
+  active: boolean;
+  startedAtMs: number;
+  attempt: number;
+  lastSeq: number;
+}
+
+export function createReconnectGraceState(lastSeq = 0): ReconnectGraceState {
+  return { active: false, startedAtMs: 0, attempt: 0, lastSeq };
+}
+
+export type ReconnectTransition =
+  | { action: "retry"; delayMs: number; state: ReconnectGraceState }
+  | { action: "exhausted"; state: ReconnectGraceState };
+
+export function stepReconnectGrace(
+  prev: ReconnectGraceState,
+  nowMs: number,
+  graceMs = CHAT_RECONNECT_GRACE_MS
+): ReconnectTransition {
+  const startedAtMs = prev.active ? prev.startedAtMs : nowMs;
+  const elapsedMs = Math.max(0, nowMs - startedAtMs);
+  const delayMs = nextReconnectDelayMs(prev.attempt, elapsedMs, graceMs);
+  if (delayMs === null) {
+    return {
+      action: "exhausted",
+      state: { active: false, startedAtMs: 0, attempt: 0, lastSeq: prev.lastSeq },
+    };
+  }
+  return {
+    action: "retry",
+    delayMs,
+    state: {
+      active: true,
+      startedAtMs,
+      attempt: prev.attempt + 1,
+      lastSeq: prev.lastSeq,
+    },
+  };
+}
+
 export interface PlatformViewportMeta {
   kind: ProjectViewportKind;
   label: string;
@@ -264,6 +344,20 @@ export function resolvePlatformViewportMeta(rawKind?: string | null): PlatformVi
       spatialTabTitle: "抖音小游戏适配、开发者工具与本地预览",
       defaultCreatorTab: "workbench",
       devToolsName: "抖音开发者工具",
+    };
+  }
+  if (k === "godot") {
+    return {
+      kind: "godot",
+      label: "Godot 4",
+      isWebLike: false,
+      isMiniGame: false,
+      isRoblox: false,
+      supportsLocalWorkbench: true,
+      supportsLiveStudio: false,
+      spatialTabLabel: "Godot",
+      spatialTabTitle: "Godot 4 工程状态与本地工作台",
+      defaultCreatorTab: "workbench",
     };
   }
   if (k === "roblox") {
@@ -713,7 +807,31 @@ export default function App() {
   const currentRequest = useRef<string | null>(null);
   const pendingUndo = useRef(new Set<string>());
   const chatHttpOpRef = useRef<CancelableOp | null>(null);
+  const lastStreamSeqRef = useRef<number>(0);
+  const reconnectGraceRef = useRef<ReconnectGraceState>(createReconnectGraceState(0));
+  const reconnectTimerRef = useRef<number | null>(null);
+  const graceDeadlineTimerRef = useRef<number | null>(null);
+  const attachProbeTimerRef = useRef<number | null>(null);
+  const needsAttachRef = useRef<boolean>(false);
+  const activeExecOutputRef = useRef<string>("");
   const [wsReconnectTick, setWsReconnectTick] = useState(0);
+  const clearReconnectTimers = () => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (graceDeadlineTimerRef.current !== null) {
+      window.clearTimeout(graceDeadlineTimerRef.current);
+      graceDeadlineTimerRef.current = null;
+    }
+    if (attachProbeTimerRef.current !== null) {
+      window.clearTimeout(attachProbeTimerRef.current);
+      attachProbeTimerRef.current = null;
+    }
+  };
+  useEffect(() => () => {
+    clearReconnectTimers();
+  }, []);
   const toastTimerRef = useRef<number | null>(null);
   const toastExitTimerRef = useRef<number | null>(null);
   const [toastExiting, setToastExiting] = useState(false);
@@ -2165,7 +2283,12 @@ export default function App() {
   }, [sending, queuedPrompts.length, activeSession?.id]);
 
   const resetLiveState = () => {
+    clearReconnectTimers();
     currentRequest.current = null;
+    lastStreamSeqRef.current = 0;
+    needsAttachRef.current = false;
+    reconnectGraceRef.current = createReconnectGraceState(0);
+    activeExecOutputRef.current = "";
     tokenBufRef.current = "";
     if (tokenRafRef.current !== null) {
       window.clearTimeout(tokenRafRef.current);
@@ -2219,6 +2342,7 @@ export default function App() {
   // Load messages & reset live state ONLY when activeSession changes (NOT on every WS reconnect tick!)
   useEffect(() => {
     if (!activeSession) return;
+    let cancelled = false;
     const sessId = activeSession.id;
     chatHttpOpRef.current?.cancel();
     chatHttpOpRef.current = null;
@@ -2226,6 +2350,27 @@ export default function App() {
     setLiveIntentResolution(null);
     resetLiveState();
     refreshChatHistory(sessId);
+    Promise.resolve()
+      .then(() => api.getSessionActiveRun(sessId, 0))
+      .then((snap) => {
+        if (cancelled || !snap?.running || sessId !== activeSessionIdRef.current) return;
+        currentRequest.current = snap.requestId || currentRequest.current;
+        sendingRef.current = true;
+        setSending(true);
+        setTurnPhase((prev) => (prev === "idle" ? "waiting_model" : prev));
+        needsAttachRef.current = true;
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          try {
+            wsRef.current.send(JSON.stringify({ type: "attach", afterSeq: lastStreamSeqRef.current }));
+          } catch {}
+        } else if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED || wsRef.current.readyState === WebSocket.CLOSING) {
+          setWsReconnectTick((n) => n + 1);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [activeSession?.id]);
 
   // WS ready, final message and HTTP fallback share one delivery per turn.
@@ -2275,7 +2420,13 @@ export default function App() {
     const ws = new WebSocket(withWsAuthToken(`${proto}//${location.host}/ws/chat/${sessId}`));
     ws.onopen = () => {
       wsBackoffRef.current = 1500;
-      if (wsReconnectTick && !sendingRef.current) refreshChatHistory(sessId);
+      if (needsAttachRef.current || (sendingRef.current && !chatHttpOpRef.current)) {
+        try {
+          ws.send(JSON.stringify({ type: "attach", afterSeq: lastStreamSeqRef.current }));
+        } catch {}
+      } else if (wsReconnectTick && !sendingRef.current) {
+        refreshChatHistory(sessId);
+      }
     };
     ws.onmessage = (ev) => {
       if (cancelled) return;
@@ -2284,8 +2435,92 @@ export default function App() {
         const curPid = activeProjectIdRef.current;
         const eventRequest = data.request_id || data.requestId;
         if (sessId !== activeSessionIdRef.current) return;
+        if (data.type === "stream_attached") {
+          needsAttachRef.current = false;
+          if (attachProbeTimerRef.current !== null) {
+            window.clearTimeout(attachProbeTimerRef.current);
+            attachProbeTimerRef.current = null;
+          }
+          if (graceDeadlineTimerRef.current !== null) {
+            window.clearTimeout(graceDeadlineTimerRef.current);
+            graceDeadlineTimerRef.current = null;
+          }
+          reconnectGraceRef.current = createReconnectGraceState(lastStreamSeqRef.current);
+          setModelRuntimeState((prev) => ({ ...prev, connectionState: "connected" }));
+          if (data.running === true) {
+            if (typeof data.requestId === "string" && data.requestId && !currentRequest.current) {
+              currentRequest.current = data.requestId;
+            }
+            if (!sendingRef.current) {
+              sendingRef.current = true;
+              setSending(true);
+              setTurnPhase((prev) => (prev === "idle" ? "waiting_model" : prev));
+            }
+          } else if (data.running === false && sendingRef.current && !chatHttpOpRef.current) {
+            attachProbeTimerRef.current = window.setTimeout(() => {
+              attachProbeTimerRef.current = null;
+              if (cancelled || sessId !== activeSessionIdRef.current) return;
+              if (sendingRef.current && !chatHttpOpRef.current) {
+                resetLiveState();
+                refreshChatHistory(sessId);
+              }
+            }, 350);
+          }
+          return;
+        }
         if (data.type !== "model_frame" && ((eventRequest && eventRequest !== currentRequest.current)
             || (data.projectId && data.projectId !== curPid) || (data.sessionId && data.sessionId !== sessId))) return;
+        const seqCheck = acceptStreamSeq(lastStreamSeqRef.current, data.streamSeq);
+        if (!seqCheck.accept) return;
+        lastStreamSeqRef.current = seqCheck.nextSeq;
+        if (reconnectGraceRef.current.active) {
+          reconnectGraceRef.current = { ...reconnectGraceRef.current, lastSeq: seqCheck.nextSeq };
+        }
+        if (data.type === "exec_output") {
+          const chunk = typeof data.chunk === "string" ? data.chunk : "";
+          if (!chunk) return;
+          activeExecOutputRef.current = appendBoundedExecOutput(
+            activeExecOutputRef.current,
+            chunk,
+            EXEC_OUTPUT_MAX_CHARS
+          );
+          const callId = typeof data.toolCallId === "string" && data.toolCallId ? data.toolCallId : undefined;
+          const reqId = eventRequest || currentRequest.current || "";
+          if (reqId) markHostAck(reqId);
+          setLiveTools((prev) => {
+            let targetIdx = callId ? prev.findIndex((t) => t.id === callId) : -1;
+            if (targetIdx === -1) {
+              const revIdx = [...prev].reverse().findIndex((t) => t.status === "running");
+              if (revIdx !== -1) targetIdx = prev.length - 1 - revIdx;
+            }
+            if (targetIdx === -1) {
+              return [
+                ...prev,
+                {
+                  id: callId,
+                  tool: "gamecraft_run_command",
+                  detail: typeof data.command === "string" && data.command ? data.command : "执行命令",
+                  status: "running",
+                  streamOutput: appendBoundedExecOutput("", chunk, EXEC_OUTPUT_MAX_CHARS),
+                  startedAt: Date.now(),
+                },
+              ];
+            }
+            return prev.map((t, idx) =>
+              idx === targetIdx
+                ? {
+                    ...t,
+                    streamOutput: appendBoundedExecOutput(
+                      t.streamOutput || "",
+                      chunk,
+                      EXEC_OUTPUT_MAX_CHARS
+                    ),
+                  }
+                : t
+            );
+          });
+          return;
+        }
         if (data.type === "assistant_commentary" || data.type === "assistant_draft") {
           if (data.source !== "model" || !eventRequest || eventRequest !== currentRequest.current) return;
           if (data.text) markFirstModelText(eventRequest);
@@ -2808,31 +3043,72 @@ export default function App() {
     ws.onerror = () => {
       // Let ws.onclose handle disconnect cleanly without killing HTTP fallback or hiding toast
     };
-    let reconnectTimer: number | null = null;
     ws.onclose = () => {
-      if (!cancelled) {
-        if (sendingRef.current && !chatHttpOpRef.current) {
-          finishChat({ type: "unknown", detail: "连接已断开，执行结果未知。请先核对已发出的修改。" }, sessId, activeProjectIdRef.current);
+      if (cancelled) return;
+      if (sendingRef.current && !chatHttpOpRef.current) {
+        const now = Date.now();
+        const transition = stepReconnectGrace(
+          { ...reconnectGraceRef.current, lastSeq: lastStreamSeqRef.current },
+          now,
+          CHAT_RECONNECT_GRACE_MS
+        );
+        reconnectGraceRef.current = transition.state;
+        if (transition.action === "exhausted") {
+          clearReconnectTimers();
+          finishChat(
+            { type: "unknown", detail: "连接已断开，执行结果未知。请先核对已发出的修改。" },
+            sessId,
+            activeProjectIdRef.current
+          );
+          return;
         }
-        const delay = wsBackoffRef.current;
-        wsBackoffRef.current = Math.min(15000, Math.round(delay * 1.8));
-        const scheduleReconnect = () => {
-          reconnectTimer = window.setTimeout(() => {
-            if (cancelled) return;
-            if (document.hidden) {
-              scheduleReconnect();
-              return;
+        needsAttachRef.current = true;
+        setModelRuntimeState((prev) => ({ ...prev, connectionState: "reconnecting" }));
+        if (graceDeadlineTimerRef.current === null) {
+          const remainingMs = Math.max(0, CHAT_RECONNECT_GRACE_MS - (now - transition.state.startedAtMs));
+          graceDeadlineTimerRef.current = window.setTimeout(() => {
+            graceDeadlineTimerRef.current = null;
+            if (sessId !== activeSessionIdRef.current) return;
+            if (sendingRef.current && !chatHttpOpRef.current && reconnectGraceRef.current.active) {
+              clearReconnectTimers();
+              reconnectGraceRef.current = createReconnectGraceState(lastStreamSeqRef.current);
+              finishChat(
+                { type: "unknown", detail: "连接已断开，执行结果未知。请先核对已发出的修改。" },
+                sessId,
+                activeProjectIdRef.current
+              );
             }
-            setWsReconnectTick((n) => n + 1);
-          }, delay);
-        };
-        scheduleReconnect();
+          }, remainingMs);
+        }
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (cancelled) return;
+          setWsReconnectTick((n) => n + 1);
+        }, transition.delayMs);
+        return;
       }
+      const delay = wsBackoffRef.current;
+      wsBackoffRef.current = Math.min(15000, Math.round(delay * 1.8));
+      const scheduleReconnect = () => {
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (cancelled) return;
+          if (document.hidden) {
+            scheduleReconnect();
+            return;
+          }
+          setWsReconnectTick((n) => n + 1);
+        }, delay);
+      };
+      scheduleReconnect();
     };
     wsRef.current = ws;
     return () => {
       cancelled = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       if (pendingSnapTimerRef.current !== null) {
         window.clearTimeout(pendingSnapTimerRef.current);
         pendingSnapTimerRef.current = null;
@@ -2966,6 +3242,11 @@ export default function App() {
 
     // Capture the original selection, model and editor revision even for queued turns.
     const send = async () => {
+      clearReconnectTimers();
+      lastStreamSeqRef.current = 0;
+      needsAttachRef.current = false;
+      reconnectGraceRef.current = createReconnectGraceState(0);
+      activeExecOutputRef.current = "";
       currentRequest.current = requestId;
       sendingRef.current = true;
       userLeftWorkbenchRef.current = false;
@@ -5174,6 +5455,17 @@ export default function App() {
                       el?.focus();
                     }}
                   />
+                ) : platformMeta.kind === "godot" ? (
+                  <div className="web-preview-pane" data-testid="godot-viewport-panel" style={{ display: "grid", alignContent: "center", justifyItems: "center", padding: 24, gap: 10, textAlign: "center" }}>
+                    <Gamepad2 size={32} />
+                    <h3 style={{ margin: 0 }}>{activeProjectObj?.name || activeProjectId} · {platformMeta.label}</h3>
+                    <p style={{ margin: 0, maxWidth: 420, fontSize: 12.5, opacity: 0.8 }}>
+                      已就绪 Godot 4 工程目录（含 project.godot 与主场景），可在右侧工作台查看资产，或使用 Godot 编辑器与外部 MCP 桥接运行。
+                    </p>
+                    <button type="button" className="btn btn-primary sm" onClick={() => showCreator("workbench")}>
+                      打开本地建模工作台
+                    </button>
+                  </div>
                 ) : !platformMeta.isRoblox ? (
                   <div className="web-preview-pane" data-testid="unsupported-viewport-panel" style={{ display: "grid", alignContent: "center", justifyItems: "center", padding: 24, gap: 10, textAlign: "center" }}>
                     <h3>{platformMeta.label}</h3>

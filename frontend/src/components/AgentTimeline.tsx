@@ -600,6 +600,15 @@ export function AgentTurnActivity({
               </small>
             </div>
             {summary && <p className="ag-tl-live-summary">{summary}</p>}
+            {a.streamOutput && (
+              <pre
+                className="ag-tl-raw-pre"
+                data-testid="exec-output-preview"
+                style={{ marginTop: 4, maxHeight: 140, overflowY: "auto" }}
+              >
+                {a.streamOutput}
+              </pre>
+            )}
           </li>
         );
       }
@@ -635,7 +644,10 @@ export function AgentTurnActivity({
         ) : (
           <span className="ag-tl-pulse-dot" aria-hidden="true" />
         )}
-        <span className="ag-tl-activity-label">{label || "本轮步骤"}</span>
+        <span className="ag-tl-activity-label">
+          {label || "本轮步骤"}
+          {state?.connectionState === "reconnecting" ? " · 重连中…" : ""}
+        </span>
         <span className={`ag-tl-chevron ${open ? "is-open" : ""}`} aria-hidden="true">
           <ChevronRight size={13} />
         </span>

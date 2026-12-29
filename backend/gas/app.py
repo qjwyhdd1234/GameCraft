@@ -123,6 +123,7 @@ from .engines.roblox_companion import (
     record_human_heartbeat,
     uninstall_companion_plugin,
 )
+from .engines.run_stream_hub import RunStreamHub, TERMINAL_EVENT_TYPES as _RUN_TERMINAL_EVENT_TYPES
 from .engines.usage_tracker import collect_usage_snapshot
 from .engines.updater import get_update_manager
 from .engines.viewport_stream import ViewportStreamManager
@@ -193,7 +194,7 @@ class NewWebProjectReq(BaseModel):
     expectedProjectId: str = Field(min_length=1, max_length=256)
 
 
-GameEngine = Literal["roblox", "web", "mini_wx", "mini_tt"]
+GameEngine = Literal["roblox", "web", "mini_wx", "mini_tt", "godot"]
 
 
 class NewGameProjectReq(NewWebProjectReq):
@@ -816,6 +817,8 @@ def create_app(
             pass
 
     app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
+    run_stream_hub = RunStreamHub()
+    app.state.run_stream_hub = run_stream_hub
     app.state.degraded_mode = orchestrator is None
     app.state.orchestrator_error = orchestrator_error
     _cors_origins = [
@@ -3555,6 +3558,10 @@ def create_app(
         return {"runId":run_id,"status":row["state"],"events":runtime.journal.events(run_id,after),
                 "result":json.loads(row["response"]) if row["response"] else None}
 
+    @app.get("/api/chat/sessions/{session_id}/active-run")
+    async def api_chat_session_active_run(session_id: str, after_seq: int = Query(default=0, ge=0)):
+        return run_stream_hub.get_snapshot(session_id, after_seq=after_seq)
+
     @app.websocket("/ws/chat/{session_id}")
     async def ws_chat(websocket: WebSocket, session_id: str):
         ok, reason = validate_ws_connection(websocket, server_port=_ws_server_port(websocket))
@@ -3570,25 +3577,103 @@ def create_app(
         turn_seq = 0
         active_submission: dict[str, Any] | None = None
         model_frames: dict[str, asyncio.Future] = {}
+        ws_closed = False
+        attach_forward_task: asyncio.Task[Any] | None = None
+        attach_unsub: Any = None
+
+        async def _try_send_ws(payload: dict[str, Any]) -> bool:
+            nonlocal ws_closed
+            if ws_closed:
+                return False
+            try:
+                await websocket.send_json(payload)
+                return True
+            except Exception:
+                ws_closed = True
+                return False
+
+        async def _cleanup_attach() -> None:
+            nonlocal attach_forward_task, attach_unsub
+            ft = attach_forward_task
+            attach_forward_task = None
+            unsub_fn = attach_unsub
+            attach_unsub = None
+            if unsub_fn is not None:
+                try:
+                    unsub_fn()
+                except Exception:
+                    pass
+            if ft is not None and not ft.done():
+                ft.cancel()
+                try:
+                    await asyncio.wait_for(ft, timeout=2.0)
+                except (Exception, asyncio.CancelledError):
+                    pass
+
+        async def _forward_subscription(
+            sub_queue: asyncio.Queue[dict[str, Any]],
+            unsub_fn: Any,
+            initial_last_seq: int,
+        ) -> None:
+            last_sent_seq = initial_last_seq
+            try:
+                while not ws_closed:
+                    ev = await sub_queue.get()
+                    if not isinstance(ev, dict):
+                        continue
+                    seq_val = int(ev.get("streamSeq") or 0)
+                    if seq_val > 0 and seq_val <= last_sent_seq:
+                        continue
+                    if seq_val > last_sent_seq:
+                        last_sent_seq = seq_val
+                    sent_ok = await _try_send_ws(ev)
+                    if not sent_ok:
+                        break
+                    if str(ev.get("type") or "") in _RUN_TERMINAL_EVENT_TYPES:
+                        break
+            except asyncio.CancelledError:
+                pass
+            finally:
+                try:
+                    unsub_fn()
+                except Exception:
+                    pass
 
         async def _stop_active() -> None:
             nonlocal active_task
             t_cur = active_task
             active_task = None
+            cancelled_hub = run_stream_hub.cancel_run(session_id)
             if t_cur and not t_cur.done():
-                t_cur.cancel()
+                if not cancelled_hub:
+                    t_cur.cancel()
                 try:
                     await asyncio.wait_for(t_cur, timeout=4.0)
                 except (Exception, asyncio.CancelledError):
                     pass
 
-        async def _run(raw: dict[str, Any], my_seq: int):
+        def _resolve_req_project_id(raw_payload: dict[str, Any]) -> str:
+            explicit = str(raw_payload.get("project_id") or raw_payload.get("projectId") or "").strip()
+            if explicit:
+                return explicit
+            sess_row = store_db.get_session(session_id)
+            if isinstance(sess_row, dict):
+                return str(sess_row.get("project_id") or "").strip()
+            return ""
+
+        async def _run(raw: dict[str, Any], my_seq: int, req_id: str):
             active_intent_res: dict[str, Any] | None = None
             active_op_id: str | None = None
             active_turn_id: str | None = None
-            active_pid: str = ""
+            active_pid: str = _resolve_req_project_id(raw)
             deferred_done_event: dict[str, Any] | None = None
             cur_req_payload: dict[str, Any] = dict(raw)
+
+            async def _publish_and_send(ev: dict[str, Any]) -> None:
+                req_field = raw.get("request_id") or raw.get("requestId") or ev.get("request_id") or req_id
+                payload = {**ev, "request_id": req_field}
+                published = run_stream_hub.publish(session_id, payload, request_id=req_id)
+                await _try_send_ws(published)
 
             async def _send(ev: dict[str, Any], *, _allow_defer: bool = True):
                 nonlocal deferred_done_event
@@ -3606,7 +3691,9 @@ def create_app(
                     frame_id = str(ev.get("frameId") or "").strip() or uuid.uuid4().hex
                     ack = model_frames[frame_id] = asyncio.get_running_loop().create_future()
                     try:
-                        await websocket.send_json({**ev, "frameId": frame_id})
+                        sent = await _try_send_ws({**ev, "frameId": frame_id})
+                        if not sent:
+                            raise ValueError("画布连接已断开，已停止建模。")
                         reply = await asyncio.wait_for(ack, timeout=12)
                         if not isinstance(reply, dict) or reply.get("ok") is not True:
                             raise ValueError(
@@ -3654,7 +3741,7 @@ def create_app(
                     ev = {**ev, "operationReceipt": receipt}
                 if ev.get("snapshot"):
                     ev = {**ev, "snapshot": _decorate_snapshot(ev["snapshot"])}
-                await websocket.send_json({**ev,"request_id":raw.get("request_id") or ev.get("request_id")})
+                await _publish_and_send(ev)
 
             try:
                 def _set_ctx(pid_val: str, op_id: str | None, turn_id: str | None, intent_obj: dict[str, Any] | None) -> None:
@@ -3785,39 +3872,49 @@ def create_app(
                     await _send(final_ev, _allow_defer=False)
             except asyncio.CancelledError:
                 if my_seq == turn_seq:
-                    try:
-                        await websocket.send_json({
-                            "type": "cancelled",
-                            "operationReceipt": build_operation_receipt(
-                                project_id=active_pid,
-                                session_id=session_id,
-                                operation_id=active_op_id,
-                                turn_id=active_turn_id,
-                                status="cancelled",
-                                mutated=False,
-                                reason="cancelled",
-                            ),
-                        })
-                    except Exception:
-                        pass
+                    await _publish_and_send({
+                        "type": "cancelled",
+                        "operationReceipt": build_operation_receipt(
+                            project_id=active_pid,
+                            session_id=session_id,
+                            operation_id=active_op_id,
+                            turn_id=active_turn_id,
+                            status="cancelled",
+                            mutated=False,
+                            reason="cancelled",
+                        ),
+                    })
             except Exception as exc:
                 if my_seq == turn_seq:
-                    try:
-                        await websocket.send_json({
-                            "type": "error",
-                            "error": format_network_error(exc),
-                            "operationReceipt": build_operation_receipt(
-                                project_id=active_pid,
-                                session_id=session_id,
-                                operation_id=active_op_id,
-                                turn_id=active_turn_id,
-                                status="failed",
-                                mutated=False,
-                                reason=str(exc),
-                            ),
-                        })
-                    except Exception:
-                        pass
+                    await _publish_and_send({
+                        "type": "error",
+                        "error": format_network_error(exc),
+                        "operationReceipt": build_operation_receipt(
+                            project_id=active_pid,
+                            session_id=session_id,
+                            operation_id=active_op_id,
+                            turn_id=active_turn_id,
+                            status="failed",
+                            mutated=False,
+                            reason=str(exc),
+                        ),
+                    })
+            finally:
+                run_stream_hub.finish_run(session_id, req_id)
+
+        def _spawn_run(payload: dict[str, Any]) -> None:
+            nonlocal active_task, active_submission, turn_seq
+            turn_seq += 1
+            active_submission = payload
+            req_id = (
+                str(payload.get("request_id") or payload.get("requestId") or "").strip()
+                or f"req_{uuid.uuid4().hex[:12]}"
+            )
+            proj_id = _resolve_req_project_id(payload)
+            run_stream_hub.start_run(session_id, req_id, project_id=proj_id)
+            task = asyncio.create_task(_run(payload, turn_seq, req_id))
+            active_task = task
+            run_stream_hub.attach_task(session_id, req_id, task)
 
         try:
             while True:
@@ -3825,6 +3922,40 @@ def create_app(
                 if not isinstance(raw, dict):
                     continue
                 rtype = raw.get("type")
+                if rtype == "attach":
+                    await _cleanup_attach()
+                    raw_after = raw.get("afterSeq") if "afterSeq" in raw else raw.get("after_seq", 0)
+                    try:
+                        after_seq = max(0, int(raw_after or 0))
+                    except (TypeError, ValueError):
+                        after_seq = 0
+                    snap, sub_queue, unsub_fn = run_stream_hub.subscribe(session_id, after_seq=after_seq)
+                    attached_ok = await _try_send_ws({
+                        "type": "stream_attached",
+                        "sessionId": session_id,
+                        "running": bool(snap["running"]),
+                        "requestId": snap["requestId"],
+                        "lastSeq": int(snap["lastSeq"]),
+                    })
+                    if not attached_ok:
+                        unsub_fn()
+                        break
+                    last_replayed_seq = after_seq
+                    for missed_ev in snap["events"]:
+                        seq_val = int(missed_ev.get("streamSeq") or 0)
+                        if seq_val > last_replayed_seq:
+                            last_replayed_seq = seq_val
+                        if not await _try_send_ws(missed_ev):
+                            unsub_fn()
+                            return
+                    if bool(snap["running"]):
+                        attach_unsub = unsub_fn
+                        attach_forward_task = asyncio.create_task(
+                            _forward_subscription(sub_queue, unsub_fn, last_replayed_seq)
+                        )
+                    else:
+                        unsub_fn()
+                    continue
                 if rtype == "model_frame_ack":
                     ack_frame_id = str(raw.get("frameId") or "").strip()
                     ack = model_frames.get(ack_frame_id)
@@ -3833,6 +3964,7 @@ def create_app(
                     continue
                 if rtype == "cancel":
                     orchestrator.steer_broker.clear(session_id)
+                    run_stream_hub.cancel_run(session_id)
                     await _stop_active()
                     continue
                 if rtype == "steer":
@@ -3849,11 +3981,20 @@ def create_app(
                             if req_note_id not in existing_ids:
                                 entry["id"] = req_note_id
                         entry["noteId"] = entry["id"]
+                        hub_snap = run_stream_hub.get_snapshot(session_id)
+                        local_running = bool(active_task and not active_task.done())
+                        hub_running = bool(hub_snap.get("running"))
                         active_req_id = (
-                            (active_submission or {}).get("request_id")
-                            or (active_submission or {}).get("requestId")
-                            if active_task and not active_task.done()
-                            else raw.get("request_id") or raw.get("requestId")
+                            (
+                                (active_submission or {}).get("request_id")
+                                or (active_submission or {}).get("requestId")
+                            )
+                            if local_running
+                            else (
+                                hub_snap.get("requestId")
+                                if hub_running
+                                else (raw.get("request_id") or raw.get("requestId"))
+                            )
                         )
                         queued_ev: dict[str, Any] = {
                             "type": "steer_queued",
@@ -3862,50 +4003,51 @@ def create_app(
                         }
                         if active_req_id:
                             queued_ev["request_id"] = active_req_id
-                        await websocket.send_json(queued_ev)
-                        if not active_task or active_task.done():
+                        await _try_send_ws(queued_ev)
+                        if not local_running and not hub_running:
                             drained = orchestrator.steer_broker.drain(session_id)
                             if drained:
                                 joined = "\n".join(n["text"] for n in drained)
-                                turn_seq += 1
-                                active_submission = {**raw, "message": joined}
-                                active_task = asyncio.create_task(_run(active_submission, turn_seq))
+                                _spawn_run({**raw, "message": joined})
                     continue
                 message = str(raw.get("message") or "").strip()
                 pending_op_id = str(raw.get("pending_operation_id") or raw.get("pendingOperationId") or "").strip()
                 approval_id_val = str(raw.get("approval_id") or raw.get("approvalId") or "").strip()
                 if not message and not pending_op_id and not approval_id_val:
                     continue
+                incoming_id = raw.get("request_id") or raw.get("requestId")
                 if active_task and not active_task.done() and active_submission is not None:
                     current_id = active_submission.get("request_id") or active_submission.get("requestId")
-                    incoming_id = raw.get("request_id") or raw.get("requestId")
                     if incoming_id and incoming_id == current_id:
                         # Keep the original sender and pending steering notes alive.
                         # An acknowledgement must not terminate the original stream.
                         same = raw == active_submission
-                        await websocket.send_json({
+                        await _try_send_ws({
                             "type": "request_ack", "request_id": incoming_id,
                             "code": "REQUEST_IN_FLIGHT" if same else "REQUEST_ID_CONFLICT",
                             "summary": "原请求仍在执行，未重复提交。" if same else "请求编号已占用，未替换原任务。",
                         })
                         continue
+                elif incoming_id:
+                    cur_snap = run_stream_hub.get_snapshot(session_id)
+                    if cur_snap.get("running") and incoming_id == cur_snap.get("requestId"):
+                        await _try_send_ws({
+                            "type": "request_ack", "request_id": incoming_id,
+                            "code": "REQUEST_IN_FLIGHT",
+                            "summary": "原请求仍在执行，未重复提交。",
+                        })
+                        continue
                 orchestrator.steer_broker.clear(session_id)
-                turn_seq += 1
+                await _cleanup_attach()
                 await _stop_active()
-                active_submission = raw
-                active_task = asyncio.create_task(_run(raw, turn_seq))
+                _spawn_run(raw)
         except WebSocketDisconnect:
             return
         except Exception:
             return
         finally:
-            orchestrator.steer_broker.clear(session_id)
-            if active_task and not active_task.done():
-                active_task.cancel()
-                try:
-                    await asyncio.wait_for(active_task, timeout=4.0)
-                except (Exception, asyncio.CancelledError):
-                    pass
+            ws_closed = True
+            await _cleanup_attach()
 
     # -- Dual-Speed Workflow: Live Steer, Compaction, Checkpoints, Journal & Critic --
     @app.post("/api/sessions/{session_id}/steer")
