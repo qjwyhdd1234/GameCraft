@@ -359,6 +359,66 @@ def analyze_turn_diagnostics(record: dict[str, Any]) -> list[dict[str, str]]:
             }
         )
 
+    tel = telemetry if isinstance(telemetry, dict) else {}
+    model_reqs = metrics.get("modelRequests", metrics.get("llmCalls"))
+    cache_read_status = metrics.get("cacheReadStatus") or tel.get("cacheReadStatus")
+    if (
+        isinstance(model_reqs, (int, float))
+        and not isinstance(model_reqs, bool)
+        and model_reqs >= 4
+        and cache_read_status == "known"
+        and in_tok >= 20_000
+        and metrics.get("cacheHitPct") is not None
+        and float(metrics.get("cacheHitPct")) < 20.0
+    ):
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "low_cache_hit_rate",
+                "title": f"多步回合前缀缓存命中率偏低（{float(metrics['cacheHitPct']):.1f}%）",
+                "detail": f"共 {int(model_reqs)} 次模型请求，累计输入 {in_tok:,} tokens，建议检查前缀稳定性与上下文裁剪策略。",
+            }
+        )
+
+    dup_calls = metrics.get("duplicateCalls")
+    if dup_calls is None:
+        dup_calls = tel.get("duplicateCalls")
+    no_new_streak = metrics.get("maxNoNewInfoStreak")
+    if no_new_streak is None:
+        no_new_streak = tel.get("maxNoNewInfoStreak")
+    dup_num = int(dup_calls) if isinstance(dup_calls, (int, float)) and not isinstance(dup_calls, bool) else 0
+    streak_num = (
+        int(no_new_streak) if isinstance(no_new_streak, (int, float)) and not isinstance(no_new_streak, bool) else 0
+    )
+    if dup_num >= 3 or streak_num >= 2:
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "excessive_repeat_reads",
+                "title": f"检测到重复探测或无增量循环（重复 {dup_num} 次 / 连续无新增 {streak_num} 步）",
+                "detail": "建议复用已有读取结果、合并批量探测并及时收敛进入写入或答复。",
+            }
+        )
+
+    model_resps = metrics.get("modelResponses")
+    usage_reports = metrics.get("usageReports")
+    if (
+        isinstance(model_resps, (int, float))
+        and not isinstance(model_resps, bool)
+        and model_resps > 0
+        and isinstance(usage_reports, (int, float))
+        and not isinstance(usage_reports, bool)
+        and usage_reports == 0
+    ):
+        findings.append(
+            {
+                "severity": "P2",
+                "code": "usage_telemetry_missing",
+                "title": "模型已返回有效响应但缺少用量遥测",
+                "detail": f"共 {int(model_resps)} 次有效响应，usageReports=0，建议检查适配层用量字段解析。",
+            }
+        )
+
     if status == "ok" and not str(record.get("replyPreview") or "").strip():
         findings.append(
             {
@@ -424,9 +484,42 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         else ""
     )
     phases = metrics.get("phaseTimings") or {}
+    tel_md = metrics.get("turnTelemetry") if isinstance(metrics.get("turnTelemetry"), dict) else {}
     first_prev = phases.get("firstPreviewSec", metrics.get("firstPreviewSec"))
+    first_user_visible = metrics.get("firstUserVisibleSec", phases.get("firstUserVisibleSec"))
+    if first_user_visible is None and isinstance(tel_md.get("firstUserVisibleMs"), (int, float)):
+        first_user_visible = float(tel_md["firstUserVisibleMs"]) / 1000.0
     route_sec = phases.get("routeDoneSec")
     setup_sec = phases.get("setupDoneSec")
+    cache_saved = metrics.get("cacheSavedUsd")
+    cost_suffix = f"（缓存节省 `${float(cache_saved):.4f}`）" if isinstance(cache_saved, (int, float)) and not isinstance(cache_saved, bool) and cache_saved > 0 else ""
+    compaction_meta = metrics.get("compaction") if isinstance(metrics.get("compaction"), dict) else {}
+    compaction_purpose = (
+        (metrics.get("usageByPurpose") or {}).get("compaction")
+        if isinstance(metrics.get("usageByPurpose"), dict)
+        and isinstance((metrics.get("usageByPurpose") or {}).get("compaction"), dict)
+        else {}
+    )
+    comp_tok = metrics.get("compactionTokens")
+    if comp_tok is None:
+        comp_tok = compaction_meta.get("totalTokens", compaction_meta.get("tokens", compaction_purpose.get("totalTokens")))
+    comp_reqs = metrics.get("compactionRequests")
+    if comp_reqs is None:
+        comp_reqs = compaction_meta.get("requests", compaction_purpose.get("requests"))
+    token_savings_md = tel_md.get("tokenSavings") if isinstance(tel_md.get("tokenSavings"), dict) else {}
+    micro_saved = metrics.get("microCompactedSavedChars")
+    if micro_saved is None:
+        micro_saved = token_savings_md.get("microCompactedSavedChars", compaction_meta.get("microCompactedSavedChars"))
+    extra_rows: list[str] = []
+    if (isinstance(comp_tok, (int, float)) and comp_tok > 0) or (isinstance(comp_reqs, (int, float)) and comp_reqs > 0) or (isinstance(micro_saved, (int, float)) and micro_saved > 0):
+        comp_parts: list[str] = []
+        if isinstance(comp_reqs, (int, float)) and comp_reqs > 0:
+            comp_parts.append(f"请求 `{int(comp_reqs)}`")
+        if isinstance(comp_tok, (int, float)) and comp_tok > 0:
+            comp_parts.append(f"消耗 `{int(comp_tok):,}` tokens")
+        if isinstance(micro_saved, (int, float)) and micro_saved > 0:
+            comp_parts.append(f"微压缩节省 `{int(micro_saved):,}` chars")
+        extra_rows.append(f"| 上下文压缩 (compaction) | {' · '.join(comp_parts)} |")
     lines: list[str] = [
         f"# GameCraft · 单轮运行诊断报告 (`{record.get('turnId', '')}`)",
         "",
@@ -444,10 +537,11 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
         + f" · 寻图 `{record.get('refSourceTier') or 'none'}`"
         + (f" (`{record.get('refRel')}`)" if record.get("refRel") else "")
         + " |",
-        f"| 耗时 / 首字 / 首预览 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` / `{_fmt_sec(first_prev) if first_prev is not None else '-'}` |",
+        f"| 耗时 / 首字 / 首次可见 / 首预览 | `{_fmt_sec(metrics.get('durationSec'))}` / `{_fmt_sec(metrics.get('ttftSec')) if metrics.get('ttftSec') is not None else '-'}` / `{_fmt_sec(first_user_visible) if first_user_visible is not None else '-'}` / `{_fmt_sec(first_prev) if first_prev is not None else '-'}` |",
         f"| 路由完成 / 准备完成（自请求起） | `{_fmt_sec(route_sec) if route_sec is not None else '-'}` / `{_fmt_sec(setup_sec) if setup_sec is not None else '-'}` |",
-        f"| Token / 缓存 / 费用 | {totals}（累计↑`{in_tok_val}`{ctx_suffix} ↓`{_number(metrics.get('outputTokens'))}`）· 缓存 `{cache_label}` · 估算 `{cost_str}` |",
+        f"| Token / 缓存 / 费用 | {totals}（累计↑`{in_tok_val}`{ctx_suffix} ↓`{_number(metrics.get('outputTokens'))}`）· 缓存 `{cache_label}` · 估算 `{cost_str}`{cost_suffix} |",
         f"| LLM / 工具次数 | {llm_label} · 工具 `{len(tool_events)}` 次（并集壁钟 `{_fmt_sec(union_sec)}` · 已恢复 `{len(recovered_failures)}` · 最终失败 `{len(final_failed_tools)}`） |",
+        *extra_rows,
         "",
         "## 用户指令",
         f"> {str(record.get('userText') or '').strip()[:360]}",

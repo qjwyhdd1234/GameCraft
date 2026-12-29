@@ -211,7 +211,18 @@ class TestMediaAssetsTools(unittest.TestCase):
 
         self.assertEqual(rtools.READS, authz.READS)
         self.assertIn("session.history", rtools.READS)
-        additions = {"session.history", "sprite.capabilities", "sprite.qa"}
+        additions = {
+            "session.history",
+            "sprite.capabilities",
+            "sprite.qa",
+            "sfx.capabilities",
+            "sfx.qa",
+            "mcp.servers",
+            "mcp.list_tools",
+            "mcp.read_resource",
+            "progress.read",
+            "exec.capabilities",
+        }
         self.assertTrue(additions <= rtools.READS)
         self.assertEqual(len(rtools.READS - additions), 49)
         media_names = ("media.inspect_2d", "media.inspect_audio", "media.inspect_animation")

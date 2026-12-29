@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -31,12 +32,14 @@ from typing import Any
 from PIL import Image
 
 from ..agent.orchestrator import AgentOrchestrator
+from ..agent.telemetry import AgentUsageLedger
 from ..agent.runtime import authz, contracts, editors, effect, mesh, native_tool_schema, sprite2d, tools, transactions
 from ..agent.runtime.adapters.anthropic_adapter import AnthropicProviderAdapter
 from ..agent.runtime.adapters.gemini_adapter import GeminiProviderAdapter
 from ..agent.runtime.adapters.openai_adapter import OpenAIProviderAdapter
 from ..agent.runtime.journal import Journal
 from ..agent.runtime.provider_contracts import ModelBinding, ModelRequest, ToolCallEnvelope, ToolResultEnvelope
+from ..agent.runtime.telemetry import TurnTelemetry
 from ..agent.runtime.tool_bridge import ToolBridge
 from ..config import ConfigStore
 from ..db import StudioDB
@@ -55,7 +58,19 @@ GOLDEN_CASE_IDS: tuple[str, ...] = (
     "E08_minigame_static_export_does_not_poison_undo",
     "E09_native_schema_provider_validity",
     "E10_commit_boundary_steer_abort_zero_residue",
+    "E11_anthropic_three_breakpoint_cache",
+    "E12_continuation_dynamic_context_dedup",
+    "E13_usage_ledger_honest_known_aggregates",
+    "E14_turn_telemetry_stage_ms_populated",
 )
+
+
+def _count_cache_controls(obj: Any) -> int:
+    if isinstance(obj, dict):
+        return (1 if "cache_control" in obj else 0) + sum(_count_cache_controls(v) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(_count_cache_controls(v) for v in obj)
+    return 0
 
 
 def _sha_json(obj: Any) -> str:
@@ -155,6 +170,7 @@ def _probe_adapter_prefix_stability() -> dict[str, Any]:
 
     def _turn_proj(step: int) -> dict[str, Any]:
         return {
+            "system": "You are GameCraft eval assistant.",
             "tools": defs,
             "recentHistory": [{"role": "user", "content": f"step {step} dynamic history token {step * 997}"}],
             "sceneSummary": f"dynamic_objects={step + 1}",
@@ -169,17 +185,31 @@ def _probe_adapter_prefix_stability() -> dict[str, Any]:
     ant_sys_hashes: list[str] = []
     ant_tool_hashes: list[str] = []
     ant_has_cache_ctrl = False
+    ant_cache_ctrl_counts: list[int] = []
+    ant_has_rolling_bp = False
+    ant_state = ant._state(ant_handle.handle_id)
     for step in range(3):
+        if step > 0:
+            ant_state["messages"].extend([
+                {"role": "user", "content": f"turn {step - 1}"},
+                {"role": "assistant", "content": [{"type": "text", "text": f"reply {step - 1}"}]},
+            ])
         req = ModelRequest(turn_id=f"t{step}", session_id="s1", project_id="p1", engine_kind="web", user_text=f"turn {step}", context_projection=_turn_proj(step))
         _, body = ant._build_request_body(ant_handle, req)
         ant_sys_hashes.append(_sha_json(body.get("system")))
         ant_tool_hashes.append(_sha_json(body.get("tools")))
-        if "cache_control" in json.dumps(body, ensure_ascii=False):
+        cnt = _count_cache_controls(body)
+        ant_cache_ctrl_counts.append(cnt)
+        if cnt > 0:
             ant_has_cache_ctrl = True
+        if _count_cache_controls(body.get("messages")) > 0:
+            ant_has_rolling_bp = True
     out["anthropic"] = {
         "systemPrefixStable": len(set(ant_sys_hashes)) == 1,
         "toolsPrefixStable": len(set(ant_tool_hashes)) == 1,
         "hasExplicitCacheControl": ant_has_cache_ctrl,
+        "cacheControlCount": max(ant_cache_ctrl_counts) if ant_cache_ctrl_counts else 0,
+        "hasRollingHistoryBreakpoint": ant_has_rolling_bp,
         "systemHashes": ant_sys_hashes,
     }
 
@@ -514,6 +544,181 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
             assets_dir = h["projDir"] / "assets"
             assert not assets_dir.exists() or not list(assets_dir.rglob("*.png"))
             return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"zeroResidue": True}}
+
+        if case_id == "E11_anthropic_three_breakpoint_cache":
+            ctx = {
+                "mode": "agent",
+                "engineKind": "web",
+                "projectId": "eval_cache_3bp",
+                "projectRoot": str(tmp),
+                "webEnabled": True,
+            }
+            defs = native_tool_schema.build_catalog_tool_definitions(ctx)
+            ant = AnthropicProviderAdapter(api_key="test")
+            handle = await ant.open_session(
+                ModelBinding(provider_id="anthropic", model_id="claude-sonnet-4", protocol="anthropic_messages", session_id="s_3bp")
+            )
+            st = ant._state(handle.handle_id)
+            st["messages"].extend([
+                {"role": "user", "content": "create player controller"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Sure, inspecting project."}]},
+                {"role": "user", "content": "now add jump buffering"},
+            ])
+            st_snapshot = copy.deepcopy(st["messages"])
+            req = ModelRequest(
+                turn_id="t_3bp",
+                session_id="s_3bp",
+                project_id="eval_cache_3bp",
+                engine_kind="web",
+                user_text="",
+                context_projection={"system": "You are GameCraft eval assistant.", "tools": defs, "scene": "eval_scene"},
+            )
+            _, body = ant._build_request_body(handle, req)
+            sys_bp = _count_cache_controls(body.get("system"))
+            tool_bp = _count_cache_controls(body.get("tools"))
+            msg_bp = _count_cache_controls(body.get("messages"))
+            total_bp = sys_bp + tool_bp + msg_bp
+            assert sys_bp >= 1, f"missing system cache_control: {body.get('system')}"
+            assert tool_bp >= 1, "missing tools cache_control"
+            assert msg_bp == 1, f"expected 1 rolling history cache_control, got {msg_bp}"
+            assert total_bp <= 3, f"expected <= 3 total cache_control breakpoints, got {total_bp}"
+            assert st["messages"] == st_snapshot, "adapter mutated st['messages'] in place"
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"sysBp": sys_bp, "toolBp": tool_bp, "msgBp": msg_bp, "totalBp": total_bp},
+            }
+
+        if case_id == "E12_continuation_dynamic_context_dedup":
+            proj = {
+                "mode": "agent",
+                "scene": {"activeScene": "Level1"},
+                "task": {"goal": "add sword swing"},
+                "recentHistory": [{"role": "user", "content": "H" * 120}],
+                "memorySummary": "M" * 200,
+            }
+            full_tail = native_tool_schema.dynamic_context(proj, continuation=False)
+            cont_tail = native_tool_schema.dynamic_context(proj, continuation=True)
+            assert "recentHistory" in full_tail and "memorySummary" in full_tail, full_tail
+            assert "recentHistory" not in cont_tail, f"continuation leaked recentHistory: {cont_tail}"
+            assert "memorySummary" not in cont_tail, f"continuation leaked memorySummary: {cont_tail}"
+            assert "Level1" in cont_tail and "add sword swing" in cont_tail, cont_tail
+            assert len(cont_tail) < len(full_tail)
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"fullChars": len(full_tail), "continuationChars": len(cont_tail)},
+            }
+
+        if case_id == "E13_usage_ledger_honest_known_aggregates":
+            ledger = AgentUsageLedger(tmp)
+            ledger.record_turn(
+                {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4",
+                    "durationSec": 2.0,
+                    "inputTokens": 10000,
+                    "outputTokens": 2000,
+                    "totalTokens": 12000,
+                    "cacheReadTokens": 6000,
+                    "cacheHitPct": 60.0,
+                    "costUsd": 0.05,
+                    "cacheSavedUsd": 0.02,
+                },
+                session_id="s_eval",
+                project_id="proj_a",
+                run_id="run_1",
+                status="ok",
+                retries=1,
+                error_code="",
+            )
+            ledger.record_turn(
+                {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4",
+                    "durationSec": 3.0,
+                    "inputTokens": None,
+                    "outputTokens": None,
+                    "totalTokens": None,
+                    "costUsd": None,
+                },
+                session_id="s_eval",
+                project_id="proj_a",
+                run_id="run_2",
+                status="error",
+                retries=2,
+                error_code="rate_limit",
+            )
+            ledger.record_turn(
+                {
+                    "provider": "openai",
+                    "model": "gpt-5",
+                    "durationSec": 1.0,
+                    "inputTokens": 500,
+                    "outputTokens": 100,
+                    "totalTokens": 600,
+                    "costUsd": 0.01,
+                },
+                session_id="s_other",
+                project_id="proj_b",
+                run_id="run_3",
+                status="ok",
+            )
+            recent_a = ledger.list_recent(limit=10, project_id="proj_a")
+            assert len(recent_a) == 2
+            by_run = {r.get("runId"): r for r in recent_a}
+            assert by_run["run_1"]["cacheSavedUsd"] == 0.02
+            assert by_run["run_2"]["retries"] == 2
+            assert by_run["run_2"]["errorCode"] == "rate_limit"
+
+            summary_a = ledger.summarize(limit=10, project_id="proj_a")
+            assert summary_a["turnCount"] == 2
+            assert summary_a["totalTokens"] is None
+            assert summary_a["totalCostUsd"] is None
+            assert summary_a["turnsWithUsage"] == 1
+            assert summary_a["turnsWithCost"] == 1
+            assert summary_a["knownTotalTokens"] == 12000
+            assert summary_a["knownTotalCostUsd"] == 0.05
+            assert summary_a["knownCacheSavedUsd"] == 0.02
+            assert summary_a["knownModelCacheHitPct"] == 60.0
+            assert summary_a["totalRetries"] == 3
+            assert summary_a["errorCount"] == 1
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"knownTotalTokens": summary_a["knownTotalTokens"], "knownCacheSavedUsd": summary_a["knownCacheSavedUsd"]},
+            }
+
+        if case_id == "E14_turn_telemetry_stage_ms_populated":
+            tel = TurnTelemetry(turn_id="eval_tel_1", project_id="proj_1", request_id="req_1", run_id="run_1", started_at=100.0)
+            tel.record_provider(
+                provider="anthropic",
+                model="claude-sonnet-4",
+                started_at=100.05,
+                ended_at=100.65,
+                prompt_tokens=1000,
+                completion_tokens=200,
+                ttft_ms=180.0,
+            )
+            tel.record_tool(
+                tool="project.read",
+                effect="read",
+                started_at=100.70,
+                ended_at=100.90,
+                ok=True,
+                call_id="c1",
+            )
+            tel.mark_first_useful(at=100.65)
+            tel.mark_completed(at=101.00)
+            summary = tel.summary()
+            stage_ms = summary.get("stageMs") or {}
+            expected_keys = ("firstUsefulEventMs", "firstToolCallMs", "toolRoundTripMs", "modelTotalMs", "hostOverheadMs", "totalTurnMs")
+            populated = {k: stage_ms.get(k) for k in expected_keys if stage_ms.get(k) is not None}
+            assert populated, f"all key stageMs fields were None: {stage_ms}"
+            missing = [k for k in expected_keys if stage_ms.get(k) is None]
+            assert not missing, f"expected stageMs fields missing: {missing} (got {stage_ms})"
+            assert all(float(v) >= 0.0 for v in populated.values())
+            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3), "details": {"stageMs": populated}}
 
         raise ValueError(f"Unknown eval case: {case_id}")
 

@@ -33,6 +33,7 @@ from ..provider_events import (
     ModelEvent,
     make_cancelled,
     make_error,
+    make_provider_usage,
     make_session_started,
     make_status,
     make_text_delta,
@@ -147,6 +148,103 @@ def _extract_usage_counts(result: dict[str, Any]) -> tuple[int | None, int | Non
         "cachedContentTokenCount",
     )
     return in_tok, out_tok, cache_tok
+
+
+_NORMALIZED_USAGE_KEYS: frozenset[str] = frozenset(
+    {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "thinkingTokens", "totalTokens"}
+)
+
+
+def _extract_usage_event(
+    result: dict[str, Any],
+    *,
+    source: str,
+    turn_id: str,
+    session_id: str,
+    seq: int,
+) -> ModelEvent | None:
+    """Build a complete model_usage event without double-counting already-normalized dicts."""
+    norm = result.get("usage_normalized")
+    raw = result.get("usage")
+    has_norm = isinstance(norm, dict) and bool(norm)
+    has_raw = isinstance(raw, dict) and bool(raw)
+    if not has_norm and not has_raw:
+        return None
+
+    def _pick(src: dict[str, Any], *keys: str) -> int | None:
+        for k in keys:
+            val = src.get(k)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+        return None
+
+    def _from_normalized(src: dict[str, Any], fallback_raw: dict[str, Any] | None) -> ModelEvent | None:
+        in_tok = _pick(src, "inputTokens", "input_tokens", "prompt_tokens", "promptTokenCount")
+        out_tok = _pick(src, "outputTokens", "output_tokens", "completion_tokens", "candidatesTokenCount")
+        cache_tok = _pick(
+            src,
+            "cacheReadTokens",
+            "cache_read_tokens",
+            "cached_tokens",
+            "cache_read_input_tokens",
+            "cachedContentTokenCount",
+        )
+        cache_write_tok = _pick(
+            src,
+            "cacheWriteTokens",
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+        )
+        thinking_tok = _pick(
+            src,
+            "thinkingTokens",
+            "thinking_tokens",
+            "invisible_tokens",
+            "reasoning_output_tokens",
+            "reasoning_tokens",
+            "thoughtsTokenCount",
+        )
+        total_tok = _pick(src, "totalTokens", "total_tokens", "totalTokenCount")
+        if total_tok is None and isinstance(fallback_raw, dict):
+            total_tok = _pick(fallback_raw, "totalTokens", "total_tokens", "totalTokenCount")
+        if all(
+            v is None
+            for v in (in_tok, out_tok, cache_tok, cache_write_tok, thinking_tok, total_tok)
+        ):
+            return None
+        ev = make_usage(
+            turn_id=turn_id,
+            session_id=session_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=cache_tok,
+            seq=seq,
+        )
+        if cache_write_tok is not None:
+            ev.payload["cacheWriteTokens"] = cache_write_tok
+        if thinking_tok is not None:
+            ev.payload["thinkingTokens"] = thinking_tok
+        if total_tok is not None:
+            ev.payload["totalTokens"] = total_tok
+        return ev
+
+    if has_norm:
+        return _from_normalized(norm, raw if has_raw else None)
+
+    assert isinstance(raw, dict)
+    if any(k in _NORMALIZED_USAGE_KEYS for k in raw):
+        return _from_normalized(raw, None)
+
+    ev = make_provider_usage(
+        source=str(result.get("usage_source") or source or "generic"),
+        usage=raw,
+        turn_id=turn_id,
+        session_id=session_id,
+        seq=seq,
+    )
+    if all(v is None for v in ev.payload.values()):
+        return None
+    return ev
 
 
 def _map_cli_status_code(raw_ev: dict[str, Any]) -> str:
@@ -598,13 +696,14 @@ class _CliSessionAdapterBase:
             ttft_ms = (
                 first_delta_ms if first_delta_ms is not None else _sec_to_ms(res.get("ttft_sec"))
             )
-            in_tok, out_tok, cache_tok = _extract_usage_counts(res)
-            has_usage = any(v is not None for v in (in_tok, out_tok, cache_tok))
-            usage_snapshot = (
-                {"inputTokens": in_tok, "outputTokens": out_tok, "cacheReadTokens": cache_tok}
-                if has_usage
-                else None
+            usage_event = _extract_usage_event(
+                res,
+                source=str(res.get("usage_source") or self._cli_provider or "generic"),
+                turn_id=turn_id,
+                session_id=gc_sid,
+                seq=seq + 1,
             )
+            usage_snapshot = dict(usage_event.payload) if usage_event is not None else None
 
             ok = bool(res.get("ok")) and not bool(res.get("timed_out"))
             if not ok:
@@ -632,15 +731,9 @@ class _CliSessionAdapterBase:
                         "writesReplayed": False,
                     },
                 )
-                if has_usage:
-                    yield make_usage(
-                        turn_id=turn_id,
-                        session_id=gc_sid,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        cache_read_tokens=cache_tok,
-                        seq=_next_seq(),
-                    )
+                if usage_event is not None:
+                    usage_event.seq = _next_seq()
+                    yield usage_event
                 yield make_error(
                     turn_id=turn_id,
                     session_id=gc_sid,
@@ -668,15 +761,9 @@ class _CliSessionAdapterBase:
                     seq=_next_seq(),
                 )
 
-            if has_usage:
-                yield make_usage(
-                    turn_id=turn_id,
-                    session_id=gc_sid,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cache_read_tokens=cache_tok,
-                    seq=_next_seq(),
-                )
+            if usage_event is not None:
+                usage_event.seq = _next_seq()
+                yield usage_event
 
             self._record_telemetry(
                 hid,

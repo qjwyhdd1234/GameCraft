@@ -1,10 +1,11 @@
 """Native provider ReAct loop with scoped tools and streaming events."""
 
 import asyncio
+import inspect
 import time
 from contextlib import aclosing
 from itertools import count
-from . import commentary, delivery, native_tool_schema, provider_events as pe_mod, tools
+from . import authz, commentary, delivery, intake, native_tool_schema, provider_events as pe_mod, read_freshness, tools
 from .adapters.request_state import input_allowance
 from .continuity import ProgressWatch
 from .contracts import infer_operation_effect, infer_operation_target, infer_write_intent_digest, uid
@@ -18,8 +19,253 @@ from .provider_contracts import (
 )
 from .result_projector import _canonical_obs_fingerprint
 from .telemetry import TurnTelemetry
-from .tool_bridge import ToolBridge
+from .tool_bridge import ToolBridge, _STALE_OR_CONFLICT_CODES, _envelope_error
 from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _record_token_savings_safe(turn_tel: TurnTelemetry, **kwargs) -> None:
+    fn = getattr(turn_tel, "record_token_savings", None)
+    if not callable(fn):
+        return
+    try:
+        sig = inspect.signature(fn)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            fn(**kwargs)
+        else:
+            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            if filtered:
+                fn(**filtered)
+    except (TypeError, ValueError):
+        return
+
+
+def _env_to_cache_dict(env: ToolResultEnvelope) -> dict:
+    return {
+        "ok": env.ok,
+        "verified": env.verified,
+        "mutated": env.mutated,
+        "status": env.status,
+        "summary": env.summary,
+        "data": env.data if isinstance(env.data, dict) else {},
+        "errorCode": env.error_code,
+        "operationId": env.operation_id,
+        "undoable": env.undoable,
+        "receipt": env.receipt,
+    }
+
+
+def _cache_dict_to_env(call: ToolCallEnvelope, raw: dict) -> ToolResultEnvelope:
+    return ToolResultEnvelope(
+        call_id=call.call_id,
+        ok=bool(raw.get("ok")),
+        verified=bool(raw.get("verified")),
+        mutated=False,
+        status=str(raw.get("status") or ("completed" if raw.get("ok") else "rejected")),
+        summary=str(raw.get("summary") or ""),
+        data=raw.get("data") if isinstance(raw.get("data"), dict) else {},
+        error_code=raw.get("errorCode"),
+        operation_id=raw.get("operationId"),
+        undoable=bool(raw.get("undoable")),
+        receipt=raw.get("receipt") if isinstance(raw.get("receipt"), dict) else None,
+    )
+
+
+def _can_use_read_cache(ce: ToolCallEnvelope, ctx: dict, bridge: ToolBridge, cancel_event) -> bool:
+    if ce.name not in tools.READS or ce.name in read_freshness.NON_CACHEABLE_READ_TOOLS:
+        return False
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    expected_pid = str(ctx.get("projectId") or "").strip()
+    expected_sid = str(ctx.get("sessionId") or "").strip()
+    expected_epoch = str(ctx.get("scopeEpoch") or "").strip()
+    if not expected_pid or str(ce.project_id or "").strip() != expected_pid:
+        return False
+    if not expected_sid or str(ce.session_id or "").strip() != expected_sid:
+        return False
+    if str(ce.scope_epoch or "").strip() != expected_epoch:
+        return False
+    context_ok = ctx.get("context_ok")
+    if callable(context_ok) and not context_ok():
+        return False
+    if ce.call_id in bridge._seen_call_ids:
+        return False
+    if not isinstance(ce.arguments, dict):
+        return False
+    reg = tools.registry(ctx)
+    if ce.name not in reg:
+        return False
+    verdict = authz.authorize_operation(ctx, ce.name, ce.arguments)
+    return bool(verdict.get("allowed"))
+
+
+async def _execute_native_batch_with_cache(
+    bridge: ToolBridge,
+    read_cache: dict,
+    agent,
+    ctx: dict,
+    calls: list[ToolCallEnvelope],
+    *,
+    step: int,
+    cancel_event,
+    turn_tel: TurnTelemetry,
+) -> tuple[list[ToolResultEnvelope], list[bool], list[tuple[float, float]]]:
+    """Execute native tool calls through ToolBridge with safe per-turn read caching."""
+    if not calls:
+        return [], [], []
+    n = len(calls)
+    results: list[ToolResultEnvelope | None] = [None] * n
+    cache_hits: list[bool] = [False] * n
+    spans: list[tuple[float, float]] = [(0.0, 0.0)] * n
+    initial_epoch = str(ctx.get("scopeEpoch") or "").strip()
+    stop_remaining = False
+    stop_reason = ""
+    stop_code = "TOOL_SCOPE_DENIED"
+    stop_status = "stale_target"
+    broker = getattr(agent, "steer_broker", None)
+    sid = ctx.get("sessionId")
+    idx = 0
+
+    while idx < n:
+        if cancel_event is not None and cancel_event.is_set():
+            stop_remaining = True
+            stop_code = "CANCELLED"
+            stop_status = "cancelled"
+            stop_reason = "任务已取消，后续调用未执行。"
+        elif not stop_remaining and str(ctx.get("scopeEpoch") or "").strip() != initial_epoch:
+            stop_remaining = True
+            stop_reason = "作用域代次已变化，后续调用已停止。"
+        elif not stop_remaining and sid and broker is not None and broker.has_pending(sid):
+            stop_remaining = True
+            stop_code = "USER_STEER_PENDING"
+            stop_reason = "用户已追加指令，后续调用未执行。"
+
+        if stop_remaining:
+            now_p = time.perf_counter()
+            for rest in range(idx, n):
+                results[rest] = _envelope_error(
+                    calls[rest],
+                    error_code=stop_code,
+                    status=stop_status,
+                    summary=stop_reason,
+                )
+                spans[rest] = (now_p, now_p)
+            break
+
+        if calls[idx].name in tools.READS:
+            end = idx
+            while end < n and calls[end].name in tools.READS:
+                end += 1
+            read_slice = calls[idx:end]
+            sem = asyncio.Semaphore(bridge.max_parallel_reads)
+            slice_seen: set[str] = set()
+            eligible_flags: list[bool] = []
+            for env in read_slice:
+                dup = env.call_id in slice_seen
+                slice_seen.add(env.call_id)
+                eligible_flags.append(
+                    (not dup) and _can_use_read_cache(env, ctx, bridge, cancel_event)
+                )
+
+            async def _run_read(env: ToolCallEnvelope, cache_eligible: bool):
+                async with sem:
+                    t_s = time.perf_counter()
+                    if not cache_eligible:
+                        out_env = await bridge.execute(agent, ctx, env, step=step, cancel_event=cancel_event)
+                        return out_env, False, {}, (t_s, time.perf_counter())
+                    captured_env: list[ToolResultEnvelope] = []
+                    cache_stats_local: dict[str, int] = {}
+
+                    async def _exec_via_bridge():
+                        out_env = await bridge.execute(agent, ctx, env, step=step, cancel_event=cancel_event)
+                        captured_env.append(out_env)
+                        return _env_to_cache_dict(out_env)
+
+                    res_dict, hit, _dur, _inv = await read_freshness.lookup_or_execute(
+                        read_cache,
+                        tool=env.name,
+                        args=env.arguments,
+                        ctx=ctx,
+                        reads_set=tools.READS,
+                        read_only=bool(intake.read_only(ctx)),
+                        execute_fn=_exec_via_bridge,
+                        stats=cache_stats_local,
+                    )
+                    t_e = time.perf_counter()
+                    if hit:
+                        bridge._seen_call_ids.add(env.call_id)
+                        return _cache_dict_to_env(env, res_dict), True, cache_stats_local, (t_s, t_e)
+                    if captured_env:
+                        return captured_env[0], False, cache_stats_local, (t_s, t_e)
+                    return _cache_dict_to_env(env, res_dict), False, cache_stats_local, (t_s, t_e)
+
+            batch_res = await asyncio.gather(
+                *(_run_read(e, elig) for e, elig in zip(read_slice, eligible_flags))
+            )
+            for offset, (env_res, hit, cstats, span) in enumerate(batch_res):
+                results[idx + offset] = env_res
+                cache_hits[idx + offset] = hit
+                spans[idx + offset] = span
+                if cstats:
+                    turn_tel.record_cache_stats(
+                        hits=cstats.get("cacheHit", 0),
+                        misses=cstats.get("cacheMiss", 0),
+                        revalidated=cstats.get("revalidated", 0),
+                        invalidated=cstats.get("invalidated", 0),
+                    )
+                if read_slice[offset].name in ("playtest.control", "operation.undo"):
+                    read_cache.clear()
+            idx = end
+            continue
+
+        t_s = time.perf_counter()
+        res = await bridge.execute(agent, ctx, calls[idx], step=step, cancel_event=cancel_event)
+        t_e = time.perf_counter()
+        read_cache.clear()
+        results[idx] = res
+        spans[idx] = (t_s, t_e)
+
+        raw_data_code = str((res.data or {}).get("code") or (res.data or {}).get("errorCode") or "").upper()
+        if res.error_code == "CANCELLED" or res.status == "cancelled":
+            stop_remaining = True
+            stop_code = "CANCELLED"
+            stop_status = "cancelled"
+            stop_reason = "任务已取消，后续调用已停止。"
+        elif res.status in ("unknown", "partial") or (res.mutated and not res.verified):
+            stop_remaining = True
+            stop_code = "PRIOR_WRITE_UNVERIFIED"
+            stop_status = "rejected"
+            stop_reason = "前置写入结果未确认，后续调用未执行。请先回读状态。"
+        elif not res.ok and (
+            res.status == "stale_target"
+            or res.error_code == "TOOL_VERSION_CONFLICT"
+            or raw_data_code in _STALE_OR_CONFLICT_CODES
+        ):
+            stop_remaining = True
+            stop_code = res.error_code or "TOOL_VERSION_CONFLICT"
+            stop_status = res.status if res.status in ("stale_target", "conflict") else "stale_target"
+            stop_reason = f"前置写入发生状态冲突或过期（{raw_data_code or res.error_code}），后续写调用已停止。"
+        idx += 1
+
+    final_envs = [
+        r if r is not None else _envelope_error(
+            calls[i],
+            error_code="TOOL_EXECUTION_FAILED",
+            status="rejected",
+            summary="未执行工具调用。",
+        )
+        for i, r in enumerate(results)
+    ]
+    return final_envs, cache_hits, spans
 
 
 class _CompatSessionOpener:
@@ -113,6 +359,9 @@ async def _run_native_adapter_loop(
     sid = str(ctx.get("sessionId") or "")
     rid = str(ctx.get("runId") or "")
     bridge = ToolBridge(max_parallel_reads=4)
+    read_cache: dict = {}
+    turn_tel.tool_mode = "native"
+    accepts_cache_write = _accepts_kwarg(turn_tel.record_provider, "cache_write_tokens")
     ev_seq = 0
     model_total_sec = 0.0
     tool_total_sec = 0.0
@@ -189,11 +438,13 @@ async def _run_native_adapter_loop(
             raise ValueError("当前工程或会话已改变，已停止。")
         ctx_proj = turn_context.native_projection(ctx, history, base, tool_defs, index)
         if cancel_event is not None and cancel_event.is_set():
+            cancel_started_at = time.perf_counter()
             try:
                 await adapter.cancel(session_handle, "user_cancelled")
             except Exception:
                 pass
             await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+            turn_tel.record_stage_ms("cancelToStoppedMs", (time.perf_counter() - cancel_started_at) * 1000.0)
             turn_tel.record_error_category("CANCELLED")
             exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
             break
@@ -222,6 +473,7 @@ async def _run_native_adapter_loop(
         text_chunks: list[str] = []
         turn_error: dict | None = None
         turn_cancelled = False
+        cancel_started_at: float | None = None
         usage = {}
         first_delta_ms = None
         provider_ok = False
@@ -230,6 +482,7 @@ async def _run_native_adapter_loop(
         try:
             async for ev in _native_stream(adapter, session_handle, model_req, idle_sec):
                 if cancel_event is not None and cancel_event.is_set():
+                    cancel_started_at = time.perf_counter()
                     turn_cancelled = True
                     try:
                         await adapter.cancel(session_handle, "user_cancelled")
@@ -245,6 +498,7 @@ async def _run_native_adapter_loop(
                 if ev.type == "model_text_delta":
                     chunk = str(ev.payload.get("text") or "")
                     if chunk:
+                        turn_tel.mark_event("firstTransportChunk")
                         if first_delta_ms is None:
                             first_delta_ms = (time.perf_counter() - m_start) * 1000
                         text_chunks.append(chunk)
@@ -256,8 +510,10 @@ async def _run_native_adapter_loop(
                 elif ev.type == "model_status":
                     lbl = str(ev.payload.get("message") or "").strip()
                     if lbl:
+                        turn_tel.mark_event("firstTransportChunk")
                         await status(lbl)
                 elif ev.type == "model_tool_call":
+                    turn_tel.mark_event("firstTransportChunk")
                     call_id = str(ev.payload.get("callId") or ev.payload.get("call_id") or uid("call"))
                     t_name = str(ev.payload.get("name") or "").strip()
                     if t_name not in reverse:
@@ -294,12 +550,16 @@ async def _run_native_adapter_loop(
                     turn_error = dict(ev.payload)
                     break
                 elif ev.type == "model_cancelled":
+                    if cancel_started_at is None:
+                        cancel_started_at = time.perf_counter()
                     turn_cancelled = True
                     break
             provider_ok = not turn_error and not turn_cancelled and bool(text_chunks or pending_calls)
         except TimeoutError:
             raise
         except asyncio.CancelledError:
+            if cancel_started_at is None:
+                cancel_started_at = time.perf_counter()
             turn_cancelled = True
             try:
                 await adapter.cancel(session_handle, "user_cancelled")
@@ -317,10 +577,31 @@ async def _run_native_adapter_loop(
             # Even timeouts and providers without usage metadata cost wall time.
             ctx["_nativeModelSec"] = model_total_sec
             if model_req.wire_metrics:
-                ctx["_wireBudget"] = dict(model_req.wire_metrics)
+                wm = dict(model_req.wire_metrics)
+                ctx["_wireBudget"] = wm
+                req_bytes = wm.get("requestBytes")
+                step_chars = (
+                    int(req_bytes)
+                    if isinstance(req_bytes, (int, float)) and not isinstance(req_bytes, bool) and req_bytes > 0
+                    else 0
+                )
+                ctx["_nativePromptSteps"] = int(ctx.get("_nativePromptSteps") or 0) + 1
+                ctx["_nativePromptSumChars"] = int(ctx.get("_nativePromptSumChars") or 0) + step_chars
+                ctx["_nativePromptMaxChars"] = max(int(ctx.get("_nativePromptMaxChars") or 0), step_chars)
+                ctx["_nativeLastWireBudget"] = wm
+                mc_res = int(wm.get("microCompactedResults") or 0)
+                mc_saved = int(wm.get("microCompactedSavedChars") or 0)
+                if mc_res > 0 or mc_saved > 0:
+                    _record_token_savings_safe(
+                        turn_tel,
+                        micro_compacted_results=mc_res,
+                        micro_compacted_saved_chars=mc_saved,
+                    )
+            if provider_ok and first_delta_ms is not None:
+                acc.record_ttft(first_delta_ms / 1000.0)
             acc.add_usage(usage or None, source="normalized", model=model_binding.model_id,
                           responded=provider_ok, attempt_id=f"{rid}_s{step}")
-            turn_tel.record_provider(
+            prov_kwargs = dict(
                 provider=model_binding.provider_id, model=model_binding.model_id,
                 started_at=m_start, ended_at=time.perf_counter(), ttft_ms=first_delta_ms,
                 prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
@@ -328,12 +609,17 @@ async def _run_native_adapter_loop(
                 usage_source=model_binding.protocol, provider_reported=bool(usage),
                 attempt_id=f"{rid}_s{step}", decision_step=step, ok=provider_ok,
             )
+            if accepts_cache_write:
+                prov_kwargs["cache_write_tokens"] = usage.get("cache_write_tokens")
+            turn_tel.record_provider(**prov_kwargs)
 
         if model_sessions is not None and session_handle.native_session_id:
             model_sessions.record_native_session(session_handle, session_handle.native_session_id)
 
         if turn_cancelled:
             await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+            if cancel_started_at is not None:
+                turn_tel.record_stage_ms("cancelToStoppedMs", (time.perf_counter() - cancel_started_at) * 1000.0)
             turn_tel.record_error_category("CANCELLED")
             exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
             break
@@ -380,12 +666,15 @@ async def _run_native_adapter_loop(
                 await emit({"type": "tool_start", "id": f"{rid}_{step}_{ce.call_id}", "tool": ce.name, "detail": tools.LABELS.get(ce.name, ce.name)})
             t_mono = time.monotonic()
             t_perf = time.perf_counter()
-            res_envs = await bridge.execute_batch(
+            res_envs, cache_hits_flags, tool_spans = await _execute_native_batch_with_cache(
+                bridge,
+                read_cache,
                 agent,
                 ctx,
                 pending_calls,
                 step=step,
                 cancel_event=cancel_event,
+                turn_tel=turn_tel,
             )
             t_end_perf = time.perf_counter()
             tool_total_sec += time.monotonic() - t_mono
@@ -393,7 +682,7 @@ async def _run_native_adapter_loop(
             watch.record([_canonical_obs_fingerprint(c.name,c.arguments,{"ok":r.ok,"data":r.data,
                             "errorCode":r.error_code, "summary":r.summary}) for c,r in zip(pending_calls,res_envs)]
                          if not any(r.mutated for r in res_envs) else [])
-            for ce, re_env in zip(pending_calls, res_envs):
+            for ce, re_env, is_cache_hit, (sp_start, sp_end) in zip(pending_calls, res_envs, cache_hits_flags, tool_spans):
                 eff = infer_operation_effect(ce.name, ce.arguments)
                 if re_env.ok and re_env.verified and re_env.mutated:
                     eff = delivery.confirmed_effect(ce.name, eff, re_env.data)
@@ -401,10 +690,11 @@ async def _run_native_adapter_loop(
                 turn_tel.record_tool(
                     tool=ce.name,
                     effect=eff,
-                    started_at=t_perf,
-                    ended_at=t_end_perf,
+                    started_at=sp_start or t_perf,
+                    ended_at=sp_end or t_end_perf,
                     ok=re_env.ok,
                     call_id=ce.call_id,
+                    cache_hit=is_cache_hit,
                 )
                 ev_item = dict(
                     tool=ce.name,
@@ -467,6 +757,8 @@ async def _run_native_adapter_loop(
                     )
                     unresolved_failures[:] = kept_failures
                     turn_tel.mark_milestone("write")
+                    if "_nativeFirstWriteSec" not in ctx:
+                        ctx["_nativeFirstWriteSec"] = round(time.monotonic() - start, 3)
                 elif not re_env.ok:
                     re_fail_data = re_env.data if isinstance(re_env.data, dict) else {}
                     fail_cand = str(
@@ -500,6 +792,14 @@ async def _run_native_adapter_loop(
                             runId=rid,
                         )
                     )
+                if re_env.ok and ce.name == "web.build":
+                    turn_tel.mark_milestone("build")
+                    if "_nativeFirstBuildSec" not in ctx:
+                        ctx["_nativeFirstBuildSec"] = round(time.monotonic() - start, 3)
+                elif re_env.ok and ce.name == "web.verify":
+                    turn_tel.mark_milestone("interaction_verified")
+                    if "_nativeFirstVerifySec" not in ctx:
+                        ctx["_nativeFirstVerifySec"] = round(time.monotonic() - start, 3)
                 if ce.name == "tools.describe" and re_env.ok:
                     data = re_env.data
                     for entry in data.get("tools") or [data.get("tool")]:
@@ -507,7 +807,9 @@ async def _run_native_adapter_loop(
                             loaded.add(entry["name"])
                 await adapter.submit_tool_result(session_handle, re_env)
             if cancel_event is not None and cancel_event.is_set():
+                post_cancel_at = time.perf_counter()
                 await _emit_me(pe_mod.make_cancelled(turn_id=rid, session_id=sid, seq=_next_seq()))
+                turn_tel.record_stage_ms("cancelToStoppedMs", (time.perf_counter() - post_cancel_at) * 1000.0)
                 turn_tel.record_error_category("CANCELLED")
                 exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
                 break

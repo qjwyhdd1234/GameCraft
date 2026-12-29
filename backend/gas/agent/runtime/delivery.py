@@ -1845,7 +1845,28 @@ def finish(
         result["error"] = system_error_text
     agent.journal.finish(rid, status, result)
     try:
-        agent.usage_ledger.record_turn(metrics, session_id=sid, tool_calls=len(events))
+        turn_tel_meta = metrics.get("turnTelemetry") if isinstance(metrics.get("turnTelemetry"), dict) else {}
+        usage_kwargs = {
+            "session_id": sid,
+            "project_id": pid,
+            "run_id": rid,
+            "status": "ok" if ok else status,
+            "protocol": str(turn_tel_meta.get("protocol") or ""),
+            "tool_mode": str(turn_tel_meta.get("toolMode") or ""),
+            "tool_calls": len(events),
+            "retries": max(0, int(metrics.get("modelRequests") or 0) - int(metrics.get("modelResponses") or 0)),
+            "error_code": str(turn_tel_meta.get("errorCategory") or ("" if ok else status)),
+            "policy_version": int(getattr(getattr(agent, "policy_store", None), "version", 1) or 1),
+        }
+        try:
+            import inspect
+
+            sig = inspect.signature(agent.usage_ledger.record_turn)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                usage_kwargs = {k: v for k, v in usage_kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            usage_kwargs = {"session_id": sid, "tool_calls": len(events)}
+        agent.usage_ledger.record_turn(metrics, **usage_kwargs)
         diag_msg = assistant_msg or system_msg or {}
         record_turn_diagnostic(
             session_id=sid,

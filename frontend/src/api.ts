@@ -2,6 +2,7 @@ import type { GameEngine } from "./types";
 export type { TurnDeliverable, MessageMeta, ChatMessage } from "./types";
 
 import type {
+  AgentUsageLedgerResponse,
   AppConfig,
   CcSwitchStatus,
   ChatMessage,
@@ -1350,4 +1351,11 @@ export const api = {
         body: JSON.stringify(patch),
       }
     ),
+  getAgentUsageLedger: (opts?: { limit?: number; projectId?: string; sessionId?: string }) => {
+    const qs = new URLSearchParams();
+    qs.set("limit", String(opts?.limit ?? 50));
+    if (opts?.projectId) qs.set("project_id", opts.projectId);
+    if (opts?.sessionId) qs.set("session_id", opts.sessionId);
+    return req<AgentUsageLedgerResponse>(`/api/agent/usage-ledger?${qs.toString()}`);
+  },
 };

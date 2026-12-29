@@ -25,6 +25,7 @@ from ..provider_events import (
     ModelEvent,
     make_cancelled,
     make_error,
+    make_provider_usage,
     make_session_started,
     make_text_delta,
     make_tool_call,
@@ -79,6 +80,103 @@ def _extract_usage(resp: dict[str, Any]) -> tuple[int | None, int | None, int | 
         _pick("outputTokens", "output_tokens", "completion_tokens", "candidatesTokenCount"),
         _pick("cacheReadTokens", "cache_read_tokens", "cached_tokens", "cache_read_input_tokens"),
     )
+
+
+_NORMALIZED_USAGE_KEYS: frozenset[str] = frozenset(
+    {"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "thinkingTokens", "totalTokens"}
+)
+
+
+def _extract_usage_event(
+    resp: dict[str, Any],
+    *,
+    source: str,
+    turn_id: str,
+    session_id: str,
+    seq: int,
+) -> ModelEvent | None:
+    """Build a complete model_usage event without double-counting already-normalized dicts."""
+    norm = resp.get("usage_normalized")
+    raw = resp.get("usage")
+    has_norm = isinstance(norm, dict) and bool(norm)
+    has_raw = isinstance(raw, dict) and bool(raw)
+    if not has_norm and not has_raw:
+        return None
+
+    def _pick(src: dict[str, Any], *keys: str) -> int | None:
+        for k in keys:
+            val = src.get(k)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val
+        return None
+
+    def _from_normalized(src: dict[str, Any], fallback_raw: dict[str, Any] | None) -> ModelEvent | None:
+        in_tok = _pick(src, "inputTokens", "input_tokens", "prompt_tokens", "promptTokenCount")
+        out_tok = _pick(src, "outputTokens", "output_tokens", "completion_tokens", "candidatesTokenCount")
+        cache_tok = _pick(
+            src,
+            "cacheReadTokens",
+            "cache_read_tokens",
+            "cached_tokens",
+            "cache_read_input_tokens",
+            "cachedContentTokenCount",
+        )
+        cache_write_tok = _pick(
+            src,
+            "cacheWriteTokens",
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+        )
+        thinking_tok = _pick(
+            src,
+            "thinkingTokens",
+            "thinking_tokens",
+            "invisible_tokens",
+            "reasoning_output_tokens",
+            "reasoning_tokens",
+            "thoughtsTokenCount",
+        )
+        total_tok = _pick(src, "totalTokens", "total_tokens", "totalTokenCount")
+        if total_tok is None and isinstance(fallback_raw, dict):
+            total_tok = _pick(fallback_raw, "totalTokens", "total_tokens", "totalTokenCount")
+        if all(
+            v is None
+            for v in (in_tok, out_tok, cache_tok, cache_write_tok, thinking_tok, total_tok)
+        ):
+            return None
+        ev = make_usage(
+            turn_id=turn_id,
+            session_id=session_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cache_read_tokens=cache_tok,
+            seq=seq,
+        )
+        if cache_write_tok is not None:
+            ev.payload["cacheWriteTokens"] = cache_write_tok
+        if thinking_tok is not None:
+            ev.payload["thinkingTokens"] = thinking_tok
+        if total_tok is not None:
+            ev.payload["totalTokens"] = total_tok
+        return ev
+
+    if has_norm:
+        return _from_normalized(norm, raw if has_raw else None)
+
+    assert isinstance(raw, dict)
+    if any(k in _NORMALIZED_USAGE_KEYS for k in raw):
+        return _from_normalized(raw, None)
+
+    ev = make_provider_usage(
+        source=str(resp.get("usage_source") or source or "generic"),
+        usage=raw,
+        turn_id=turn_id,
+        session_id=session_id,
+        seq=seq,
+    )
+    if all(v is None for v in ev.payload.values()):
+        return None
+    return ev
 
 
 def _build_compat_prompt(
@@ -306,16 +404,16 @@ class JsonCompatProviderAdapter:
                 return
 
             resp_dict = resp if isinstance(resp, dict) else {"text": str(resp or "")}
-            in_tok, out_tok, cache_tok = _extract_usage(resp_dict)
-            if any(v is not None for v in (in_tok, out_tok, cache_tok)):
-                yield make_usage(
-                    turn_id=turn_id,
-                    session_id=gc_sid,
-                    input_tokens=in_tok,
-                    output_tokens=out_tok,
-                    cache_read_tokens=cache_tok,
-                    seq=_next_seq(),
-                )
+            usage_event = _extract_usage_event(
+                resp_dict,
+                source=str(resp_dict.get("usage_source") or self.provider_id or "generic"),
+                turn_id=turn_id,
+                session_id=gc_sid,
+                seq=seq + 1,
+            )
+            if usage_event is not None:
+                usage_event.seq = _next_seq()
+                yield usage_event
 
             raw_text = str(resp_dict.get("text") or "")
             try:

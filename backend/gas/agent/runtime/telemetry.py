@@ -113,6 +113,7 @@ class ProviderSpan:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
     invisible_tokens: int | None = None
     tool_bytes: int | None = None
     image_bytes: int | None = None
@@ -134,6 +135,7 @@ class ProviderSpan:
                 self.prompt_tokens,
                 self.completion_tokens,
                 self.cached_tokens,
+                self.cache_write_tokens,
                 self.invisible_tokens,
             )
         )
@@ -144,6 +146,7 @@ class ProviderSpan:
             "promptTokens": "known" if self.prompt_tokens is not None else "unknown",
             "completionTokens": "known" if self.completion_tokens is not None else "unknown",
             "cachedTokens": "known" if self.cached_tokens is not None else "unknown",
+            "cacheWriteTokens": "known" if self.cache_write_tokens is not None else "unknown",
             "invisibleTokens": "known" if self.invisible_tokens is not None else "unknown",
             "toolBytes": "known" if self.tool_bytes is not None else "unknown",
             "imageBytes": "known" if self.image_bytes is not None else "unknown",
@@ -220,6 +223,25 @@ class TurnTelemetry:
         self.cleanup_status: str | None = None
         self.browser_spawn_sec: float | None = None
         self.cdp_discover_sec: float | None = None
+        self.micro_compacted_results: int = 0
+        self.micro_compacted_saved_chars: int = 0
+        self.truncated_tool_results: int = 0
+        self.truncated_omitted_chars: int = 0
+
+    def record_token_savings(
+        self,
+        *,
+        micro_compacted_results: int = 0,
+        micro_compacted_saved_chars: int = 0,
+        truncated_tool_results: int = 0,
+        truncated_omitted_chars: int = 0,
+    ) -> None:
+        if not self.enabled:
+            return
+        self.micro_compacted_results += max(0, int(micro_compacted_results or 0))
+        self.micro_compacted_saved_chars += max(0, int(micro_compacted_saved_chars or 0))
+        self.truncated_tool_results += max(0, int(truncated_tool_results or 0))
+        self.truncated_omitted_chars += max(0, int(truncated_omitted_chars or 0))
 
     def record_web_verification(
         self,
@@ -469,6 +491,7 @@ class TurnTelemetry:
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
         cached_tokens: int | None = None,
+        cache_write_tokens: int | None = None,
         invisible_tokens: int | None = None,
         tool_bytes: int | None = None,
         image_bytes: int | None = None,
@@ -487,10 +510,11 @@ class TurnTelemetry:
         pt = _nonneg_int(prompt_tokens)
         ct = _nonneg_int(completion_tokens)
         cat = _nonneg_int(cached_tokens)
+        cwt = _nonneg_int(cache_write_tokens)
         it = _nonneg_int(invisible_tokens)
         tb = _nonneg_int(tool_bytes)
         ib = _nonneg_int(image_bytes)
-        any_tok = any(v is not None for v in (pt, ct, cat, it))
+        any_tok = any(v is not None for v in (pt, ct, cat, cwt, it))
         reported = bool(any_tok if provider_reported is None else provider_reported)
         src = str(usage_source or ("provider_reported" if reported else "unknown"))[:48]
         def _nonneg_float(val: Any) -> float | None:
@@ -509,6 +533,7 @@ class TurnTelemetry:
                 prompt_tokens=pt,
                 completion_tokens=ct,
                 cached_tokens=cat,
+                cache_write_tokens=cwt,
                 invisible_tokens=it,
                 tool_bytes=tb,
                 image_bytes=ib,
@@ -560,6 +585,7 @@ class TurnTelemetry:
             "promptTokens": _field_status([p.prompt_tokens for p in self.provider_spans]),
             "completionTokens": _field_status([p.completion_tokens for p in self.provider_spans]),
             "cachedTokens": _field_status([p.cached_tokens for p in self.provider_spans]),
+            "cacheWriteTokens": _field_status([p.cache_write_tokens for p in self.provider_spans]),
             "invisibleTokens": _field_status([p.invisible_tokens for p in self.provider_spans]),
             "toolBytes": _field_status([p.tool_bytes for p in self.provider_spans]),
             "imageBytes": _field_status([p.image_bytes for p in self.provider_spans]),
@@ -598,6 +624,29 @@ class TurnTelemetry:
             "streamTailTotalMs": _sum_float("stream_tail_ms"),
             "providerLatencyMs": round(sum(p.latency_ms for p in self.provider_spans), 2),
         }
+
+        effective_stage_ms = dict(self.stage_ms)
+        first_tool_start = (
+            min((s.started_at for s in self.tool_spans), default=None) if self.tool_spans else None
+        )
+        stage_backfills: dict[str, float | None] = {
+            "ttftMs": channel_timing["firstModelTextMs"],
+            "firstTransportEventMs": (
+                events_ms.get("firstTransportChunk")
+                if events_ms.get("firstTransportChunk") is not None
+                else channel_timing["firstTransportMs"]
+            ),
+            "firstUsefulEventMs": _rel_ms(self.first_useful_at),
+            "firstToolCallMs": _rel_ms(first_tool_start),
+            "toolRoundTripMs": tool_union_ms if self.tool_spans else None,
+            "modelTotalMs": model_union_ms if self.provider_spans else None,
+            "hostOverheadMs": host_remainder_ms,
+            "totalTurnMs": completion_ms,
+            "processSpawnMs": channel_timing["cliSpawnTotalMs"],
+        }
+        for stage_key, stage_val in stage_backfills.items():
+            if effective_stage_ms.get(stage_key) is None and stage_val is not None:
+                effective_stage_ms[stage_key] = round(max(0.0, float(stage_val)), 2)
 
         return {
             "turnId": self.turn_id,
@@ -640,7 +689,14 @@ class TurnTelemetry:
                 "promptTokens": _sum_optional("prompt_tokens"),
                 "completionTokens": _sum_optional("completion_tokens"),
                 "cachedTokens": _sum_optional("cached_tokens"),
+                "cacheWriteTokens": _sum_optional("cache_write_tokens"),
                 "invisibleTokens": _sum_optional("invisible_tokens"),
+            },
+            "tokenSavings": {
+                "microCompactedResults": self.micro_compacted_results,
+                "microCompactedSavedChars": self.micro_compacted_saved_chars,
+                "truncatedToolResults": self.truncated_tool_results,
+                "truncatedOmittedChars": self.truncated_omitted_chars,
             },
             "maxNoNewInfoStreak": self.max_no_new_info_streak,
             "postRejectModelWaitMs": self.post_reject_model_wait_ms,
@@ -676,6 +732,6 @@ class TurnTelemetry:
             "cleanupStatus": self.cleanup_status,
             "browserSpawnSec": self.browser_spawn_sec,
             "cdpDiscoverSec": self.cdp_discover_sec,
-            "stageMs": dict(self.stage_ms),
-            **self.stage_ms,
+            "stageMs": effective_stage_ms,
+            **effective_stage_ms,
         }

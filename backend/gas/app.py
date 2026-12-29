@@ -1202,13 +1202,37 @@ def create_app(
         return {"ok": True, "policy": _asdict(pol)}
 
     @app.get("/api/agent/usage-ledger")
-    async def get_agent_usage_ledger(limit: int = 50):
+    async def get_agent_usage_ledger(limit: int = 50, project_id: str = "", session_id: str = ""):
         if orchestrator is None:
             return {"ok": False, "error": "orchestrator unavailable", "recent": [], "summary": {}}
+        import inspect
+
+        sum_kwargs: dict[str, Any] = {"limit": max(limit, 100)}
+        list_kwargs: dict[str, Any] = {"limit": limit}
+        if project_id:
+            sum_kwargs["project_id"] = project_id
+            list_kwargs["project_id"] = project_id
+        if session_id:
+            sum_kwargs["session_id"] = session_id
+            list_kwargs["session_id"] = session_id
+
+        def _filter_ledger_kwargs(fn, kw):
+            try:
+                sig = inspect.signature(fn)
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    return kw
+                return {k: v for k, v in kw.items() if k in sig.parameters}
+            except (TypeError, ValueError):
+                return {"limit": kw["limit"]}
+
         return {
             "ok": True,
-            "summary": orchestrator.usage_ledger.summarize(limit=max(limit, 100)),
-            "recent": orchestrator.usage_ledger.list_recent(limit=limit),
+            "summary": orchestrator.usage_ledger.summarize(
+                **_filter_ledger_kwargs(orchestrator.usage_ledger.summarize, sum_kwargs)
+            ),
+            "recent": orchestrator.usage_ledger.list_recent(
+                **_filter_ledger_kwargs(orchestrator.usage_ledger.list_recent, list_kwargs)
+            ),
         }
 
     @app.get("/api/engines")

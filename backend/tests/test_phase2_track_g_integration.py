@@ -333,10 +333,13 @@ class TestPhase2TrackGIntegration(unittest.TestCase):
                         desc = asyncio.run(rtools.describe_tools(None, "tools.describe", {}, ctx))
                         desc_names = {t["name"] for t in desc["data"]["tools"]}
 
-                        # T05: catalog == registry == capabilities == tools.describe
+                        # T05: catalog == registry == capabilities, and tools.describe hides host-only *.undo except operation.undo
                         self.assertEqual(reg_names, cat_names, f"{env}/{mode_name}")
                         self.assertEqual(reg_names, snap_names, f"{env}/{mode_name}")
-                        self.assertEqual(reg_names, desc_names, f"{env}/{mode_name}")
+                        expected_desc = {
+                            n for n in reg_names if not n.endswith(".undo") or n == "operation.undo"
+                        }
+                        self.assertEqual(expected_desc, desc_names, f"{env}/{mode_name}")
 
                         # T03: ask/previewOnly/worker have zero write/run/export/memory-write permissions
                         verdicts = {}

@@ -843,7 +843,7 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
         self.assertTrue(all(k.startswith("audio:") for k in keys_audio), keys_audio)
         self.assertNotIn("gameplay:multiplayer_server_authority_anticheat", keys_audio)
 
-        # 3) All 51 sub-topic skills across all 7 clusters contain runnable code fences
+        # 3) All 52 sub-topic skills across all 7 clusters contain runnable code fences
         knowledge_root = BACKEND_ROOT.parent / "knowledge"
         clusters = ("modeling", "level_design", "lighting_atmosphere", "gameplay", "animation_vfx", "ui_hud", "audio")
         skill_files = []
@@ -854,7 +854,7 @@ class DomainWorkflowsV2Tests(unittest.TestCase):
                 text = md.read_text(encoding="utf-8")
                 if "```" not in text:
                     missing_code.append(f"{c}/{md.name}")
-        self.assertEqual(len(skill_files), 51)
+        self.assertEqual(len(skill_files), 52)
         self.assertEqual(missing_code, [])
 
 

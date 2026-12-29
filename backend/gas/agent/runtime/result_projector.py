@@ -313,7 +313,11 @@ def summarize(r):
         data_copy.pop("base64", None)
         data_copy["base64OmittedFromText"] = True
         result["data"] = data_copy
-    if len(encode(result)) > 12000:
+    encoded_result = encode(result)
+    if len(encoded_result) > 12000:
+        original_chars = len(encoded_result)
+        excerpt = encoded_result[:6000]
+        omitted_chars = max(0, original_chars - len(excerpt))
         preserved: dict = {}
         for k in _PRESERVED_SUMMARY_KEYS:
             if k in result and result[k] is not None:
@@ -335,7 +339,10 @@ def summarize(r):
             "summary": r.get("summary"),
             **preserved,
             "truncated": True,
-            "excerpt": encode(result)[:6000],
+            "originalChars": original_chars,
+            "omittedChars": omitted_chars,
+            "truncationHint": "结果已截断，请使用 startLine/endLine 或 cursor/nextCursor 分页续读以获取完整细节。",
+            "excerpt": excerpt,
         }
         return out
     return result

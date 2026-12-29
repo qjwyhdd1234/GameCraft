@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Archive,
+  BarChart3,
   History,
   Loader2,
   RefreshCw,
@@ -10,7 +11,52 @@ import {
   Square,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
-import type { SessionWorkflowState } from "../types";
+import type { AgentUsageLedgerResponse, SessionWorkflowState } from "../types";
+
+type UsageScope = "session" | "project" | "global";
+
+const UNREPORTED = "未报告";
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function fmtTokens(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  return Math.round(v).toLocaleString("en-US");
+}
+
+function fmtUsd(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  if (v === 0) return "$0.0000";
+  return v > 0 && v < 0.001 ? `$${v.toFixed(6)}` : `$${v.toFixed(4)}`;
+}
+
+function fmtPct(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  return `${v.toFixed(1)}%`;
+}
+
+function fmtRatePct(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  return `${(v * 100).toFixed(1)}%`;
+}
+
+function fmtSec(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  return `${v.toFixed(2)}s`;
+}
+
+function fmtCount(v: number | null | undefined, emptyText = UNREPORTED): string {
+  if (!isFiniteNum(v)) return emptyText;
+  return String(Math.round(v));
+}
+
+const SCOPE_LABELS: Array<{ id: UsageScope; label: string }> = [
+  { id: "session", label: "当前会话" },
+  { id: "project", label: "当前工程" },
+  { id: "global", label: "全局" },
+];
 
 interface Props {
   projectId: string;
@@ -30,7 +76,14 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
   const [state, setState] = useState<SessionWorkflowState | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState("");
+  const [usageScope, setUsageScope] = useState<UsageScope>(() =>
+    sessionId ? "session" : projectId ? "project" : "global"
+  );
+  const [usage, setUsage] = useState<AgentUsageLedgerResponse | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState("");
   const loadSeqRef = useRef(0);
+  const usageLoadSeqRef = useRef(0);
   const opRef = useRef<CancelableOp | null>(null);
 
   useEffect(() => () => opRef.current?.cancel(), []);
@@ -57,12 +110,48 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
     }
   };
 
+  const loadUsage = async (scope: UsageScope = usageScope) => {
+    if (typeof api.getAgentUsageLedger !== "function") return;
+    const seq = ++usageLoadSeqRef.current;
+    const opts: { limit: number; projectId?: string; sessionId?: string } = { limit: 50 };
+    if (scope === "session" && sessionId) {
+      opts.sessionId = sessionId;
+    } else if (scope === "project" && projectId) {
+      opts.projectId = projectId;
+    }
+    setUsageLoading(true);
+    setUsageError("");
+    try {
+      const res = await api.getAgentUsageLedger(opts);
+      if (usageLoadSeqRef.current !== seq) return;
+      if (res && res.ok !== false && res.summary) {
+        setUsage(res);
+      } else {
+        setUsage(null);
+        setUsageError("账本统计暂不可用");
+      }
+    } catch {
+      if (usageLoadSeqRef.current !== seq) return;
+      setUsage(null);
+      setUsageError("统计加载失败，已跳过（不影响其余面板）");
+    } finally {
+      if (usageLoadSeqRef.current === seq) setUsageLoading(false);
+    }
+  };
+
   useEffect(() => {
     load();
     return () => {
       loadSeqRef.current += 1;
     };
   }, [sessionId, refreshTick]);
+
+  useEffect(() => {
+    loadUsage(usageScope);
+    return () => {
+      usageLoadSeqRef.current += 1;
+    };
+  }, [usageScope, projectId, sessionId, refreshTick]);
 
   const handleCompact = async () => {
     if (!sessionId) return;
@@ -152,10 +241,28 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
     }
   };
 
+  const handleRefreshAll = () => {
+    load();
+    loadUsage(usageScope);
+  };
+
   const mem = state?.memory;
   const facts = mem?.facts || {};
   const checkpoints = state?.checkpoints || [];
   const journal = state?.journal || [];
+  const summary = usage?.summary;
+  const recentUsage = Array.isArray(usage?.recent) ? usage.recent.slice(0, 5) : [];
+  const modelEntries = summary?.byModel ? Object.entries(summary.byModel) : [];
+  const turnCount = isFiniteNum(summary?.turnCount) ? summary.turnCount : 0;
+  const hasUsageObs = isFiniteNum(summary?.turnsWithUsage) ? summary.turnsWithUsage > 0 : isFiniteNum(summary?.knownTotalTokens);
+  const hasCostObs = isFiniteNum(summary?.turnsWithCost) ? summary.turnsWithCost > 0 : isFiniteNum(summary?.knownTotalCostUsd);
+  const usageCovText = isFiniteNum(summary?.turnsWithUsage) ? `${summary.turnsWithUsage}/${turnCount}` : UNREPORTED;
+  const costCovText = isFiniteNum(summary?.costCoveragePct)
+    ? `${summary.costCoveragePct.toFixed(1)}%`
+    : isFiniteNum(summary?.turnsWithCost)
+      ? `${summary.turnsWithCost}/${turnCount}`
+      : UNREPORTED;
+  const cacheHitDisplay = summary?.knownModelCacheHitPct ?? summary?.modelCacheHitPct ?? null;
 
   return (
     <div style={{ flex: 1, overflowY: "auto", padding: 16, display: "flex", flexDirection: "column", gap: 16 }}>
@@ -177,10 +284,153 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
             {busyAction === "cp" ? <Loader2 size={11} className="spin" /> : <Archive size={11} />}
             新建存档点
           </button>
-          <button className="btn btn-ghost btn-icon sm" onClick={load} title="刷新">
-            <RefreshCw size={12} className={loading ? "spin" : ""} />
+          <button className="btn btn-ghost btn-icon sm" onClick={handleRefreshAll} title="刷新">
+            <RefreshCw size={12} className={loading || usageLoading ? "spin" : ""} />
           </button>
         </div>
+      </div>
+
+      {/* Section 0: Token Cost, Cache & Latency Telemetry (independent fail-soft) */}
+      <div className="wf-card" data-testid="wf-usage-card">
+        <div className="wf-card-head wf-usage-head">
+          <BarChart3 size={12} color="var(--accent)" />
+          <span>Token 成本与缓存统计</span>
+          <div className="wf-usage-scopes" role="tablist" aria-label="统计作用域">
+            {SCOPE_LABELS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={usageScope === item.id}
+                className={`wf-usage-scope-btn${usageScope === item.id ? " active" : ""}`}
+                onClick={() => setUsageScope(item.id)}
+                disabled={
+                  (item.id === "session" && !sessionId) ||
+                  (item.id === "project" && !projectId)
+                }
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {usageLoading && !summary ? (
+          <div className="wf-usage-empty">正在读取用量账本…</div>
+        ) : usageError ? (
+          <div className="wf-usage-err" data-testid="wf-usage-error">{usageError}</div>
+        ) : !summary || turnCount === 0 ? (
+          <div className="wf-usage-empty">当前作用域暂无已记录的回合统计。</div>
+        ) : (
+          <>
+            <div className="wf-usage-grid">
+              <div className="wf-usage-metric" data-testid="wf-usage-tokens">
+                <span className="wf-usage-label">已观测 Token</span>
+                <span className="wf-usage-value mono">
+                  {hasUsageObs ? fmtTokens(summary.knownTotalTokens) : UNREPORTED}
+                </span>
+                <span className="wf-usage-sub">
+                  覆盖 {usageCovText} · 均耗 {hasUsageObs ? fmtTokens(summary.knownAvgTokensPerTurn) : UNREPORTED}
+                </span>
+              </div>
+              <div className="wf-usage-metric" data-testid="wf-usage-cost">
+                <span className="wf-usage-label">预估成本</span>
+                <span className="wf-usage-value mono">
+                  {hasCostObs ? fmtUsd(summary.knownTotalCostUsd) : UNREPORTED}
+                </span>
+                <span className="wf-usage-sub">
+                  省 {hasCostObs ? fmtUsd(summary.knownCacheSavedUsd) : UNREPORTED} · 覆盖 {costCovText}
+                </span>
+              </div>
+              <div className="wf-usage-metric" data-testid="wf-usage-cache">
+                <span className="wf-usage-label">模型前缀缓存</span>
+                <span className="wf-usage-value mono">{fmtPct(cacheHitDisplay)}</span>
+                <span className="wf-usage-sub">
+                  工具 {fmtRatePct(summary.toolCacheHitRate)} · 命中/未中 {fmtCount(summary.cacheHits)}/{fmtCount(summary.cacheMisses)}
+                </span>
+              </div>
+              <div className="wf-usage-metric" data-testid="wf-usage-latency">
+                <span className="wf-usage-label">平均耗时 / 首字</span>
+                <span className="wf-usage-value mono">
+                  {fmtSec(summary.avgDurationSec)}
+                </span>
+                <span className="wf-usage-sub">
+                  首字 {fmtSec(summary.avgFirstUserVisibleSec)} · 重试 {fmtCount(summary.totalRetries)} · 报错 {fmtCount(summary.errorCount)}
+                </span>
+              </div>
+            </div>
+
+            {(isFiniteNum(summary.knownInputTokens) ||
+              isFiniteNum(summary.knownOutputTokens) ||
+              isFiniteNum(summary.knownCacheReadTokens) ||
+              isFiniteNum(summary.knownCacheWriteTokens) ||
+              isFiniteNum(summary.knownThinkingTokens) ||
+              isFiniteNum(summary.compactionTotalTokens)) && (
+              <div className="wf-usage-breakdown mono">
+                <span>输入 {fmtTokens(summary.knownInputTokens)}</span>
+                <span>输出 {fmtTokens(summary.knownOutputTokens)}</span>
+                <span>缓存读 {fmtTokens(summary.knownCacheReadTokens)}</span>
+                <span>缓存写 {fmtTokens(summary.knownCacheWriteTokens)}</span>
+                <span>思考 {fmtTokens(summary.knownThinkingTokens)}</span>
+                <span>压缩 {fmtTokens(summary.compactionTotalTokens)}</span>
+              </div>
+            )}
+
+            {modelEntries.length > 0 && (
+              <div className="wf-usage-section">
+                <div className="wf-usage-section-title">按模型汇总 ({modelEntries.length})</div>
+                <div className="wf-usage-list">
+                  {modelEntries.slice(0, 6).map(([modelName, st]) => (
+                    <div key={modelName} className="wf-usage-item">
+                      <div className="wf-usage-item-main">
+                        <span className="wf-usage-model mono" title={modelName}>{modelName}</span>
+                        <span className="wf-tag">{st.turns} 轮</span>
+                      </div>
+                      <div className="wf-usage-item-meta mono">
+                        <span>{fmtTokens(st.knownTokens ?? st.tokens)}</span>
+                        <span>{fmtUsd(st.knownCostUsd ?? st.costUsd)}</span>
+                        <span>命中 {fmtPct(st.knownCacheHitPct)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {recentUsage.length > 0 && (
+              <div className="wf-usage-section">
+                <div className="wf-usage-section-title">最近 {recentUsage.length} 轮明细</div>
+                <div className="wf-usage-list">
+                  {recentUsage.map((row, idx) => {
+                    const rowTokens = row.knownTokens ?? row.totalTokens ?? null;
+                    const rowHasErr = Boolean(row.errorCode);
+                    const statusLabel = row.errorCode
+                      ? row.errorCode
+                      : row.status === "ok"
+                        ? "正常"
+                        : row.status || "—";
+                    return (
+                      <div key={row.runId || `${row.ts ?? idx}_${idx}`} className="wf-usage-item" data-testid="wf-usage-recent-row">
+                        <div className="wf-usage-item-main">
+                          <span className="wf-usage-model mono" title={row.model || UNREPORTED}>
+                            {row.model || UNREPORTED}
+                          </span>
+                          <span className={`wf-tag ${rowHasErr ? "warn" : row.status === "ok" ? "ok" : ""}`}>
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="wf-usage-item-meta mono">
+                          <span>{fmtTokens(rowTokens, "—")}</span>
+                          <span>命中 {fmtPct(row.cacheHitPct, "—")}</span>
+                          <span>{fmtSec(row.durationSec, "—")}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* Section 1: Compacted Session Memory */}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .request_state import PreparedHistory, RequestRejected, fit_body
+from ..contracts import encode
 
 from .. import native_tool_schema as schema
 
@@ -51,6 +52,107 @@ def _safe_json_loads(raw: str) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {"value": parsed}
     except Exception:
         return {}
+
+
+def _strip_message_cache_control(msg: dict[str, Any]) -> dict[str, Any]:
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return msg
+    changed = False
+    new_blocks: list[Any] = []
+    for blk in content:
+        if isinstance(blk, dict) and "cache_control" in blk:
+            blk_copy = dict(blk)
+            blk_copy.pop("cache_control", None)
+            new_blocks.append(blk_copy)
+            changed = True
+        else:
+            new_blocks.append(blk)
+    if not changed:
+        return msg
+    msg_copy = dict(msg)
+    msg_copy["content"] = new_blocks
+    return msg_copy
+
+
+def _count_cache_control_blocks(body: dict[str, Any]) -> int:
+    count = 0
+    for section_key in ("system", "tools"):
+        section = body.get(section_key)
+        if isinstance(section, list):
+            for item in section:
+                if isinstance(item, dict) and "cache_control" in item:
+                    count += 1
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and "cache_control" in blk:
+                        count += 1
+    return count
+
+
+def _attach_cache_control(msg: dict[str, Any]) -> dict[str, Any] | None:
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content.strip():
+            return None
+        msg_copy = dict(msg)
+        msg_copy["content"] = [
+            {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+        ]
+        return msg_copy
+    if isinstance(content, list) and content:
+        for bi in range(len(content) - 1, -1, -1):
+            blk = content[bi]
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") in ("thinking", "redacted_thinking"):
+                continue
+            if blk.get("type") == "text" and not str(blk.get("text") or "").strip():
+                continue
+            new_blocks = list(content)
+            blk_copy = dict(blk)
+            blk_copy["cache_control"] = {"type": "ephemeral"}
+            new_blocks[bi] = blk_copy
+            msg_copy = dict(msg)
+            msg_copy["content"] = new_blocks
+            return msg_copy
+    return None
+
+
+def _apply_rolling_cache_breakpoint(body: dict[str, Any], history_len: int) -> None:
+    messages = body.get("messages")
+    if not isinstance(messages, list) or history_len < 2 or not messages:
+        return
+    cleaned = [
+        _strip_message_cache_control(msg) if isinstance(msg, dict) else msg
+        for msg in messages
+    ]
+    static_count = 0
+    for section_key in ("system", "tools"):
+        section = body.get(section_key)
+        if isinstance(section, list):
+            for item in section:
+                if isinstance(item, dict) and "cache_control" in item:
+                    static_count += 1
+    if static_count >= 3:
+        body["messages"] = cleaned
+        return
+    target_end = min(history_len, len(cleaned))
+    for idx in range(target_end - 1, -1, -1):
+        msg = cleaned[idx]
+        if not isinstance(msg, dict):
+            continue
+        marked = _attach_cache_control(msg)
+        if marked is not None:
+            cleaned[idx] = marked
+            break
+    body["messages"] = cleaned
 
 
 class AnthropicProviderAdapter:
@@ -203,7 +305,12 @@ class AnthropicProviderAdapter:
             declared = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
             body["tools"] = [*declared[:-1], {**declared[-1], "cache_control": {"type": "ephemeral"}}]
         base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
-        return f"{base}/messages", fit_body(body, st, request, "anthropic")
+        fitted = fit_body(body, st, request, "anthropic")
+        _apply_rolling_cache_breakpoint(fitted, len(st["messages"]))
+        request.wire_metrics["cacheBreakpoints"] = _count_cache_control_blocks(fitted)
+        if "requestBytes" in request.wire_metrics:
+            request.wire_metrics["requestBytes"] = len(encode(fitted).encode())
+        return f"{base}/messages", fitted
 
     async def run_turn(
         self,

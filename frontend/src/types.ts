@@ -2056,3 +2056,90 @@ export interface ModelTurnLiveState {
   streamedText: string;
   errorCategory: string | null;
 }
+
+// Runtime usage ledger & honest telemetry summary contracts
+export interface AgentUsageLedgerModelStat {
+  turns: number;
+  tokens: number | null;
+  costUsd: number | null;
+  knownTokens?: number | null;
+  knownCostUsd?: number | null;
+  knownCacheHitPct?: number | null;
+  avgDurationSec?: number | null;
+}
+
+export interface AgentUsageLedgerProviderStat {
+  turns: number;
+  knownTokens?: number | null;
+  knownCostUsd?: number | null;
+  errorCount?: number;
+}
+
+export interface AgentUsageLedgerRow {
+  ts?: number;
+  sessionId?: string;
+  projectId?: string;
+  runId?: string;
+  provider?: string;
+  model?: string;
+  protocol?: string;
+  toolMode?: string;
+  status?: string;
+  durationSec?: number | null;
+  ttftSec?: number | null;
+  firstUserVisibleSec?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+  knownTokens?: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  thinkingTokens?: number | null;
+  cacheHitPct?: number | null;
+  costUsd?: number | null;
+  cacheSavedUsd?: number | null;
+  toolCalls?: number | null;
+  cacheHits?: number | null;
+  cacheMisses?: number | null;
+  retries?: number | null;
+  errorCode?: string;
+}
+
+export interface AgentUsageLedgerSummary {
+  turnCount: number;
+  turnsWithUsage?: number;
+  turnsWithCost?: number;
+  avgDurationSec?: number | null;
+  avgFirstUserVisibleSec?: number | null;
+  totalTokens?: number | null;
+  avgTokensPerTurn?: number | null;
+  knownTotalTokens?: number | null;
+  knownAvgTokensPerTurn?: number | null;
+  knownInputTokens?: number | null;
+  knownOutputTokens?: number | null;
+  knownCacheReadTokens?: number | null;
+  knownCacheWriteTokens?: number | null;
+  knownThinkingTokens?: number | null;
+  totalCostUsd?: number | null;
+  knownTotalCostUsd?: number | null;
+  knownCacheSavedUsd?: number | null;
+  modelCacheHitPct?: number | null;
+  knownModelCacheHitPct?: number | null;
+  toolCacheHitRate?: number | null;
+  cacheHitRate?: number | null;
+  cacheHits?: number | null;
+  cacheMisses?: number | null;
+  usageCoveragePct?: number | null;
+  costCoveragePct?: number | null;
+  compactionTotalTokens?: number | null;
+  totalRetries?: number | null;
+  errorCount?: number | null;
+  byModel?: Record<string, AgentUsageLedgerModelStat>;
+  byProvider?: Record<string, AgentUsageLedgerProviderStat>;
+}
+
+export interface AgentUsageLedgerResponse {
+  ok: boolean;
+  summary: AgentUsageLedgerSummary;
+  recent: AgentUsageLedgerRow[];
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any
 
@@ -15,7 +16,11 @@ _BUILTIN_RATES: list[dict[str, Any]] = [
     {"model": "gemini-4-argon", "input": 4.0, "cache": 0.20, "output": 20.0},
     {"model": "gemini-4-neon", "input": 3.0, "cache": 0.15, "output": 15.0},
     {"model": "gemini-4-hydrogen", "input": 1.5, "cache": 0.075, "output": 7.5},
+    {"model": "gemini-4-helium", "input": 1.25, "cache": 0.0625, "output": 6.0},
+    {"model": "gemini-helium", "input": 1.25, "cache": 0.0625, "output": 6.0},
     # Gemini 3 / 2.5 / 2.0
+    {"model": "gemini-3.5-flash-lite", "input": 0.10, "cache": 0.01, "output": 0.40},
+    {"model": "gemini-3.5-flash", "input": 0.30, "cache": 0.03, "output": 2.50},
     {"model": "gemini-3.1-pro", "input": 2.0, "cache": 0.20, "output": 12.0},
     {"model": "gemini-3-pro", "input": 2.0, "cache": 0.20, "output": 12.0},
     {"model": "gemini-3-flash", "input": 0.50, "cache": 0.05, "output": 3.0},
@@ -512,21 +517,76 @@ class TurnMetricsAccumulator:
 class AgentUsageLedger:
     """Append-only local JSONL ledger recording per-turn latency, tokens, cost, cache hits & retries."""
 
+    _LOCK_GUARD = threading.Lock()
+    _PATH_LOCKS: dict[str, threading.RLock] = {}
+
     def __init__(self, data_dir: Path, max_rows: int = 5000) -> None:
         self.path = Path(data_dir) / "agent_usage_ledger.jsonl"
         self.max_rows = max(100, int(max_rows))
+        self._lock = self._lock_for(self.path)
+
+    @classmethod
+    def _lock_for(cls, path: Path) -> threading.RLock:
+        key = str(path.resolve())
+        with cls._LOCK_GUARD:
+            lock = cls._PATH_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                cls._PATH_LOCKS[key] = lock
+            return lock
+
+    @staticmethod
+    def _is_nonneg_int(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+    @staticmethod
+    def _is_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
 
     def record_turn(
         self, metrics: dict[str, Any] | None, *, session_id: str = "",
         tool_calls: int = 0, cache_hits: int | None = None, cache_misses: int | None = None,
         retries: int = 0, error_code: str = "", policy_version: int = 1,
+        project_id: str = "", run_id: str = "", status: str = "", protocol: str = "", tool_mode: str = "",
     ) -> dict[str, Any]:
         m = metrics if isinstance(metrics, dict) else {}
         usage = m.get("usage") if isinstance(m.get("usage"), dict) else {}
         cost = m.get("cost") if isinstance(m.get("cost"), dict) else {}
+        turn_summary = m.get("turnTelemetry") if isinstance(m.get("turnTelemetry"), dict) else {}
+        correlation = turn_summary.get("correlation") if isinstance(turn_summary.get("correlation"), dict) else {}
+        eff = m.get("efficiencyProfile") if isinstance(m.get("efficiencyProfile"), dict) else {}
+        prompt_profile = m.get("promptProfile") if isinstance(m.get("promptProfile"), dict) else {}
+        compaction = m.get("compaction") if isinstance(m.get("compaction"), dict) else {}
+        wire_budget = m.get("wireBudget") if isinstance(m.get("wireBudget"), dict) else {}
+        phase_timings = m.get("phaseTimings") if isinstance(m.get("phaseTimings"), dict) else {}
+        token_savings = (
+            turn_summary.get("tokenSavings")
+            if isinstance(turn_summary.get("tokenSavings"), dict)
+            else (m.get("tokenSavings") if isinstance(m.get("tokenSavings"), dict) else {})
+        )
+        compaction_by_purpose = (
+            (m.get("usageByPurpose") or {}).get("compaction")
+            if isinstance(m.get("usageByPurpose"), dict)
+            and isinstance((m.get("usageByPurpose") or {}).get("compaction"), dict)
+            else {}
+        )
 
         def value(*keys: str) -> Any:
             return next((obj[k] for obj in (usage, cost, m) for k in keys if obj.get(k) is not None), None)
+
+        def first_from(objs: tuple[dict[str, Any], ...], *keys: str) -> Any:
+            for obj in objs:
+                for k in keys:
+                    if obj.get(k) is not None:
+                        return obj.get(k)
+            return None
+
+        def opt_sec(sec_val: Any, ms_val: Any) -> float | None:
+            if self._is_num(sec_val) and float(sec_val) >= 0:
+                return round(float(sec_val), 3)
+            if self._is_num(ms_val) and float(ms_val) >= 0:
+                return round(float(ms_val) / 1000.0, 3)
+            return None
 
         in_tok = value("inputTokens", "input_tokens")
         out_tok = value("outputTokens", "output_tokens")
@@ -538,22 +598,127 @@ class AgentUsageLedger:
             tot_tok = m["completeTotalTokens"]
         elif m.get("totalTokensBasis") == "partial":
             tot_tok = None
-        turn_summary = m.get("turnTelemetry")
-        stats = turn_summary.get("cacheStats") if isinstance(turn_summary, dict) else None
+        stats = turn_summary.get("cacheStats")
         stats = stats if isinstance(stats, dict) else {}
         if cache_hits is None:
             cache_hits = stats.get("hits", 0)
         if cache_misses is None:
             cache_misses = stats.get("misses", 0)
         amount = value("totalUsd", "total_usd", "costUsd", "cost_usd")
+        cache_saved = value("cacheSavedUsd", "cache_saved_usd")
+        eff_project_id = str(
+            project_id
+            or first_from((m, turn_summary, correlation), "projectId", "project_id")
+            or ""
+        )
+        eff_run_id = str(
+            run_id
+            or first_from((m, correlation, turn_summary), "runId", "run_id", "turnId")
+            or ""
+        )
+        eff_status = str(status or first_from((m, turn_summary), "status") or "")
+        eff_protocol = str(protocol or first_from((m, turn_summary), "protocol") or "")
+        eff_tool_mode = str(tool_mode or first_from((m, turn_summary), "toolMode", "tool_mode") or "")
+
+        eff_error_code = str(error_code or "")
+        if not eff_error_code:
+            fallback_err = turn_summary.get("errorCategory")
+            if isinstance(fallback_err, str) and fallback_err.strip():
+                eff_error_code = fallback_err.strip()
+
+        eff_retries = int(retries or 0)
+        if eff_retries == 0:
+            extra_rt = first_from((turn_summary, m), "extraModelRoundTrips", "extra_model_round_trips")
+            m_req = m.get("modelRequests")
+            m_resp = m.get("modelResponses")
+            gap = (
+                max(0, m_req - m_resp)
+                if self._is_nonneg_int(m_req) and self._is_nonneg_int(m_resp)
+                else 0
+            )
+            if self._is_nonneg_int(extra_rt):
+                eff_retries = max(extra_rt, gap)
+            else:
+                eff_retries = gap
+
+        first_user_visible_sec = opt_sec(
+            first_from((m, eff, turn_summary, phase_timings), "firstUserVisibleSec"),
+            first_from((turn_summary, eff, m), "firstUserVisibleMs"),
+        )
+        first_write_sec = opt_sec(
+            first_from((m, eff, turn_summary, phase_timings), "firstWriteSec"),
+            first_from((turn_summary, eff, m), "firstWriteMs"),
+        )
+        prompt_chars_avg_raw = first_from(
+            (prompt_profile, m, eff),
+            "promptCharsAvg",
+            "avgPromptChars",
+            "avgChars",
+        )
+        prompt_chars_avg = (
+            round(float(prompt_chars_avg_raw), 1)
+            if self._is_num(prompt_chars_avg_raw) and float(prompt_chars_avg_raw) >= 0
+            else None
+        )
+        compaction_tokens_raw = first_from(
+            (compaction, m, compaction_by_purpose),
+            "compactionTokens",
+            "totalTokens",
+            "tokens",
+        )
+        compaction_tokens = (
+            int(compaction_tokens_raw)
+            if self._is_nonneg_int(compaction_tokens_raw)
+            else None
+        )
+        compaction_requests_raw = first_from(
+            (compaction, m, compaction_by_purpose),
+            "compactionRequests",
+            "requests",
+        )
+        compaction_requests = (
+            int(compaction_requests_raw)
+            if self._is_nonneg_int(compaction_requests_raw)
+            else None
+        )
+        micro_saved_raw = first_from(
+            (token_savings, compaction, eff, m, turn_summary),
+            "microCompactedSavedChars",
+        )
+        micro_saved_chars = (
+            int(micro_saved_raw)
+            if self._is_nonneg_int(micro_saved_raw)
+            else None
+        )
+        wire_est_raw = first_from(
+            (wire_budget, m, eff, prompt_profile),
+            "wireEstimatedTokens",
+            "estimatedTokens",
+        )
+        wire_est_tokens = (
+            int(wire_est_raw)
+            if self._is_nonneg_int(wire_est_raw)
+            else None
+        )
+
         row = {
             "ts": round(time.time(), 3), "sessionId": str(session_id or ""),
+            "projectId": eff_project_id, "runId": eff_run_id, "status": eff_status,
+            "protocol": eff_protocol, "toolMode": eff_tool_mode,
             "provider": str(m.get("provider") or ""), "model": str(m.get("model") or ""),
             "lane": str(m.get("lane") or ""),
             "durationSec": round(float(m.get("durationSec") or m.get("duration_sec") or 0.0), 3),
             "ttftSec": m.get("ttftSec"), "inputTokens": in_tok, "outputTokens": out_tok,
             "totalTokens": tot_tok, "knownTokens": known_tokens,
-            "costUsd": round(float(amount), 6) if amount is not None else None,
+            "costUsd": round(float(amount), 6) if self._is_num(amount) else None,
+            "cacheSavedUsd": round(float(cache_saved), 6) if self._is_num(cache_saved) else None,
+            "firstUserVisibleSec": first_user_visible_sec,
+            "firstWriteSec": first_write_sec,
+            "promptCharsAvg": prompt_chars_avg,
+            "compactionTokens": compaction_tokens,
+            "compactionRequests": compaction_requests,
+            "microCompactedSavedChars": micro_saved_chars,
+            "wireEstimatedTokens": wire_est_tokens,
             **{k: m.get(k) for k in ("requestedModel", "effectiveModel", "reportedModel",
                                      "requestedEffort", "effectiveEffort", "modelRequests",
                                      "modelResponses", "usageReports", "outerCliCalls", "innerLlmCalls",
@@ -561,51 +726,79 @@ class AgentUsageLedger:
                                      "usageByPurpose", "completeTotalTokens",
                                      "cacheReadTokens", "cacheReadStatus", "cacheHitPct", "cacheHitRate", "cacheWriteTokens",
                                      "uncachedInputTokens", "thinkingTokens")},
-            "toolCalls": int(tool_calls), "cacheHits": int(cache_hits), "cacheMisses": int(cache_misses),
-            "retries": int(retries), "errorCode": str(error_code or ""), "policyVersion": int(policy_version),
+            "toolCalls": int(tool_calls or 0), "cacheHits": int(cache_hits or 0), "cacheMisses": int(cache_misses or 0),
+            "retries": eff_retries, "errorCode": eff_error_code, "policyVersion": int(policy_version),
         }
+        line = json.dumps(row, ensure_ascii=False) + "\n"
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            if self.path.stat().st_size > self.max_rows * 260:
-                self._rotate_if_needed()
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+                    fh.flush()
+                if self.path.stat().st_size > self.max_rows * 260:
+                    self._rotate_if_needed()
         except Exception:
             pass
         return row
 
     def _rotate_if_needed(self) -> None:
-        if not self.path.is_file():
-            return
-        lines = [ln for ln in self.path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-        if len(lines) > self.max_rows:
-            keep = lines[-self.max_rows:]
-            tmp = self.path.with_suffix(".jsonl.tmp")
-            tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
-            tmp.replace(self.path)
+        with self._lock:
+            if not self.path.is_file():
+                return
+            lines = [ln for ln in self.path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            if len(lines) > self.max_rows:
+                keep = lines[-self.max_rows:]
+                tmp = self.path.with_name(f".{self.path.name}.{threading.get_ident()}.tmp")
+                tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                tmp.replace(self.path)
 
-    def list_recent(self, limit: int = 50) -> list[dict[str, Any]]:
-        if not self.path.is_file():
-            return []
+    def list_recent(
+        self, limit: int = 50, *, project_id: str = "", session_id: str = ""
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.path.is_file():
+                return []
+            raw_lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        pid_filter = str(project_id or "")
+        sid_filter = str(session_id or "")
         rows: list[dict[str, Any]] = []
-        for line in self.path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in raw_lines:
             line = line.strip()
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(row, dict):
+                continue
+            if pid_filter and str(row.get("projectId") or "") != pid_filter:
+                continue
+            if sid_filter and str(row.get("sessionId") or "") != sid_filter:
+                continue
+            rows.append(row)
         return list(reversed(rows[-max(1, min(limit, 500)):]))
 
-    def summarize(self, limit: int = 100) -> dict[str, Any]:
-        rows = self.list_recent(limit=limit)
+    def summarize(
+        self, limit: int = 100, *, project_id: str = "", session_id: str = ""
+    ) -> dict[str, Any]:
+        rows = self.list_recent(limit=limit, project_id=project_id, session_id=session_id)
         if not rows:
             return {
                 "turnCount": 0, "avgDurationSec": 0.0, "totalTokens": 0, "avgTokensPerTurn": 0,
-                "totalCostUsd": 0.0, "cacheHits": 0, "cacheMisses": 0, "cacheHitRate": 0.0,
+                "totalCostUsd": 0.0, "turnsWithUsage": 0, "turnsWithCost": 0,
+                "cacheHits": 0, "cacheMisses": 0, "cacheHitRate": 0.0,
                 "modelCacheHitPct": None, "toolCacheHitRate": None,
                 "totalRetries": 0, "errorCount": 0, "byModel": {},
+                "knownTotalTokens": 0, "knownAvgTokensPerTurn": None,
+                "knownInputTokens": 0, "knownOutputTokens": 0,
+                "knownCacheReadTokens": 0, "knownCacheWriteTokens": 0, "knownThinkingTokens": 0,
+                "knownTotalCostUsd": 0.0, "knownCacheSavedUsd": 0.0,
+                "knownModelCacheHitPct": None,
+                "usageCoveragePct": 0.0, "costCoveragePct": 0.0,
+                "compactionTotalTokens": 0, "avgFirstUserVisibleSec": None,
+                "byProvider": {},
             }
         n = len(rows)
         tot_dur = sum(float(r.get("durationSec") or 0.0) for r in rows)
@@ -625,18 +818,96 @@ class AgentUsageLedger:
             inputs = sum(r["inputTokens"] for r in rows)
             if inputs:
                 model_cache_pct = round(100 * sum(r["cacheReadTokens"] for r in rows) / inputs, 1)
+
+        def _row_known_tokens(r: dict[str, Any]) -> int | None:
+            val = r.get("totalTokens") if r.get("totalTokens") is not None else r.get("knownTokens")
+            return int(val) if self._is_num(val) else None
+
+        def _sum_known_int(field: str) -> int:
+            return sum(int(r[field]) for r in rows if self._is_num(r.get(field)))
+
+        known_total_tokens = sum(t for t in (_row_known_tokens(r) for r in rows) if t is not None)
+        known_avg_tokens = int(round(tot_tok / len(token_rows))) if token_rows else None
+        known_total_cost = round(sum(float(r["costUsd"]) for r in cost_rows if self._is_num(r.get("costUsd"))), 6)
+        known_cache_saved = round(
+            sum(float(r["cacheSavedUsd"]) for r in rows if self._is_num(r.get("cacheSavedUsd"))), 6
+        )
+        known_cache_rows = [
+            r for r in rows
+            if self._is_num(r.get("cacheReadTokens"))
+            and self._is_num(r.get("inputTokens"))
+            and float(r["inputTokens"]) > 0
+        ]
+        known_cache_in_sum = sum(float(r["inputTokens"]) for r in known_cache_rows)
+        known_model_cache_pct = (
+            round(100.0 * sum(float(r["cacheReadTokens"]) for r in known_cache_rows) / known_cache_in_sum, 1)
+            if known_cache_in_sum > 0
+            else None
+        )
+        fuv_vals = [float(r["firstUserVisibleSec"]) for r in rows if self._is_num(r.get("firstUserVisibleSec"))]
+        avg_fuv = round(sum(fuv_vals) / len(fuv_vals), 3) if fuv_vals else None
+
         retries = sum(int(r.get("retries") or 0) for r in rows)
         errs = sum(1 for r in rows if r.get("errorCode"))
         by_model: dict[str, dict[str, Any]] = {}
+        bm_meta: dict[str, dict[str, float]] = {}
+        by_provider: dict[str, dict[str, Any]] = {}
         for r in rows:
             mk = str(r.get("model") or "unknown")
-            bm = by_model.setdefault(mk, {"turns": 0, "tokens": 0, "costUsd": 0.0})
+            bm = by_model.setdefault(
+                mk,
+                {
+                    "turns": 0,
+                    "tokens": 0,
+                    "costUsd": 0.0,
+                    "knownTokens": 0,
+                    "knownCostUsd": 0.0,
+                    "knownCacheHitPct": None,
+                    "avgDurationSec": 0.0,
+                },
+            )
+            meta = bm_meta.setdefault(mk, {"durSum": 0.0, "cacheRead": 0.0, "cacheIn": 0.0})
             bm["turns"] += 1
+            meta["durSum"] += float(r.get("durationSec") or 0.0)
             for key, field in (("tokens", "totalTokens"), ("costUsd", "costUsd")):
                 if r.get(field) is None or bm[key] is None:
                     bm[key] = None
                 else:
                     bm[key] = round(bm[key] + r[field], 6)
+            rkt = _row_known_tokens(r)
+            if rkt is not None:
+                bm["knownTokens"] += rkt
+            if self._is_num(r.get("costUsd")):
+                bm["knownCostUsd"] = round(bm["knownCostUsd"] + float(r["costUsd"]), 6)
+            if (
+                self._is_num(r.get("cacheReadTokens"))
+                and self._is_num(r.get("inputTokens"))
+                and float(r["inputTokens"]) > 0
+            ):
+                meta["cacheRead"] += float(r["cacheReadTokens"])
+                meta["cacheIn"] += float(r["inputTokens"])
+
+            pk = str(r.get("provider") or "unknown")
+            bp = by_provider.setdefault(
+                pk, {"turns": 0, "knownTokens": 0, "knownCostUsd": 0.0, "errorCount": 0}
+            )
+            bp["turns"] += 1
+            if rkt is not None:
+                bp["knownTokens"] += rkt
+            if self._is_num(r.get("costUsd")):
+                bp["knownCostUsd"] = round(bp["knownCostUsd"] + float(r["costUsd"]), 6)
+            if r.get("errorCode"):
+                bp["errorCount"] += 1
+
+        for mk, bm in by_model.items():
+            meta = bm_meta[mk]
+            bm["avgDurationSec"] = round(meta["durSum"] / bm["turns"], 3) if bm["turns"] else 0.0
+            bm["knownCacheHitPct"] = (
+                round(100.0 * meta["cacheRead"] / meta["cacheIn"], 1)
+                if meta["cacheIn"] > 0
+                else None
+            )
+
         return {
             "turnCount": n, "avgDurationSec": round(tot_dur / n, 3),
             "totalTokens": tot_tok if len(token_rows) == n else None,
@@ -647,4 +918,19 @@ class AgentUsageLedger:
             "toolCacheHitRate": round(hits / (hits + misses), 4) if hits + misses else None,
             "cacheHitRate": round(hits / (hits + misses), 4) if (hits + misses) > 0 else 0.0,
             "totalRetries": retries, "errorCount": errs, "byModel": by_model,
+            "knownTotalTokens": known_total_tokens,
+            "knownAvgTokensPerTurn": known_avg_tokens,
+            "knownInputTokens": _sum_known_int("inputTokens"),
+            "knownOutputTokens": _sum_known_int("outputTokens"),
+            "knownCacheReadTokens": _sum_known_int("cacheReadTokens"),
+            "knownCacheWriteTokens": _sum_known_int("cacheWriteTokens"),
+            "knownThinkingTokens": _sum_known_int("thinkingTokens"),
+            "knownTotalCostUsd": known_total_cost,
+            "knownCacheSavedUsd": known_cache_saved,
+            "knownModelCacheHitPct": known_model_cache_pct,
+            "usageCoveragePct": round(100.0 * len(token_rows) / n, 1),
+            "costCoveragePct": round(100.0 * len(cost_rows) / n, 1),
+            "compactionTotalTokens": _sum_known_int("compactionTokens"),
+            "avgFirstUserVisibleSec": avg_fuv,
+            "byProvider": by_provider,
         }

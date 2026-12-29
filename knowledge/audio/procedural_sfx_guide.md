@@ -12,3 +12,20 @@
 ## 体积与迭代原则
 - 小游戏主包 4MB 限制下，默认 `sampleRate: 22050` 单声道即可兼顾清晰度与极小体积（0.25s 约 11KB）。
 - 修改音高或时长优先传 `assetId` + `baseVersion` + `voicePatches` 原位迭代，保留撤销回滚能力。
+
+## 最小调用示例
+```json
+{
+  "title": "jump_sfx",
+  "sampleRate": 22050,
+  "voices": [
+    {
+      "waveform": "square",
+      "startHz": 180,
+      "endHz": 560,
+      "durationSec": 0.16,
+      "attackSec": 0.004
+    }
+  ]
+}
+```

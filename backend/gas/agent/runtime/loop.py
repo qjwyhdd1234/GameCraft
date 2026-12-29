@@ -114,6 +114,38 @@ def _decision_issue(exc):
     }.get(str(exc), ("DECISION_SCHEMA", "决策对象未通过结构校验，检查 kind 对应的字段和类型。"))
 
 
+def _record_truncation_savings(turn_tel_ref, projected):
+    if not (
+        turn_tel_ref is not None
+        and isinstance(projected, dict)
+        and projected.get("truncated") is True
+    ):
+        return
+    fn = getattr(turn_tel_ref, "record_token_savings", None)
+    if not callable(fn):
+        return
+    omitted = projected.get("omittedChars")
+    if not (isinstance(omitted, (int, float)) and not isinstance(omitted, bool) and omitted > 0):
+        return
+    try:
+        import inspect
+
+        kwargs = {"truncated_tool_results": 1, "truncated_omitted_chars": int(omitted)}
+        sig = inspect.signature(fn)
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        if kwargs:
+            fn(**kwargs)
+    except (TypeError, ValueError):
+        return
+
+
+def _summarize_with_tel(res_obj, turn_tel_ref):
+    projected = summarize(res_obj)
+    _record_truncation_savings(turn_tel_ref, projected)
+    return projected
+
+
 def _client_supports_images(client) -> bool:
     fn = getattr(client, "supports_images", None)
     if callable(fn):
@@ -1752,7 +1784,7 @@ async def run(agent, req):
                                             queue.pop(0)
                                     if isinstance(br.get("data"), dict):
                                         br["data"]["visualAttachedForNextTurn"] = True
-                    results.append(dict(tool=b_tool, **summarize(br)))
+                    results.append(dict(tool=b_tool, **_summarize_with_tel(br, turn_tel)))
                     if len(results) > max(8, len(d.calls)):
                         results.pop(0)
                 watch.record([_canonical_obs_fingerprint(x["tool"],x["args"],x["result"]) for x in obs_batch_items])
@@ -1925,7 +1957,7 @@ async def run(agent, req):
             ):
                 # Same-turn steer interruption before draft persistence: reset frame cursors and re-decide cleanly.
                 await _drain_and_consume_steers(reset_frame=True, new_call_id=uid("call"))
-                results.append(dict(tool=d.tool, **summarize(r)))
+                results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
                 if len(results) > 8:
                     results.pop(0)
                 continue
@@ -1946,7 +1978,7 @@ async def run(agent, req):
                         reply = "用户目标点选尚未完成，已暂停本次写入，请点选完成后再继续。"
                         error_reason = reply
                         break
-                results.append(dict(tool=d.tool, **summarize(r)))
+                results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
                 if len(results) > 8:
                     results.pop(0)
                 continue
@@ -2370,6 +2402,8 @@ async def run(agent, req):
                 if d.final and r.get("ok") and not agent.steer_broker.has_pending(sid):
                     exit_kind = "final"
                     reply = d.message.strip()
+                    if reply:
+                        turn_tel.mark_first_user_visible("text")
                     break
             elif not r.get("ok"):
                 r_fail_data = r.get("data") if isinstance(r.get("data"), dict) else {}
@@ -2541,7 +2575,7 @@ async def run(agent, req):
                                 r["data"]["visualAttachedForNextTurn"] = False
                                 r["data"]["visualStatus"] = "VISION_UNAVAILABLE"
                                 r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入（VISION_UNAVAILABLE），仅返回元数据摘要，未向模型发送像素图像。"
-            results.append(dict(tool=d.tool, **summarize(r)))
+            results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
             if len(results) > 8:
                 results.pop(0)
             if event["ok"]:
@@ -2630,6 +2664,25 @@ async def run(agent, req):
         "toolTotalSec": round(tool_total_sec, 3),
         "hostOverheadSec": host_overhead_sec,
     }
+    native_prompt_steps = int(ctx.pop("_nativePromptSteps", 0) or 0)
+    native_prompt_sum_chars = int(ctx.pop("_nativePromptSumChars", 0) or 0)
+    native_prompt_max_chars = int(ctx.pop("_nativePromptMaxChars", 0) or 0)
+    native_last_wire = ctx.pop("_nativeLastWireBudget", None)
+    if prompt_steps == 0 and native_prompt_steps > 0:
+        prompt_steps = native_prompt_steps
+        prompt_sum_chars = native_prompt_sum_chars
+        prompt_max_chars = native_prompt_max_chars
+        if isinstance(native_last_wire, dict) and native_last_wire:
+            last_prompt_breakdown = dict(native_last_wire)
+    native_first_write = ctx.pop("_nativeFirstWriteSec", None)
+    native_first_build = ctx.pop("_nativeFirstBuildSec", None)
+    native_first_verify = ctx.pop("_nativeFirstVerifySec", None)
+    if ledger.first_write_sec is None and native_first_write is not None:
+        ledger.first_write_sec = native_first_write
+    if ledger.first_build_sec is None and native_first_build is not None:
+        ledger.first_build_sec = native_first_build
+    if ledger.first_interaction_verified_sec is None and native_first_verify is not None:
+        ledger.first_interaction_verified_sec = native_first_verify
     prompt_profile = {
         "steps": prompt_steps,
         "avgPromptChars": round(prompt_sum_chars / prompt_steps) if prompt_steps else 0,
@@ -2667,7 +2720,11 @@ async def run(agent, req):
     def _seconds(ms: float | None, fallback: float | None = None) -> float | None:
         return round(ms / 1000, 3) if ms is not None else fallback
 
+    first_user_visible_sec = _seconds(turn_tel_summary.get("firstUserVisibleMs"), first_visible_sec)
+    milestones["firstUserVisibleSec"] = first_user_visible_sec
+
     efficiency_profile = {
+        "firstUserVisibleSec": first_user_visible_sec,
         "firstWriteSec": ledger.first_write_sec,
         "firstBuildSec": ledger.first_build_sec,
         "firstRenderSec": _seconds(turn_tel_summary["firstRenderMs"], first_visible_sec),

@@ -15,13 +15,15 @@ from gas.evals import (
 
 
 class TestGoldenEvalHarness(unittest.TestCase):
-    def test_offline_golden_10_cases_all_pass(self) -> None:
+    def test_offline_golden_cases_all_pass(self) -> None:
         report = run_offline_golden_suite(label="test_baseline")
-        self.assertEqual(report["summary"]["total"], 10)
+        expected_total = len(GOLDEN_CASE_IDS)
+        self.assertEqual(expected_total, 14)
+        self.assertEqual(report["summary"]["total"], expected_total)
         self.assertEqual(set(report["cases"].keys()), set(GOLDEN_CASE_IDS))
         failed = {cid: r for cid, r in report["cases"].items() if not r.get("passed")}
         self.assertEqual(failed, {}, f"Golden cases failed: {failed}")
-        self.assertEqual(report["summary"]["passed"], 10)
+        self.assertEqual(report["summary"]["passed"], expected_total)
         self.assertEqual(report["summary"]["failed"], 0)
 
         # ACI profile captures all 4 platforms and all 3 native adapters
@@ -32,6 +34,8 @@ class TestGoldenEvalHarness(unittest.TestCase):
             self.assertGreater(aci["platforms"][ek]["openaiResponsesEstTokens"], 0)
         for ad in ("anthropic", "openai_responses", "gemini_native"):
             self.assertIn(ad, aci["adapterPrefixStability"])
+        self.assertTrue(aci["adapterPrefixStability"]["anthropic"]["hasRollingHistoryBreakpoint"])
+        self.assertLessEqual(aci["adapterPrefixStability"]["anthropic"]["cacheControlCount"], 3)
 
     def test_comparator_computes_tool_token_cache_and_regression_deltas(self) -> None:
         base = {

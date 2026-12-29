@@ -2,11 +2,216 @@
 from __future__ import annotations
 
 from copy import copy
+import json
 from typing import Any
 
-from ...runtime_policy import AgentRuntimePolicy, _group_atomic_blocks, validate_tool_call_pairs
+from ...runtime_policy import AgentRuntimePolicy, _group_atomic_blocks, _is_tool_result_msg, validate_tool_call_pairs
 from ..context_budget import estimate_tokens_conservative
 from ..contracts import encode
+
+
+_MICRO_COMPACT_HINT = "已折叠旧只读内容，如需细节请按行号/偏移重读"
+_MICRO_COMPACT_KEEP_KEYS = ("callId", "ok", "status", "summary", "errorCode")
+_MICRO_COMPACT_ADDRESS_KEYS = (
+    "path",
+    "version",
+    "startLine",
+    "endLine",
+    "totalLines",
+    "eof",
+    "nextCursor",
+    "totalMatches",
+    "draftId",
+    "versionId",
+)
+_TOOL_RESULT_MICRO_COMPACT_THRESHOLD = 24000
+
+
+def _compact_tool_payload(payload: dict[str, Any], orig_chars: int, min_chars: int) -> tuple[dict[str, Any] | None, int]:
+    if not isinstance(payload, dict):
+        return None, 0
+    if payload.get("microCompacted") is True:
+        return None, 0
+    if payload.get("ok") is not True or payload.get("mutated") is True:
+        return None, 0
+    if orig_chars < min_chars:
+        return None, 0
+    compacted: dict[str, Any] = {}
+    for k in _MICRO_COMPACT_KEEP_KEYS:
+        if k in payload and payload[k] is not None:
+            val = payload[k]
+            if k == "summary" and isinstance(val, str) and len(val) > 300:
+                val = val[:299] + "…"
+            compacted[k] = val
+    for k in _MICRO_COMPACT_ADDRESS_KEYS:
+        if k in payload and payload[k] is not None:
+            compacted[k] = payload[k]
+    raw_data = payload.get("data")
+    if isinstance(raw_data, dict):
+        preserved_data = {
+            k: raw_data[k]
+            for k in _MICRO_COMPACT_ADDRESS_KEYS
+            if k in raw_data and raw_data[k] is not None
+        }
+        if preserved_data:
+            compacted["data"] = preserved_data
+    compacted["microCompacted"] = True
+    compacted["originalChars"] = orig_chars
+    compacted["omittedChars"] = 0
+    compacted["hint"] = _MICRO_COMPACT_HINT
+    draft_len = len(encode(compacted))
+    compacted["omittedChars"] = max(0, orig_chars - draft_len)
+    new_len = len(encode(compacted))
+    if new_len >= orig_chars:
+        return None, 0
+    return compacted, orig_chars - new_len
+
+
+def _tool_result_total_chars(items: list, protocol: str) -> int:
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if protocol == "openai" and item.get("role") == "tool":
+            c = item.get("content")
+            if isinstance(c, str):
+                total += len(c)
+        elif protocol == "anthropic" and item.get("role") == "user" and isinstance(item.get("content"), list):
+            for blk in item["content"]:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    c = blk.get("content")
+                    if isinstance(c, str):
+                        total += len(c)
+        elif protocol == "gemini" and item.get("role") == "user" and isinstance(item.get("parts"), list):
+            for part in item["parts"]:
+                fr = part.get("functionResponse") if isinstance(part, dict) else None
+                if isinstance(fr, dict) and isinstance(fr.get("response"), dict):
+                    total += len(encode(fr["response"]))
+    return total
+
+
+def _safe_loads_dict(raw: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def micro_compact_tool_results(
+    items: list,
+    protocol: str,
+    *,
+    keep_recent_turns: int = 2,
+    min_chars: int = 1800,
+) -> tuple[list, int, int]:
+    """Fold old oversized read-only successful tool results without mutating caller objects."""
+    if not items or protocol not in ("openai", "anthropic", "gemini"):
+        return list(items), 0, 0
+    blocks = _group_atomic_blocks(items, protocol)
+    tool_turn_indices = [
+        bi for bi, block in enumerate(blocks)
+        if any(isinstance(msg, dict) and _is_tool_result_msg(msg, protocol) for msg in block)
+    ]
+    keep_n = max(0, int(keep_recent_turns))
+    protected = set(tool_turn_indices[-keep_n:]) if keep_n > 0 else set()
+    eff_min_chars = max(0, int(min_chars))
+
+    out: list = []
+    compacted_count = 0
+    saved_chars = 0
+
+    for bi, block in enumerate(blocks):
+        if bi in protected:
+            out.extend(block)
+            continue
+        for item in block:
+            if not isinstance(item, dict) or not _is_tool_result_msg(item, protocol):
+                out.append(item)
+                continue
+            if protocol == "openai" and item.get("role") == "tool":
+                raw = item.get("content")
+                if isinstance(raw, str) and len(raw) >= eff_min_chars:
+                    payload = _safe_loads_dict(raw)
+                    compacted, _ = _compact_tool_payload(payload, len(raw), eff_min_chars) if payload is not None else (None, 0)
+                    if compacted is not None:
+                        new_raw = encode(compacted)
+                        if len(new_raw) < len(raw):
+                            new_item = dict(item)
+                            new_item["content"] = new_raw
+                            out.append(new_item)
+                            compacted_count += 1
+                            saved_chars += len(raw) - len(new_raw)
+                            continue
+                out.append(item)
+            elif protocol == "anthropic" and item.get("role") == "user" and isinstance(item.get("content"), list):
+                content = item["content"]
+                new_blocks: list[Any] | None = None
+                for idx, blk in enumerate(content):
+                    if not (isinstance(blk, dict) and blk.get("type") == "tool_result" and blk.get("is_error") is not True):
+                        continue
+                    raw = blk.get("content")
+                    if not (isinstance(raw, str) and len(raw) >= eff_min_chars):
+                        continue
+                    payload = _safe_loads_dict(raw)
+                    compacted, _ = _compact_tool_payload(payload, len(raw), eff_min_chars) if payload is not None else (None, 0)
+                    if compacted is None:
+                        continue
+                    new_raw = encode(compacted)
+                    if len(new_raw) >= len(raw):
+                        continue
+                    if new_blocks is None:
+                        new_blocks = list(content)
+                    blk_copy = dict(blk)
+                    blk_copy["content"] = new_raw
+                    new_blocks[idx] = blk_copy
+                    compacted_count += 1
+                    saved_chars += len(raw) - len(new_raw)
+                if new_blocks is not None:
+                    new_item = dict(item)
+                    new_item["content"] = new_blocks
+                    out.append(new_item)
+                else:
+                    out.append(item)
+            elif protocol == "gemini" and item.get("role") == "user" and isinstance(item.get("parts"), list):
+                parts = item["parts"]
+                new_parts: list[Any] | None = None
+                for idx, part in enumerate(parts):
+                    fr = part.get("functionResponse") if isinstance(part, dict) else None
+                    if not (isinstance(fr, dict) and isinstance(fr.get("response"), dict)):
+                        continue
+                    resp = fr["response"]
+                    orig_chars = len(encode(resp))
+                    if orig_chars < eff_min_chars:
+                        continue
+                    compacted, delta = _compact_tool_payload(resp, orig_chars, eff_min_chars)
+                    if compacted is None or delta <= 0:
+                        continue
+                    if new_parts is None:
+                        new_parts = list(parts)
+                    fr_copy = dict(fr)
+                    fr_copy["response"] = compacted
+                    part_copy = dict(part)
+                    part_copy["functionResponse"] = fr_copy
+                    new_parts[idx] = part_copy
+                    compacted_count += 1
+                    saved_chars += delta
+                if new_parts is not None:
+                    new_item = dict(item)
+                    new_item["parts"] = new_parts
+                    out.append(new_item)
+                else:
+                    out.append(item)
+            else:
+                out.append(item)
+
+    return out, compacted_count, saved_chars
+
+
+def _memory_summary_tail(projection: dict[str, Any]) -> str:
+    from ..native_tool_schema import dynamic_context
+    slim = {k: v for k, v in projection.items() if k != "recentHistory"}
+    return dynamic_context(slim, continuation=False)
 
 
 class RequestRejected(ValueError):
@@ -49,9 +254,12 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
     key = {"gemini":"contents", "responses":"input"}.get(protocol, "messages")
     from ..native_tool_schema import dynamic_context
 
+    proj = request.context_projection if isinstance(request.context_projection, dict) else {}
+    is_continuation = bool(getattr(request, "continuation", False))
     wire = body[key]
     # Ephemeral tail belongs to this wire request only, never to retained history.
-    tail_message = dynamic_context(request.context_projection)
+    tail_message = dynamic_context(proj, continuation=is_continuation)
+    tail_deduplicated = bool(is_continuation and (proj.get("recentHistory") or proj.get("memorySummary")))
     suffix = []
     if tail_message:
         suffix = [{"role": "user", "parts": [{"text": tail_message}]}] if protocol == "gemini" else [
@@ -66,12 +274,35 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
     # A previous_response_id reduces transport bytes, not server-side context.
     prior = state.get("_response_tokens", 0) if external else 0
     dropped = 0
+    micro_compacted = 0
+    micro_saved = 0
+
+    if not external and protocol != "responses":
+        should_micro_compact = (
+            (limit is not None and estimate + prior > limit)
+            or _tool_result_total_chars(items, protocol) > _TOOL_RESULT_MICRO_COMPACT_THRESHOLD
+        )
+        if should_micro_compact:
+            fixed = wire[:len(wire) - len(items)]
+            compacted_items, micro_compacted, micro_saved = micro_compact_tool_results(
+                items,
+                protocol,
+                keep_recent_turns=2,
+                min_chars=1800,
+            )
+            if micro_compacted > 0:
+                items = compacted_items
+                state[key] = compacted_items
+                body[key] = fixed + compacted_items + suffix
+                serialized = encode(body)
+                estimate = estimate_tokens_conservative(serialized)
+
     if limit is not None and estimate + prior > limit:
         if external and not request.continuation and request.user_text and not any(
             item.get("type") == "function_call_output" for item in items
         ):
             # Start a new chain only with a portable host projection.
-            if "recentHistory" in request.context_projection:
+            if "recentHistory" in proj:
                 body.pop("previous_response_id")
                 state["previous_response_id"] = None
                 prior = 0
@@ -99,7 +330,17 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
                 required.add(newest_user)
             if tail:
                 required.add(len(tail) - 1)
-            available = limit - estimate_tokens_conservative(encode({**body, key: fixed + suffix}))
+            eff_suffix = suffix
+            eff_tail = tail_message
+            eff_dedup = tail_deduplicated
+            if is_continuation and proj.get("memorySummary") and len(required) < len(tail):
+                restored_tail = _memory_summary_tail(proj)
+                if restored_tail:
+                    eff_tail = restored_tail
+                    eff_dedup = False
+                    eff_suffix = [{"role": "user", "parts": [{"text": restored_tail}]}] if protocol == "gemini" else [
+                        {"role": "user", "content": restored_tail}]
+            available = limit - estimate_tokens_conservative(encode({**body, key: fixed + eff_suffix}))
             for block in anchor + [tail[i] for i in required]:
                 available -= estimate_tokens_conservative(encode(block))
             for i in reversed(range(len(tail))):
@@ -114,12 +355,25 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
             dropped = len(items) - len(selected)
             if dropped:
                 state[key] = selected
+                if eff_suffix is not suffix:
+                    tail_message = eff_tail
+                    tail_deduplicated = eff_dedup
+                    suffix = eff_suffix
                 body[key] = fixed + selected + suffix
         serialized = encode(body)
         estimate = estimate_tokens_conservative(serialized)
-    request.wire_metrics.update(inputLimit=limit, requestBytes=len(serialized.encode()),
-                                estimatedTokens=estimate + prior, droppedItems=dropped,
-                                priorReportedTokens=prior, isEstimated=True)
+    request.wire_metrics.update(
+        inputLimit=limit,
+        requestBytes=len(serialized.encode()),
+        estimatedTokens=estimate + prior,
+        droppedItems=dropped,
+        priorReportedTokens=prior,
+        isEstimated=True,
+        tailChars=len(tail_message),
+        tailDeduplicated=tail_deduplicated,
+        microCompactedResults=micro_compacted,
+        microCompactedSavedChars=micro_saved,
+    )
     if limit is not None and estimate + prior > limit:
         raise RequestRejected(f"上下文预算不足，受保护内容约 {estimate + prior} Token，可用 {limit}。")
     return body

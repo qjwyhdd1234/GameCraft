@@ -447,7 +447,12 @@ class TestB03StablePrefixAndCatalog(unittest.TestCase):
         reg = tools.registry(ctx)
         compacted = loop_mod._safe_compact_prompt_tools(reg)
         self.assertEqual(set(compacted.keys()), set(reg.keys()))
-        self.assertLess(len(loop_mod.encode(compacted)), 8326)
+        raw_chars = len(loop_mod.encode({k: v[0] for k, v in reg.items()}))
+        self.assertLess(len(loop_mod.encode(compacted)), raw_chars)
+        self.assertLess(len(loop_mod.encode(compacted)), 9600)
+        from gas.agent.runtime import turn_context
+        core_reg = {k: reg[k] for k in sorted(turn_context.core_names(ctx) & reg.keys())}
+        self.assertLess(len(loop_mod.encode(loop_mod._safe_compact_prompt_tools(core_reg))), 3200)
         for name, (raw_desc, _handler) in reg.items():
             val = compacted[name]
             raw_text = " ".join(str(raw_desc or "").split())

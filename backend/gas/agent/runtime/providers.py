@@ -1,7 +1,9 @@
 """Adapters return model data only. The host owns all editor and project tools."""
 
 import asyncio
+import hashlib
 import inspect
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -667,6 +669,8 @@ class Provider:
                 messages=[{"role": "user", "content": m.build_anthropic_user_content(text, images)}],
                 stream=False,
             )
+            if _supports_kwarg(client.messages, "enable_prompt_cache"):
+                _kw["enable_prompt_cache"] = True
             if _supports_kwarg(client.messages, "effort"):
                 _kw["effort"] = api_effort
             if self._turn:
@@ -684,6 +688,13 @@ class Provider:
                 stream=False,
                 max_429_retries=0,
             )
+            if _supports_kwarg(client.respond, "prompt_cache_key"):
+                proj_id = str(self._turn.scope[0]) if self._turn and self._turn.scope else ""
+                engine_kind = str(ch.get("engineKind") or cfg.get("engineKind") or "")
+                cache_scope = [proj_id, engine_kind, str(b.model), str(system or "")]
+                _kw["prompt_cache_key"] = hashlib.sha256(
+                    json.dumps(cache_scope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()[:64]
             if _supports_kwarg(client.respond, "effort"):
                 _kw["effort"] = api_effort
             if self._turn:
