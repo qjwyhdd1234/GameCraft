@@ -124,6 +124,7 @@ class TestR21CapabilityParity(unittest.TestCase):
         map_unavail = next(u for u in gp_legacy["unavailableInCurrentTurn"] if u["name"] == "map_editor_action")
         self.assertEqual(map_unavail["reason"], "requires_scope_expansion")
 
+    @patch.dict("os.environ", {"GAMECRAFT_DEFERRED_TOOLS": "0"})
     def test_four_protocol_loops_deliver_exact_manifest_and_support_live_expansion(self) -> None:
         from gas.agent import models as mdl
         from gas.agent import orchestrator as orch_mod

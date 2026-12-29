@@ -116,7 +116,7 @@ class RuntimeBoundary(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
 
 class NativeShapes(unittest.TestCase):
     def test_arguments_across_providers(self):
-        defs = native.build_catalog_tool_definitions(dict(mode="agent", engineKind="roblox",
+        defs = native.build_catalog_tool_definitions(dict(deferredTools=False,mode="agent", engineKind="roblox",
                                                         allowStudio=True, studioId="test"))
         expected = {"scene__create":"parts", "scene__patch":"changes", "scene__place_model":"draftId",
                     "scene__overview":"maxDepth", "scene__probe":"origin", "scene__capture":"useLiveFrame",
@@ -145,7 +145,7 @@ class NativeShapes(unittest.TestCase):
             for k,v in p.get("properties",{}).items():
                 check(v,path+"."+k)
         for engine in ("roblox","web","mini_tt","mini_wx"):
-            for d in native.build_catalog_tool_definitions(dict(mode="agent", engineKind=engine,
+            for d in native.build_catalog_tool_definitions(dict(deferredTools=False,mode="agent", engineKind=engine,
                                                               allowStudio=True, studioId="test")):
                 check(d["parameters"], d["name"])
         schema = native._compact_schema_to_json_schema("""{'key?':20, "enabled"? : false, 'name':str}""")

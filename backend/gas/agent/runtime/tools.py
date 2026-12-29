@@ -374,7 +374,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (
             "tools.describe",
-            "{name?:string, names?:string[], includeUnavailable?:boolean} inspect current runtime tool catalog",
+            "{domain?:string, name?:string, names?:string[], includeUnavailable?:boolean} inspect tools",
             describe_tools,
         ),
     )
@@ -511,6 +511,16 @@ async def describe_tools(agent, name, args, ctx):
     detailed_by_name = {e["name"]: _public_entry(e, include_detailed=True) for e in all_raw}
     by_name = {e["name"]: e for e in all_entries}
 
+    if "domain" in (args or {}):
+        from .turn_context import ALIASES
+        group = str(args["domain"]).strip()
+        prefix = ALIASES.get(group, group) + "."
+        selected = [e for e in all_entries if e["available"] and e["name"].startswith(prefix)
+                    and (not e["name"].endswith(".undo") or e["name"] == "operation.undo")]
+        selected.sort(key=lambda e: e["name"])
+        return {"ok": bool(selected), "verified": bool(selected), "mutated": False,
+                "data": {"domain": group, "tools": selected},
+                "summary": f"{group}: {len(selected)} available tools"}
     req_name = str((args or {}).get("name") or "").strip()
     req_names = (args or {}).get("names")
     if req_name:

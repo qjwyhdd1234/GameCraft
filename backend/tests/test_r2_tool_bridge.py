@@ -105,7 +105,7 @@ class TestR2NativeToolSchemaAndToolBridge(unittest.IsolatedAsyncioTestCase):
 
     def test_native_tool_schema_projections_and_isolation(self) -> None:
         web_ctx = self._ctx(engine_kind="web", allow_studio=False)
-        defs = build_catalog_tool_definitions(web_ctx)
+        defs = build_catalog_tool_definitions(dict(web_ctx,deferredTools=False))
         names = {d["name"] for d in defs}
         self.assertIn("project.read", names)
         self.assertIn("web.build", names)
@@ -140,7 +140,7 @@ class TestR2NativeToolSchemaAndToolBridge(unittest.IsolatedAsyncioTestCase):
             self.assertIn("input_schema", item)
 
         roblox_ctx = self._ctx(engine_kind="roblox", allow_studio=True, studio_id="s_1")
-        r_names = {d["name"] for d in build_catalog_tool_definitions(roblox_ctx)}
+        r_names = {d["name"] for d in build_catalog_tool_definitions(dict(roblox_ctx,deferredTools=False))}
         self.assertIn("scene.inspect", r_names)
         self.assertIn("cloud.search_assets", r_names)
         self.assertNotIn("web.build", r_names)

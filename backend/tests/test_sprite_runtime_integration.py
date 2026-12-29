@@ -31,7 +31,7 @@ class SpriteRouting(unittest.TestCase):
         self.assertEqual(contracts.infer_operation_effect("operation.recover", {"mode":"preview"}), "read")
 
     def test_native_sprite_shapes_and_private_token(self):
-        definitions = native_tool_schema.build_catalog_tool_definitions(dict(mode="agent",engineKind="web"))
+        definitions = native_tool_schema.build_catalog_tool_definitions(dict(deferredTools=False,mode="agent",engineKind="web"))
         props = {d["name"]: d["parameters"]["properties"] for d in definitions}
         render = props["sprite.render_spec"]
         self.assertEqual(render["palette"]["type"], "object")

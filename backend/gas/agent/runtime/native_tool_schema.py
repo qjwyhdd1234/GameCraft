@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-from . import tools as runtime_tools
+from . import tools as runtime_tools, turn_context
 from .provider_contracts import strip_sensitive_payload
 
 _PARAM_SPLIT_RE = re.compile(r",\s*(?![^\[\]{}()]*[\]\}\)][^\[\]{}()]*$)")
@@ -166,7 +166,14 @@ def _sanitize_tool_name(name: str) -> str:
 def build_catalog_tool_definitions(ctx: dict[str, Any]) -> list[dict[str, Any]]:
     """Project ONLY currently available tools from `tools.catalog(ctx)` into neutral definitions."""
     defs: list[dict[str, Any]] = []
-    for entry in runtime_tools.catalog(ctx, include_unavailable=False):
+    entries = runtime_tools.catalog(ctx, include_unavailable=False)
+    if turn_context.enabled(ctx):
+        core = turn_context.core_names(ctx)
+        entries = [e for e in entries if e["name"] in core]
+        entries.extend(dict(name=name, description=desc, available=True, group="tools",
+                            effect="read" if name == "tools.load" else "dispatch")
+                       for name, desc in turn_context.WIRE.items())
+    for entry in entries:
         name = str(entry.get("name") or "").strip()
         if not name or not entry.get("available"):
             continue

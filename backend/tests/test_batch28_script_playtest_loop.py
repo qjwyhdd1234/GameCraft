@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as patch_env
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1181,6 +1182,8 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data.get("lineCount"), 6000)
 
 
+    # This contract checks the entire live tool manifest in compatibility mode.
+    @patch_env.dict("os.environ", {"GAMECRAFT_DEFERRED_TOOLS": "0"})
     async def test_b282_cross_turn_playtest_observe_stop_rebind_and_ownership(self) -> None:
         """Batch 2.8.2 P1-01: cross-turn Play mode exposes only playtest tools, enforces ownership, and rebinds Edit after stop."""
         import asyncio
@@ -1372,6 +1375,8 @@ class Batch28ScriptAndPlaytestLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(out_unconf["data"]["verificationComplete"])
         self.assertFalse(out_unconf["data"]["runBoundaryConfirmed"])
 
+    # This contract checks the entire live tool manifest in compatibility mode.
+    @patch_env.dict("os.environ", {"GAMECRAFT_DEFERRED_TOOLS": "0"})
     async def test_b283_same_turn_play_prompt_and_cross_turn_chat_undo(self) -> None:
         """Batch 2.8.3 P1-A & P1-B: live studioMode/tool refresh on start, persisted Edit re-bind for /api/agent/undo, and project-switch refusal."""
         import asyncio
