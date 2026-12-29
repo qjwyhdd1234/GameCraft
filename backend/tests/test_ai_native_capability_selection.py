@@ -116,7 +116,7 @@ class AiNativeCapabilitySelectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spec["steps"], [])
         self.assertEqual(spec["planningMode"], "model_decides")
 
-    async def test_live_turn_prompt_contains_model_owned_selection_and_full_runtime_tools(self) -> None:
+    async def test_live_turn_prompt_contains_model_owned_selection_and_domain_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = ConfigStore(root / "config.json")
@@ -156,7 +156,9 @@ class AiNativeCapabilitySelectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(selection["domain"], "model_decides")
             self.assertEqual(selection["preferredTools"], [])
             self.assertIn("先用必要的只读观察", prompts[0]["capabilitySelectionPrompt"])
-            self.assertIn("model.create", prompts[0]["tools"])
+            self.assertIn("model=", prompts[0]["toolDomains"])
+            self.assertIn("tools.describe", prompts[0]["tools"])
+            self.assertNotIn("model.create", prompts[0]["tools"])
             self.assertIn("project.patch", prompts[0]["tools"])
 
 

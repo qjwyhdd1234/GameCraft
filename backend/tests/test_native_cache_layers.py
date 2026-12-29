@@ -129,3 +129,72 @@ class LayerTests(unittest.IsolatedAsyncioTestCase):
                                   [{"type":"text","text":"done"},{"type":"completed"}]])
             self.assertEqual((await run("Undo mesh"))["status"],"completed")
             self.assertTrue(adapter.submitted_results[-1].verified)
+
+
+class WireRoundTrip(unittest.IsolatedAsyncioTestCase):
+    async def test_three_sse_calls_per_protocol_with_usage(self):
+        import httpx
+        from gas.agent.runtime.adapters.http_pool import ProviderHttpPool
+        from gas.agent.runtime.provider_contracts import ToolResultEnvelope
+        from test_core_requests import collect
+
+        bodies = []
+        pool = ProviderHttpPool()
+        self.addAsyncCleanup(pool.aclose_all)
+
+        def respond(req):
+            bodies.append(json.loads(req.content))
+            cid = f"load_{len(bodies)}"
+            args = {"domain": "sprite2d"}
+            name = "tools__load"
+            params = json.dumps(args)
+            if "contents" in bodies[-1]:
+                fn = dict(name=name, id=cid, args=args)
+                chunks = [dict(candidates=[dict(content=dict(parts=[dict(functionCall=fn)]))],
+                               usageMetadata=dict(promptTokenCount=100, cachedContentTokenCount=60, candidatesTokenCount=7))]
+            elif "instructions" in bodies[-1]:
+                chunks = [dict(type="response.output_item.done",
+                               item=dict(type="function_call", id="i"+cid, name=name, call_id=cid, arguments=params)),
+                          dict(type="response.completed", response=dict(id="resp_"+cid,
+                               usage=dict(input_tokens=100, output_tokens=7, input_tokens_details=dict(cached_tokens=60))))]
+            elif "system" in bodies[-1]:
+                chunks = [dict(type="message_start", message=dict(usage=dict(
+                              input_tokens=30, cache_read_input_tokens=60, cache_creation_input_tokens=10))),
+                          dict(type="content_block_start", index=0, content_block=dict(
+                              type="tool_use", id=cid, name=name, input={})),
+                          dict(type="content_block_delta", index=0, delta=dict(type="input_json_delta", partial_json=params)),
+                          dict(type="content_block_stop", index=0),
+                          dict(type="message_delta", delta=dict(stop_reason="tool_use"), usage=dict(output_tokens=7)),
+                          dict(type="message_stop")]
+            else:
+                delta = dict(tool_calls=[dict(index=0, id=cid, type="function", function=dict(name=name, arguments=params))])
+                chunks = [dict(choices=[dict(delta=delta, finish_reason="tool_calls")],
+                               usage=dict(prompt_tokens=100, completion_tokens=7, prompt_tokens_details=dict(cached_tokens=60)))]
+            return httpx.Response(200, text="".join("data: "+json.dumps(c)+"\n\n" for c in chunks))
+
+        for adapter, session, state in channels(transport=httpx.MockTransport(respond), pool=pool, max_retries=0):
+            with self.subTest(protocol=adapter.protocol):
+                bodies.clear()
+                prefixes = set()
+                ctx = dict(engineKind="web", mode="agent")
+                for i in range(3):
+                    proj = dict(system="static", tools=schema.build_catalog_tool_definitions(ctx),
+                                dynamic={"frameId":f"live_frame_{i}"})
+                    events = await collect(adapter, session, request("start" if not i else "", continuation=bool(i),
+                                                                    context_projection=proj))
+                    calls = [e.payload for e in events if e.type == "model_tool_call"]
+                    self.assertEqual(len(calls), 1, [e.payload for e in events])
+                    usage = next(e.payload for e in events if e.type == "model_usage")
+                    self.assertEqual((usage["inputTokens"], usage["cacheReadTokens"]), (100,60))
+                    b = bodies[-1]
+                    if "system" in b:
+                        self.assertEqual(usage["cacheWriteTokens"], 10)
+                    wire = b.get("contents", b.get("input", b.get("messages")))
+                    static = b.get("instructions") or b.get("systemInstruction") or b.get("system") or wire[0]
+                    prefixes.add(json.dumps([static,b["tools"],b.get("prompt_cache_key")]))
+                    self.assertEqual(json.dumps(b).count("live_frame_"), 1)
+                    if i:
+                        self.assertIn(f"result_{i-1}", json.dumps(wire[-2]))
+                    result = ToolResultEnvelope(calls[0]["callId"], True, True, False, "ok", f"result_{i}")
+                    await adapter.submit_tool_result(session, result)
+                self.assertEqual(len(prefixes), 1)

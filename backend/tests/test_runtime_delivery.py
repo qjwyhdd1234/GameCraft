@@ -124,16 +124,19 @@ class RuntimeDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([x[0] for x in captured], [path, path], r.get("reply"))
                 self.assertIn(name, json.dumps(captured[0][1]["tools"]))
                 body = captured[1][1]
+                wire = body.get("contents", body.get("messages", body.get("input")))
+                self.assertEqual(wire[-1]["role"], "user")
+                self.assertIn("Host state", json.dumps(wire[-1]))
                 if proto == "gemini":
-                    item = body["contents"][-1]["parts"][0]["functionResponse"]
+                    item = body["contents"][-2]["parts"][0]["functionResponse"]
                     self.assertEqual(item["id"], "gc_call1")
                     self.assertEqual(item["name"], name)
-                    self.assertIn("opaque", json.dumps(body["contents"][-2]))
+                    self.assertIn("opaque", json.dumps(body["contents"][-3]))
                 elif proto == "anthropic":
-                    item = body["messages"][-1]["content"][0]
+                    item = body["messages"][-2]["content"][0]
                     self.assertEqual(item["tool_use_id"], "gc_call1")
                 else:
-                    item = body["input"][-1]
+                    item = body["input"][-2]
                     self.assertEqual(item["call_id"], "gc_call1")
                     self.assertEqual(body["previous_response_id"], "response1")
                 self.assertIn("hello world", json.dumps(item))
@@ -213,7 +216,9 @@ class RuntimeDelivery(unittest.IsolatedAsyncioTestCase):
                     await self.run_case(q)
             self.assertEqual(len(captured),3)
             self.assertIn('project__read',[t["function"]["name"] for t in captured[0]["tools"]])
-            self.assertIn('hello world',captured[1]["messages"][-1]["content"])
+            self.assertEqual(captured[1]["messages"][-2]["role"], "tool")
+            self.assertIn("hello world", captured[1]["messages"][-2]["content"])
+            self.assertIn("Host state", captured[1]["messages"][-1]["content"])
             self.assertIn("marker_A1",json.dumps(captured[2]["messages"]))
             self.assertEqual(sum(e['type']=='model_session_started' for e in self.events),2)
         finally:
