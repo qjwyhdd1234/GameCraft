@@ -1754,12 +1754,24 @@ export interface VoiceLiveModelsStatus {
   downloadError: string;
 }
 
+export interface VoiceTtsPreset {
+  id: string;
+  label: string;
+  edgeVoice: string;
+  rate?: string;
+  pitch?: string;
+  holoDsp: boolean;
+  liveVoice?: string;
+  description?: string;
+}
+
 export interface VoiceLiveSettings {
   engine: VoiceRealtimeEngineKind;
   listenMode: VoiceListenMode;
   liveModel: string;
   ttsVoice: string;
   ttsEnabled: boolean;
+  ttsHoloDsp?: boolean;
   useDecisionGate: boolean;
   visionFeedEnabled?: boolean;
   hasGeminiKey: boolean;
@@ -1785,6 +1797,7 @@ export interface VoiceLiveStatus {
   lastTranscript: VoiceLiveTranscript | null;
   activeSuggestion: VoiceLiveSuggestion | null;
   availableLiveModels: string[];
+  ttsPresets?: VoiceTtsPreset[];
   keyCount?: number;
   activeKeyIndex?: number;
   activeLiveModel?: string;

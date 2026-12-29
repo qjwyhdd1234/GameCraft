@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Box,
@@ -21,9 +21,11 @@ import {
   Square,
   Trash2,
   Video,
+  Volume2,
   Wrench,
 } from "lucide-react";
 import { api } from "../api";
+import { DEFAULT_JARVIS_VOICE_ID, JARVIS_TTS_PRESETS, speakWithJarvisVoice } from "../utils/jarvisAudio";
 import type {
   AppConfig,
   EngineConfig,
@@ -56,8 +58,6 @@ const LIVE_MODEL_LABELS: Record<string, string> = {
   "gemini-2.5-flash-native-audio-latest": "Gemini 2.5 Flash Native Audio",
 };
 
-const TTS_VOICES = ["Puck", "Kore", "Aoede", "Fenrir", "Charon", "Zephyr"];
-
 /* =========================================================================
  * TAB: Voice Live & Multi-Key Pool
  * ========================================================================= */
@@ -72,6 +72,13 @@ export const VoicePoolTab: React.FC<{
   const [loading, setLoading] = useState(false);
   const [savingKeys, setSavingKeys] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [previewingTts, setPreviewingTts] = useState(false);
+  const stopPreviewRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    stopPreviewRef.current?.();
+    stopPreviewRef.current = null;
+  }, []);
 
   const refresh = async () => {
     setLoading(true);
@@ -305,26 +312,87 @@ export const VoicePoolTab: React.FC<{
           <div className="setting-row">
             <div>
               <div className="setting-row-title">AI 语音回复播报 (TTS) 与音色</div>
-              <div className="setting-row-desc">开启后操作完成与共创对话自动用自然人声播报</div>
+              <div className="setting-row-desc">开启后操作完成与共创对话自动用全息管家神经人声播报</div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <select
-                className="select"
-                style={{ height: 28, fontSize: 11.5 }}
-                value={settings?.ttsVoice || "Puck"}
-                onChange={(e) => patchVoice({ ttsVoice: e.target.value }, `播报音色已切换为 ${e.target.value}`)}
-              >
-                {TTS_VOICES.map((v) => (
-                  <option key={v} value={v}>
-                    音色 · {v}
-                  </option>
-                ))}
-              </select>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {(() => {
+                const ttsPresets = status?.ttsPresets?.length ? status.ttsPresets : JARVIS_TTS_PRESETS;
+                const activeTtsVoice = settings?.ttsVoice || DEFAULT_JARVIS_VOICE_ID;
+                const activePreset = ttsPresets.find((p) => p.id === activeTtsVoice);
+                const hasCurrentPreset = Boolean(activePreset);
+                const handlePreview = () => {
+                  if (previewingTts) {
+                    stopPreviewRef.current?.();
+                    stopPreviewRef.current = null;
+                    setPreviewingTts(false);
+                    return;
+                  }
+                  setPreviewingTts(true);
+                  stopPreviewRef.current = speakWithJarvisVoice({
+                    text: "先生，GameCraft 全息语音核心已就绪，随时听候指令。",
+                    voice: activeTtsVoice,
+                    holoDsp: activePreset?.holoDsp,
+                    muted: false,
+                    onDone: () => {
+                      stopPreviewRef.current = null;
+                      setPreviewingTts(false);
+                    },
+                  });
+                };
+                return (
+                  <>
+                    <select
+                      className="select"
+                      style={{ height: 28, fontSize: 11.5, maxWidth: 240 }}
+                      value={activeTtsVoice}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const picked = ttsPresets.find((p) => p.id === nextId);
+                        patchVoice({ ttsVoice: nextId }, `播报音色已切换为 ${picked?.label || nextId}`);
+                      }}
+                    >
+                      {!hasCurrentPreset && (
+                        <option value={activeTtsVoice}>{activeTtsVoice}（自定义）</option>
+                      )}
+                      {ttsPresets.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      style={{ height: 28, padding: "0 10px", fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 4 }}
+                      onClick={handlePreview}
+                      title={previewingTts ? "停止试听" : "试听当前音色"}
+                    >
+                      {previewingTts ? <Square size={11} /> : <Volume2 size={12} />}
+                      {previewingTts ? "停止" : "试听"}
+                    </button>
+                  </>
+                );
+              })()}
               <Switch
                 checked={settings?.ttsEnabled !== false}
                 onChange={(v) => patchVoice({ ttsEnabled: v }, v ? "已开启语音播报" : "已关闭语音播报")}
               />
             </div>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">全息语音开场引导（J.A.R.V.I.S. 交互教程）</div>
+              <div className="setting-row-desc">随时重新体验全息球体启动引导、更换唤醒代号与录制专属声纹</div>
+            </div>
+            <button
+              type="button"
+              className="btn ghost"
+              style={{ height: 28, padding: "0 12px", fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 5 }}
+              onClick={() => window.dispatchEvent(new CustomEvent("gamecraft:replay-onboarding"))}
+            >
+              <Sparkles size={12} /> 重播全息引导
+            </button>
           </div>
         </div>
       </div>

@@ -720,6 +720,27 @@ export default function App() {
     try { return !(localStorage.getItem("gamecraft_onboarding_done_v1") ?? localStorage.getItem("mycraft_onboarding_done_v1")); }
     catch { return false; }
   });
+  const [onboardingMountReady, setOnboardingMountReady] = useState(true);
+  const onboardingHandoffRef = useRef<number | null>(null);
+  useEffect(() => {
+    const onReplay = () => {
+      if (onboardingHandoffRef.current !== null) {
+        window.clearTimeout(onboardingHandoffRef.current);
+        onboardingHandoffRef.current = null;
+      }
+      setShowSettings(false);
+      setOnboardingMountReady(true);
+      setShowOnboarding(true);
+    };
+    window.addEventListener("gamecraft:replay-onboarding", onReplay);
+    return () => {
+      window.removeEventListener("gamecraft:replay-onboarding", onReplay);
+      if (onboardingHandoffRef.current !== null) {
+        window.clearTimeout(onboardingHandoffRef.current);
+        onboardingHandoffRef.current = null;
+      }
+    };
+  }, []);
   const [splashKey, setSplashKey] = useState(0);
   const [splashFallbackReady, setSplashFallbackReady] = useState(false);
   useEffect(() => {
@@ -5911,17 +5932,30 @@ export default function App() {
           ready={Boolean(config) || splashFallbackReady}
           statusText={config ? "工作台已就绪" : "正在加载工作台与本机引擎..."}
           onFinish={() => {
-            setShowSplash(false);
+            if (onboardingHandoffRef.current !== null) {
+              window.clearTimeout(onboardingHandoffRef.current);
+              onboardingHandoffRef.current = null;
+            }
+            let shouldOnboard = false;
             try {
-              if (!(localStorage.getItem("gamecraft_onboarding_done_v1") ?? localStorage.getItem("mycraft_onboarding_done_v1"))) {
-                setShowOnboarding(true);
-              }
+              shouldOnboard = !(localStorage.getItem("gamecraft_onboarding_done_v1") ?? localStorage.getItem("mycraft_onboarding_done_v1"));
             } catch {}
+            if (shouldOnboard) {
+              setOnboardingMountReady(false);
+              setShowOnboarding(true);
+              setShowSplash(false);
+              onboardingHandoffRef.current = window.setTimeout(() => {
+                onboardingHandoffRef.current = null;
+                setOnboardingMountReady(true);
+              }, 160);
+            } else {
+              setShowSplash(false);
+            }
           }}
         />
       )}
 
-      {showOnboarding && !showSplash && (
+      {showOnboarding && !showSplash && onboardingMountReady && (
         <VoiceOnboarding
           voiceActive={Boolean(nativeVoice.active)}
           onToggleVoice={() => nativeVoice.toggle()}

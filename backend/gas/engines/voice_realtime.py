@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import base64
-from collections import deque
+from collections import OrderedDict, deque
 import io
 import json
 import math
@@ -245,7 +245,90 @@ LIVE_MODEL_FALLBACK_ORDER = (
     "gemini-live-duplex-1",
     "gemini-2.5-flash-native-audio-latest",
 )
-DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+DEFAULT_TTS_VOICE = "jarvis_cn"
+_TTS_CACHE_MAX_ENTRIES = 32
+VOICE_TTS_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "jarvis_cn",
+        "label": "贾维斯 · 全息沉稳男声（推荐）",
+        "edgeVoice": "zh-CN-YunyangNeural",
+        "rate": "-2%",
+        "pitch": "-6Hz",
+        "holoDsp": True,
+        "liveVoice": "Charon",
+        "description": "沉稳磁性、带全息声学空间感的管家男声",
+    },
+    {
+        "id": "jarvis_deep",
+        "label": "指挥官 · 深沉磁性男声",
+        "edgeVoice": "zh-CN-YunjianNeural",
+        "rate": "-3%",
+        "pitch": "-8Hz",
+        "holoDsp": True,
+        "liveVoice": "Fenrir",
+        "description": "更低沉浑厚的钢铁侠中控风格男声",
+    },
+    {
+        "id": "jarvis_en",
+        "label": "英伦管家 · Oliver (UK)",
+        "edgeVoice": "en-GB-OliverNeural",
+        "rate": "-2%",
+        "pitch": "-5Hz",
+        "holoDsp": True,
+        "liveVoice": "Charon",
+        "description": "纯正英式口音的礼貌 AI 管家",
+    },
+    {
+        "id": "butler_warm",
+        "label": "温润伙伴 · 云希男声",
+        "edgeVoice": "zh-CN-YunxiNeural",
+        "rate": "+0%",
+        "pitch": "-3Hz",
+        "holoDsp": False,
+        "liveVoice": "Puck",
+        "description": "自然清朗、无电音修饰的对话男声",
+    },
+    {
+        "id": "zh-CN-XiaoxiaoNeural",
+        "label": "温柔女声 · 晓晓",
+        "edgeVoice": "zh-CN-XiaoxiaoNeural",
+        "rate": "+0%",
+        "pitch": "+0Hz",
+        "holoDsp": False,
+        "liveVoice": "Aoede",
+        "description": "自然温暖的女声播报",
+    },
+)
+VOICE_TTS_PRESET_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in VOICE_TTS_PRESETS}
+_LEGACY_LIVE_VOICE_TO_PRESET: dict[str, str] = {
+    "charon": "jarvis_cn",
+    "fenrir": "jarvis_deep",
+    "puck": "butler_warm",
+    "zephyr": "butler_warm",
+    "kore": "zh-CN-XiaoxiaoNeural",
+    "aoede": "zh-CN-XiaoxiaoNeural",
+}
+
+
+def resolve_tts_profile(voice_id: str | None) -> dict[str, Any]:
+    raw = str(voice_id or "").strip()
+    if raw in VOICE_TTS_PRESET_MAP:
+        return dict(VOICE_TTS_PRESET_MAP[raw])
+    mapped = _LEGACY_LIVE_VOICE_TO_PRESET.get(raw.lower())
+    if mapped and mapped in VOICE_TTS_PRESET_MAP:
+        return dict(VOICE_TTS_PRESET_MAP[mapped])
+    if "Neural" in raw:
+        return {
+            "id": raw,
+            "label": raw,
+            "edgeVoice": raw,
+            "rate": "+0%",
+            "pitch": "+0Hz",
+            "holoDsp": False,
+            "liveVoice": "Charon",
+            "description": "",
+        }
+    return dict(VOICE_TTS_PRESET_MAP[DEFAULT_TTS_VOICE])
 HOT_DUPLEX_WINDOW_SEC = 25.0
 RPD_GUARD_HOT_WINDOW_SEC = 55.0
 RATE_LIMIT_COOLDOWN_SEC = 75.0
@@ -527,6 +610,7 @@ class VoiceRealtimeEngine:
         self._sherpa_vad: Any = None
         self._tts_epoch: int = 0
         self._tts_task: asyncio.Task | None = None
+        self._tts_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._download_state: dict[str, Any] = {
             "downloading": False,
             "stage": "",
@@ -576,11 +660,14 @@ class VoiceRealtimeEngine:
         live_model = str(c.get("liveModel") or VALID_LIVE_MODELS[0]).strip()
         if live_model not in VALID_LIVE_MODELS:
             live_model = VALID_LIVE_MODELS[0]
+        tts_voice = str(c.get("ttsVoice") or DEFAULT_TTS_VOICE)
+        tts_profile = resolve_tts_profile(tts_voice)
         return {
             "engine": engine,
             "listenMode": listen_mode,
             "liveModel": live_model,
-            "ttsVoice": str(c.get("ttsVoice") or DEFAULT_TTS_VOICE),
+            "ttsVoice": tts_voice,
+            "ttsHoloDsp": bool(tts_profile["holoDsp"]),
             "ttsEnabled": bool(c.get("ttsEnabled", False)),
             "useDecisionGate": bool(c.get("useDecisionGate", True)),
             "visionFeedEnabled": bool(c.get("visionFeedEnabled", True)),
@@ -696,6 +783,7 @@ class VoiceRealtimeEngine:
             "lastTranscript": self._last_transcript,
             "activeSuggestion": self._active_suggestion,
             "availableLiveModels": list(VALID_LIVE_MODELS),
+            "ttsPresets": [dict(p) for p in VOICE_TTS_PRESETS],
             "keyCount": st_settings.get("keyCount", 0),
             "activeKeyIndex": (self._active_key_idx % max(1, st_settings.get("keyCount", 1))) + 1 if st_settings.get("keyCount", 0) > 0 else 0,
             "activeLiveModel": self._active_live_model if eff_gate == "hot_duplex" else "",
@@ -1346,39 +1434,121 @@ class VoiceRealtimeEngine:
         # Keep receiving microphone and interruption events during synthesis.
         self._cancel_tts()
         epoch = self._tts_epoch
+        profile = resolve_tts_profile(self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
 
         async def speak() -> None:
             try:
                 audio = await self.synthesize_edge_tts_b64(spoken)
                 if audio and epoch == self._tts_epoch and not self.voice_adapter.external_voice_active():
-                    await send_ws({"type": "tts_audio", "mime": "audio/mpeg", "data": audio, "text": spoken})
+                    await send_ws({
+                        "type": "tts_audio",
+                        "mime": "audio/mpeg",
+                        "data": audio,
+                        "text": spoken,
+                        "voice": profile["id"],
+                        "holoDsp": bool(profile["holoDsp"]),
+                    })
             except Exception:
                 # The reply is already visible. The client may have disconnected.
                 return
 
         self._tts_task = asyncio.create_task(speak())
 
-    async def synthesize_edge_tts_b64(self, text: str) -> str:
-        clean = sanitize_spoken_summary(text, max_chars=120)
+    async def synthesize_edge_tts_b64(
+        self,
+        text: str,
+        *,
+        voice_override: str | None = None,
+        max_chars: int = 160,
+        respect_epoch: bool = True,
+    ) -> str:
+        clean = sanitize_spoken_summary(text, max_chars=max_chars)
         if not clean:
             return ""
-        voice = str(self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
+        profile = resolve_tts_profile(voice_override or self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
+        cache_key = (profile["edgeVoice"], profile["rate"], profile["pitch"], clean)
+        cache = getattr(self, "_tts_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._tts_cache = cache
+        cached = cache.get(cache_key)
+        if cached:
+            cache.move_to_end(cache_key)
+            return cached
         proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
         proxy_url = proxy_cfg.get("effectiveProxy") or None
-        tts_ep = self._tts_epoch
+        tts_ep = self._tts_epoch if respect_epoch else None
         try:
             import edge_tts
 
-            comm = edge_tts.Communicate(clean, voice, proxy=proxy_url)
+            comm = edge_tts.Communicate(
+                clean,
+                profile["edgeVoice"],
+                rate=profile["rate"],
+                pitch=profile["pitch"],
+                proxy=proxy_url,
+            )
             buf = bytearray()
             async for chunk in comm.stream():
-                if self._tts_epoch != tts_ep:
+                if respect_epoch and self._tts_epoch != tts_ep:
                     return ""
                 if chunk.get("type") == "audio" and chunk.get("data"):
                     buf.extend(chunk["data"])
-            return base64.b64encode(bytes(buf)).decode("ascii") if (buf and self._tts_epoch == tts_ep) else ""
+            if not buf or (respect_epoch and self._tts_epoch != tts_ep):
+                return ""
+            b64 = base64.b64encode(bytes(buf)).decode("ascii")
+            cache[cache_key] = b64
+            cache.move_to_end(cache_key)
+            while len(cache) > _TTS_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+            return b64
         except Exception:
             return ""
+
+    async def synthesize_tts_preview(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        max_chars: int = 220,
+    ) -> dict[str, Any]:
+        limit = max(1, min(280, int(max_chars)))
+        clean = sanitize_spoken_summary(text, max_chars=limit)
+        profile = resolve_tts_profile(voice or self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
+        if not clean:
+            return {
+                "ok": False,
+                "mime": "audio/mpeg",
+                "data": "",
+                "voice": profile["id"],
+                "edgeVoice": profile["edgeVoice"],
+                "holoDsp": bool(profile["holoDsp"]),
+                "label": profile["label"],
+                "cached": False,
+                "error": "empty_text",
+            }
+        cache_key = (profile["edgeVoice"], profile["rate"], profile["pitch"], clean)
+        cache = getattr(self, "_tts_cache", None)
+        was_cached = bool(cache is not None and cache.get(cache_key))
+        b64 = await self.synthesize_edge_tts_b64(
+            text,
+            voice_override=voice,
+            max_chars=limit,
+            respect_epoch=False,
+        )
+        out: dict[str, Any] = {
+            "ok": bool(b64),
+            "mime": "audio/mpeg",
+            "data": b64,
+            "voice": profile["id"],
+            "edgeVoice": profile["edgeVoice"],
+            "holoDsp": bool(profile["holoDsp"]),
+            "label": profile["label"],
+            "cached": bool(b64 and was_cached),
+        }
+        if not b64:
+            out["error"] = "tts_unavailable"
+        return out
 
     # ------------------------------------------------------------------
     # WebSocket Live Session Runner (`fusion_auto` | `local_hybrid` | `gemini_live`)

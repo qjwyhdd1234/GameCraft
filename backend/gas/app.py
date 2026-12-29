@@ -6004,6 +6004,21 @@ def create_app(
         pcm = await request.body()
         return await voice_realtime.onboarding_listen_pcm(pcm, phase=phase, expected_name=expected_name)
 
+    @app.post("/api/voice-live/tts")
+    async def api_voice_live_tts(payload: dict[str, Any]):
+        body = payload or {}
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return {"ok": False, "error": "empty_text", "data": ""}
+        voice = str(body.get("voice") or "").strip() or None
+        raw_max = body.get("maxChars")
+        try:
+            max_chars = int(raw_max) if raw_max is not None else 220
+        except (TypeError, ValueError):
+            max_chars = 220
+        max_chars = max(1, min(280, max_chars))
+        return await voice_realtime.synthesize_tts_preview(text, voice=voice, max_chars=max_chars)
+
     @app.post("/api/system/open-mic-settings")
     async def api_system_open_mic_settings():
         try:

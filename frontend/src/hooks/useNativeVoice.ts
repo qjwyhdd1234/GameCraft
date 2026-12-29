@@ -1,4 +1,5 @@
 import { createStandbyListener, DEFAULT_WAKE_WORDS, formatMicError, matchClientSleepWord, playSiriChime, StandbyHandle } from "./siriWakeUtils";
+import { connectJarvisHoloChain, isHoloDspVoice } from "../utils/jarvisAudio";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, withWsAuthToken } from "../api";
 import type { VoiceLiveStatus, VoiceLiveTranscript } from "../types";
@@ -195,7 +196,7 @@ export function useNativeVoice(opts: {
   }, []);
 
   const playMp3Base64 = useCallback(
-    async (b64: string) => {
+    async (b64: string, holoDsp?: boolean) => {
       try {
         stopPlayback();
         const ctx = ensurePlayCtx();
@@ -205,11 +206,15 @@ export function useNativeVoice(opts: {
         const audioBuf = await ctx.decodeAudioData(ab);
         const src = ctx.createBufferSource();
         src.buffer = audioBuf;
-        src.connect(ctx.destination);
+        const useHolo = typeof holoDsp === "boolean"
+          ? holoDsp
+          : isHoloDspVoice(liveStatusRef.current?.settings?.ttsVoice);
+        const chain = connectJarvisHoloChain(ctx, src, { enabled: useHolo });
         activeSourcesRef.current.add(src);
         aiSpeakingRef.current = true;
         setAiSpeaking(true);
         src.onended = () => {
+          try { chain.disconnect(); } catch {}
           activeSourcesRef.current.delete(src);
           if (activeSourcesRef.current.size === 0) {
             aiSpeakingRef.current = false;
@@ -632,7 +637,9 @@ export function useNativeVoice(opts: {
               setAiTranscript(String(msg.spokenSummary));
             }
           } else if (msg.type === "tts_audio" && msg.data) {
-            if (ttsEnabledRef.current) playMp3Base64(String(msg.data));
+            if (ttsEnabledRef.current) {
+              playMp3Base64(String(msg.data), typeof msg.holoDsp === "boolean" ? msg.holoDsp : undefined);
+            }
           } else if (msg.type === "pcm24_audio" && msg.data) {
             setHotRemainingSec(20);
             if (ttsEnabledRef.current) playPcm24Base64(String(msg.data));
