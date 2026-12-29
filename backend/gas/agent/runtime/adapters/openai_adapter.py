@@ -197,9 +197,7 @@ class OpenAIProviderAdapter:
                         }
                     )
                 st["pending_tool_results"].clear()
-            if request.user_text and not request.continuation:
-                inputs.append({"role": "user", "content": request.user_text})
-            elif request.user_text and not inputs:
+            if request.user_text:
                 inputs.append({"role": "user", "content": request.user_text})
             body: dict[str, Any] = {
                 "model": session.binding.model_id or self.model_id,
@@ -232,7 +230,7 @@ class OpenAIProviderAdapter:
                     }
                 )
             st["pending_tool_results"].clear()
-        if request.user_text and not request.continuation:
+        if request.user_text:
             st["messages"].append({"role": "user", "content": request.user_text})
         body = {
             "model": session.binding.model_id or self.model_id,

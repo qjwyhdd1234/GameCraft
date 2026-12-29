@@ -36,6 +36,7 @@ from .provider_contracts import (
     ModelBinding,
     ModelRequest,
     ToolCallEnvelope,
+    ToolResultEnvelope,
     classify_runtime_error,
     strip_sensitive_payload,
 )
@@ -1795,7 +1796,7 @@ async def _run_native_adapter_loop(
             exit_kind, reply, error_reason = "budget", limit_msg, limit_msg
             break
         steer_seq = ctx.get("steeringSeq")
-        await drain_steers()
+        new_notes = await drain_steers()
         await collect_studio()
         if steer_seq != ctx.get("steeringSeq"):
             watch.reset()
@@ -1830,7 +1831,8 @@ async def _run_native_adapter_loop(
             turn_id=rid,
             project_id=pid,
             session_id=sid,
-            user_text=str(req.get("user_text") or "") if step == 1 else "",
+            user_text=(str(req.get("user_text") or "") if step == 1 else
+                       "\n".join(note["text"] for note in new_notes or [])),
             engine_kind=str(ctx.get("engineKind") or "roblox"),
             project_root=str(ctx.get("projectRoot") or ""),
             scope_epoch=str(ctx.get("scopeEpoch") or ""),
@@ -1978,6 +1980,22 @@ async def _run_native_adapter_loop(
             break
 
         valid += 1
+        if agent.steer_broker.has_pending(sid):
+            # Discard the old proposal before dispatch. The provider still needs
+            # one matching non-success result per call to accept a continuation.
+            for call in pending_calls:
+                refused = ToolResultEnvelope(
+                    call_id=call.call_id, ok=False, verified=False, mutated=False,
+                    status="stale_target", error_code="USER_STEER_PENDING",
+                    summary="用户已追加指令，旧调用未执行。请依据最新要求重新判断。")
+                await adapter.submit_tool_result(session_handle, refused)
+                await _emit_me(pe_mod.make_tool_result(
+                    turn_id=rid, session_id=sid, call_id=call.call_id, ok=False,
+                    status=refused.status, summary=refused.summary, error_code=refused.error_code,
+                    operation_id=None, undoable=False, seq=_next_seq()))
+            agent.journal.event(rid, "model.superseded", {"step":step, "calls":len(pending_calls)})
+            await emit({"type":"assistant_draft", "source":"model", "step":step, "text":""})
+            continue
         if pending_calls:
             await commentary.publish(ctx, emit, turn_tel, step, "".join(text_chunks), len(events), promote=True)
             if any(ce.name == "tools.describe" for ce in pending_calls):

@@ -279,7 +279,7 @@ class ToolBridge:
             return _envelope_error(
                 call,
                 error_code=err_cat,
-                status="rejected",
+                status="rejected" if is_read else "unknown",
                 summary=str(exc),
                 data={"code": err_cat},
             )
@@ -318,6 +318,8 @@ class ToolBridge:
         stop_code = "TOOL_SCOPE_DENIED"
         stop_status = "stale_target"
 
+        broker = getattr(agent, "steer_broker", None)
+        sid = ctx.get("sessionId")
         idx = 0
         while idx < len(calls):
             if cancel_event is not None and cancel_event.is_set():
@@ -325,6 +327,14 @@ class ToolBridge:
                 stop_code = "CANCELLED"
                 stop_status = "cancelled"
                 stop_reason = "任务已取消，后续调用未执行。"
+
+            elif not stop_remaining and str(ctx.get("scopeEpoch") or "").strip() != initial_epoch:
+                stop_remaining = True
+                stop_reason = "作用域代次已变化，后续调用已停止。"
+            elif not stop_remaining and sid and broker is not None and broker.has_pending(sid):
+                stop_remaining = True
+                stop_code = "USER_STEER_PENDING"
+                stop_reason = "用户已追加指令，后续调用未执行。"
 
             if stop_remaining:
                 for rest in range(idx, len(calls)):
@@ -383,18 +393,17 @@ class ToolBridge:
             )
             results[idx] = res
 
-            cur_epoch = str(ctx.get("scopeEpoch") or "").strip()
             raw_data_code = str((res.data or {}).get("code") or (res.data or {}).get("errorCode") or "").upper()
-            if cur_epoch != initial_epoch:
-                stop_remaining = True
-                stop_code = "TOOL_SCOPE_DENIED"
-                stop_status = "stale_target"
-                stop_reason = "作用域代次已变化，后续调用已停止。"
-            elif res.error_code == "CANCELLED" or res.status == "cancelled":
+            if res.error_code == "CANCELLED" or res.status == "cancelled":
                 stop_remaining = True
                 stop_code = "CANCELLED"
                 stop_status = "cancelled"
                 stop_reason = "任务已取消，后续调用已停止。"
+            elif res.status in ("unknown", "partial") or (res.mutated and not res.verified):
+                stop_remaining = True
+                stop_code = "PRIOR_WRITE_UNVERIFIED"
+                stop_status = "rejected"
+                stop_reason = "前置写入结果未确认，后续调用未执行。请先回读状态。"
             elif not res.ok and (
                 res.status == "stale_target"
                 or res.error_code == "TOOL_VERSION_CONFLICT"
