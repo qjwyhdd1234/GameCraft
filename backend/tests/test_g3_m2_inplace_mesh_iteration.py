@@ -91,9 +91,23 @@ def _make_minimal_glb(path: Path) -> None:
     path.write_bytes(header + chunk0 + chunk1)
 
 
+def _write_valid_png(path: Path, size: int = 512) -> None:
+    from PIL import Image
+
+    img = Image.new("RGBA", (size, size), (42, 90, 56, 255))
+    img.putpixel((0, 0), (120, 82, 48, 255))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(path, format="PNG")
+
+
 def _fake_blender_runner(tmp_dir: Path, *, code: str, **kwargs):
     _make_minimal_glb(tmp_dir / "model.glb")
-    (tmp_dir / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    psize = 512
+    import re
+    m = re.search(r'"previewSize"\s*:\s*(\d+)', code)
+    if m:
+        psize = int(m.group(1))
+    _write_valid_png(tmp_dir / "preview.png", size=psize)
     return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
 
 
@@ -418,6 +432,156 @@ class TestG3M2InPlaceMeshIteration(unittest.TestCase):
         preview_abs = self.project_root / preview_rel
         self.assertTrue(preview_abs.is_file())
         self.assertGreater(preview_abs.stat().st_size, 1024)
+        from PIL import Image
+        with Image.open(preview_abs) as im:
+            im.verify()
+        with Image.open(preview_abs) as im2:
+            im2.load()
+            self.assertEqual(im2.format, "PNG")
+            self.assertEqual(im2.size, (256, 256))
+
+    def test_blender_preview_script_prefers_cycles_cpu_without_bl_rna_filter(self) -> None:
+        recipe = {
+            "primitives": _tree_primitives(),
+            "operations": [],
+            "toonProfile": None,
+        }
+        code = mesh_tools._build_blender_script(
+            recipe,
+            self.project_root / "m.glb",
+            out_png_path=self.project_root / "p.png",
+            preview_size=256,
+        )
+        self.assertIn('"CYCLES"', code)
+        self.assertIn('scene.cycles.device = "CPU"', code)
+        self.assertIn("scene.cycles.samples = 8", code)
+        self.assertIn("scene.cycles.use_denoising = False", code)
+        self.assertNotIn("bl_rna.properties", code)
+        self.assertEqual(code.count("        bpy.ops.render.render(write_still=True)"), 1)
+
+    def test_blender_crash_with_png_retries_once_isolated_and_guards_cancel_and_corrupt_png(self) -> None:
+        store = workbench_service(AssetWorkbenchManager, str(self.data_dir))
+
+        # 1. Simulated Windows 0xC0000374 crash (even though preview.png was written):
+        #    MUST clean first temp dir, retry ONCE in a fresh isolated temp dir with cpuOnly=True,
+        #    and publish ONLY ONE draft when retry succeeds cleanly.
+        seen_dirs: list[Path] = []
+        seen_cpu_flags: list[bool] = []
+
+        def _crash_once_then_pass(tmp_dir: Path, *, code: str, **kwargs):
+            seen_dirs.append(tmp_dir)
+            seen_cpu_flags.append('"cpuOnly": true' in code or '"cpuOnly":true' in code)
+            _make_minimal_glb(tmp_dir / "model.glb")
+            _write_valid_png(tmp_dir / "preview.png", size=256)
+            if len(seen_dirs) == 1:
+                return {
+                    "ok": False,
+                    "returncode": 3221226356,
+                    "stdout": "Saved: 'preview.png'\n",
+                    "stderr": "",
+                    "diagnosis": {"errorKind": "runtime_error", "fixHint": "blender 运行期报错（退出码 3221226356）"},
+                }
+            return {"ok": True, "returncode": 0, "stdout": "Saved: 'preview.png'\n", "stderr": ""}
+
+        with mock.patch.object(mesh_tools, "run_blender_script", side_effect=_crash_once_then_pass), \
+             mock.patch.object(mesh_tools, "run_blender_mesh_qa", side_effect=_fake_qa_pass):
+            r_ok = asyncio.run(
+                mesh_tools.invoke(
+                    None,
+                    "mesh.generate",
+                    {"backend": "blender", "title": "崩溃重试恢复树", "previewSize": 256, "primitives": _tree_primitives()},
+                    self.ctx,
+                )
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertEqual(len(seen_dirs), 2)
+            self.assertNotEqual(seen_dirs[0], seen_dirs[1])
+            self.assertFalse(seen_dirs[0].exists(), "Failed staging dir must be removed before retry")
+            self.assertTrue(seen_cpu_flags[1], "Retry must force cpuOnly=True")
+            self.assertEqual(len(store.list_drafts(project_id="proj_m2")), 1)
+            self.assertTrue(r_ok["data"].get("previewImagePath"))
+
+        # 2. Both attempts exit 3221226356 (even with preview.png present) -> MUST fail & never publish draft
+        crash_calls = {"n": 0}
+
+        def _always_crash(tmp_dir: Path, *, code: str, **kwargs):
+            crash_calls["n"] += 1
+            _make_minimal_glb(tmp_dir / "model.glb")
+            _write_valid_png(tmp_dir / "preview.png", size=256)
+            return {
+                "ok": False,
+                "returncode": 3221226356,
+                "stdout": "Saved: 'preview.png'\n",
+                "stderr": "",
+                "diagnosis": {"errorKind": "runtime_error", "fixHint": "blender 运行期报错（退出码 3221226356）"},
+            }
+
+        with mock.patch.object(mesh_tools, "run_blender_script", side_effect=_always_crash), \
+             mock.patch.object(mesh_tools, "run_blender_mesh_qa", side_effect=_fake_qa_pass):
+            r_fail = asyncio.run(
+                mesh_tools.invoke(
+                    None,
+                    "mesh.generate",
+                    {"backend": "blender", "title": "双次崩溃树", "previewSize": 256, "primitives": _tree_primitives()},
+                    self.ctx,
+                )
+            )
+            self.assertFalse(r_fail["ok"])
+            self.assertEqual(r_fail["code"], "RUNTIME_ERROR")
+            self.assertEqual(crash_calls["n"], 2, "Must retry at most once")
+            self.assertEqual(len(store.list_drafts(project_id="proj_m2")), 1, "Failed run must publish zero drafts")
+
+        # 3. Cancelled / scope changed after first crash -> MUST NOT retry at all
+        cancel_flag = {"cancelled": False}
+        cancel_calls = {"n": 0}
+
+        def _crash_and_cancel(tmp_dir: Path, *, code: str, **kwargs):
+            cancel_calls["n"] += 1
+            cancel_flag["cancelled"] = True
+            _make_minimal_glb(tmp_dir / "model.glb")
+            _write_valid_png(tmp_dir / "preview.png", size=256)
+            return {
+                "ok": False,
+                "returncode": 3221226356,
+                "stdout": "Saved: 'preview.png'\n",
+                "stderr": "",
+                "diagnosis": {"errorKind": "runtime_error", "fixHint": "crash"},
+            }
+
+        ctx_cancel = {**self.ctx, "context_ok": lambda: not cancel_flag["cancelled"]}
+        with mock.patch.object(mesh_tools, "run_blender_script", side_effect=_crash_and_cancel), \
+             mock.patch.object(mesh_tools, "run_blender_mesh_qa", side_effect=_fake_qa_pass):
+            r_cancel = asyncio.run(
+                mesh_tools.invoke(
+                    None,
+                    "mesh.generate",
+                    {"backend": "blender", "title": "取消禁重试树", "previewSize": 256, "primitives": _tree_primitives()},
+                    ctx_cancel,
+                )
+            )
+            self.assertFalse(r_cancel["ok"])
+            self.assertEqual(cancel_calls["n"], 1, "Must NOT auto-retry when scope/cancel boundary fails")
+            self.assertEqual(len(store.list_drafts(project_id="proj_m2")), 1)
+
+        # 4. Exit 0 with corrupt/wrong-size PNG -> MUST fail with PREVIEW_INVALID & zero drafts published
+        def _corrupt_png_runner(tmp_dir: Path, *, code: str, **kwargs):
+            _make_minimal_glb(tmp_dir / "model.glb")
+            (tmp_dir / "preview.png").write_bytes(b"\x89PNG\r\n\x1a\nCORRUPT")
+            return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(mesh_tools, "run_blender_script", side_effect=_corrupt_png_runner), \
+             mock.patch.object(mesh_tools, "run_blender_mesh_qa", side_effect=_fake_qa_pass):
+            r_bad_png = asyncio.run(
+                mesh_tools.invoke(
+                    None,
+                    "mesh.generate",
+                    {"backend": "blender", "title": "坏图拒绝树", "previewSize": 256, "primitives": _tree_primitives()},
+                    self.ctx,
+                )
+            )
+            self.assertFalse(r_bad_png["ok"])
+            self.assertEqual(r_bad_png["code"], "PREVIEW_INVALID")
+            self.assertEqual(len(store.list_drafts(project_id="proj_m2")), 1)
 
     def test_model_patch_persisted_draft_undo_without_live_preview_and_conflict_guard(self) -> None:
         from gas.agent.runtime import editors as editor_tools
