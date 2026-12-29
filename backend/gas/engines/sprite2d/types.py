@@ -98,6 +98,9 @@ def safe_open_image(path: Path, *, max_dim: int = MAX_ATLAS_SIZE) -> Image.Image
         Image.MAX_IMAGE_PIXELS = old_limit
 
 
+_MINI_ENGINE_KINDS = frozenset({"mini_wx", "mini_tt", "wechat_minigame", "douyin_minigame"})
+
+
 def resolve_engine_budget(
     engine_kind: str,
     *,
@@ -107,7 +110,7 @@ def resolve_engine_budget(
     """Compute advisory engine-specific texture & package budget telemetry (never silently mutates art)."""
     ek = str(engine_kind or "web").strip().lower()
     warnings: list[str] = []
-    if ek in ("wechat_minigame", "douyin_minigame"):
+    if ek in _MINI_ENGINE_KINDS:
         pkg_limit = 4 * 1024 * 1024  # 4MB main package budget
         single_warn = 512 * 1024
         max_tex = 2048

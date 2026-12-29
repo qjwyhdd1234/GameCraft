@@ -35,10 +35,10 @@ _LAYER_ALLOWED_KEYS = frozenset(
     {"layerId", "name", "type", "enabled", "delaySec", "loop", "trigger", "windSensitive", "params", "keyframes"}
 )
 _PATCH_LAYER_ALLOWED_KEYS = frozenset(
-    {"vfxId", "layerId", "expectedVersion", "expectedVersionId", "patch", "enabled", "delaySec", "loop", "trigger", "windSensitive", "params", "keyframes", "name"}
+    {"vfxId", "layerId", "expectedVersion", "expectedVersionId", "baseVersion", "patch", "enabled", "delaySec", "loop", "trigger", "windSensitive", "params", "keyframes", "name"}
 )
 _TIMELINE_ALLOWED_KEYS = frozenset(
-    {"vfxId", "expectedVersion", "expectedVersionId", "durationSec", "loop", "fps", "phases", "cues", "eventBindings", "replaceCues"}
+    {"vfxId", "expectedVersion", "expectedVersionId", "baseVersion", "durationSec", "loop", "fps", "phases", "cues", "eventBindings", "replaceCues"}
 )
 _UNDO_PREFIX = "effectundo:"
 
@@ -58,13 +58,13 @@ TOOLS: list[tuple[str, str]] = [
     ),
     (
         "effect.patch_layer",
-        "{vfxId:str,layerId:str,expectedVersion?:str,patch?:obj,enabled?:bool,delaySec?:num,"
+        "{vfxId:str,layerId:str,expectedVersion?:str,baseVersion?:str,patch?:obj,enabled?:bool,delaySec?:num,"
         "loop?:bool,trigger?:str,windSensitive?:bool,params?:obj,keyframes?:arr,name?:str} "
         "patch one layer in place while preserving all other layers",
     ),
     (
         "effect.timeline",
-        "{vfxId:str,expectedVersion?:str,durationSec?:num,loop?:bool,fps?:int,phases?:Phase[],"
+        "{vfxId:str,expectedVersion?:str,baseVersion?:str,durationSec?:num,loop?:bool,fps?:int,phases?:Phase[],"
         "cues?:Cue[],eventBindings?:Binding[],replaceCues?:bool} "
         "atomically configure local VFX timeline phases, cues and event binding metadata (no script mutation)",
     ),
@@ -181,6 +181,7 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "layerId": {"type": "string", "minLength": 1},
             "expectedVersion": {"type": ["integer", "string"], "description": "Optional versionId/revision guard enforced inside the write lock."},
             "expectedVersionId": {"type": "string", "description": "Alias for expectedVersion."},
+            "baseVersion": {"type": ["integer", "string"], "description": "Alias for expectedVersion."},
             "patch": {"type": "object", "description": "Optional nested patch object; top-level fields merge over it."},
             "enabled": {"type": "boolean"},
             "delaySec": {"type": "number", "minimum": 0},
@@ -200,6 +201,7 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "vfxId": {"type": "string", "minLength": 1},
             "expectedVersion": {"type": ["integer", "string"]},
             "expectedVersionId": {"type": "string"},
+            "baseVersion": {"type": ["integer", "string"], "description": "Alias for expectedVersion."},
             "durationSec": {"type": "number", "minimum": 0.1},
             "loop": {"type": "boolean"},
             "fps": {"type": "integer", "minimum": 10, "maximum": 120},
@@ -412,14 +414,30 @@ def _check_preset_access(
 
 
 def _expected_version_arg(args: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
-    has_v = "expectedVersion" in args and args["expectedVersion"] is not None
-    has_vid = "expectedVersionId" in args and args["expectedVersionId"] is not None
-    raw = args["expectedVersionId"] if has_vid else (args["expectedVersion"] if has_v else None)
-    if raw is None or raw == "":
+    candidates: list[tuple[str, Any]] = []
+    for key in ("expectedVersionId", "expectedVersion", "baseVersion"):
+        if key in args and args[key] is not None and args[key] != "":
+            candidates.append((key, args[key]))
+    if not candidates:
         return (None, None)
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        return (None, _err("INVALID_ARGUMENT", "expectedVersion must be a string or integer version identifier."))
-    return (str(raw).strip(), None)
+    normalized: list[str] = []
+    for key, raw in candidates:
+        if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+            return (None, _err("INVALID_ARGUMENT", f"{key} must be a string or integer version identifier."))
+        val = str(raw).strip()
+        if val:
+            normalized.append(val)
+    if not normalized:
+        return (None, None)
+    if len(set(normalized)) > 1:
+        return (
+            None,
+            _err(
+                "INVALID_ARGUMENT",
+                "Conflicting version guards supplied (expectedVersion / expectedVersionId / baseVersion).",
+            ),
+        )
+    return (normalized[0], None)
 
 
 def _require_bool(val: Any, field: str, stage: str) -> dict[str, Any] | None:
