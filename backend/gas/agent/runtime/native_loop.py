@@ -518,6 +518,8 @@ async def _run_native_adapter_loop(
                     lbl = str(ev.payload.get("message") or "").strip()
                     if lbl:
                         turn_tel.mark_event("firstTransportChunk")
+                        turn_tel.mark_first_useful()
+                        turn_tel.mark_first_user_visible("text")
                         await status(lbl)
                 elif ev.type == "model_tool_call":
                     turn_tel.mark_event("firstTransportChunk")

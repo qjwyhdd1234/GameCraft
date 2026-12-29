@@ -771,6 +771,11 @@ async def run(agent, req):
 
     async def status(text):
         seq = agent.journal.event(rid, "status", {"text": text})
+        # A status emitted to the client is the first genuinely visible
+        # progress signal when a provider has not produced public model text.
+        turn_tel.mark_event("firstTransportChunk")
+        turn_tel.mark_first_useful()
+        turn_tel.mark_first_user_visible("text")
         await emit(dict(type="status", seq=seq, text=text))
 
     def ensure_task(initial_status="active", open_question=""):
