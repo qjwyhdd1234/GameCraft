@@ -70,30 +70,42 @@ def _safe_split_top_level(text: str) -> list[str]:
 
 def _infer_type_schema(type_hint: str) -> dict[str, Any]:
     hint = str(type_hint or "").strip()
-    low = hint.lower()
-    if not hint:
-        return {}
-    if "|" in hint and not any(ch in hint for ch in ("{", "[", "(")):
+    # Signatures mix examples, type aliases and constraints such as int (1..4).
+    if hint.startswith("{"):
+        return {"type": "object"}
+    if hint.startswith("[") and not hint.startswith("[]"):
+        item = hint[1:].strip()
+        if item.startswith("{"):
+            kind = "object"
+        elif item.startswith(("'", '"')):
+            kind = "string"
+        else:
+            kind = "number"  # coordinates, UVs and rotation vectors
+        return {"type": "array", "items": {"type": kind}}
+    hint = hint.split(" (", 1)[0].strip()
+    if "[]" in hint:
+        return {"type": "array", "items": _infer_type_schema(hint.split("|", 1)[0][:-2])}
+    if "|" in hint:
         opts = [o.strip().strip("'\"") for o in hint.split("|") if o.strip()]
-        if opts and all(re.match(r"^[A-Za-z0-9_.:/\-]+$", o) for o in opts):
+        if opts and all(re.fullmatch(r"[A-Za-z0-9_.:/\-]+", o) for o in opts):
             if set(opts) <= {"true", "false"}:
                 return {"type": "boolean"}
             return {"type": "string", "enum": opts}
-    if "[]" in low:
-        return {"type": "array", "items": _infer_type_schema(hint.split("[]", 1)[0])}
-    if low in ("str", "string", "hex"):
-        return {"type": "string"}
-    if low in ("int", "integer"):
+    low = hint.lower()
+    if low in ("int", "integer") or re.fullmatch(r"-?\d+(?:\.\.-?\d+)?", low):
         return {"type": "integer"}
-    if low in ("num", "number", "float"):
+    if low in ("num", "number", "float") or re.fullmatch(r"-?\d+\.\d+", low):
         return {"type": "number"}
-    if low in ("bool", "boolean"):
+    if low in ("bool", "boolean", "true", "false"):
         return {"type": "boolean"}
-    if low in ("obj", "object") or hint.startswith("{"):
+    if low in ("obj", "object") or hint in {
+        "Prim", "Patch", "Op", "Toon", "Layer", "Timeline", "Cue", "Part", "Edit", "Goal",
+    }:
         return {"type": "object"}
-    if low in ("arr", "array") or hint.startswith("["):
-        return {"type": "array", "items": {}}
-    return {}
+    if low in ("arr", "array"):
+        return {"type": "array", "items": {"type": "object"}}
+    # Bare names (path, content, stageId), references and quoted examples are text.
+    return {"type": "string"}
 
 
 def _compact_schema_to_json_schema(desc: str) -> dict[str, Any]:
@@ -121,8 +133,10 @@ def _compact_schema_to_json_schema(desc: str) -> dict[str, Any]:
         else:
             raw_key, raw_hint = entry, ""
         raw_key = raw_key.strip()
-        is_optional = raw_key.endswith("?")
-        key = raw_key[:-1].strip() if is_optional else raw_key
+        # Both "key?" and "key"? occur in compact signatures.
+        unquoted = raw_key.removesuffix("?").strip().strip("'\"")
+        is_optional = raw_key.endswith("?") or unquoted.endswith("?")
+        key = unquoted.removesuffix("?").strip()
         if not _IDENT_RE.match(key):
             continue
         prop_schema = _infer_type_schema(raw_hint)
