@@ -385,6 +385,33 @@ class TestHardeningAppReconnectAndGodot(unittest.TestCase):
                 self.assertTrue(ack_received.get("ok"))
                 self.assertEqual(ack_received.get("width"), 64)
 
+    def test_godot_engine_kind_normalized_and_capabilities_isolated(self) -> None:
+        from gas.agent.runtime.g0_contracts import (
+            VALID_ENGINE_KINDS,
+            normalize_engine_kind,
+            resolve_engine_feature_flags,
+        )
+        from gas.agent.runtime import tools as rtools
+
+        self.assertIn("godot", VALID_ENGINE_KINDS)
+        self.assertEqual(normalize_engine_kind("godot"), "godot")
+        self.assertEqual(normalize_engine_kind("GODOT"), "godot")
+        flags = resolve_engine_feature_flags("godot", {"webEnabled": True, "miniEnabled": True, "miniExportEnabled": True})
+        self.assertFalse(flags["webEnabled"])
+        self.assertFalse(flags["miniEnabled"])
+        self.assertFalse(flags["miniExportEnabled"])
+
+        snap = rtools.runtime_capabilities_snapshot(
+            {"projectId": "godot-proj", "engineKind": "godot", "mode": "agent", "allowStudio": True, "studioId": "s1"},
+            include_unavailable=False,
+        )
+        self.assertEqual(snap["engineKind"], "godot")
+        self.assertFalse(snap["allowStudio"])
+        self.assertFalse(snap["studioBound"])
+        names = {t["name"] for t in snap["tools"] if t["available"]}
+        self.assertTrue(any(n.startswith("godot.") for n in names))
+        self.assertFalse(any(n.startswith(("scene.", "script.", "playtest.", "web.", "mini.")) for n in names))
+
 
 if __name__ == "__main__":
     unittest.main()

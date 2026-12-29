@@ -32,7 +32,7 @@ ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 
-VALID_ENGINE_KINDS: frozenset[str] = frozenset({"roblox", "web", "mini_wx", "mini_tt"})
+VALID_ENGINE_KINDS: frozenset[str] = frozenset({"roblox", "web", "mini_wx", "mini_tt", "godot"})
 VALID_VERIFIED_LEVELS: frozenset[str] = frozenset(
     {"none", "static", "static_export", "render_verified", "interaction_verified", "browser", "simulator", "device", "studio"}
 )
