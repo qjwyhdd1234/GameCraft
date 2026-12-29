@@ -654,6 +654,10 @@ async def run(agent, req):
             return await sink(dict(ev, request_id=ctx["requestId"], runId=rid))
 
     async def send_done(result):
+        # The durable pendingApproval also backs replay of the public context.
+        pending = result.get("pendingApproval")
+        if isinstance(pending, dict) and pending.get("approvalContext"):
+            result["approvalContext"] = pending["approvalContext"]
         await emit({"type": "done", "message": result["assistantMessage"], **result})
         return result
 
@@ -873,6 +877,10 @@ async def run(agent, req):
                 await collect_studio()
         # Include only live, bound capabilities. No domain or object-specific routes.
         base = turn_context.build_base(ctx, req, history, edits, results)
+        grant = ctx.get("approval")
+        if (grant and grant.get("project") == pid and grant.get("session") == sid
+                and grant.get("state") in ("pending", "approved") and grant.get("expiresAt", 0) > time.time()):
+            base["approvalContext"] = {k: grant.get(k) for k in ("tool", "target", "targetVersion", "argsDigest")}
         prior_run = await asyncio.to_thread(
             resume_context, agent.journal, sid, pid, scope["projectBinding"], ctx["worker"], ctx.get("root")
         )
@@ -1107,6 +1115,13 @@ async def run(agent, req):
             valid = native_out["valid"]
             model_total_sec = native_out["model_total_sec"]
             tool_total_sec = native_out["tool_total_sec"]
+            budget_report = native_out.get("budget_report")
+            pending_approval = native_out.get("approval_context")
+            suggested = native_out.get("suggested_engine")
+            if suggested in ("web", "roblox", "mini_wx", "mini_tt") and suggested != ctx.get("engineKind"):
+                ctx["suggestedEngine"] = suggested
+            if exit_kind == "awaiting_approval":
+                ensure_task("awaiting_approval")
             if exit_kind in ("clarify", "propose") and isinstance(ctx.get("questionCard"), dict):
                 q_text = str(ctx["questionCard"].get("question") or reply or "").strip()
                 if ensure_task("waiting_user", open_question=q_text) and hasattr(
@@ -1119,8 +1134,6 @@ async def run(agent, req):
                         status="waiting_user",
                         run_id=rid,
                     )
-            if error_reason == _NO_PROGRESS:
-                budget_report = {"stopReason":"NO_PROGRESS","stepsUsed":valid}
             loop_steps = range(0)
         else:
             if hasattr(client, "begin_turn"):
@@ -2744,6 +2757,8 @@ async def run(agent, req):
     )
     turn_tel.mark_completed()
     turn_tel_summary = turn_tel.summary()
+    if "_nativeRecovery" in ctx:
+        turn_tel_summary.update(ctx["_nativeRecovery"])
     timing_breakdown["channelTiming"] = turn_tel_summary.get("channelTiming")
     metrics = acc.finalize(duration_sec=round(total_turn_sec, 2))
     if ctx.get("_compaction"):
@@ -2807,6 +2822,12 @@ async def run(agent, req):
         postRejectToolCalls=post_reject_tool_calls,
         postRejectKnownTokens=post_reject_tokens_out,
     )
+    if pending_approval:
+        approval_context = {k: pending_approval.get(k) for k in
+                            ("id", "project", "session", "tool", "target", "targetVersion", "argsDigest", "expiresAt")}
+        approval_context.update(runId=rid, taskId=task_id)
+        pending_approval = dict(pending_approval, approvalContext=approval_context)
+        agent.journal.event(rid, "awaiting_approval", {"approvalContext": approval_context})
     commentary.dedupe_terminal_reply(ctx, reply)
     result = await finish_turn(
         agent, ctx, ledger, task_id=task_id, active_task=active_task, outcome=outcome, exit_kind=exit_kind,

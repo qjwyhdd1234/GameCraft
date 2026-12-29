@@ -1,7 +1,9 @@
 """Native provider ReAct loop with scoped tools and streaming events."""
 
 import asyncio
+import hashlib
 import inspect
+from pathlib import Path
 import time
 from contextlib import aclosing
 from itertools import count
@@ -23,11 +25,76 @@ from .provider_contracts import (
     ToolCallEnvelope,
     ToolResultEnvelope,
     classify_runtime_error,
+    strip_sensitive_payload,
 )
 from .result_projector import _canonical_obs_fingerprint, extract_diff_stats
 from .telemetry import TurnTelemetry
 from .tool_bridge import ToolBridge, _STALE_OR_CONFLICT_CODES, _envelope_error
 from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
+
+
+def _collect_native_attachments(ctx: dict) -> list[dict]:
+    """Consume only scoped host evidence and intake-validated reference images."""
+    pending = ctx.pop("_pendingVisualAttachments", None) or []
+    refs = [] if ctx.get("_nativeRefsConsumed") else (ctx.get("images") or [])
+    ctx["_nativeRefsConsumed"] = True
+    if not refs and not pending:
+        return []
+    if (ctx.get("providerCapabilities") or {}).get("visionInput") is False:
+        ctx.update(visualInputUnsupported=True, visualUnsupportedCode="VISION_UNAVAILABLE")
+        return []
+    seen = ctx.setdefault("_consumedVisualAttachments", set())
+    remaining = 20 * 1024 * 1024
+    images = []
+    for is_evidence, items in ((False, refs), (True, pending)):
+        for item in items[:16]:
+            if len(images) >= 4:
+                break
+            spec = item if isinstance(item, dict) else {"path": item}
+            try:
+                path = Path(spec["path"]).resolve(strict=True)
+                if is_evidence and not path.is_relative_to((Path(ctx["dataDir"]) / "evidence").resolve()):
+                    continue
+                if not path.is_file() or not 0 < path.stat().st_size <= min(remaining, 10 * 1024 * 1024):
+                    continue
+                with path.open("rb") as f:
+                    raw = f.read(min(remaining, 10 * 1024 * 1024) + 1)
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+                continue
+            if not 0 < len(raw) <= min(remaining, 10 * 1024 * 1024):
+                continue
+            sha = hashlib.sha256(raw).hexdigest()
+            if sha in seen or (spec.get("sha256") and str(spec["sha256"]).lower() != sha):
+                continue
+            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                    ".webp": "image/webp", ".gif": "image/gif"}.get(path.suffix.lower())
+            if not mime:
+                continue
+            seen.add(sha)
+            remaining -= len(raw)
+            images.append(dict(path=str(path), bytes_data=raw, bytes=len(raw), sha256=sha,
+                               evidenceId=spec.get("evidenceId"), mimeType=mime))
+    return images
+
+
+def _recovery_projection(projection, events, loaded):
+    # Keep current scope, edits and user input intact. Avoid replaying tool calls.
+    history = projection["recentHistory"]
+    projection["recentHistory"] = [
+        {"role": m.get("role"), "text": str(m.get("text") or "")[:320]} for m in history[-2:]
+    ]
+    dynamic = projection["dynamic"]
+    dynamic.pop("resumeContext", None)
+    projection.pop("memorySummary", None)
+    dynamic["recovery"] = strip_sensitive_payload({
+        "omittedMessages": max(0, projection["historyCount"] - 2),
+        "loadedTools": sorted(loaded)[:80],
+        "recentOperations": [
+            {k: str(e.get(k) or "")[:160] for k in ("tool", "target", "summary")}
+            | {k: bool(e.get(k)) for k in ("ok", "verified", "mutated")}
+            for e in events[-8:]
+        ],
+    })
 
 
 def _accepts_kwarg(fn, name: str) -> bool:
@@ -242,7 +309,10 @@ async def _execute_native_batch_with_cache(
         spans[idx] = (t_s, t_e)
 
         raw_data_code = str((res.data or {}).get("code") or (res.data or {}).get("errorCode") or "").upper()
-        if res.error_code == "CANCELLED" or res.status == "cancelled":
+        if res.status == "awaiting_approval":
+            stop_remaining = True
+            stop_code, stop_status, stop_reason = "APPROVAL_REQUIRED", "skipped", "等待审批，后续调用未执行。"
+        elif res.error_code == "CANCELLED" or res.status == "cancelled":
             stop_remaining = True
             stop_code = "CANCELLED"
             stop_status = "cancelled"
@@ -423,7 +493,11 @@ async def _run_native_adapter_loop(
     index = turn_context.domain_index(tools.registry(ctx), native=True) if layered else ""
     loaded = set()
     watch = ProgressWatch()
-    for step in count(1):
+    recovery = ctx["_nativeRecovery"] = {"compactionCount": 0, "sessionRebuildCount": 0}
+    rebuilding = False
+    suggested_engine = ""
+    for attempt in count(1):
+        step = attempt - recovery["sessionRebuildCount"]
         allowed, limit_msg = policy.check_turn_budget(step, int(acc.finalize().get("totalTokens") or 0))
         if not allowed:
             exit_kind, reply, error_reason = "budget", limit_msg, limit_msg
@@ -456,11 +530,23 @@ async def _run_native_adapter_loop(
             exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
             break
 
+        if rebuilding:
+            _recovery_projection(ctx_proj, events, loaded)
+            recovery["compactionCount"] += 1
+        attachments = _collect_native_attachments(ctx)
+        if attachments:
+            vs = turn_context._visual_state(ctx)
+            vs.update(imagePrepared=True, imageSubmitted=True, visualReviewed=False, reviewStatus="pending",
+                      latestSubmittedEvidenceIds=[a["evidenceId"] for a in attachments if a["evidenceId"]])
+            agent.journal.event(rid, "model.visual_submitted", {
+                "attempt": attempt, "images": [{k: a[k] for k in ("evidenceId", "bytes", "sha256", "mimeType")}
+                                               for a in attachments],
+            })
         model_req = ModelRequest(
             turn_id=rid,
             project_id=pid,
             session_id=sid,
-            user_text=(str(req.get("user_text") or "") if step == 1 else
+            user_text=(str(req.get("user_text") or "") if step == 1 or rebuilding else
                        "\n".join(note["text"] for note in new_notes or [])),
             engine_kind=str(ctx.get("engineKind") or "roblox"),
             project_root=str(ctx.get("projectRoot") or ""),
@@ -468,14 +554,16 @@ async def _run_native_adapter_loop(
             source_revision=str(ctx.get("sourceRevision") or ""),
             context_projection=dict(ctx_proj),
             tool_catalog_ref=tool_catalog_ref,
-            attachments=[],
+            attachments=attachments,
             response_mode="native",
             effort=model_binding.effort,
             max_output_tokens=int(getattr(policy, "output_reserve_tokens", 8192) or 8192),
-            continuation=step > 1,
+            continuation=step > 1 and not rebuilding,
             input_limit_tokens=input_allowance(policy, model_binding.model_id, model_binding.provider_id),
         )
 
+        rebuilding = False
+        proposed_engine = ""
         pending_calls: list[ToolCallEnvelope] = []
         text_chunks: list[str] = []
         turn_error: dict | None = None
@@ -498,9 +586,11 @@ async def _run_native_adapter_loop(
                     break
                 # The orchestrator owns the turn lifecycle. A provider response
                 # ending in a tool call must not mark the entire turn complete.
+                if ev.type == "model_turn_completed":
+                    proposed_engine = ev.payload.get("suggestedEngine")
                 if ev.type in ("model_session_started", "model_turn_started", "model_turn_completed"):
                     continue
-                if ev.type != "model_cancelled":
+                if ev.type not in ("model_cancelled", "model_error"):
                     await _emit_me(ev)
                 if ev.type == "model_text_delta":
                     chunk = str(ev.payload.get("text") or "")
@@ -578,9 +668,6 @@ async def _run_native_adapter_loop(
             err_cat = getattr(exc, "error_category", None) or classify_runtime_error(exc)
             err_msg = str(exc)[:400] or type(exc).__name__
             turn_error = {"errorCategory": err_cat, "message": err_msg}
-            await _emit_me(
-                pe_mod.make_error(turn_id=rid, session_id=sid, message=err_msg, code=err_cat, seq=_next_seq())
-            )
         finally:
             model_total_sec += time.monotonic() - m_mono
             # Even timeouts and providers without usage metadata cost wall time.
@@ -609,15 +696,17 @@ async def _run_native_adapter_loop(
             if provider_ok and first_delta_ms is not None:
                 acc.record_ttft(first_delta_ms / 1000.0)
             acc.add_usage(usage or None, source="normalized", model=model_binding.model_id,
-                          responded=provider_ok, attempt_id=f"{rid}_s{step}")
+                          responded=provider_ok, attempt_id=f"{rid}_s{attempt}")
             prov_kwargs = dict(
                 provider=model_binding.provider_id, model=model_binding.model_id,
                 started_at=m_start, ended_at=time.perf_counter(), ttft_ms=first_delta_ms,
                 prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
                 cached_tokens=usage.get("cached_tokens"), invisible_tokens=usage.get("thinking_tokens"),
                 usage_source=model_binding.protocol, provider_reported=bool(usage),
-                attempt_id=f"{rid}_s{step}", decision_step=step, ok=provider_ok,
+                attempt_id=f"{rid}_s{attempt}", decision_step=step, ok=provider_ok,
             )
+            if attachments and _accepts_kwarg(turn_tel.record_provider, "image_bytes"):
+                prov_kwargs["image_bytes"] = sum(a["bytes"] for a in attachments)
             if accepts_cache_write:
                 prov_kwargs["cache_write_tokens"] = usage.get("cache_write_tokens")
             turn_tel.record_provider(**prov_kwargs)
@@ -636,6 +725,33 @@ async def _run_native_adapter_loop(
         if turn_error is not None:
             err_cat = str(turn_error.get("errorCategory") or classify_runtime_error(str(turn_error.get("message") or "")))
             err_msg = str(turn_error.get("message") or "模型调用失败")[:450]
+            if err_cat in ("PROVIDER_UNAVAILABLE", "TOOL_EXECUTION_FAILED"):
+                classified = classify_runtime_error(err_msg)
+                if classified in ("SESSION_INVALID", "CONTEXT_EXPIRED"):
+                    err_cat = classified
+                elif any(s in err_msg.lower() for s in ("context too long", "context window exceeded",
+                                                        "prompt is too long", "上下文超长", "上下文长度超限")):
+                    err_cat = "CONTEXT_EXPIRED"
+            if (err_cat in ("SESSION_INVALID", "CONTEXT_EXPIRED")
+                    and not recovery["sessionRebuildCount"]
+                    and not (cancel_event and cancel_event.is_set()) and ctx["context_ok"]()
+                    and not any(f.get("status") == "unknown" for f in unresolved_failures)
+                    and policy.check_turn_budget(step, int(acc.finalize().get("totalTokens") or 0))[0]):
+                if model_sessions is None:
+                    await adapter.close(session_handle)
+                    session_handle = await adapter.open_session(model_binding)
+                else:
+                    session_handle, _ = await model_sessions.acquire(
+                        adapter, model_binding, project_id=pid, session_id=sid,
+                        engine_kind=str(ctx.get("engineKind") or "roblox"),
+                        scope_epoch=str(ctx.get("scopeEpoch") or ""), force_new=True,
+                    )
+                recovery["sessionRebuildCount"] += 1
+                rebuilding = True
+                agent.journal.event(rid, "model.session_rebuilt", {"reason": err_cat, "step": step})
+                await emit({"type": "assistant_draft", "source": "model", "step": step, "text": ""})
+                continue
+            await _emit_me(pe_mod.make_error(turn_id=rid, session_id=sid, message=err_msg, code=err_cat))
             turn_tel.record_error_category(err_cat)
             if model_sessions is not None:
                 if err_cat == "PROVIDER_AUTH":
@@ -646,6 +762,8 @@ async def _run_native_adapter_loop(
             turn_tel.mark_first_user_visible("error")
             break
 
+        if attachments:
+            turn_context._visual_state(ctx)["imageResponseReceived"] = provider_ok
         valid += 1
         if agent.steer_broker.has_pending(sid):
             # Discard the old proposal before dispatch. The provider still needs
@@ -995,6 +1113,7 @@ async def _run_native_adapter_loop(
                     first_text_emitted = True
                 turn_tel.mark_first_user_visible("text")
                 await _emit_me(pe_mod.make_turn_completed(turn_id=rid, session_id=sid, seq=_next_seq()))
+                suggested_engine = ce.arguments.get("suggestedEngine")
                 exit_kind = "propose"
                 outcome = None
                 break
@@ -1051,7 +1170,10 @@ async def _run_native_adapter_loop(
                     target=tgt,
                     effect=eff,
                 )
-                ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
+                if re_env.mutated and re_env.verified:
+                    ev_item.update(extract_diff_stats(ce.name, ce.arguments, {"data": re_env.data}))
+                if re_env.status in ("awaiting_approval", "skipped"):
+                    ev_item["status"] = re_env.status
                 events.append(ev_item)
                 agent.journal.event(rid, "tool", ev_item)
                 await emit({"type": "tool_end", "id": f"{rid}_{step}_{ce.call_id}", **ev_item})
@@ -1069,7 +1191,12 @@ async def _run_native_adapter_loop(
                         seq=_next_seq(),
                     )
                 )
-                if re_env.mutated and re_env.verified:
+                if re_env.status == "awaiting_approval":
+                    exit_kind = state = "awaiting_approval"
+                    reply = re_env.summary
+                elif re_env.status == "skipped":
+                    pass
+                elif re_env.mutated and re_env.verified:
                     re_data = re_env.data if isinstance(re_env.data, dict) else {}
                     write_intent = infer_write_intent_digest(ce.name, ce.arguments)
                     verified_writes.append(
@@ -1158,8 +1285,11 @@ async def _run_native_adapter_loop(
                 turn_tel.record_error_category("CANCELLED")
                 exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
                 break
+            if exit_kind == "awaiting_approval":
+                break
             continue
 
+        suggested_engine = proposed_engine
         reply = "".join(text_chunks).strip()
         if not reply and not verified_writes:
             raise ValueError("模型没有返回正文或可验证的操作。")
@@ -1167,7 +1297,24 @@ async def _run_native_adapter_loop(
         exit_kind = "finish"
         outcome = "completed" if verified_writes else "answer"
         break
+    budget_report = None
+    if exit_kind == "budget":
+        tokens = int(acc.finalize().get("totalTokens") or 0)
+        limit = getattr(policy, "max_tokens_per_turn", 0)
+        if error_reason == _NO_PROGRESS:
+            budget_report = {"stopReason": "NO_PROGRESS", "stepsUsed": valid, "tokensUsed": tokens}
+        else:
+            budget_report, reply = turn_context._build_budget_report(
+                stop_reason="token_budget" if limit and tokens >= limit else "step_budget",
+                step=valid, policy=policy, tokens_used=tokens, elapsed_sec=time.monotonic() - start,
+                events=events, unresolved_failures=unresolved_failures, goals=(base.get("task") or {}).get("goals") or [],
+                verified_writes=verified_writes,
+            )
+            error_reason = reply
     return {
+        "budget_report": budget_report,
+        "suggested_engine": suggested_engine,
+        "approval_context": bridge.pending_approval,
         "exit_kind": exit_kind,
         "state": state,
         "reply": reply,

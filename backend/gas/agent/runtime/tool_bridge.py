@@ -110,10 +110,12 @@ class ToolBridge:
 
     def __init__(self, *, max_parallel_reads: int = 4) -> None:
         self.max_parallel_reads = max(1, int(max_parallel_reads))
+        self.pending_approval = None
         self._seen_call_ids: set[str] = set()
         self._write_results_by_idem: dict[str, ToolResultEnvelope] = {}
 
     def reset_turn_state(self) -> None:
+        self.pending_approval = None
         self._seen_call_ids.clear()
         self._write_results_by_idem.clear()
 
@@ -231,13 +233,14 @@ class ToolBridge:
 
         # 7. Authorization gate (runs for both reads and writes before execution).
         verdict = authz.authorize_operation(ctx, call.name, call.arguments, approval=approval)
-        if not verdict.get("allowed"):
+        # The transaction lock owns creation and one-shot consumption of approvals.
+        if not verdict.get("allowed") and not (not is_read and verdict.get("requiresApproval")):
             raw_code = str(verdict.get("code") or "CAPABILITY_DENIED")
             err_cat = classify_runtime_error(verdict.get("reason") or raw_code, code=raw_code)
             return _envelope_error(
                 call,
                 error_code=err_cat,
-                status="awaiting_approval" if verdict.get("requiresApproval") else "rejected",
+                status="rejected",
                 summary=str(verdict.get("reason") or "权限校验未通过。"),
                 data={"code": raw_code},
             )
@@ -291,6 +294,22 @@ class ToolBridge:
             # The public operation identifier must match the journal key. The
             # provider's call ID only correlates tool calls inside its transcript.
             raw_res = {**raw_res, "operationId": exec_ctx["callId"]}
+        if isinstance(raw_res, dict) and raw_res.get("requiresApproval"):
+            self.pending_approval = raw_res.get("approval")
+            # Approval IDs and credentials never enter the provider transcript.
+            return _envelope_error(
+                call, status="awaiting_approval", error_code="APPROVAL_REQUIRED",
+                summary=str(raw_res.get("summary") or "等待用户审批。"),
+            )
+        if (call.name in ("scene.capture", "evidence.read") and isinstance(raw_res, dict)
+                and raw_res.get("ok")):
+            visual = raw_res.get("_visualAttachment")
+            if visual is None and call.name == "scene.capture":
+                visual = raw_res.get("data")
+            if isinstance(visual, dict) and visual.get("path"):
+                queue = ctx.setdefault("_pendingVisualAttachments", [])
+                if len(queue) < 16:
+                    queue.append({k: visual.get(k) for k in ("path", "sha256", "evidenceId", "mimeType")})
         envelope = _result_from_dict(call, raw_res)
         if not is_read and idem_key:
             self._write_results_by_idem[idem_key] = envelope
@@ -397,7 +416,10 @@ class ToolBridge:
             results[idx] = res
 
             raw_data_code = str((res.data or {}).get("code") or (res.data or {}).get("errorCode") or "").upper()
-            if res.error_code == "CANCELLED" or res.status == "cancelled":
+            if res.status == "awaiting_approval":
+                stop_remaining = True
+                stop_code, stop_status, stop_reason = "APPROVAL_REQUIRED", "skipped", "等待审批，后续调用未执行。"
+            elif res.error_code == "CANCELLED" or res.status == "cancelled":
                 stop_remaining = True
                 stop_code = "CANCELLED"
                 stop_status = "cancelled"

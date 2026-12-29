@@ -35,7 +35,7 @@ WIRE = {
 }
 USER_ASK_TOOL = "user.ask"
 USER_ASK_WIRE_DESC = (
-    "{question:string,options:string,recap?:string,details?:string,step?:int,of?:int,multiSelect?:bool}"
+    "{question:string,options:string,recap?:string,details?:string,step?:int,of?:int,multiSelect?:bool,suggestedEngine?:web|roblox|mini_wx|mini_tt}"
     " 向用户展示2-6个选项卡片(options每行'标题 | 简短说明',推荐项带'(Recommended)')并暂停等待选择"
 )
 
@@ -448,7 +448,7 @@ def native_projection(ctx, history, base, tool_defs, index):
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
             "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",
-            "progressSummary") if base.get(k)}
+            "progressSummary", "approvalContext") if base.get(k)}
     view["studioMode"] = ctx.get("studioMode")
     if index and ctx.get("allowStudio"):
         # A late Studio binding may add whole domains after the prefix has frozen.

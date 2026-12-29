@@ -274,7 +274,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 target_ver = ""
                 if isinstance(args, dict):
                     target_ver = str(
-                        args.get("baseVersion") or args.get("baseRevision") or args.get("versionId") or ""
+                        args.get("baseVersion") or args.get("baseRevision") or args.get("expectedVersion") or args.get("versionId") or ""
                     )
                 approval_record = journal.create_approval(
                     ctx["sessionId"],
@@ -312,7 +312,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             target_ver = ""
             if isinstance(args, dict):
                 target_ver = str(
-                    args.get("baseVersion") or args.get("baseRevision") or args.get("versionId") or ""
+                    args.get("baseVersion") or args.get("baseRevision") or args.get("expectedVersion") or args.get("versionId") or ""
                 )
             consumed = journal.verify_and_consume_approval(
                 approval_id,

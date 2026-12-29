@@ -349,7 +349,7 @@ def _verify_approval(
         current_ver = ""
         if isinstance(args, dict):
             current_ver = str(
-                args.get("baseVersion") or args.get("baseRevision") or args.get("versionId") or ""
+                args.get("baseVersion") or args.get("baseRevision") or args.get("expectedVersion") or args.get("versionId") or ""
             )
         if not current_ver and approval.get("currentVersion"):
             current_ver = str(approval.get("currentVersion"))
