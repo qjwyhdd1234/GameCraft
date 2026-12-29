@@ -7468,12 +7468,43 @@ def create_app(
 
     @app.post("/api/multi-engine/execute")
     async def api_multi_engine_execute(payload: dict[str, Any]):
+        action = str(payload.get("action") or "").strip().lower()
+        raw_utterance = payload.get("utterance")
+        if action == "execute_spoken" or (raw_utterance is not None and str(raw_utterance).strip() != ""):
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "ok": False,
+                    "error": "AI_NATIVE_STRUCTURED_ONLY",
+                    "code": "AI_NATIVE_STRUCTURED_ONLY",
+                    "structuredRequired": True,
+                    "message": "POST /api/multi-engine/execute no longer accepts natural-language utterance or execute_spoken. Pass structured action (select, move, undo) with explicit objectId, delta, and expectedPosition.",
+                },
+            )
+        if action not in ("select", "move", "undo"):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "AI_NATIVE_STRUCTURED_ONLY",
+                    "code": "AI_NATIVE_STRUCTURED_ONLY",
+                    "structuredRequired": True,
+                    "message": "Structured action (select, move, undo) is required.",
+                },
+            )
+        nested = payload.get("args") if isinstance(payload.get("args"), dict) else {}
         return await _safe_studio_call(
-            multi_engine_router.execute_spoken_command(
-            engine_id=str(payload.get("engine") or "godot"),
-            utterance=str(payload.get("utterance") or ""),
-            session_id=str(payload.get("sessionId") or "default"),
-            force_undo=bool(payload.get("forceUndo", False)),
+            multi_engine_router.execute_structured_command(
+                engine_id=str(payload.get("engine") or payload.get("engineId") or "godot"),
+                action=action,
+                object_id=str(payload.get("objectId") or payload.get("object_id") or nested.get("objectId") or nested.get("object_id") or ""),
+                delta=payload.get("delta") if "delta" in payload else nested.get("delta"),
+                expected_position=payload.get("expectedPosition") if "expectedPosition" in payload else (payload.get("expected_position") if "expected_position" in payload else (nested.get("expectedPosition") if "expectedPosition" in nested else nested.get("expected_position"))),
+                expected_version=payload.get("expectedVersion") or payload.get("expected_version") or nested.get("expectedVersion") or nested.get("expected_version"),
+                session_id=str(payload.get("sessionId") or payload.get("session_id") or "default"),
+                force_undo=bool(payload.get("forceUndo", payload.get("force_undo", False))),
+                operation=payload.get("operation") or nested.get("operation"),
+                reason=str(payload.get("reason") or nested.get("reason") or ""),
             )
         )
 

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import math
 import re
 import time
 import uuid
@@ -485,6 +487,269 @@ class MultiEngineCommandRouter:
                 return {"ok": False, "error": "roblox_readback_mismatch"}
             return {"ok": True, "verified": True, "object": matches[0]}
         return {"ok": False, "error": f"engine_not_connected:{engine_id}"}
+
+    @staticmethod
+    def _validate_vec3(value: Any) -> Optional[List[float]]:
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            return None
+        out: List[float] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return None
+            f = float(item)
+            if not math.isfinite(f):
+                return None
+            out.append(f)
+        return out
+
+    @staticmethod
+    def _pick_exact_object(objs: List[Dict[str, Any]], object_id: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        oid = str(object_id or "").strip()
+        if not oid:
+            return ("missing", None)
+        matches = [o for o in objs if str(o.get("objectId") or "") == oid]
+        if len(matches) == 1:
+            return ("ok", matches[0])
+        if len(matches) > 1:
+            return ("duplicate", None)
+        return ("missing", None)
+
+    def _scene_version(self, engine_id: str, objs: List[Dict[str, Any]]) -> str:
+        if engine_id == "godot" and self.godot.scene_path.exists():
+            raw = self.godot.scene_path.read_bytes()
+            return hashlib.sha256(raw).hexdigest()[:16]
+        payload = json.dumps(objs, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()[:16]
+
+    async def _resolve_engine_target(self, eng: str) -> Tuple[Optional[str], Optional[Dict[str, Any]], Dict[str, Any]]:
+        target_id = str(self.godot.scene_path.resolve())
+        if eng == "roblox":
+            if not self.roblox:
+                return (None, {"ok": False, "error": "studio_disconnected"}, {})
+            if hasattr(self.roblox.bridge, "list_studios"):
+                raw_studios = await self.roblox.bridge.list_studios(poll_attempts=1, poll_delay=0.06)
+                studios = [
+                    s for s in (raw_studios or [])
+                    if isinstance(s, dict) and s.get("id") and s.get("mode") != "Unavailable"
+                ]
+                if len(studios) != 1:
+                    return (None, {"ok": False, "error": "studio_not_unique"}, {})
+                target_id = str(studios[0]["id"])
+                self.roblox.studio_id = target_id
+            else:
+                target_id = str(id(self.roblox.bridge))
+        adapter_meta = {
+            "adapterKind": "local_tscn_file" if eng == "godot" else "live_bridge",
+            "liveEngineVerified": bool(eng == "roblox"),
+        }
+        return (target_id, None, adapter_meta)
+
+    async def execute_structured_command(
+        self,
+        *,
+        engine_id: str,
+        action: str,
+        object_id: str = "",
+        delta: Optional[List[float]] = None,
+        expected_position: Optional[List[float]] = None,
+        expected_version: Optional[str] = None,
+        session_id: str = "default",
+        force_undo: bool = False,
+        operation: Optional[str] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """AI-native structured multi-engine execution (zero natural-language parsing)."""
+        eng = str(engine_id or "").strip().lower()
+        act = str(action or "").strip().lower()
+        if act == "execute_spoken":
+            return {
+                "ok": False,
+                "engine": eng,
+                "error": "AI_NATIVE_STRUCTURED_ONLY",
+                "code": "AI_NATIVE_STRUCTURED_ONLY",
+                "structuredRequired": True,
+                "message": "Production multi-engine execution requires structured actions (select, move, undo).",
+            }
+        action_to_cap = {
+            "select": "select_object",
+            "move": "move_object",
+            "undo": "undo_object",
+        }
+        if act not in action_to_cap:
+            return {
+                "ok": False,
+                "engine": eng,
+                "error": f"unknown_structured_action:{act}",
+                "code": "AI_NATIVE_STRUCTURED_ONLY",
+                "structuredRequired": True,
+            }
+
+        cap_op = str(operation or "").strip() or action_to_cap[act]
+        cap = check_engine_capability(eng, cap_op)
+        if not cap["supported"]:
+            return {
+                "ok": False,
+                "engine": eng,
+                "preflightBlocked": True,
+                "supported": False,
+                "capability": cap,
+                "message": f"引擎 {eng} 当前不支持 {cap_op}：{cap['explanation']}",
+            }
+
+        target_id, err_res, adapter_meta = await self._resolve_engine_target(eng)
+        if err_res is not None or target_id is None:
+            return err_res or {"ok": False, "error": "engine_unavailable"}
+
+        hist_key = f"{eng}:{target_id}:{session_id}"
+        stack = self._load_history().get(hist_key, [])
+
+        if act == "undo":
+            if not stack:
+                return {"ok": False, "engine": eng, "error": "nothing_to_undo", **adapter_meta}
+            last = stack[-1]
+            req_oid = str(object_id or "").strip()
+            if req_oid and req_oid != last["objectId"]:
+                return {
+                    "ok": False,
+                    "engine": eng,
+                    "error": "undo_object_mismatch",
+                    "expectedObjectId": last["objectId"],
+                    "requestedObjectId": req_oid,
+                    **adapter_meta,
+                }
+            objs = await self.list_scene_objects(eng)
+            status, cur = self._pick_exact_object(objs, last["objectId"])
+            if status == "duplicate":
+                return {"ok": False, "engine": eng, "error": "duplicate_object_id", "objectId": last["objectId"], **adapter_meta}
+            if status != "ok" or cur is None:
+                return {"ok": False, "engine": eng, "error": "undo_target_missing", "objectId": last["objectId"], **adapter_meta}
+            drift = sum(abs(cur["pos"][k] - last["afterPos"][k]) for k in range(3))
+            if drift > 1e-2 and not force_undo:
+                return {
+                    "ok": False,
+                    "engine": eng,
+                    "conflict": True,
+                    "error": "manual_edit_conflict",
+                    "objectId": last["objectId"],
+                    "expectedPos": last["afterPos"],
+                    "actualPos": cur["pos"],
+                    "message": "检测到对象在提交后被外部手动修改，已保护人工改动并中止撤销。",
+                    **adapter_meta,
+                }
+            res = await self._set_pos(eng, last["objectId"], last["beforePos"], cur["pos"])
+            if not res.get("ok"):
+                return {"ok": False, "engine": eng, "error": "undo_write_failed", "detail": res, **adapter_meta}
+            stack.pop()
+            self._save_history(hist_key, stack)
+            new_objs = await self.list_scene_objects(eng)
+            return {
+                "ok": True,
+                "engine": eng,
+                "action": "undo",
+                "txId": last.get("txId", ""),
+                "objectId": last["objectId"],
+                "restoredPos": res["object"]["pos"],
+                "version": self._scene_version(eng, new_objs),
+                "verified": bool(res.get("verified")),
+                **adapter_meta,
+            }
+
+        oid = str(object_id or "").strip()
+        if not oid:
+            return {"ok": False, "engine": eng, "error": "missing_required_fields", "missing": ["objectId"], **adapter_meta}
+
+        if act == "select":
+            objs = await self.list_scene_objects(eng)
+            status, target = self._pick_exact_object(objs, oid)
+            if status == "duplicate":
+                return {"ok": False, "engine": eng, "error": "duplicate_object_id", "objectId": oid, **adapter_meta}
+            if status != "ok" or target is None:
+                return {"ok": False, "engine": eng, "error": "target_not_found", "objectId": oid, **adapter_meta}
+            return {
+                "ok": True,
+                "engine": eng,
+                "action": "select",
+                "selected": target,
+                "version": self._scene_version(eng, objs),
+                "verified": True,
+                **adapter_meta,
+            }
+
+        # act == "move": require explicit delta + expectedPosition (zero writes on missing/invalid)
+        vec_delta = self._validate_vec3(delta)
+        vec_expected = self._validate_vec3(expected_position)
+        missing: List[str] = []
+        if vec_delta is None:
+            missing.append("delta")
+        if vec_expected is None:
+            missing.append("expectedPosition")
+        if missing:
+            return {"ok": False, "engine": eng, "error": "missing_required_fields", "missing": missing, **adapter_meta}
+
+        objs = await self.list_scene_objects(eng)
+        cur_version = self._scene_version(eng, objs)
+        if expected_version is not None and str(expected_version).strip() and str(expected_version).strip() != cur_version:
+            return {
+                "ok": False,
+                "engine": eng,
+                "conflict": True,
+                "error": "version_mismatch",
+                "expectedVersion": str(expected_version).strip(),
+                "actualVersion": cur_version,
+                **adapter_meta,
+            }
+
+        status, target = self._pick_exact_object(objs, oid)
+        if status == "duplicate":
+            return {"ok": False, "engine": eng, "error": "duplicate_object_id", "objectId": oid, **adapter_meta}
+        if status != "ok" or target is None:
+            return {"ok": False, "engine": eng, "error": "target_not_found", "objectId": oid, **adapter_meta}
+
+        before_pos = list(target["pos"])
+        assert vec_expected is not None and vec_delta is not None
+        pos_drift = sum(abs(before_pos[k] - vec_expected[k]) for k in range(3))
+        if pos_drift > 1e-2:
+            return {
+                "ok": False,
+                "engine": eng,
+                "conflict": True,
+                "error": "position_changed",
+                "objectId": oid,
+                "expectedPos": vec_expected,
+                "actualPos": before_pos,
+                "version": cur_version,
+                **adapter_meta,
+            }
+
+        after_pos = [round(before_pos[k] + vec_delta[k], 4) for k in range(3)]
+        res = await self._set_pos(eng, target["objectId"], after_pos, before_pos)
+        if not res.get("ok"):
+            return {"ok": False, "engine": eng, "error": "move_failed", "detail": res, **adapter_meta}
+
+        new_objs = await self.list_scene_objects(eng)
+        new_version = self._scene_version(eng, new_objs)
+        tx_id = f"me_{uuid.uuid4().hex[:8]}"
+        stack.append({
+            "txId": tx_id,
+            "objectId": target["objectId"],
+            "beforePos": before_pos,
+            "afterPos": list(res["object"]["pos"]),
+            "version": new_version,
+            "reason": str(reason or ""),
+        })
+        self._save_history(hist_key, stack)
+        return {
+            "ok": True,
+            "engine": eng,
+            "action": "move",
+            "txId": tx_id,
+            "version": new_version,
+            "selected": target,
+            "beforePos": before_pos,
+            "afterPos": res["object"]["pos"],
+            "verified": bool(res.get("verified")),
+            **adapter_meta,
+        }
 
     async def execute_spoken_command(
         self,

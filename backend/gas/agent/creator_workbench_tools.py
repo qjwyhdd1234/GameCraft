@@ -35,8 +35,24 @@ CREATOR_WORKBENCH_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "multi_engine_command",
-        "description": "Multi-engine adapter (Roblox & Godot): capabilities, probe, check, godot_fixture, execute_spoken.",
-        "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "engine": {"type": "string"}, "utterance": {"type": "string"}, "operation": {"type": "string"}, "session_id": {"type": "string"}}, "required": ["action"]},
+        "description": "Multi-engine structured adapter (Roblox & Godot): capabilities, probe, check, godot_fixture, select, move, undo. Pass explicit structured arguments (objectId, delta, expectedPosition) rather than natural-language text.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["capabilities", "probe", "check", "godot_fixture", "select", "move", "undo"]},
+                "engine": {"type": "string"},
+                "operation": {"type": "string"},
+                "objectId": {"type": "string"},
+                "delta": {"type": "array", "items": {"type": "number"}},
+                "expectedPosition": {"type": "array", "items": {"type": "number"}},
+                "expectedVersion": {"type": "string"},
+                "sessionId": {"type": "string"},
+                "forceUndo": {"type": "boolean"},
+                "reason": {"type": "string"},
+                "payload": {"type": "object"},
+            },
+            "required": ["action"],
+        },
     },
     {
         "name": "m4_adaptive_action",
@@ -477,6 +493,15 @@ async def execute_creator_workbench_tool(
         if name == "multi_engine_command":
             rt = MultiEngineCommandRouter(data_dir, roblox_bridge=studio_bridge)
             eng = str(args.get("engine") or payload.get("engine") or "godot")
+            raw_utterance = args.get("utterance") if "utterance" in args else payload.get("utterance")
+            if action == "execute_spoken" or (raw_utterance is not None and str(raw_utterance).strip() != ""):
+                return {
+                    "ok": False,
+                    "error": "AI_NATIVE_STRUCTURED_ONLY",
+                    "code": "AI_NATIVE_STRUCTURED_ONLY",
+                    "structuredRequired": True,
+                    "message": "Production multi_engine_command rejects natural-language utterance and execute_spoken. Emit structured action (select, move, undo) with explicit objectId, delta, and expectedPosition.",
+                }
             if action in ("capabilities", "probe"):
                 return await rt.probe_adapters()
             if action == "check":
@@ -484,8 +509,19 @@ async def execute_creator_workbench_tool(
             if action == "godot_fixture":
                 p = rt.reset_godot_fixture()
                 return {"ok": True, "scenePath": str(p), "objects": rt.godot.list_objects()}
-            if action == "execute_spoken":
-                return await rt.execute_spoken_command(engine_id=eng, utterance=str(args.get("utterance") or payload.get("utterance") or ""), session_id=str(args.get("session_id") or payload.get("sessionId") or "default"))
+            if action in ("select", "move", "undo"):
+                return await rt.execute_structured_command(
+                    engine_id=eng,
+                    action=action,
+                    object_id=str(args.get("objectId") or args.get("object_id") or payload.get("objectId") or payload.get("object_id") or ""),
+                    delta=args.get("delta") if "delta" in args else payload.get("delta"),
+                    expected_position=args.get("expectedPosition") if "expectedPosition" in args else (args.get("expected_position") if "expected_position" in args else (payload.get("expectedPosition") if "expectedPosition" in payload else payload.get("expected_position"))),
+                    expected_version=args.get("expectedVersion") or args.get("expected_version") or payload.get("expectedVersion") or payload.get("expected_version"),
+                    session_id=str(args.get("sessionId") or args.get("session_id") or payload.get("sessionId") or payload.get("session_id") or "default"),
+                    force_undo=bool(args.get("forceUndo", args.get("force_undo", payload.get("forceUndo", payload.get("force_undo", False))))),
+                    operation=args.get("operation") or payload.get("operation"),
+                    reason=str(args.get("reason") or payload.get("reason") or ""),
+                )
             return {"ok": False, "error": f"unknown multi_engine_command: {action}"}
         if name == "m4_adaptive_action":
             m4 = workbench_service(AdaptiveBuildManager, data_dir)

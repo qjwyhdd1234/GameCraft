@@ -3366,9 +3366,9 @@ export const CreatorWorkbenchPane: React.FC<{
             <div style={{ display: "grid", gap: 10 }}>
               <div className="gc-row" style={{ flexWrap: "wrap" }}>
                 <select value={targetEngine} onChange={(e) => setTargetEngine(e.target.value as any)}><option value="godot">Godot 4 (.tscn)</option><option value="roblox">Roblox Studio</option></select>
-                <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} style={{ flex: 1, minWidth: 180 }} />
-                <button className="btn btn-primary sm" onClick={() => runAction("执行跨引擎命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: spokenCmd, sessionId: commandSession }) }))}>执行</button>
-                <button className="btn btn-ghost sm" onClick={() => runAction("撤销命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, utterance: "撤销", sessionId: commandSession }) }))}>撤销</button>
+                <input value={spokenCmd} onChange={(e) => setSpokenCmd(e.target.value)} placeholder="对象 ID（例如 lamp_mid）" style={{ flex: 1, minWidth: 180 }} />
+                <button className="btn btn-primary sm" onClick={() => runAction("读取对象状态", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, action: "select", objectId: spokenCmd.trim() || "lamp_mid", sessionId: commandSession }) }))}>读取选中</button>
+                <button className="btn btn-ghost sm" onClick={() => runAction("撤销命令", () => apiJson("/api/multi-engine/execute", { method: "POST", body: JSON.stringify({ engine: targetEngine, action: "undo", sessionId: commandSession }) }))}>撤销</button>
               </div>
               {engineCaps && <div style={{ fontSize: 12, color: "var(--ink-2)" }}>能力对齐声明 parityClaim={String(engineCaps.parityClaim)}</div>}
             </div>

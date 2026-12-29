@@ -232,9 +232,21 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_godot_interleaved_sessions(self):
         name = "multi_engine_command"
-        await self.call(name, "execute_spoken", engine="godot", utterance="把中间那盏灯往右移2米")
-        blocked = await execute(name, {"action":"execute_spoken", "engine":"godot", "session_id":"other",
-                                      "utterance":"撤销"}, data_dir=self.root, studio_bridge=self.studio)
+        mv = await self.call(
+            name,
+            "move",
+            engine="godot",
+            objectId="lamp_mid",
+            delta=[2, 0, 0],
+            expectedPosition=[0, 0, 0],
+        )
+        self.assertTrue(mv["ok"])
+        blocked = await execute(
+            name,
+            {"action": "undo", "engine": "godot", "sessionId": "other", "objectId": "lamp_mid"},
+            data_dir=self.root,
+            studio_bridge=self.studio,
+        )
         self.assertFalse(blocked["ok"])
-        restored = await self.call(name,"execute_spoken",engine="godot",utterance="撤销")
-        self.assertEqual(restored["restoredPos"], [0,0,0])
+        restored = await self.call(name, "undo", engine="godot", objectId="lamp_mid")
+        self.assertEqual(restored["restoredPos"], [0, 0, 0])

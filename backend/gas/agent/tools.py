@@ -257,7 +257,7 @@ def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], r
         "playable_loop_action": frozenset({"sessions", "observe"}),
         "asset_workbench_action": frozenset({"list_drafts", "catalog", "get_manual_overlay", "list_versions", "diff_versions", "validate_rig", "audit_quality", "export_roundtrip"}),
         "vfx_workbench_action": frozenset({"list_effects", "preview_offline", "list_mounts", "catalog", "preview_timeline", "list_event_bindings", "build_event_luau", "export_bundle", "audit_budget"}),
-        "multi_engine_command": frozenset({"capabilities", "check"}),
+        "multi_engine_command": frozenset({"capabilities", "probe", "check", "select"}),
         "m4_adaptive_action": frozenset({"compare_strategies"}),
         "creation_flow_action": frozenset({"catalog", "state", "world_state_snapshot", "inspect_instance_spatial", "verify_instance_constraints", "instance_edit_history"}),
     }
@@ -278,6 +278,9 @@ def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], r
         return {"outcome": "offline_draft" if ok else "failed", "studioAttempted": False, "studioConfirmed": False, "reason": err_str}
 
     if name == "multi_engine_command" and act == "execute_spoken":
+        return {"outcome": "failed", "studioAttempted": False, "studioConfirmed": False, "reason": err_str or "ai_native_structured_only"}
+
+    if name == "multi_engine_command" and act in ("move", "undo"):
         eng = str(args.get("engine") or payload.get("engine") or res_d.get("engine") or "").strip().lower()
         if eng and eng != "roblox":
             return {"outcome": "offline_draft" if ok else "failed", "studioAttempted": False, "studioConfirmed": False, "reason": err_str}
@@ -324,7 +327,7 @@ def _classify_workbench_mutation(name: str, action: str, args: dict[str, Any], r
         "playable_loop_action": frozenset({"deploy", "tune", "variant", "commit", "recover"}),
         "asset_workbench_action": frozenset({"replace_in_place", "rollback"}),
         "vfx_workbench_action": frozenset({"attach_to_socket", "set_mount_enabled", "detach_mount", "batch_attach"}),
-        "multi_engine_command": frozenset({"execute_spoken"}),
+        "multi_engine_command": frozenset({"move", "undo"}),
         "creation_flow_action": frozenset({"promote_to_map", "writeback_to_map", "undo_instance_edit", "attach_vfx_sync"}),
     }
     if act in _STUDIO_MUTATING_ACTIONS.get(name, frozenset()):
