@@ -1655,6 +1655,11 @@ async def run(agent, req):
                     if br.get("ok") is True and br.get("verified") is True:
                         b_data = br.get("data") if isinstance(br.get("data"), dict) else {}
                         b_aliases = sorted(_verified_write_targets(b_target, b_data))
+                        if b_tool in ("sprite.qa", "sfx.qa") and isinstance(b_data.get("paths"), list):
+                            b_aliases = sorted(
+                                set(b_aliases)
+                                | {normalize_target(p) for p in b_data["paths"] if isinstance(p, str) and p.strip()}
+                            )
                         b_pid = str(b_data.get("projectId") or br.get("projectId") or pid).strip()
                         b_ver = str(
                             b_data.get("versionId")
@@ -1664,13 +1669,14 @@ async def run(agent, req):
                             or ""
                         ).strip()
                         b_eng_trig = b_data.get("engineTriggered") if isinstance(b_data.get("engineTriggered"), bool) else br.get("engineTriggered")
+                        b_ev_effect = "check" if b_tool in ("sprite.qa", "sfx.qa") else "read"
                         ledger.goal_evidence.append(
                             {
                                 "callId": b_cid,
                                 "goalId": "",
                                 "projectId": b_pid,
                                 "tool": str(b_tool or ""),
-                                "effect": "read",
+                                "effect": b_ev_effect,
                                 "target": b_target,
                                 "targetAliases": b_aliases,
                                 "mutated": False,
@@ -2012,6 +2018,23 @@ async def run(agent, req):
                 if d.tool == "operation.undo" and isinstance(ev_data.get("undoneOperationIds"), list):
                     # Only IDs the journal actually rolled back, never the requested ID alone.
                     ev_aliases.extend(normalize_target(i) for i in ev_data["undoneOperationIds"] if isinstance(i, str))
+                if d.tool in ("sprite.qa", "sfx.qa") and isinstance(ev_data.get("paths"), list):
+                    ev_aliases.extend(normalize_target(p) for p in ev_data["paths"] if isinstance(p, str) and p.strip())
+                if d.tool == "web.build":
+                    ev_entry = normalize_target(str(ev_data.get("entry") or r.get("entry") or "index.html"))
+                    if ev_entry:
+                        ev_aliases.append(ev_entry)
+                if d.tool == "web.verify":
+                    v_lvl = str(
+                        r.get("verifiedLevel")
+                        or ev_receipt.get("verifiedLevel")
+                        or ev_data.get("verifiedLevel")
+                        or ""
+                    ).strip()
+                    if v_lvl == "interaction_verified":
+                        ev_entry = normalize_target(str(ev_data.get("entry") or r.get("entry") or "index.html"))
+                        if ev_entry:
+                            ev_aliases.append(ev_entry)
                 if d.tool == "web.initialize":
                     ev_aliases.extend(["web", "web.project"])
                     init_written = r.get("writtenFiles") or ev_data.get("writtenFiles") or []
@@ -2048,13 +2071,18 @@ async def run(agent, req):
                         cand_vid = str(ev_data.get("vfxId") or "").strip()
                         if cand_vid and not str(d.args.get("vfxId") or "").strip():
                             server_minted_id = cand_vid
+                    elif ev_tool_l in ("sprite.render_spec", "sprite.process_sheet", "sprite.build_map_assets", "sfx.generate"):
+                        cand_aid = str(ev_data.get("assetId") or "").strip()
+                        if cand_aid and not str(d.args.get("assetId") or "").strip():
+                            server_minted_id = cand_aid
+                ev_record_effect = "check" if ev_tool_l in ("sprite.qa", "sfx.qa") else op_effect
                 ledger.goal_evidence.append(
                     {
                         "callId": str(ctx.get("callId") or ""),
                         "goalId": str(d.goalId or "").strip(),
                         "projectId": ev_pid,
                         "tool": str(d.tool or ""),
-                        "effect": op_effect,
+                        "effect": ev_record_effect,
                         "target": op_target,
                         "targetAliases": ev_aliases,
                         "mutated": bool(r.get("mutated")),
@@ -2300,6 +2328,17 @@ async def run(agent, req):
                             "projectId": pid,
                             "studioId": str(ctx.get("studioId") or ""),
                             "writeIntentDigest": op_write_intent,
+                            **({"localSaved": True} if data.get("localSaved") is True else {}),
+                            **(
+                                {"compensatesOperationId": r.get("compensatesOperationId") or data.get("compensatesOperationId")}
+                                if d.tool == "operation.recover" and (r.get("compensatesOperationId") or data.get("compensatesOperationId"))
+                                else {}
+                            ),
+                            **(
+                                {"undoneOperationIds": list(data.get("undoneOperationIds") or ())}
+                                if d.tool == "operation.undo" and isinstance(data.get("undoneOperationIds"), list)
+                                else {}
+                            ),
                             "recoveredCallIds": [
                                 f["callId"] for f in newly_recovered
                                 if f.get("runId") == rid and f.get("callId")
@@ -2341,6 +2380,11 @@ async def run(agent, req):
                     or (d.args.get("candidateId") if isinstance(d.args, dict) else "")
                     or ""
                 ).strip()
+                fail_title = (
+                    str(d.args.get("title") or d.args.get("name") or "").strip()[:80]
+                    if isinstance(d.args, dict)
+                    else ""
+                )
                 failure_diag = r.get("conflictDiagnostics") or r_fail_data.get("conflictDiagnostics")
                 fail_entry = dict(
                     exploratory=(d.tool == "operation.recover" and op_effect == "read"
@@ -2348,6 +2392,7 @@ async def run(agent, req):
                     conflictOperationId=failure_diag.get("operationId") if isinstance(failure_diag, dict) else None,
                     tool=d.tool,
                     target=op_target,
+                    assetTitle=fail_title,
                     queryKey=op_qkey,
                     queryText=op_qtext,
                     writeIntentDigest=op_write_intent,

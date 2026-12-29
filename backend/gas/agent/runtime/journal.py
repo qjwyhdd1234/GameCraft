@@ -1381,20 +1381,50 @@ class Journal:
                 and cls._op_target(verified)
                 and cls._op_target(failure) == cls._op_target(verified)
             )
-        same_turn_match = bool(
+        same_turn_base = bool(
             verified.get("callId") and failure.get("callId")
             and isinstance(recovered, list) and failure["callId"] in recovered
             and run_id and failure.get("runId") == verified.get("runId") == run_id
             and failure.get("projectId") == verified.get("projectId") == project
-            and failure.get("studioId") == verified.get("studioId")
-            and failure.get("tool") == verified.get("tool")
-            and verified.get("writeIntentDigest")
-            and failure.get("writeIntentDigest") == verified["writeIntentDigest"]
             and failure.get("mutated") is False
             and failure.get("status") in ("rejected", "conflict", "stale_target")
         )
-        if same_turn_match:
-            return True
+        if same_turn_base:
+            v_tool = str(verified.get("tool") or "")
+            f_tool = str(failure.get("tool") or "")
+            exact_intent = bool(
+                failure.get("studioId") == verified.get("studioId")
+                and f_tool == v_tool
+                and verified.get("writeIntentDigest")
+                and failure.get("writeIntentDigest") == verified["writeIntentDigest"]
+            )
+            local_asset_retry = bool(
+                failure.get("studioId") == verified.get("studioId")
+                and f_tool == v_tool
+                and v_tool in (
+                    "mesh.generate",
+                    "sprite.render_spec",
+                    "sprite.process_sheet",
+                    "sprite.build_map_assets",
+                    "sfx.generate",
+                )
+                and verified.get("localSaved") is True
+            )
+            undo_compensation = bool(
+                v_tool == "operation.recover"
+                and f_tool == "operation.undo"
+                and bool(failure.get("conflictOperationId"))
+                and failure.get("conflictOperationId") == verified.get("compensatesOperationId")
+            )
+            undo_receipt_retry = bool(
+                v_tool == "operation.undo"
+                and f_tool == "operation.undo"
+                and str(failure.get("errorCode") or "").strip().upper() == "OPERATION_NOT_FOUND"
+                and isinstance(verified.get("undoneOperationIds"), list)
+                and bool(failure.get("target") and failure["target"] in verified["undoneOperationIds"])
+            )
+            if exact_intent or local_asset_retry or undo_compensation or undo_receipt_retry:
+                return True
         recovered_refs = verified.get("recoveredRefs")
         if isinstance(recovered_refs, list) and recovered_refs:
             f_run = str(failure.get("runId") or "").strip()

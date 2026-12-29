@@ -203,6 +203,11 @@ fi
   --collect-submodules uvicorn \
   --collect-submodules websockets \
   --collect-submodules gas.agent.runtime \
+  --collect-submodules gas.engines.sprite2d \
+  --collect-submodules gas.engines.mcp_client \
+  --collect-submodules gas.engines.progress_ledger \
+  --collect-submodules gas.engines.sfx2d \
+  --collect-submodules gas.engines.workspace_exec \
   --hidden-import socksio \
   --hidden-import objc \
   --hidden-import Foundation \

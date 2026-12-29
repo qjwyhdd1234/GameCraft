@@ -98,6 +98,11 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
         for src in (data, result, args):
             if src.get("assetId"):
                 return normalize_target(str(src["assetId"]))
+        for src in (data, result, args):
+            for key in ("exportDir", "outputDir", "path"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    return normalize_target(val)
     if tool.startswith("progress."):
         for src in (data, result, args):
             if src.get("featureId"):

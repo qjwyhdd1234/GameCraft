@@ -7,7 +7,7 @@ from itertools import count
 from . import commentary, delivery, native_tool_schema, provider_events as pe_mod, tools
 from .adapters.request_state import input_allowance
 from .continuity import ProgressWatch
-from .contracts import infer_operation_effect, infer_operation_target, uid
+from .contracts import infer_operation_effect, infer_operation_target, infer_write_intent_digest, uid
 from .provider_adapter import ModelSessionHandle
 from .provider_contracts import (
     ModelBinding,
@@ -19,7 +19,7 @@ from .provider_contracts import (
 from .result_projector import _canonical_obs_fingerprint
 from .telemetry import TurnTelemetry
 from .tool_bridge import ToolBridge
-from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS
+from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
 
 
 class _CompatSessionOpener:
@@ -435,6 +435,8 @@ async def _run_native_adapter_loop(
                     )
                 )
                 if re_env.mutated and re_env.verified:
+                    re_data = re_env.data if isinstance(re_env.data, dict) else {}
+                    write_intent = infer_write_intent_digest(ce.name, ce.arguments)
                     verified_writes.append(
                         dict(
                             id=re_env.operation_id or ce.call_id,
@@ -447,17 +449,51 @@ async def _run_native_adapter_loop(
                             runId=rid,
                         )
                     )
+                    kept_failures, _ = _reconcile_recovered_write_failures(
+                        unresolved_failures,
+                        tool_name=ce.name,
+                        op_target=tgt,
+                        data=re_data,
+                        write_intent_digest=write_intent,
+                        project_id=pid,
+                        studio_id=str(ctx.get("studioId") or ""),
+                        call_id=re_env.operation_id or ce.call_id,
+                        write_ok=re_env.ok,
+                        write_mutated=re_env.mutated,
+                        write_verified=re_env.verified,
+                        session_id=sid,
+                        run_id=rid,
+                        args=ce.arguments,
+                    )
+                    unresolved_failures[:] = kept_failures
                     turn_tel.mark_milestone("write")
                 elif not re_env.ok:
+                    re_fail_data = re_env.data if isinstance(re_env.data, dict) else {}
+                    fail_cand = str(
+                        re_fail_data.get("candidateId")
+                        or re_fail_data.get("recoveredFromCandidateId")
+                        or (ce.arguments.get("candidateId") if isinstance(ce.arguments, dict) else "")
+                        or ""
+                    ).strip()
+                    fail_title = (
+                        str(ce.arguments.get("title") or ce.arguments.get("name") or "").strip()[:80]
+                        if isinstance(ce.arguments, dict)
+                        else ""
+                    )
                     unresolved_failures.append(
                         dict(
                             tool=ce.name,
                             target=tgt,
+                            writeIntentDigest=infer_write_intent_digest(ce.name, ce.arguments) if eff != "read" else "",
                             errorCode=re_env.error_code or "TOOL_EXECUTION_FAILED",
                             effect=eff,
                             status=re_env.status,
                             mutated=re_env.mutated,
                             projectId=pid,
+                            sessionId=sid,
+                            studioId=str(ctx.get("studioId") or ""),
+                            candidateId=fail_cand,
+                            assetTitle=fail_title,
                             summary=re_env.summary,
                             reason=re_env.summary,
                             callId=ce.call_id,

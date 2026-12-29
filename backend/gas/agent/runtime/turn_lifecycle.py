@@ -204,19 +204,62 @@ def _verified_write_targets(op_target: str, data: dict | None) -> set[str]:
             "model_transform",
             "model_transform_restore",
         )
-        scalar_keys = ["modelId", "targetId", "targetRef", "studioPath", "path", "vfxId"]
+        scalar_keys = [
+            "modelId",
+            "targetId",
+            "targetRef",
+            "studioPath",
+            "path",
+            "vfxId",
+            "assetId",
+            "draftId",
+            "exportDir",
+            "outputDir",
+            "previewPath",
+            "atlasPath",
+            "animationJson",
+            "specPath",
+            "featureId",
+        ]
         if is_model_transform:
             scalar_keys.extend(["modelRootId", "modelRootPath"])
         for key in scalar_keys:
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 out.add(normalize_target(val))
-        for list_key in ("changedPaths", "changedIds"):
+        for list_key in (
+            "changedPaths",
+            "changedIds",
+            "pngPaths",
+            "wavPaths",
+            "deletedFiles",
+            "undoneAssetIds",
+            "undoneExportDirs",
+        ):
             vals = data.get(list_key)
             if isinstance(vals, list):
                 for item in vals:
                     if isinstance(item, str) and item.strip():
                         out.add(normalize_target(item))
+        restored_vals = data.get("restoredFiles")
+        if isinstance(restored_vals, list):
+            for item in restored_vals:
+                if isinstance(item, str) and item.strip():
+                    out.add(normalize_target(item))
+                elif isinstance(item, dict):
+                    p_val = item.get("path")
+                    if isinstance(p_val, str) and p_val.strip():
+                        out.add(normalize_target(p_val))
+        for map_key in ("outputPaths", "metadataPaths"):
+            map_val = data.get(map_key)
+            if isinstance(map_val, dict):
+                for mv in map_val.values():
+                    if isinstance(mv, str) and mv.strip():
+                        out.add(normalize_target(mv))
+                    elif isinstance(mv, list):
+                        for sub in mv:
+                            if isinstance(sub, str) and sub.strip():
+                                out.add(normalize_target(sub))
         changed_ids = set(data.get("changedIds") or []) if isinstance(data.get("changedIds"), list) else set()
         parts = data.get("parts")
         if isinstance(parts, list):
@@ -328,10 +371,14 @@ def _reconcile_recovered_write_failures(
     d_obj = data if isinstance(data, dict) else {}
     a_obj = args if isinstance(args, dict) else {}
     recovered_cand_ids: set[str] = set()
-    if tool_name == "mesh.generate" and d_obj.get("localSaved") is True:
+    _local_asset_tools = frozenset(
+        {"sprite.render_spec", "sprite.process_sheet", "sprite.build_map_assets", "sfx.generate"}
+    )
+    if tool_name in ("mesh.generate", "sprite.render_spec") and d_obj.get("localSaved") is True:
         for raw_cid in (a_obj.get("candidateId"), d_obj.get("candidateId"), d_obj.get("recoveredFromCandidateId")):
             if isinstance(raw_cid, str) and raw_cid.strip():
                 recovered_cand_ids.add(raw_cid.strip())
+    v_title = str(d_obj.get("title") or a_obj.get("title") or a_obj.get("name") or "").strip().lower()
     kept: list[dict] = []
     recovered: list[dict] = []
     for f in unresolved_failures:
@@ -345,18 +392,38 @@ def _reconcile_recovered_write_failures(
         f_sess = str(f.get("sessionId") or "").strip()
         f_rid = str(f.get("runId") or "").strip()
         f_cand = str(f.get("candidateId") or "").strip()
+        f_title = str(f.get("assetTitle") or "").strip().lower()
         f_code = str(f.get("errorCode") or "").strip().upper()
         provably_unmutated = (f.get("mutated") is False) and (f.get("status") in ("rejected", "conflict", "stale_target"))
-        # Candidate-chain recovery strictly limited to mesh.generate within exact same (projectId, sessionId, candidateId)
+        # Candidate-chain recovery strictly limited to mesh.generate / sprite.render_spec within exact same (projectId, sessionId, candidateId)
         candidate_chain_match = (
-            tool_name == "mesh.generate"
-            and f.get("tool") == "mesh.generate"
+            tool_name in ("mesh.generate", "sprite.render_spec")
+            and f.get("tool") == tool_name
             and bool(recovered_cand_ids)
             and bool(f_pid and pid and f_pid == pid)
             and bool(f_sess and sess and f_sess == sess)
             and bool(f_cand and f_cand in recovered_cand_ids)
             and f_code not in _FATAL_CONVERGENCE_CODES
             and provably_unmutated
+        )
+        # Same-turn local asset creation/iteration schema or QA retry recovery: strictly scoped to the same turn,
+        # project, session, tool, localSaved=True, unmutated rejection, and matching target/title identity.
+        same_turn_local_asset_retry = (
+            not require_non_empty_studio_id
+            and tool_name in _local_asset_tools
+            and f.get("tool") == tool_name
+            and d_obj.get("localSaved") is True
+            and bool(cur_rid and f_rid == cur_rid)
+            and bool(f_pid and pid and f_pid == pid)
+            and bool(f_sess and sess and f_sess == sess)
+            and f_sid == sid
+            and f_code not in _FATAL_CONVERGENCE_CODES
+            and provably_unmutated
+            and (
+                (bool(f_tgt) and f_tgt in verified_targets)
+                or ((not f_tgt or f_tgt.lower() == f_title) and bool(f_title) and bool(v_title) and f_title == v_title)
+                or (f_code in ("INVALID_ARGUMENT", "FORBIDDEN_ARGUMENT") and not f_tgt and not f_title)
+            )
         )
         # A later undo of a different operation cannot prove the missing one was restored.
         restored_ids = d_obj.get("undoneOperationIds")
@@ -391,7 +458,13 @@ def _reconcile_recovered_write_failures(
             and bool(f.get("conflictOperationId"))
             and f["conflictOperationId"] == d_obj.get("compensatesOperationId")
         )
-        if compensation_match or candidate_chain_match or same_turn_undo_receipt_match or exact_retry:
+        if (
+            compensation_match
+            or candidate_chain_match
+            or same_turn_local_asset_retry
+            or same_turn_undo_receipt_match
+            or exact_retry
+        ):
             recovered.append({**f, "recoveredByCallId": call_id, "recoveredTarget": op_target})
         else:
             kept.append(f)

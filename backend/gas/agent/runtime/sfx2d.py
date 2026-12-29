@@ -432,6 +432,7 @@ def _handle_generate_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
         budget = resolve_audio_budget(str(ctx.get("engineKind") or "web"), total_bytes=total_bytes)
         data = {
             "ok": True,
+            "title": spec["title"],
             "assetId": asset_id,
             "versionId": version_id,
             **({"previousVersionId": req_base_ver} if iterated else {}),
@@ -442,6 +443,7 @@ def _handle_generate_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str
             "wavPaths": wav_rels,
             "qa": qa_summary,
             "audioBudget": budget,
+            "localSaved": True,
         }
         return _ok(
             f"已确定性合成音效「{spec['title']}」（{asset_id}，{len(wav_rels)} 个 WAV 变体，QA 通过）。",
@@ -491,7 +493,12 @@ def _handle_undo_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
                 deleted.append(str(e["relPath"]))
         if exp_dir.is_dir() and not any(exp_dir.iterdir()):
             exp_dir.rmdir()
-        return _ok(f"已撤回新建音效资产 {aid}。", {"assetId": aid, "deletedFiles": deleted}, mutated=True, verified=True)
+        return _ok(
+            f"已撤回新建音效资产 {aid}。",
+            {"assetId": aid, "exportDir": str(tok["exportDir"]), "deletedFiles": deleted},
+            mutated=True,
+            verified=True,
+        )
 
     rb = store.rollback_to_version(
         aid,
@@ -519,7 +526,13 @@ def _handle_undo_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
                 fp.unlink(missing_ok=True)
     return _ok(
         f"已将音效资产 {aid} 回滚至版本 {tok['targetVersionId']}。",
-        {"assetId": aid, "restoredFromVersionId": tok["targetVersionId"], "versionId": rb["versionId"]},
+        {
+            "assetId": aid,
+            "exportDir": str(tstate.get("exportDir") or ""),
+            "restoredFromVersionId": tok["targetVersionId"],
+            "versionId": rb["versionId"],
+            "restoredFiles": sorted(restored_rels),
+        },
         mutated=True,
         verified=True,
     )

@@ -1059,6 +1059,9 @@ async def undo_in_lock(
     undone = []
     undone_tools = []
     restored_files = []
+    deleted_files: list[str] = []
+    undone_asset_ids: list[str] = []
+    undone_export_dirs: list[str] = []
 
     ops = j.writes(token)
 
@@ -1270,6 +1273,7 @@ async def undo_in_lock(
             j.mark(op["id"], "undone")
             undone.append(op["id"])
             undone_tools.append(op["tool"])
+            res_data = res.get("data") if isinstance(res.get("data"), dict) else {}
             if isinstance(res.get("readback"), dict):
                 restored_files.append(
                     {
@@ -1287,6 +1291,25 @@ async def undo_in_lock(
                         "version": res.get("version"),
                     }
                 )
+            for rf in res_data.get("restoredFiles") or ():
+                if isinstance(rf, str) and rf.strip():
+                    restored_files.append(
+                        {
+                            "operationId": op["id"],
+                            "tool": op["tool"],
+                            "path": rf.strip(),
+                            "version": res_data.get("versionId"),
+                        }
+                    )
+            for df in res_data.get("deletedFiles") or ():
+                if isinstance(df, str) and df.strip() and df.strip() not in deleted_files:
+                    deleted_files.append(df.strip())
+            aid_val = str(res_data.get("assetId") or "").strip()
+            if aid_val and aid_val not in undone_asset_ids:
+                undone_asset_ids.append(aid_val)
+            edir_val = str(res_data.get("exportDir") or "").strip()
+            if edir_val and edir_val not in undone_export_dirs:
+                undone_export_dirs.append(edir_val)
             j.event(token, "undone", dict(callId=op["id"], summary=res.get("summary")))
     except BaseException:
         _persist_partial_undo()
@@ -1332,6 +1355,9 @@ async def undo_in_lock(
             partialUndo=bool(remaining_ops),
             remainingCount=len(remaining_ops),
             **({"restoredFiles": restored_files} if restored_files else {}),
+            **({"deletedFiles": deleted_files} if deleted_files else {}),
+            **({"undoneAssetIds": undone_asset_ids} if undone_asset_ids else {}),
+            **({"undoneExportDirs": undone_export_dirs} if undone_export_dirs else {}),
             summary=summary_text,
         )
 
@@ -1348,6 +1374,9 @@ async def undo_in_lock(
         partialUndo=False,
         remainingCount=0,
         **({"restoredFiles": restored_files} if restored_files else {}),
+        **({"deletedFiles": deleted_files} if deleted_files else {}),
+        **({"undoneAssetIds": undone_asset_ids} if undone_asset_ids else {}),
+        **({"undoneExportDirs": undone_export_dirs} if undone_export_dirs else {}),
         summary=f"已核对撤回 {len(undone)} 批改动。独立保存的草稿仍保留。",
     )
 

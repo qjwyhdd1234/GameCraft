@@ -343,7 +343,8 @@ def _zip_file_valid(zip_path: str, expected_stamp: str = "") -> bool:
 
 def confirmed_effect(tool, effect, data):
     """A creation-capable tool may have updated a specific existing asset."""
-    if (tool == "sprite.render_spec" and effect == "create" and isinstance(data, dict)
+    if (tool in ("sprite.render_spec", "sprite.process_sheet", "sprite.build_map_assets", "sfx.generate")
+            and effect == "create" and isinstance(data, dict)
             and data.get("iteratedInPlace") is True and data.get("assetId")
             and data.get("previousVersionId") and data.get("versionId")
             and data["previousVersionId"] != data["versionId"]):
@@ -509,8 +510,16 @@ def evaluate_goals(
             if ev_gid and g_id and ev_gid != g_id and g_target not in ev_targets:
                 return False, "goal_id_mismatch"
         elif g_effect in ("verify", "check"):
-            if ev_tool and ev_tool not in ("web.verify", "playtest.control", "playtest.output", "script.check"):
+            allowed_check_tools = (
+                ("web.verify", "playtest.control", "playtest.output", "script.check", "sprite.qa", "sfx.qa")
+                if g_effect == "check"
+                else ("web.verify", "playtest.control", "playtest.output", "script.check")
+            )
+            if ev_tool and ev_tool not in allowed_check_tools:
                 return False, "wrong_tool"
+            if ev_tool in ("sprite.qa", "sfx.qa"):
+                if g_target not in ev_targets:
+                    return False, "target_mismatch"
             if ev_tool == "web.verify" and str(ev.get("verifiedLevel") or "") != "interaction_verified":
                 return False, "not_interaction_verified"
             if ev_gid and g_id and ev_gid != g_id and g_target not in ev_targets:
@@ -540,7 +549,15 @@ def evaluate_goals(
                 can_defer_bind = (
                     g_effect == "create"
                     and str(ev.get("effect") or "").strip().lower() == "create"
-                    and ev_tool in ("mesh.generate", "model.create", "effect.create")
+                    and ev_tool in (
+                        "mesh.generate",
+                        "model.create",
+                        "effect.create",
+                        "sprite.render_spec",
+                        "sprite.process_sheet",
+                        "sprite.build_map_assets",
+                        "sfx.generate",
+                    )
                     and bool(g_id and ev_gid == g_id)
                     and ev.get("serverMintedCreate") is True
                     and bool(str(ev.get("serverMintedId") or "").strip())

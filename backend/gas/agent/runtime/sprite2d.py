@@ -1077,9 +1077,11 @@ def _handle_render_spec_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[
         budget = resolve_engine_budget(str(ctx.get("engineKind") or "web"), total_bytes=total_bytes, max_dimension=max(expected_wh))
         data: dict[str, Any] = {
             "ok": True,
+            "title": spec["title"],
             "assetId": asset_id,
             "versionId": version_id,
             **({"previousVersionId": prev_vid} if iterated else {}),
+            **({"candidateId": req_cand_id, "recoveredFromCandidateId": req_cand_id} if req_cand_id else {}),
             "iteratedInPlace": iterated,
             "canIterateInPlace": True,
             "layerNames": [ly["name"] for ly in spec["layers"]],
@@ -1293,8 +1295,10 @@ def _handle_process_sheet_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dic
         budget = resolve_engine_budget(str(ctx.get("engineKind") or "web"), total_bytes=total_bytes, max_dimension=max(atlas_im.size))
         data = {
             "ok": True,
+            "title": title,
             "assetId": asset_id,
             "versionId": version_id,
+            "exportDir": export_dir_rel,
             "atlasPath": atlas_rel,
             "atlasSize": list(atlas_im.size),
             "cellSize": list(cell_size),
@@ -1492,8 +1496,10 @@ def _handle_build_map_assets_sync(args: dict[str, Any], ctx: dict[str, Any]) -> 
         data = {
             "ok": True,
             "kind": kind,
+            "title": title,
             "assetId": asset_id,
             "versionId": version_id,
+            "exportDir": export_dir_rel,
             "outputPaths": output_paths,
             "seamProofPassed": seam_passed,
             "qa": qa_summary,
@@ -1600,7 +1606,7 @@ def _handle_undo_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
                 pass
         return _ok(
             f"已撤回 2D 资产 {asset_id} 并安全清理 {len(deleted)} 个未修改产物。",
-            {"assetId": asset_id, "deletedFiles": deleted, "undoneKind": "sprite_create"},
+            {"assetId": asset_id, "exportDir": export_dir_rel, "deletedFiles": deleted, "undoneKind": "sprite_create"},
             mutated=True,
             verified=True,
             status="verified",
@@ -1655,6 +1661,7 @@ def _handle_undo_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, An
         f"已撤回 2D 资产 {asset_id} 迭代修改，恢复至 {target_vid}（新版本 {rb['versionId']}）。",
         {
             "assetId": asset_id,
+            "exportDir": export_dir_rel,
             "restoredFromVersionId": target_vid,
             "versionId": rb["versionId"],
             "restoredFiles": restored_files,

@@ -316,7 +316,19 @@ class TurnLedger:
 
         now_rel = round(time.monotonic() - self.start, 3)
         self.post_verify_observe_streak = 0
-        if tname in ("project.create", "project.patch", "project.replace_file", "project.commit_stage", "web.initialize", "operation.undo", "operation.recover"):
+        if tname in (
+            "project.create",
+            "project.patch",
+            "project.replace_file",
+            "project.commit_stage",
+            "web.initialize",
+            "operation.undo",
+            "operation.recover",
+            "sprite.render_spec",
+            "sprite.process_sheet",
+            "sprite.build_map_assets",
+            "sfx.generate",
+        ):
             if tname == "project.commit_stage":
                 # Invalidate read/web ledgers on committed, partial, unknown, and rolled_back stage commits.
                 if res.get("ok") is True and res.get("mutated"):
