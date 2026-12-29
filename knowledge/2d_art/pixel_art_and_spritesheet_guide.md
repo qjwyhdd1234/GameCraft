@@ -17,3 +17,9 @@
 1. 原图统一保留只读不覆写；背景去背优先 `keyBackground.mode = "corner_auto"`（边缘连通域抠图，不误伤角色内部同色高光）。
 2. 多帧统一走共享调色板量化（`maxColors`）与 `alignAnchor = "bottom_center"`，确保帧间色彩一致且无跳动。
 3. 导出 `web_atlas`（`sheet.png` + `animation.json`）供 Web/Phaser/Canvas 直接加载，按需加导出 `aseprite` 或 `godot`（`SpriteFrames` `.tres`）。
+
+## 4. 可直接照搬的 `PixelSpec` 动画与原位改色范式
+- **首次生成动画精灵**：同时提供 `palette`、`layers`（每个图层含 `name` + `ops`）与 `frames`（每帧用 `offsets: {layerName: [dx, dy]}` / `hideLayers` / `showLayers` 驱动位移，`layerName` 必须与 `layers[].name` 一致）；≥2 帧时会自动打包 `sheet.png` 与 `animation.json`。
+- **原位改色或局部修改（2 步闭环）**：
+  1. 若忘记 `assetId`/`versionId`/`palette`，直接调 `sprite.qa(path="assets/.../sheet.png")` 或 `sprite.qa(assetId="...")`，回执直接返回 `assetId`、`versionId`、`layerNames`、`frameNames`、`palette`。
+  2. 调 `sprite.render_spec(assetId, baseVersion=versionId, palette={"plume": "#ffd700"}, layerPatches=[...])` 原位生成新版本，无需重建或扫描整目录。

@@ -21,6 +21,7 @@ from .types import (
 )
 
 _ALLOWED_OPS = frozenset({"rect", "ellipse", "polygon", "line", "pixel", "pixel_stamp"})
+_ALLOWED_FRAME_KEYS = frozenset({"name", "offsets", "layerOffsets", "hideLayers", "showLayers"})
 
 
 def _resolve_color(color_ref: Any, palette: dict[str, tuple[int, int, int, int]], field: str) -> tuple[int, int, int, int]:
@@ -170,27 +171,67 @@ def normalize_pixelspec(raw: dict[str, Any]) -> dict[str, Any]:
         for fi, fr in enumerate(raw_frames):
             if not isinstance(fr, dict):
                 raise ValueError(f"frames[{fi}] 必须为对象。")
+            unknown_fr_keys = sorted(set(fr.keys()) - _ALLOWED_FRAME_KEYS)
+            if unknown_fr_keys:
+                raise ValueError(
+                    f"frames[{fi}] 包含不支持的字段：{', '.join(unknown_fr_keys)}"
+                    "（允许字段：name, offsets, hideLayers, showLayers）。"
+                )
+            if "offsets" in fr and "layerOffsets" in fr:
+                raise ValueError(f"frames[{fi}] 不能同时传入 offsets 与 layerOffsets。")
             fname = sanitize_slug(fr.get("name"), f"frame_{fi}")
             if fname in seen_fnames:
                 fname = f"{fname}_{fi}"
             seen_fnames.add(fname)
-            offsets_raw = fr.get("offsets") or {}
+            offsets_raw = fr.get("offsets") if "offsets" in fr else (fr.get("layerOffsets") or {})
+            if offsets_raw is None:
+                offsets_raw = {}
             if not isinstance(offsets_raw, dict):
-                raise ValueError(f"frames[{fi}].offsets 必须为对象。")
+                raise ValueError(f"frames[{fi}].offsets 必须为对象（{{layerName: [dx, dy]}}）。")
             clean_offsets: dict[str, list[int]] = {}
             for lk, lv in offsets_raw.items():
+                lkey = str(lk).strip()
+                if lkey not in seen_layer_names:
+                    raise ValueError(
+                        f"frames[{fi}].offsets 引用了不存在的图层 '{lkey}'"
+                        f"（可用图层：{', '.join(sorted(seen_layer_names))}）。"
+                    )
                 if not isinstance(lv, (list, tuple)) or len(lv) != 2:
-                    raise ValueError(f"frames[{fi}].offsets.{lk} 必须为 [dx, dy]。")
-                clean_offsets[str(lk).strip()] = [
+                    raise ValueError(f"frames[{fi}].offsets.{lkey} 必须为 [dx, dy]。")
+                clean_offsets[lkey] = [
                     bounded_int(lv[0], "dx", -width, width),
                     bounded_int(lv[1], "dy", -height, height),
                 ]
+            raw_hide = fr.get("hideLayers") or []
+            raw_show = fr.get("showLayers") or []
+            if not isinstance(raw_hide, list) or not isinstance(raw_show, list):
+                raise ValueError(f"frames[{fi}].hideLayers/showLayers 必须为图层名数组。")
+            clean_hide: list[str] = []
+            for hname in raw_hide:
+                hs = str(hname).strip() if isinstance(hname, str) else ""
+                if hs and hs not in seen_layer_names:
+                    raise ValueError(
+                        f"frames[{fi}].hideLayers 引用了不存在的图层 '{hs}'"
+                        f"（可用图层：{', '.join(sorted(seen_layer_names))}）。"
+                    )
+                if hs:
+                    clean_hide.append(hs)
+            clean_show: list[str] = []
+            for sname in raw_show:
+                ss = str(sname).strip() if isinstance(sname, str) else ""
+                if ss and ss not in seen_layer_names:
+                    raise ValueError(
+                        f"frames[{fi}].showLayers 引用了不存在的图层 '{ss}'"
+                        f"（可用图层：{', '.join(sorted(seen_layer_names))}）。"
+                    )
+                if ss:
+                    clean_show.append(ss)
             norm_frames.append(
                 {
                     "name": fname,
                     "offsets": clean_offsets,
-                    "hideLayers": [str(x).strip() for x in (fr.get("hideLayers") or []) if isinstance(x, str)],
-                    "showLayers": [str(x).strip() for x in (fr.get("showLayers") or []) if isinstance(x, str)],
+                    "hideLayers": clean_hide,
+                    "showLayers": clean_show,
                 }
             )
 
