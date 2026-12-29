@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 from . import context_budget, intake, tasks as tasks_mod
 from .contracts import encode, normalize_target
 from .provider_contracts import strip_sensitive_payload
@@ -380,7 +381,7 @@ def _build_budget_report(
 
 
 def build_base(ctx, req, history, edits, results):
-    return dict(
+    base = dict(
         history=history,
         engineKind=ctx.get("engineKind") or ctx.get("engine_kind") or "roblox",
         mode=ctx["mode"],
@@ -403,6 +404,35 @@ def build_base(ctx, req, history, edits, results):
         steering=edits,
         results=results,
     )
+    summary = progress_summary(ctx)
+    if summary:
+        base["progressSummary"] = summary
+    return base
+
+
+def progress_summary(ctx):
+    """Return a bounded, read-only continuity hint from the project ledger."""
+    root = ctx.get("projectRoot") or ctx.get("root")
+    pid = str(ctx.get("projectId") or "").strip()
+    if not root or not pid:
+        return None
+    try:
+        from ...engines.progress_ledger import ProgressLedgerStore
+        row = ProgressLedgerStore(Path(str(root)).resolve(), pid).read()
+        counts = row.get("counts") or {}
+        features = row.get("features") or []
+        active = [str(f.get("title") or f.get("id") or "").strip() for f in features
+                  if f.get("status") in ("pending", "in_progress") and str(f.get("title") or f.get("id") or "").strip()]
+        payload = {
+            "goal": str(row.get("goal") or "")[:180],
+            "counts": {k: counts.get(k, 0) for k in ("total", "verified", "in_progress", "pending", "blocked", "dropped")},
+            "nextReadyFeatureIds": [str(x) for x in (row.get("nextReadyFeatureIds") or [])[:5]],
+            "activeTitles": active[:5],
+        }
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return text[:600]
+    except (OSError, ValueError, PermissionError):
+        return None
 
 
 def native_projection(ctx, history, base, tool_defs, index):

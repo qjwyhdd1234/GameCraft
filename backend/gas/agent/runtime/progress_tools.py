@@ -284,6 +284,20 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             return kerr
         if "allowUnmetDependencies" in args and not isinstance(args["allowUnmetDependencies"], bool):
             return _err("INVALID_ARGUMENT", "allowUnmetDependencies 必须为布尔值。", stage=name)
+        evidence = args.get("evidence")
+        if evidence is not None and not isinstance(evidence, dict):
+            return _err("INVALID_ARGUMENT", "evidence 必须为对象。", stage=name)
+        if str(args.get("status") or "").strip() == "verified":
+            live = [e for e in (ctx.get("_turnEvidence") or []) if isinstance(e, dict) and e.get("ok", True) is not False]
+            if not live:
+                return _err("VERIFICATION_EVIDENCE_REQUIRED", "本轮没有已验证的真实工具证据，不能标记为已完成。", stage=name)
+            if isinstance(evidence, dict):
+                refs = [str(evidence.get(k) or "").strip() for k in ("evidenceId", "operationId", "artifactPath", "testCommand", "verifiedLevel")]
+                refs = [x for x in refs if x]
+                if refs and not any(any(x in json.dumps(ev, ensure_ascii=False) for x in refs) for ev in live):
+                    return _err("VERIFICATION_EVIDENCE_STALE", "提供的实证不属于本轮已验证结果，请先取得新的真实实证。", stage=name)
+            if any(e.get("ok") is False for e in (ctx.get("_turnFailures") or []) if isinstance(e, dict)):
+                return _err("VERIFICATION_EVIDENCE_STALE", "本轮存在失败实证，需先重新执行并取得成功回执。", stage=name)
         try:
             res = store.update_feature(
                 feature_id=str(args.get("featureId") or ""),

@@ -765,6 +765,8 @@ async def run(agent, req):
     )
     turn_tel.mark_event("scopeReady")
     ledger = TurnLedger(ctx, pid, sid, start, results, obs_ledger, turn_tel, prior_verified, turn_goals)
+    ctx["_turnEvidence"] = ledger.goal_evidence
+    ctx["_turnFailures"] = ledger.unresolved_failures
     ctx["_turnTelemetry"] = turn_tel
     user_msg = {"content": req["user_text"]}
     state, reply = "", ""
