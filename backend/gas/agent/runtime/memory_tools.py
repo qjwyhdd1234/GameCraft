@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 from ...memory import (
@@ -171,10 +172,40 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         )
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
-    store = _get_store(ctx, create=is_write)
+    db_path_raw = ctx.get("memoryDbPath")
+    root_raw = ctx.get("projectRoot") or ctx.get("root")
+    candidate_db = (
+        Path(db_path_raw)
+        if db_path_raw
+        else (Path(root_raw).resolve() / ".gamecraft" / "memory.sqlite3" if root_raw else None)
+    )
+    db_file_exists = bool(candidate_db is not None and candidate_db.is_file())
+    try:
+        store = _get_store(ctx, create=is_write)
+    except (sqlite3.Error, OSError):
+        err = make_error(
+            "TARGET_UNAVAILABLE",
+            name,
+            "Project memory database is unreadable or corrupted; continuing in degraded mode.",
+            scope_ref=ScopeRef(projectId=pid),
+        )
+        err["code"] = "MEMORY_DB_CORRUPT"
+        err["degraded"] = True
+        return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("degraded",))
+
+    if store is None and db_file_exists and not isinstance(ctx.get("memoryStore"), ProjectMemoryStore):
+        err = make_error(
+            "TARGET_UNAVAILABLE",
+            name,
+            "Project memory database is unreadable or corrupted; continuing in degraded mode.",
+            scope_ref=ScopeRef(projectId=pid),
+        )
+        err["code"] = "MEMORY_DB_CORRUPT"
+        err["degraded"] = True
+        return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("degraded",))
+
     cur_rev = str(ctx.get("sourceRevision") or "")
     engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower() or "roblox"
-    root_raw = ctx.get("projectRoot") or ctx.get("root")
     norm_root = normalize_project_root(root_raw)
     prev_pid = str(ctx.get("previousProjectId") or "").strip()
     prev_root = normalize_project_root(ctx.get("previousProjectRoot"))
@@ -267,22 +298,33 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
     if name == "memory.query":
-        res = await asyncio.to_thread(
-            store.query,
-            project_id=pid,
-            category=str(args.get("category") or ""),
-            search=str(args.get("search") or ""),
-            state=str(args.get("state") or ""),
-            current_revision=cur_rev,
-            limit=int(args.get("limit") or 20),
-            cursor=str(args.get("cursor") or ""),
-            dependency_versions=dep_versions,
-            deleted_refs=deleted_refs,
-            project_root=norm_root or None,
-            memory_enabled=True,
-            max_chars=DEFAULT_QUERY_MAX_CHARS,
-            max_tokens=DEFAULT_QUERY_MAX_TOKENS,
-        )
+        try:
+            res = await asyncio.to_thread(
+                store.query,
+                project_id=pid,
+                category=str(args.get("category") or ""),
+                search=str(args.get("search") or ""),
+                state=str(args.get("state") or ""),
+                current_revision=cur_rev,
+                limit=int(args.get("limit") or 20),
+                cursor=str(args.get("cursor") or ""),
+                dependency_versions=dep_versions,
+                deleted_refs=deleted_refs,
+                project_root=norm_root or None,
+                memory_enabled=True,
+                max_chars=DEFAULT_QUERY_MAX_CHARS,
+                max_tokens=DEFAULT_QUERY_MAX_TOKENS,
+            )
+        except (sqlite3.Error, OSError):
+            err = make_error(
+                "TARGET_UNAVAILABLE",
+                name,
+                "Project memory database is unreadable or corrupted; continuing in degraded mode.",
+                scope_ref=ScopeRef(projectId=pid),
+            )
+            err["code"] = "MEMORY_DB_CORRUPT"
+            err["degraded"] = True
+            return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("degraded",))
         if project_switched and isinstance(res, dict):
             res["projectSwitched"] = True
         summary = (
@@ -293,19 +335,30 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(res, mutated=False, summary=summary)
 
     if name == "memory.continuity":
-        res = await asyncio.to_thread(
-            summarize_project_continuity,
-            store,
-            project_id=pid,
-            current_revision=cur_rev,
-            limit=int(args.get("limit") or 8),
-            max_chars=DEFAULT_FRAGMENT_MAX_CHARS,
-            max_tokens=DEFAULT_FRAGMENT_MAX_TOKENS,
-            dependency_versions=dep_versions,
-            deleted_refs=deleted_refs,
-            project_root=norm_root or None,
-            memory_enabled=True,
-        )
+        try:
+            res = await asyncio.to_thread(
+                summarize_project_continuity,
+                store,
+                project_id=pid,
+                current_revision=cur_rev,
+                limit=int(args.get("limit") or 8),
+                max_chars=DEFAULT_FRAGMENT_MAX_CHARS,
+                max_tokens=DEFAULT_FRAGMENT_MAX_TOKENS,
+                dependency_versions=dep_versions,
+                deleted_refs=deleted_refs,
+                project_root=norm_root or None,
+                memory_enabled=True,
+            )
+        except (sqlite3.Error, OSError):
+            err = make_error(
+                "TARGET_UNAVAILABLE",
+                name,
+                "Project memory database is unreadable or corrupted; continuing in degraded mode.",
+                scope_ref=ScopeRef(projectId=pid),
+            )
+            err["code"] = "MEMORY_DB_CORRUPT"
+            err["degraded"] = True
+            return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("degraded",))
         if project_switched and isinstance(res, dict):
             res["projectSwitched"] = True
         summary = (

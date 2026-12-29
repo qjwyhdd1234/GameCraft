@@ -577,25 +577,34 @@ def resolve(agent, req):
     memory_mode = flags["memoryMode"]
     raw_mem_table = cfg.get("projectMemorySettings")
     proj_mem_slot = raw_mem_table.get(project["id"]) if isinstance(raw_mem_table, dict) else None
+    has_proj_mem_override = isinstance(proj_mem_slot, dict)
+    if req.get("memory_enabled") is False or req.get("memoryEnabled") is False:
+        memory_enabled = False
+        memory_mode = "off"
     memory_explicitly_disabled = bool(
-        (
-            isinstance(proj_mem_slot, dict)
+        req.get("memory_enabled") is False
+        or req.get("memoryEnabled") is False
+        or (
+            has_proj_mem_override
             and (
                 proj_mem_slot.get("enabled") is False
                 or str(proj_mem_slot.get("mode") or "").strip().lower() == "off"
             )
         )
-        or cfg.get("memoryEnabled") is False
-        or str(cfg.get("memoryMode") or "").strip().lower() == "off"
         or (
-            isinstance(cfg.get("memory"), dict)
+            not has_proj_mem_override
             and (
-                cfg["memory"].get("enabled") is False
-                or str(cfg["memory"].get("mode") or "").strip().lower() == "off"
+                cfg.get("memoryEnabled") is False
+                or str(cfg.get("memoryMode") or "").strip().lower() == "off"
+                or (
+                    isinstance(cfg.get("memory"), dict)
+                    and (
+                        cfg["memory"].get("enabled") is False
+                        or str(cfg["memory"].get("mode") or "").strip().lower() == "off"
+                    )
+                )
             )
         )
-        or req.get("memory_enabled") is False
-        or req.get("memoryEnabled") is False
     )
     root_identity = make_root_identity(root)
     scope_epoch, binding_rev = observe_scope_epoch(

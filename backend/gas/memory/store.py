@@ -98,19 +98,27 @@ _FORBIDDEN_OP_KEYS: frozenset[str] = frozenset(
 _INLINE_OP_SECRET_RE = re.compile(
     r"""(?i)\b(sessionId|session_id|taskId|task_id|runId|run_id|callId|call_id|"""
     r"""undoToken|undo_token|approvalToken|approval_token|grantToken|grant_token|"""
-    r"""leaseToken|lease_token|sourceTurnId|source_turn_id|opRef|op_ref)"""
+    r"""leaseToken|lease_token|sourceTurnId|source_turn_id|opRef|op_ref|"""
+    r"""access_token|accessToken|refresh_token|refreshToken|oauth_token|oauthToken|"""
+    r"""api_key|apiKey|openaiKey|geminiKey|client_secret|clientSecret|password)"""
     r"""(\s*[:=]\s*)(['"]?)([^\s'",;)}\]]+)\3"""
 )
+_AUTH_BEARER_RE = re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+|Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_RAW_API_KEY_RE = re.compile(r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{16,})\b")
+_DATA_URL_BASE64_RE = re.compile(r"(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}")
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _FILE_DEP_KINDS: frozenset[str] = frozenset({"file", "path", "script", "asset", ""})
 
 
 def _sanitize_memory_text(text: str) -> str:
-    """Redact cross-session operation IDs, auth tokens, and raw fenced source dumps."""
+    """Redact cross-session operation IDs, auth tokens, API keys, raw base64, and fenced source dumps."""
     if not text:
         return ""
     s = _FENCED_CODE_RE.sub("[source_omitted]", str(text))
+    s = _DATA_URL_BASE64_RE.sub("[base64_omitted]", s)
+    s = _AUTH_BEARER_RE.sub(r"\1[redacted]", s)
     s = _INLINE_OP_SECRET_RE.sub(r"\1\2[redacted]", s)
+    s = _RAW_API_KEY_RE.sub("[redacted_key]", s)
     return s
 
 
@@ -1393,7 +1401,7 @@ class ProjectMemoryStore:
                         "memory.query",
                         "Pagination cursor is invalid or expired due to memory or scope change.",
                         scope_ref=ScopeRef(projectId=pid, sourceRevision=cur_rev),
-                        safe_details={"reason": "cursor_expired"},
+                        safe_details={"reason": "cursor_expired", "subcode": "CURSOR_STALE"},
                         next_available_actions=["requery_without_cursor"],
                     )
                     e["httpStatus"] = 409
@@ -2677,12 +2685,42 @@ def build_auto_memory_projection(
             "excludedForgottenCount": 0,
         }
 
-    ro_store = _resolve_store_readonly(
-        store=store if isinstance(store, ProjectMemoryStore) else (ctx.get("memoryStore") if isinstance(ctx.get("memoryStore"), ProjectMemoryStore) else None),
-        db_path=ctx.get("memoryDbPath"),
-        project_root=ctx.get("projectRoot") or ctx.get("root"),
+    explicit_db = ctx.get("memoryDbPath")
+    proj_root_raw = ctx.get("projectRoot") or ctx.get("root")
+    candidate_db = (
+        Path(explicit_db)
+        if explicit_db
+        else (Path(proj_root_raw).resolve() / ".gamecraft" / "memory.sqlite3" if proj_root_raw else None)
     )
+    db_file_exists = bool(candidate_db is not None and candidate_db.is_file())
+
+    try:
+        ro_store = _resolve_store_readonly(
+            store=store if isinstance(store, ProjectMemoryStore) else (ctx.get("memoryStore") if isinstance(ctx.get("memoryStore"), ProjectMemoryStore) else None),
+            db_path=explicit_db,
+            project_root=proj_root_raw,
+        )
+    except (sqlite3.Error, OSError):
+        return {
+            "enabled": True,
+            "mode": mode,
+            "fragment": None,
+            "sanitizedSummary": session_summary,
+            "excludedForgottenCount": 0,
+            "degraded": True,
+            "degradedReason": "memory_db_corrupt",
+        }
     if ro_store is None:
+        if db_file_exists and store is None and not isinstance(ctx.get("memoryStore"), ProjectMemoryStore):
+            return {
+                "enabled": True,
+                "mode": mode,
+                "fragment": None,
+                "sanitizedSummary": session_summary,
+                "excludedForgottenCount": 0,
+                "degraded": True,
+                "degradedReason": "memory_db_corrupt",
+            }
         return {
             "enabled": True,
             "mode": mode,
@@ -2691,43 +2729,56 @@ def build_auto_memory_projection(
             "excludedForgottenCount": 0,
         }
 
-    forgotten_rows = _read_forgotten_rows_readonly(ro_store, pid)
-    sanitized_summary, excluded_count = strip_forgotten_from_summary(session_summary, forgotten_rows)
+    try:
+        forgotten_rows = _read_forgotten_rows_readonly(ro_store, pid)
+        sanitized_summary, excluded_count = strip_forgotten_from_summary(session_summary, forgotten_rows)
 
-    if mode == "on_demand":
+        if mode == "on_demand":
+            return {
+                "enabled": True,
+                "mode": "on_demand",
+                "fragment": None,
+                "sanitizedSummary": sanitized_summary,
+                "excludedForgottenCount": excluded_count,
+            }
+
+        # mode == "auto": budget <= min(5% of context window, DEFAULT_FRAGMENT_MAX_TOKENS) with floor for 1 entry on tiny windows.
+        token_cap = DEFAULT_FRAGMENT_MAX_TOKENS
+        for key in ("contextBudgetTokens", "maxPromptTokens", "contextWindowTokens"):
+            raw_win = ctx.get(key)
+            if isinstance(raw_win, (int, float)) and raw_win > 0:
+                pct_cap = int(raw_win * 0.05)
+                floor_cap = min(int(raw_win * 0.08), 320) if raw_win >= 2000 else 120
+                token_cap = min(DEFAULT_FRAGMENT_MAX_TOKENS, max(floor_cap, pct_cap))
+                break
+
+        frag = project_fragment(
+            {
+                "projectId": pid,
+                "engineKind": ctx.get("engineKind") or "roblox",
+                "sourceRevision": str(ctx.get("sourceRevision") or ""),
+                "projectRoot": str(proj_root_raw or ""),
+            },
+            task_ref=ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None,
+            selected_refs=ctx.get("selectedMemoryRefs") if isinstance(ctx.get("selectedMemoryRefs"), list) else None,
+            budget_chars=DEFAULT_FRAGMENT_MAX_CHARS,
+            budget_tokens=token_cap,
+            memory_enabled=True,
+            store=ro_store,
+            dependency_versions=ctx.get("dependencyVersions") if isinstance(ctx.get("dependencyVersions"), dict) else None,
+            authority_filter=frozenset({"confirmed"}),
+            include_nonfresh_refs=False,
+        )
+    except (sqlite3.Error, OSError):
         return {
             "enabled": True,
-            "mode": "on_demand",
+            "mode": mode,
             "fragment": None,
-            "sanitizedSummary": sanitized_summary,
-            "excludedForgottenCount": excluded_count,
+            "sanitizedSummary": session_summary,
+            "excludedForgottenCount": 0,
+            "degraded": True,
+            "degradedReason": "memory_db_corrupt",
         }
-
-    # mode == "auto": budget <= min(8% of context window, 800 est tokens) and <= 2400 chars.
-    token_cap = DEFAULT_FRAGMENT_MAX_TOKENS
-    for key in ("contextBudgetTokens", "maxPromptTokens", "contextWindowTokens"):
-        raw_win = ctx.get(key)
-        if isinstance(raw_win, (int, float)) and raw_win > 0:
-            token_cap = min(DEFAULT_FRAGMENT_MAX_TOKENS, max(120, int(raw_win * 0.08)))
-            break
-
-    frag = project_fragment(
-        {
-            "projectId": pid,
-            "engineKind": ctx.get("engineKind") or "roblox",
-            "sourceRevision": str(ctx.get("sourceRevision") or ""),
-            "projectRoot": str(ctx.get("projectRoot") or ctx.get("root") or ""),
-        },
-        task_ref=ctx.get("activeTask") if isinstance(ctx.get("activeTask"), dict) else None,
-        selected_refs=ctx.get("selectedMemoryRefs") if isinstance(ctx.get("selectedMemoryRefs"), list) else None,
-        budget_chars=DEFAULT_FRAGMENT_MAX_CHARS,
-        budget_tokens=token_cap,
-        memory_enabled=True,
-        store=ro_store,
-        dependency_versions=ctx.get("dependencyVersions") if isinstance(ctx.get("dependencyVersions"), dict) else None,
-        authority_filter=frozenset({"confirmed"}),
-        include_nonfresh_refs=False,
-    )
     if not frag.get("entries"):
         frag = None
 

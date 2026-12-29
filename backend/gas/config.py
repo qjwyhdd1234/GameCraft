@@ -609,7 +609,10 @@ class ConfigStore:
         return _mask_config_secrets(source)
 
     def get_project_memory_settings(self, project_id: str | None) -> dict[str, Any]:
-        """Return project-isolated memory settings {enabled, mode} without cross-project inheritance."""
+        """Return project-isolated memory settings {enabled, mode} without cross-project inheritance.
+
+        Precedence: projectMemorySettings[projectId] > global memoryMode > global memoryEnabled > default off.
+        """
         cfg = self.load()
         pid = str(project_id or "").strip()
         table = cfg.get("projectMemorySettings")
@@ -623,8 +626,15 @@ class ConfigStore:
                 return {"enabled": True, "mode": raw_mode}
             if raw_enabled is True:
                 return {"enabled": True, "mode": "on_demand"}
-        default_enabled = bool(cfg.get("memoryEnabled", False))
-        return {"enabled": default_enabled, "mode": "on_demand" if default_enabled else "off"}
+        raw_global_enabled = cfg.get("memoryEnabled") if isinstance(cfg.get("memoryEnabled"), bool) else None
+        raw_global_mode = str(cfg.get("memoryMode") or "").strip().lower()
+        if raw_global_enabled is False or raw_global_mode == "off":
+            return {"enabled": False, "mode": "off"}
+        if raw_global_mode in ("on_demand", "auto"):
+            return {"enabled": True, "mode": raw_global_mode}
+        if raw_global_enabled is True:
+            return {"enabled": True, "mode": "on_demand"}
+        return {"enabled": False, "mode": "off"}
 
     def set_project_memory_settings(
         self,
