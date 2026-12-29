@@ -19,9 +19,9 @@ from .scene_luau import SCRIPT
 
 SCHEMAS: dict[str, str] = {
     "scene.inspect": (
-        '{} reads pinned picks or Studio selection, {"modelId":"..."} reads a created model, '
-        'or {"targetRef":"tref_...","view?":"parts|children|summary","limit?":96,"cursor?":"cur_..."} '
-        "reads one resolved visual target without touching Studio Selection (supports auto-budget pagination). "
+        '{"modelId?":"...","targetRef?":"tref_...","view?":"parts|children|summary","limit?":96,"cursor?":"cur_..."} '
+        "Inspect pinned picks or Studio selection by default. Specify modelId for a created model "
+        "or targetRef for a resolved visual target without changing Studio selection. "
         "Use returned parts[].id and fingerprint verbatim for patch."
     ),
     "scene.overview": (
@@ -52,7 +52,7 @@ SCHEMAS: dict[str, str] = {
         'light {"color":"#RRGGBB","brightness":2,"range":12}. Anchored. No code.'
     ),
     "scene.patch": (
-        '{"targetRef?":"tref_...","changes":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"},"detachSurfaceSnaps?":false}]} '
+        '{"modelId?":"...","targetRef?":"tref_...","modelTransform?":object,"changes?":[{"id":"...","fingerprint":"...","set":{"color":"#FFFFFF"},"detachSurfaceSnaps?":false}]} '
         'Part changes omit modelId (use id and fingerprint from scene.inspect). Allowed set: position, rotation XYZ degrees, size, color, material, transparency, canCollide. Or whole-Model PivotTo: {"modelTransform":{"deltaPosition":[dx,dy,dz],"deltaRotation?":[rx,ry,rz]}} '
         '(for current Studio selection, omit modelId/targetRef; NEVER pass modelRootId or debug:... as modelId; '
         'pass modelId ONLY for models created by scene.create, or pass targetRef from scene.resolve; follow scene.inspect modelTransformTarget.patchArgs). '

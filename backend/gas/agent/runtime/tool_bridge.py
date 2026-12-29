@@ -83,6 +83,9 @@ def _result_from_dict(call: ToolCallEnvelope, raw: Any) -> ToolResultEnvelope:
         "content", "version", "path", "items", "entries", "matches", "fileVersions", "files",
         "lineCount", "byteCount", "startLine", "endLine", "eof", "nextCursor", "truncated",
         "excerpt", "returned", "total", "hasMore", "cursor", "code", "errorCode", "hint",
+        "stageId", "manifestDigest", "changes", "conflicts", "changedPaths", "totalBytes",
+        "state", "discarded", "staged", "expiresAt", "totalFiles", "totalLines", "nextStartLine",
+        "totalMatches", "filesScanned", "writtenBytes", "changedLines", "changeSummary",
         "tools", "operations", "evidenceId", "sourceRevision", "targetRef", "scopeVersion",
     ):
         if key in view:

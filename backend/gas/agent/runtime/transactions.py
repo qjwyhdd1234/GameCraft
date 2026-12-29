@@ -466,6 +466,11 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 r = {"ok": False, "verified": False, "summary": f"工具返回无效结果：{type(r).__name__}"}
             elif r.get("status") in ("unknown", "partial", "stale_target"):
                 state = r["status"]
+            elif (tool == "mini.export" and r.get("ok") is True and r.get("mutated") is True
+                  and r.get("status") == r.get("verifiedLevel") == "static_export"
+                  and r.get("verified") is False):
+                # The artifact exists. Device verification is a separate, unperformed step.
+                state = "static_export"
             elif r.get("ok") is True and r.get("verified") is True:
                 state = "verified" if r.get("mutated") else "no_change"
             else:
@@ -495,7 +500,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
             report.setdefault("target", op_target)
             report.setdefault("effect", effect)
-            if state in ("partial", "unknown"):
+            if state in ("partial", "unknown", "static_export"):
                 mutation_status = state
             elif state == "verified" and r.get("mutated"):
                 mutation_status = "verified"
