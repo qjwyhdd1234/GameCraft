@@ -71,10 +71,10 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
     opRef.current = op;
     setBusyAction("compact");
     try {
-      await api.compactSession(sessionId, op.control);
+      const { memory } = await api.compactSession(sessionId, op.control);
       if (op.cancelled) return;
       await load();
-      onToast("已压缩本会话早期对话为持久化运行记忆");
+      onToast(memory.compactedNow ? "已整理早期对话，原始消息仍保留" : "暂无需要整理的早期对话");
     } catch (e: any) {
       if (op.cancelled || isAbortError(e)) return;
       onToast(`压缩失败：${e?.message || String(e)}`);
@@ -210,7 +210,7 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
           <pre className="wf-memory-pre">{mem.summary_md}</pre>
         ) : (
           <div style={{ fontSize: 11.5, color: "var(--ink-3)", lineHeight: 1.5 }}>
-            对话超过 16 条后会自动压缩早期上下文，也可以点击右上角「压缩记忆」或输入 <code className="mono">/compact</code> 立即压缩。
+            自动整理的消息条数可在设置中调整。也可以点击「压缩记忆」或输入 <code className="mono">/compact</code> 立即压缩。
           </div>
         )}
         {(facts.knownCoordinates?.length || facts.touchedAssets?.length) ? (

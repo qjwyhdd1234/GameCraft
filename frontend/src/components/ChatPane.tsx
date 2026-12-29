@@ -206,7 +206,7 @@ const SLASH_COMMANDS: Array<{
 }> = [
   { cmd: "/build", label: "/build", desc: "打开功能构建面板（或输入 /build 需求 自动拆解并逐项构建验收）", action: "builds", icon: <Wand2 size={13} color="var(--accent)" /> },
   { cmd: "/auto", label: "/auto", desc: "循环切换运作模式：自动（智能判定）/ 快速 / 持续", action: "toggle_auto", icon: <Zap size={13} color="var(--amber)" /> },
-  { cmd: "/compact", label: "/compact", desc: "立刻压缩早期长对话为持久化运行记忆（保留坐标与资产）", action: "compact", icon: <Sparkles size={13} color="var(--accent)" /> },
+  { cmd: "/compact", label: "/compact", desc: "整理早期对话供后续参考，保留原始消息", action: "compact", icon: <Sparkles size={13} color="var(--accent)" /> },
   { cmd: "/checkpoint", label: "/checkpoint", desc: "立即创建安全存档点（Git + 场景快照，随时可回滚）", action: "checkpoint", icon: <Archive size={13} color="var(--green)" /> },
   { cmd: "/journal", label: "/journal", desc: "打开运行记忆、安全存档点与门禁验收日志", action: "journal", icon: <History size={13} color="var(--cyan)" /> },
   { cmd: "/capture", label: "/capture", desc: "抓取当前 Roblox Studio 实机画面并投影热区", action: "capture", icon: <Camera size={13} color="var(--cyan)" /> },

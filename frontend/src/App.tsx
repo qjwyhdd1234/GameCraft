@@ -2777,7 +2777,7 @@ export default function App() {
             if (!cancelled) setDiffCount(d.files?.length || 0);
           }).catch(() => {});
           if (data.workflow?.memoryCompacted) {
-            showToast("已自动压缩早期长对话记忆，保留所有坐标与资产记录");
+            showToast("已自动整理早期对话，原始消息仍可查看");
           }
           if (data.snapshot) {
             const nextSnap = data.snapshot;
@@ -4960,9 +4960,9 @@ export default function App() {
                 } else if (action === "compact") {
                   if (activeSession) {
                     api.compactSession(activeSession.id)
-                      .then(() => {
+                      .then(({ memory }) => {
                         setWorkflowRefreshTick((n) => n + 1);
-                        showToast("已压缩本会话早期记忆，保留坐标与已完成资产");
+                        showToast(memory.compactedNow ? "已整理早期对话，原始消息仍保留" : "暂无需要整理的早期对话");
                       })
                       .catch((e) => showToast(`压缩失败：${e?.message || String(e)}`));
                   }

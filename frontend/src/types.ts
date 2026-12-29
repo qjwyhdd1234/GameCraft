@@ -63,6 +63,7 @@ export interface WorkflowCheckpoint {
 }
 
 export interface SessionMemory {
+  compactedNow?: boolean;
   session_id: string;
   project_id: string;
   summary_md: string;

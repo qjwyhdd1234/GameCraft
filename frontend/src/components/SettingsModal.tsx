@@ -1769,7 +1769,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <div className="setting-row">
                       <div>
                         <div className="setting-row-title">长对话自动压缩记忆阈值</div>
-                        <div className="setting-row-desc">消息数超过阈值后自动沉淀坐标、已完成板块与用户禁令，防失忆</div>
+                        <div className="setting-row-desc">达到条数或当前输入较长时整理早期消息。可能额外调用模型生成摘要，原始对话仍保留。</div>
                       </div>
                       <select
                         className="select"
