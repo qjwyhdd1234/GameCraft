@@ -49,6 +49,7 @@ def build_engine_capability_manifest(
     unavailable_reason: str = "",
     godot_scene_path: str | Path | None = None,
     web_preview_running: bool = False,
+    web_preview_page_connected: bool = False,
 ) -> dict[str, Any]:
     """Build a standardized, honest capability manifest for a single engine platform."""
     eid = _norm_engine(engine_id)
@@ -102,7 +103,8 @@ def build_engine_capability_manifest(
     if eid == "web":
         is_configured = True if configured is None else bool(configured)
         is_connected = bool(connected or web_preview_running or root_exists)
-        ver_lvl = str(verification_level or ("browser_loaded" if web_preview_running else "none"))
+        # W6 honesty: starting the preview HTTP server alone never proves browser_loaded.
+        ver_lvl = str(verification_level or ("browser_loaded" if web_preview_page_connected else "none"))
         interaction_verified = ver_lvl == "interaction_verified"
         can_write = bool(allow_write and (root_exists or is_configured))
         return {
@@ -250,6 +252,7 @@ def build_all_engine_manifests(
     roblox_mode: str = "Disconnected",
     roblox_reason: str = "",
     web_preview_running: bool = False,
+    web_preview_page_connected: bool = False,
     web_verified_level: str = "",
     godot_scene_path: str | Path | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -275,6 +278,7 @@ def build_all_engine_manifests(
             source_revision=source_revision if act == "web" else "",
             verification_level=web_verified_level if act == "web" else "",
             web_preview_running=web_preview_running,
+            web_preview_page_connected=web_preview_page_connected,
         ),
         "godot": build_engine_capability_manifest(
             "godot",
@@ -313,18 +317,38 @@ def manifests_from_runtime_ctx(
     elif rbx_connected and ctx.get("studioEditBound") is False and rbx_mode.lower() == "edit":
         rbx_mode = "Unknown"
     rbx_reason = str(ctx.get("studioReason") or "")
+    proj_root = ctx.get("projectRoot") or ctx.get("root")
+    src_rev = str(ctx.get("sourceRevision") or "")
     web_running = bool(ctx.get("webPreviewRunning"))
+    web_page_connected = bool(ctx.get("webPreviewPageConnected"))
     web_vlevel = str(ctx.get("webVerifiedLevel") or "")
+    if ek == "web" and ctx.get("projectId") and "webPreviewRunning" not in ctx and "webVerifiedLevel" not in ctx:
+        try:
+            from ...agent.runtime.web import preview_capability_state
+
+            live_web = preview_capability_state(
+                str(ctx.get("projectId") or ""),
+                project_root=proj_root,
+                source_revision=src_rev,
+            )
+            web_running = bool(live_web.get("webPreviewRunning"))
+            web_page_connected = bool(live_web.get("webPreviewPageConnected"))
+            web_vlevel = str(live_web.get("webVerifiedLevel") or "")
+            if not src_rev and live_web.get("sourceRevision"):
+                src_rev = str(live_web["sourceRevision"])
+        except Exception:
+            pass
     manifests = build_all_engine_manifests(
         active_engine=ek,
-        project_root=ctx.get("projectRoot") or ctx.get("root"),
-        source_revision=str(ctx.get("sourceRevision") or ""),
+        project_root=proj_root,
+        source_revision=src_rev,
         allow_write=not is_ro,
         roblox_configured=True,
         roblox_connected=rbx_connected,
         roblox_mode=rbx_mode,
         roblox_reason=rbx_reason,
         web_preview_running=web_running,
+        web_preview_page_connected=web_page_connected,
         web_verified_level=web_vlevel,
         godot_scene_path=ctx.get("godotScenePath"),
     )

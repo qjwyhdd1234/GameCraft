@@ -1269,6 +1269,7 @@ class _ProjectWebState:
     frame_seq: int = 0
     latest_frame_id: str = ""
     latest_frame: dict[str, Any] = field(default_factory=dict)
+    latest_verify: dict[str, Any] = field(default_factory=dict)
     viewport: dict[str, Any] = field(
         default_factory=lambda: {
             "width": 800,
@@ -3271,6 +3272,79 @@ class WebPreviewManager:
             client = self._active_client_locked(st, sess, self._generations.get(pid, 0), prune=False)
             return {"running": True, "pageConnected": client is not None,
                     "frameVisible": bool(client and client.get("visible"))}
+        finally:
+            self._lock.release()
+
+    def record_verification(
+        self,
+        *,
+        project_id: str,
+        source_revision: str,
+        artifact_id: str = "",
+        artifact_digest: str = "",
+        verified_level: str = "none",
+        ok: bool = False,
+    ) -> dict[str, Any]:
+        """Record a Web verification receipt bound strictly to sourceRevision + artifactDigest."""
+        pid = str(project_id or "").strip()
+        rev = str(source_revision or "").strip()
+        lvl = str(verified_level or "none").strip()
+        entry = {
+            "projectId": pid,
+            "sourceRevision": rev,
+            "artifactId": str(artifact_id or "").strip(),
+            "artifactDigest": str(artifact_digest or "").strip(),
+            "verifiedLevel": lvl,
+            "ok": bool(ok),
+            "recordedAt": time.time(),
+        }
+        if not pid:
+            return entry
+        with self._lock:
+            st = self._state(pid)
+            st.latest_verify = entry
+        return entry
+
+    def peek_capability_state(
+        self,
+        *,
+        project_id: str,
+        current_source_revision: str = "",
+    ) -> dict[str, Any]:
+        """Non-blocking capability projection for W6: never conflates server running with browser loaded
+        and never carries over an older sourceRevision's verification to modified code."""
+        if not self._lock.acquire(blocking=False):
+            return {
+                "webPreviewRunning": False,
+                "webPreviewPageConnected": False,
+                "webVerifiedLevel": "",
+            }
+        try:
+            pid = str(project_id or "").strip()
+            st = self._states.get(pid)
+            sess = self._sessions.get(pid)
+            running = bool(sess is not None and sess.thread.is_alive())
+            page_connected = False
+            if running and st is not None:
+                client = self._active_client_locked(st, sess, self._generations.get(pid, 0), prune=False)
+                page_connected = client is not None
+            verified_level = ""
+            if st is not None and isinstance(st.latest_verify, dict) and st.latest_verify:
+                lv = st.latest_verify
+                lv_rev = str(lv.get("sourceRevision") or "").strip()
+                lv_dig = str(lv.get("artifactDigest") or "").strip()
+                lv_level = str(lv.get("verifiedLevel") or "").strip()
+                cur_rev = str(current_source_revision or "").strip()
+                rev_matches = bool(cur_rev and lv_rev and cur_rev == lv_rev)
+                dig_matches = not (st.latest_artifact_digest and lv_dig and st.latest_artifact_digest != lv_dig)
+                if rev_matches and dig_matches and lv_level in ("browser_loaded", "render_verified", "interaction_verified"):
+                    if lv_level != "interaction_verified" or bool(lv.get("ok")):
+                        verified_level = lv_level
+            return {
+                "webPreviewRunning": running,
+                "webPreviewPageConnected": page_connected,
+                "webVerifiedLevel": verified_level,
+            }
         finally:
             self._lock.release()
 
