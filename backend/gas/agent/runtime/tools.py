@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
@@ -557,7 +558,7 @@ async def knowledge(agent, name, args, ctx):
         query = str(raw_args.get("query") or "")
         cluster = str(raw_args.get("cluster") or "")
         limit = int(raw_args.get("limit") or 6)
-        data = search_skills(query, cluster=cluster, limit=limit)
+        data = await asyncio.to_thread(search_skills, query, cluster=cluster, limit=limit)
         if not data.get("ok", True):
             err = str(data.get("error") or "Skill 搜索失败")
             return {"ok": False, "verified": False, "mutated": False, "error": err, "data": data, "summary": err}
@@ -572,8 +573,8 @@ async def knowledge(agent, name, args, ctx):
                 except (TypeError, ValueError):
                     max_chars = 3000
                 sections = raw_args.get("sections") if "sections" in raw_args else None
-                first_data = load_skill_section(
-                    top_id,
+                first_data = await asyncio.to_thread(
+                    load_skill_section, top_id,
                     section="full",
                     sections=sections,
                     max_chars=max_chars,
@@ -615,8 +616,8 @@ async def knowledge(agent, name, args, ctx):
         max_chars = max(200, min(14000, int(raw_max))) if raw_max is not None else 3000
     except (TypeError, ValueError):
         max_chars = 3000
-    data = load_skill_section(
-        skill_id,
+    data = await asyncio.to_thread(
+        load_skill_section, skill_id,
         section=section,
         sections=sections,
         max_chars=max_chars,
