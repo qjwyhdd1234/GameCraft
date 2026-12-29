@@ -391,7 +391,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (
             "tools.describe",
-            "{domain?:string, name?:string, names?:string[], includeUnavailable?:boolean} inspect tools",
+            "{domain?:string, domains?:string[], name?:string, names?:string[], includeUnavailable?:boolean} inspect tools",
             describe_tools,
         ),
     )
@@ -533,15 +533,19 @@ async def describe_tools(agent, name, args, ctx):
     detailed_by_name = {e["name"]: _public_entry(e, include_detailed=True) for e in all_raw}
     by_name = {e["name"]: e for e in all_entries}
 
-    if "domain" in (args or {}):
-        group = str(args["domain"]).strip()
-        prefix = turn_context.ALIASES.get(group, group) + "."
-        selected = [e for e in all_entries if e["available"] and e["name"].startswith(prefix)
+    requested_domains = []
+    if isinstance((args or {}).get("domains"), list):
+        requested_domains = [str(x).strip() for x in args["domains"] if str(x).strip()]
+    if "domain" in (args or {}) and str(args["domain"]).strip():
+        requested_domains.append(str(args["domain"]).strip())
+    if requested_domains:
+        prefixes = tuple(turn_context.ALIASES.get(group, group) + "." for group in dict.fromkeys(requested_domains))
+        selected = [e for e in all_entries if e["available"] and e["name"].startswith(prefixes)
                     and (not e["name"].endswith(".undo") or e["name"] == "operation.undo")]
         selected.sort(key=lambda e: e["name"])
         return {"ok": bool(selected), "verified": bool(selected), "mutated": False,
-                "data": {"domain": group, "tools": selected},
-                "summary": f"{group}: {len(selected)} available tools"}
+                "data": {"domains": list(dict.fromkeys(requested_domains)), "tools": selected},
+                "summary": f"{', '.join(dict.fromkeys(requested_domains))}: {len(selected)} available tools"}
     req_name = str((args or {}).get("name") or "").strip()
     req_names = (args or {}).get("names")
     if req_name:

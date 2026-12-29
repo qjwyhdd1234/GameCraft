@@ -59,16 +59,22 @@ def wait_for_studio(name, args):
     """Local domain lookups do not depend on the asynchronous Studio probe."""
     if name != "tools.describe":
         return False
-    return (args or {}).get("domain") not in (
+    domains = (args or {}).get("domains") or [(args or {}).get("domain")]
+    return any(domain not in (
         "mesh", "sprite", "sprite2d", "project", "skills", "memory",
         "mcp", "progress", "sfx", "exec", "effect", "media",
-    )
+    ) for domain in domains)
 
 
 def decode_call(name, args, loaded):
     if name == "tools.load":
-        if set(args) != {"domain"} or not isinstance(args["domain"],str) or not args["domain"].strip():
-            raise ValueError("Expected a tool domain")
+        valid_domains = isinstance(args.get("domain"), str) and bool(args["domain"].strip())
+        valid_domains = valid_domains or (
+            isinstance(args.get("domains"), list) and bool(args["domains"])
+            and all(isinstance(x, str) and x.strip() for x in args["domains"])
+        )
+        if set(args) - {"domain", "domains"} or not valid_domains:
+            raise ValueError("Expected a tool domain or domains")
         return "tools.describe", args
     if name != "tools.call":
         return name, args
