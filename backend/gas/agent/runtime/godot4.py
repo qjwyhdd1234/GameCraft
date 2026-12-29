@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,6 @@ TOOLS = [
     ("godot.patch_scene", "{path:str,ops:obj[],expectedVersion?:str} apply CAS-checked deterministic .tscn node operations"),
 ]
 SCHEMAS = dict(TOOLS)
-SCHEMAS["godot.undo"] = "{undoToken:str} host-private Godot scene undo"
 READS = frozenset({"godot.inspect", "godot.read_scene", "godot.verify"})
 LABELS = {
     "godot.inspect": "检查 Godot 4 工程",
@@ -33,7 +35,7 @@ LABELS = {
     "godot.patch_scene": "修改 Godot 场景",
 }
 EFFECTS = {name: ("read" if name in READS else "modify") for name, _ in TOOLS}
-_UNDO_ALLOWED = frozenset({"undoToken"})
+_MAX_SCENE_BYTES = 8 * 1024 * 1024
 
 
 def _err(code: str, message: str) -> dict[str, Any]:
@@ -49,7 +51,7 @@ def _ok(summary: str, data: dict[str, Any], *, mutated=False, extra=None) -> dic
 
 def _scope(ctx):
     pid = str(ctx.get("projectId") or "").strip()
-    root = ctx.get("projectRoot") or ctx.get("root")
+    root = ctx.get("root") or ctx.get("projectRoot")
     if not pid or not root:
         return None, _err("SCOPE_CHANGED", "缺少当前 Godot 工程作用域。")
     return Path(str(root)).resolve(), None
@@ -70,12 +72,93 @@ def _decode(token: Any) -> dict[str, Any]:
     return data
 
 
+def _version(raw):
+    # Engine CAS uses universal newlines and UTF-8 without a BOM. Keep an
+    # independent byte digest to protect even EOL-only edits during undo.
+    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _scene_change(root, ctx, args, *, undo):
+    from . import project
+
+    token = _decode(args.get("undoToken")) if undo else {}
+    if undo and (token.get("projectId") != ctx.get("projectId")
+                 or (token.get("sessionId") and token["sessionId"] != ctx.get("sessionId"))):
+        return _err("WRONG_PROJECT", "撤销凭据不属于当前工程或会话。")
+    path = (token if undo else args).get("path")
+    if (not isinstance(path, str) or not path.lower().endswith(".tscn")
+            or any(part in ("", ".", "..") for part in path.split("/")) or "\\" in path or ":" in path):
+        return _err("INVALID_PATH", "需要工程内的 .tscn 相对路径。")
+    target = root / path
+    if target.resolve() != target or not target.is_relative_to(root):
+        return _err("INVALID_PATH", "拒绝链接或工程外的场景。")
+    sha, _, original = project._sha256_file(target, _MAX_SCENE_BYTES)
+    if original is None:
+        return _err("INVALID_PATH", "场景不可读、为链接或超过大小限制。")
+    version = _version(original)
+    if undo and (version != token.get("expectedAfter") or token.get("afterSha256", sha) != sha):
+        return _err("VERSION_CONFLICT", "Godot 场景已被后续修改，拒绝撤销。")
+    # Stage engine output off the live file. Commit via the same protected
+    # byte-for-byte exchange as project.patch, including concurrent-save recovery.
+    with tempfile.TemporaryDirectory(prefix=".gc-godot-", dir=target.parent) as tmp:
+        staged = Path(tmp) / target.name
+        if undo:
+            staged.write_bytes(token["before"].encode())
+            result = {"path": path, "undone": True}
+        else:
+            staged.write_bytes(original)
+            result = patch_tscn_scene(Path(tmp), staged.name, expected_version=args.get("expectedVersion") or version,
+                                      ops=args["ops"])
+            if not result.get("ok"):
+                return _err(str(result.get("code") or "PATCH_FAILED"), str(result.get("error") or "场景修改失败。"))
+            result["path"] = path
+        after_sha, _, candidate = project._sha256_file(staged, _MAX_SCENE_BYTES)
+        if candidate is None:
+            return _err("INVALID_SCENE", "场景输出超限。")
+        if sha == after_sha:
+            return _ok("场景内容未变化。", result)
+        staged.chmod(target.stat().st_mode & 0o777)
+        boundary = ctx.get("_checkCommitBoundary")
+        if callable(boundary):
+            abort = boundary()
+            if abort is not None:
+                return abort
+        if target.resolve() != target or (callable(ctx.get("context_ok")) and not ctx["context_ok"]()):
+            return _err("SCOPE_CHANGED", "工程或场景已变化。")
+        backup = Path(tmp + ".backup")
+        swapped = project._protected_swap_with_verification(
+            src=staged, dst=target, backup_path=backup, expected_before_sha256=sha,
+            expected_after_sha256=after_sha, data_dir=Path(ctx.get("dataDir") or root),
+            rel_path=path, max_bytes=_MAX_SCENE_BYTES,
+        )
+        if not swapped["ok"]:
+            conflict = _err("VERSION_CONFLICT", "场景发生并发编辑，已停止。")
+            if swapped.get("partial"):
+                conflict.update(status="unknown", mutated=True)
+            return conflict
+        if project._sha256_file(target, _MAX_SCENE_BYTES)[0] != after_sha:
+            return dict(_err("READBACK_FAILED", "场景写入后回读不一致。"), status="unknown", mutated=True)
+        with suppress(OSError):
+            backup.unlink()
+    result["version"] = _version(candidate)
+    extra = {"path": path, "version": result["version"],
+             "readback": {"path": path, "version": result["version"], "sha256": after_sha}}
+    if not undo:
+        extra["undoToken"] = _token({"projectId": ctx["projectId"], "sessionId": ctx.get("sessionId"),
+                                     "path": path, "before": original.decode(), "afterSha256": after_sha,
+                                     "expectedAfter": result["version"]})
+    return _ok("已撤销场景修改并回读。" if undo else "已修改场景并回读。", result, mutated=True, extra=extra)
+
+
 async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     root, error = _scope(ctx)
     if error:
         return error
     args = dict(args or {})
-    if name in ("godot.patch_scene", "godot.undo") and (ctx.get("mode", "agent") != "agent" or ctx.get("previewOnly") is True or ctx.get("worker") is True):
+    if name in ("godot.patch_scene", "godot.undo") and (
+        ctx.get("mode", "agent") != "agent" or ctx.get("readOnly") or ctx.get("previewOnly") or ctx.get("worker")
+    ):
         return _err("READ_ONLY", "当前上下文禁止修改 Godot 工程。")
     try:
         if name == "godot.inspect":
@@ -90,31 +173,13 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             result = run_godot4_headless_check(root) if args.get("headless", True) else lint_godot_project_static(root)
             return _ok("已完成 Godot 工程验证。", result)
         if name == "godot.patch_scene":
-            if not isinstance(args.get("ops"), list) or not str(args.get("path") or "").strip():
+            if (set(args) - {"path", "ops", "expectedVersion"} or not isinstance(args.get("ops"), list)
+                    or ("expectedVersion" in args and (not isinstance(args["expectedVersion"], str)
+                                                      or not args["expectedVersion"].strip()))):
                 return _err("INVALID_ARGUMENT", "godot.patch_scene 需要 path 和 ops。")
-            target = (root / str(args["path"])).resolve()
-            if not target.is_relative_to(root) or not target.is_file():
-                return _err("INVALID_PATH", "场景路径无效。")
-            before = target.read_text(encoding="utf-8-sig")
-            result = patch_tscn_scene(root, str(args["path"]), expected_version=args.get("expectedVersion"), ops=args["ops"])
-            if not result.get("ok"):
-                return _err(str(result.get("code") or "PATCH_FAILED"), str(result.get("error") or "Godot 场景修改失败。"))
-            data = dict(result)
-            data["undoToken"] = _token({"projectId": ctx.get("projectId"), "path": str(args["path"]), "before": before, "expectedAfter": result.get("version")})
-            return _ok("已修改 Godot 场景并完成回读。", data, mutated=True, extra=data)
-        if name == "godot.undo":
-            tok = _decode(args.get("undoToken"))
-            if str(tok.get("projectId")) != str(ctx.get("projectId") or ""):
-                return _err("WRONG_PROJECT", "撤销凭据不属于当前工程。")
-            target = (root / tok["path"]).resolve()
-            if not target.is_relative_to(root) or not target.is_file():
-                return _err("INVALID_PATH", "撤销目标路径无效。")
-            current = target.read_text(encoding="utf-8-sig")
-            import hashlib
-            if hashlib.sha256(current.encode()).hexdigest()[:16] != str(tok.get("expectedAfter") or ""):
-                return _err("VERSION_CONFLICT", "Godot 场景已被后续修改，拒绝撤销。")
-            target.write_text(tok["before"], encoding="utf-8")
-            return _ok("已撤销 Godot 场景修改。", {"path": tok["path"], "undone": True}, mutated=True)
+            return _scene_change(root, ctx, args, undo=False)
+        if name == "godot.undo" and set(args) == {"undoToken"}:
+            return _scene_change(root, ctx, args, undo=True)
     except (OSError, ValueError, TypeError) as exc:
         return _err("GODOT_RUNTIME_ERROR", str(exc))
     return _err("UNKNOWN_TOOL", f"未知 Godot 工具：{name}")

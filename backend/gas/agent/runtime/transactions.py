@@ -1178,6 +1178,10 @@ async def undo_in_lock(
                 fn, name = vfx_entities.invoke, "entity.undo"
             elif op["tool"].startswith("project.") or op["tool"] == "operation.recover":
                 fn, name = files.invoke, "project.undo"
+            elif op["tool"] == "godot.patch_scene":
+                from . import godot4
+
+                fn, name = godot4.invoke, "godot.undo"
             elif op["tool"] in authz.SPRITE_WRITES or (isinstance(key, str) and key.startswith("spriteundo:")):
                 from . import sprite2d
 
@@ -1267,6 +1271,8 @@ async def undo_in_lock(
                     partialUndo=bool(undone and remaining_ids),
                     remainingCount=len(remaining_ids),
                 )
+                if op["tool"] == "godot.patch_scene":
+                    out_conflict["code"] = res.get("code")
                 if conflict_diag is not None:
                     out_conflict["conflictDiagnostics"] = conflict_diag
                 return out_conflict

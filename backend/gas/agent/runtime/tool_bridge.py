@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import authz, tools as runtime_tools, transactions
+from .readonly_worker import run_read_batch
 from .contracts import infer_operation_effect, infer_operation_target
 from .provider_contracts import (
     ToolCallEnvelope,
@@ -103,6 +104,11 @@ def _result_from_dict(call: ToolCallEnvelope, raw: Any) -> ToolResultEnvelope:
         undoable=undoable,
         receipt=receipt,
     )
+
+
+def _read_error(call, code):
+    return _envelope_error(call, error_code=code, status="cancelled" if code == "CANCELLED" else "rejected",
+                           summary="只读任务超时。" if code == "READ_TIMEOUT" else "只读任务未完成。")
 
 
 class ToolBridge:
@@ -274,6 +280,8 @@ class ToolBridge:
                 approval=approval,
             )
         except asyncio.CancelledError:
+            if exec_ctx.get("_parallelFileRead"):
+                raise  # Let the worker distinguish timeout from host cancellation.
             return _envelope_error(
                 call,
                 error_code="CANCELLED",
@@ -374,33 +382,15 @@ class ToolBridge:
                 while end < len(calls) and self._is_read_tool(calls[end].name):
                     end += 1
                 read_slice = calls[idx:end]
-                if len(read_slice) == 1:
-                    r0 = await self.execute(
-                        agent,
-                        ctx,
-                        read_slice[0],
-                        step=step,
-                        cancel_event=cancel_event,
-                        approval=approval,
-                    )
-                    results[idx] = r0
-                else:
-                    sem = asyncio.Semaphore(self.max_parallel_reads)
+                async def _run_read(i, read_ctx):
+                    return await self.execute(agent, read_ctx, read_slice[i], step=step,
+                                              cancel_event=cancel_event, approval=approval)
 
-                    async def _run_read(env: ToolCallEnvelope) -> ToolResultEnvelope:
-                        async with sem:
-                            return await self.execute(
-                                agent,
-                                ctx,
-                                env,
-                                step=step,
-                                cancel_event=cancel_event,
-                                approval=approval,
-                            )
-
-                    batch_res = await asyncio.gather(*(_run_read(e) for e in read_slice))
-                    for offset, env_res in enumerate(batch_res):
-                        results[idx + offset] = env_res
+                results[idx:end] = await run_read_batch(
+                    agent, ctx, [(c.name, c.arguments) for c in read_slice], _run_read,
+                    lambda i, code, start: _read_error(read_slice[i], code),
+                    max_workers=self.max_parallel_reads,
+                )
                 idx = end
                 continue
 

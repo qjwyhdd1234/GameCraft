@@ -1636,13 +1636,16 @@ async def run(agent, req):
                     b_label = tools.LABELS.get(b_tool, b_tool)
                     await emit({"type": "tool_start", "id": f"{rid}_{step}_{idx}", "tool": b_tool, "detail": b_label})
 
-                async def _run_read_item(call_item):
+                from .readonly_worker import run_read_batch
+
+                async def _run_read_item(i, read_ctx):
+                    call_item = d.calls[i]
                     started = time.perf_counter()
                     cache_stats_local: dict[str, int] = {}
 
                     async def _exec_sub():
                         sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
-                        return await transactions.execute(agent, ctx, sub_dec, registry, step)
+                        return await transactions.execute(agent, read_ctx, sub_dec, registry, step)
 
                     res_item, cache_hit, dur_sec, inv_reason = await read_freshness.lookup_or_execute(
                         read_cache,
@@ -1674,7 +1677,16 @@ async def run(agent, req):
                         turn_tel.mark_first_useful()
                     return call_item, res_item, dur_sec
 
-                batch_out = await asyncio.gather(*(_run_read_item(c) for c in d.calls))
+                def read_error(i, code, started):
+                    ended = time.perf_counter()
+                    turn_tel.record_tool(tool=d.calls[i]["tool"], effect="read", started_at=started,
+                                         ended_at=ended, ok=False, batch_id=str(step))
+                    return d.calls[i], dict(ok=False, verified=False, mutated=False, errorCode=code,
+                                            summary="只读任务超时。" if code == "READ_TIMEOUT" else "只读任务未完成。"), ended - started
+
+                batch_out = await run_read_batch(
+                    agent, ctx, [(c["tool"], c["args"]) for c in d.calls], _run_read_item, read_error,
+                )
                 if ledger.first_reject_at is not None:
                     post_reject_tool_calls += len(batch_out)
                 latest_batch_size = len(batch_out)

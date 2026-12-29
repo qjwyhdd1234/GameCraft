@@ -29,7 +29,8 @@ from .provider_contracts import (
 )
 from .result_projector import _canonical_obs_fingerprint, extract_diff_stats
 from .telemetry import TurnTelemetry
-from .tool_bridge import ToolBridge, _STALE_OR_CONFLICT_CODES, _envelope_error
+from .readonly_worker import run_read_batch
+from .tool_bridge import ToolBridge, _read_error, _STALE_OR_CONFLICT_CODES, _envelope_error
 from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
 
 
@@ -240,7 +241,6 @@ async def _execute_native_batch_with_cache(
             while end < n and calls[end].name in tools.READS:
                 end += 1
             read_slice = calls[idx:end]
-            sem = asyncio.Semaphore(bridge.max_parallel_reads)
             slice_seen: set[str] = set()
             eligible_flags: list[bool] = []
             for env in read_slice:
@@ -250,40 +250,44 @@ async def _execute_native_batch_with_cache(
                     (not dup) and _can_use_read_cache(env, ctx, bridge, cancel_event)
                 )
 
-            async def _run_read(env: ToolCallEnvelope, cache_eligible: bool):
-                async with sem:
-                    t_s = time.perf_counter()
-                    if not cache_eligible:
-                        out_env = await bridge.execute(agent, ctx, env, step=step, cancel_event=cancel_event)
-                        return out_env, False, {}, (t_s, time.perf_counter())
-                    captured_env: list[ToolResultEnvelope] = []
-                    cache_stats_local: dict[str, int] = {}
+            async def _run_read(i, read_ctx):
+                env, cache_eligible = read_slice[i], eligible_flags[i]
+                t_s = time.perf_counter()
+                if not cache_eligible:
+                    out_env = await bridge.execute(agent, read_ctx, env, step=step, cancel_event=cancel_event)
+                    return out_env, False, {}, (t_s, time.perf_counter())
+                captured_env: list[ToolResultEnvelope] = []
+                cache_stats_local: dict[str, int] = {}
 
-                    async def _exec_via_bridge():
-                        out_env = await bridge.execute(agent, ctx, env, step=step, cancel_event=cancel_event)
-                        captured_env.append(out_env)
-                        return _env_to_cache_dict(out_env)
+                async def _exec_via_bridge():
+                    out_env = await bridge.execute(agent, read_ctx, env, step=step, cancel_event=cancel_event)
+                    captured_env.append(out_env)
+                    return _env_to_cache_dict(out_env)
 
-                    res_dict, hit, _dur, _inv = await read_freshness.lookup_or_execute(
-                        read_cache,
-                        tool=env.name,
-                        args=env.arguments,
-                        ctx=ctx,
-                        reads_set=tools.READS,
-                        read_only=bool(intake.read_only(ctx)),
-                        execute_fn=_exec_via_bridge,
-                        stats=cache_stats_local,
-                    )
-                    t_e = time.perf_counter()
-                    if hit:
-                        bridge._seen_call_ids.add(env.call_id)
-                        return _cache_dict_to_env(env, res_dict), True, cache_stats_local, (t_s, t_e)
-                    if captured_env:
-                        return captured_env[0], False, cache_stats_local, (t_s, t_e)
-                    return _cache_dict_to_env(env, res_dict), False, cache_stats_local, (t_s, t_e)
+                res_dict, hit, _dur, _inv = await read_freshness.lookup_or_execute(
+                    read_cache,
+                    tool=env.name,
+                    args=env.arguments,
+                    ctx=ctx,
+                    reads_set=tools.READS,
+                    read_only=bool(intake.read_only(ctx)),
+                    execute_fn=_exec_via_bridge,
+                    stats=cache_stats_local,
+                )
+                t_e = time.perf_counter()
+                if hit:
+                    bridge._seen_call_ids.add(env.call_id)
+                    return _cache_dict_to_env(env, res_dict), True, cache_stats_local, (t_s, t_e)
+                if captured_env:
+                    return captured_env[0], False, cache_stats_local, (t_s, t_e)
+                return _cache_dict_to_env(env, res_dict), False, cache_stats_local, (t_s, t_e)
 
-            batch_res = await asyncio.gather(
-                *(_run_read(e, elig) for e, elig in zip(read_slice, eligible_flags))
+            def read_error(i, code, start):
+                return _read_error(read_slice[i], code), False, {}, (start, time.perf_counter())
+
+            batch_res = await run_read_batch(
+                agent, ctx, [(c.name, c.arguments) for c in read_slice], _run_read, read_error,
+                max_workers=bridge.max_parallel_reads,
             )
             for offset, (env_res, hit, cstats, span) in enumerate(batch_res):
                 results[idx + offset] = env_res

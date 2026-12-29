@@ -3956,6 +3956,12 @@ async def invoke(agent, name, args, ctx) -> dict:
     error_code = ""
     hint = ""
     try:
+        if ctx.get("_parallelFileRead") and ctx.get("worker") and ctx.get("readOnly"):
+            import asyncio
+            from .readonly_worker import FILE_EXECUTOR, FILE_READS
+
+            _require(name in FILE_READS)
+            return await asyncio.get_running_loop().run_in_executor(FILE_EXECUTOR, _invoke, name, args, ctx, pending)
         return _invoke(name, args, ctx, pending)
     except _ProjectError as exc:
         summary = str(exc)

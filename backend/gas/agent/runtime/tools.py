@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
@@ -257,7 +258,9 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (memory_tools, bool(memory_enabled), "" if memory_enabled else "feature_disabled"),
     ]
-    if engine_kind == "godot" or "godot" in (ctx.get("loadedDomains") or ()) or ctx.get("godotDomainEnabled") is True:
+    root = ctx.get("root") or ctx.get("projectRoot")
+    if (ctx.get("engineKind") == "godot" or "godot" in (ctx.get("loadedDomains") or ())
+            or ctx.get("godotDomainEnabled") is True or (root and (Path(root) / "project.godot").is_file())):
         module_specs.append((godot4, True, ""))
     try:
         from . import mesh as _mesh_tools

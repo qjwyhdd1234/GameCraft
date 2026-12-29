@@ -79,6 +79,7 @@ READS: frozenset[str] = frozenset(
 )
 
 _EFFECTS: dict[str, str] = {
+    **godot4.EFFECTS,
     **sprite2d.EFFECTS,
     **mcp_bridge.EFFECTS,
     **progress_tools.EFFECTS,
@@ -203,7 +204,7 @@ def operation_effect(tool: str) -> str:
 def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
     if not isinstance(args, dict):
         return ""
-    if tool.startswith("project."):
+    if tool.startswith(("project.", "godot.")):
         return normalize_rel_path(args.get("path", ""))
     if tool == "scene.create":
         return str(args.get("name", "")).strip()
@@ -387,6 +388,9 @@ def authorize_operation(
     """Authorize one typed tool call without inspecting any natural language text."""
     target = operation_target(tool, args)
     effect = operation_effect(tool)
+    if tool == "godot.undo":
+        return _verdict(False, reason="场景撤销须由宿主核对操作记录。", code="host_only",
+                        target=target, effect=effect)
     engine_kind = str(ctx.get("engineKind") or "").strip().lower()
     if not engine_kind:
         engine_kind = "roblox"
@@ -437,7 +441,7 @@ def authorize_operation(
             effect=effect,
         )
 
-    if is_read_only(ctx):
+    if is_read_only(ctx) or ctx.get("readOnly") is True:
         reason = "当前为预览模式，禁止写入。" if ctx.get("previewOnly") is True else "当前为只读模式，禁止写入。"
         return _verdict(False, reason=reason, code="read_only", target=target, effect=effect)
 
@@ -460,7 +464,7 @@ def authorize_operation(
 
     locked = _locked_keys(ctx)
     if locked:
-        if tool.startswith("project.") and target and target.lower() in locked:
+        if tool.startswith(("project.", "godot.")) and target and target.lower() in locked:
             return _verdict(
                 False,
                 reason=f"目标已锁定，禁止修改：{target}",
