@@ -1,0 +1,86 @@
+"""Unit & integration tests for the repeatable 10-case Golden Eval harness & comparator."""
+
+from __future__ import annotations
+
+import copy
+import unittest
+
+from gas.evals import (
+    GOLDEN_CASE_IDS,
+    compare_reports,
+    format_comparison_markdown,
+    measure_aci_and_cache_profile,
+    run_offline_golden_suite,
+)
+
+
+class TestGoldenEvalHarness(unittest.TestCase):
+    def test_offline_golden_10_cases_all_pass(self) -> None:
+        report = run_offline_golden_suite(label="test_baseline")
+        self.assertEqual(report["summary"]["total"], 10)
+        self.assertEqual(set(report["cases"].keys()), set(GOLDEN_CASE_IDS))
+        failed = {cid: r for cid, r in report["cases"].items() if not r.get("passed")}
+        self.assertEqual(failed, {}, f"Golden cases failed: {failed}")
+        self.assertEqual(report["summary"]["passed"], 10)
+        self.assertEqual(report["summary"]["failed"], 0)
+
+        # ACI profile captures all 4 platforms and all 3 native adapters
+        aci = report["aciProfile"]
+        for ek in ("roblox", "web", "mini_wx", "mini_tt"):
+            self.assertIn(ek, aci["platforms"])
+            self.assertGreater(aci["platforms"][ek]["toolCount"], 0)
+            self.assertGreater(aci["platforms"][ek]["openaiResponsesEstTokens"], 0)
+        for ad in ("anthropic", "openai_responses", "gemini_native"):
+            self.assertIn(ad, aci["adapterPrefixStability"])
+
+    def test_comparator_computes_tool_token_cache_and_regression_deltas(self) -> None:
+        base = {
+            "label": "before",
+            "summary": {"total": 10, "passed": 10, "failed": 0},
+            "aciProfile": {
+                "platforms": {
+                    "web": {"toolCount": 69, "openaiResponsesEstTokens": 7000},
+                    "roblox": {"toolCount": 60, "openaiResponsesEstTokens": 6000},
+                },
+                "adapterPrefixStability": {
+                    "anthropic": {"systemPrefixStable": False, "hasExplicitCacheControl": False},
+                    "openai_responses": {"systemPrefixStable": False, "hasPromptCacheKey": False},
+                    "gemini_native": {"systemPrefixStable": False},
+                },
+            },
+            "cases": {cid: {"passed": True} for cid in GOLDEN_CASE_IDS},
+        }
+        cand = copy.deepcopy(base)
+        cand["label"] = "after"
+        cand["aciProfile"]["platforms"]["web"] = {"toolCount": 16, "openaiResponsesEstTokens": 2100}
+        cand["aciProfile"]["platforms"]["roblox"] = {"toolCount": 16, "openaiResponsesEstTokens": 2000}
+        cand["aciProfile"]["adapterPrefixStability"]["anthropic"] = {
+            "systemPrefixStable": True,
+            "hasExplicitCacheControl": True,
+        }
+        cand["aciProfile"]["adapterPrefixStability"]["openai_responses"] = {
+            "systemPrefixStable": True,
+            "hasPromptCacheKey": True,
+        }
+        cand["aciProfile"]["adapterPrefixStability"]["gemini_native"] = {"systemPrefixStable": True}
+
+        delta = compare_reports(base, cand)
+        self.assertEqual(delta["regressions"], [])
+        self.assertEqual(delta["platforms"]["web"]["toolCountDelta"], -53)
+        self.assertEqual(delta["platforms"]["web"]["schemaTokensDeltaPct"], -70.0)
+        self.assertFalse(delta["adapters"]["anthropic"]["prefixStableBefore"])
+        self.assertTrue(delta["adapters"]["anthropic"]["prefixStableAfter"])
+        self.assertTrue(delta["adapters"]["anthropic"]["cacheHintAfter"])
+
+        md = format_comparison_markdown(delta)
+        self.assertIn("`before` → `after`", md)
+        self.assertIn("-70.0%", md)
+
+    def test_measure_aci_profile_deterministic(self) -> None:
+        a = measure_aci_and_cache_profile()
+        b = measure_aci_and_cache_profile()
+        self.assertEqual(a["platforms"], b["platforms"])
+
+
+if __name__ == "__main__":
+    unittest.main()

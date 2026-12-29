@@ -207,29 +207,48 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "layers": {
                 "type": "array", "required": False, "maxItems": MAX_LAYERS,
                 "description": (
-                    "Each layer has a name and an ops array. Each drawing op has op and color "
-                    "(palette key or #RRGGBB). Rect/ellipse use x,y,w,h. Pixel uses x,y. "
-                    "Line uses x0,y0,x1,y1,width. Polygon uses points [[x,y],...]. "
-                    "Transparent canvas, integer coordinates, draw back to front."
+                    "Each layer: {name, visible?:bool, mirrorX?:bool, mirrorY?:bool, ops:[...]}. "
+                    "Each op has op + color (palette key or #RRGGBB): "
+                    "rect/ellipse(x,y,w,h), pixel(x,y), line(x0,y0,x1,y1,width), "
+                    "polygon(points:[[x,y],...]), pixel_stamp(x,y,rows:[str],colorMap:{char:color}). "
+                    "Transparent canvas, integer coordinates, drawn back to front."
                 ),
             },
-            "frames": {"type": "array", "required": False, "maxItems": MAX_FRAMES},
-            "outline": {"type": "object", "required": False},
+            "frames": {
+                "type": "array", "required": False, "maxItems": MAX_FRAMES,
+                "description": (
+                    "Optional animation frames: [{name, offsets?:{layerName:[dx,dy]}, "
+                    "hideLayers?:[layerName], showLayers?:[layerName]}]. "
+                    "All layerName keys MUST exist in layers[].name. When >=2 frames, also packs sheet.png + animation.json."
+                ),
+            },
+            "outline": {"type": "object", "required": False, "description": "{enabled:bool, color:'#RRGGBB'|paletteKey} 1px outer pixel outline."},
             "exportDir": {"type": "string", "required": False},
             "runQa": {"type": "boolean", "required": False, "default": True},
-            "assetId": {"type": "string", "required": False},
-            "baseVersion": {"type": "string", "required": False},
+            "assetId": {"type": "string", "required": False, "description": "Existing managed 2D assetId for in-place iteration (requires baseVersion)."},
+            "baseVersion": {"type": "string", "required": False, "description": "Current versionId of assetId for CAS-checked in-place iteration."},
             "candidateId": {"type": "string", "required": False},
-            "layerPatches": {"type": "array", "required": False},
+            "layerPatches": {
+                "type": "array", "required": False,
+                "description": "In-place layer updates: [{name|index, ops?, visible?, mirrorX?, mirrorY?}]. Combine with palette merge for fast recolors.",
+            },
             "removeLayers": {"type": "array", "required": False},
             "addLayers": {"type": "array", "required": False},
         },
         "example": {
-            "title": "Marker", "width": 16, "height": 16,
-            "palette": {"ink": "#287ACC"},
-            "layers": [{"name": "mark", "ops": [
-                {"op": "ellipse", "x": 3, "y": 3, "w": 10, "h": 10, "color": "ink"},
-            ]}],
+            "title": "KnightBadge",
+            "width": 16,
+            "height": 16,
+            "palette": {"steel": "#8b9bb4", "plume": "#e43b44", "ink": "#181425"},
+            "layers": [
+                {"name": "body", "ops": [{"op": "rect", "x": 4, "y": 5, "w": 8, "h": 9, "color": "steel"}]},
+                {"name": "plume", "ops": [{"op": "rect", "x": 6, "y": 2, "w": 4, "h": 3, "color": "plume"}]},
+            ],
+            "frames": [
+                {"name": "idle_0", "offsets": {}},
+                {"name": "idle_1", "offsets": {"plume": [0, 1]}},
+            ],
+            "outline": {"enabled": True, "color": "ink"},
         },
         "forbiddenArgs": sorted(_FORBIDDEN_CODE_KEYS),
         "errorCodes": [
@@ -732,6 +751,32 @@ def _handle_qa(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         if not tp.is_file():
             return _err("FILE_NOT_FOUND", f"未找到图像文件：{raw_path}", stage="sprite.qa")
         target_paths.append(tp)
+        # Reverse-match managed 2D asset in active project so in-place iteration needs no extra directory hunts
+        rel_norm = tp.relative_to(project_root.resolve()).as_posix()
+        try:
+            store = _store(ctx)
+            for cand_asset in store.list_assets(project_id=pid):
+                if cand_asset.get("archived"):
+                    continue
+                cand_paths: set[str] = set()
+                if isinstance(cand_asset.get("previewPath"), str):
+                    cand_paths.add(cand_asset["previewPath"].replace("\\", "/"))
+                for art in cand_asset.get("generatedArtifacts") or []:
+                    if isinstance(art, dict) and isinstance(art.get("relPath"), str):
+                        cand_paths.add(art["relPath"].replace("\\", "/"))
+                op = cand_asset.get("outputPaths") if isinstance(cand_asset.get("outputPaths"), dict) else {}
+                for val in op.values():
+                    if isinstance(val, str):
+                        cand_paths.add(val.replace("\\", "/"))
+                    elif isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, str):
+                                cand_paths.add(item.replace("\\", "/"))
+                if rel_norm in cand_paths:
+                    asset_meta = cand_asset
+                    break
+        except Exception:
+            pass
 
     images = []
     for tp in target_paths:
@@ -752,9 +797,20 @@ def _handle_qa(args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if asset_meta is not None:
         data["assetId"] = asset_meta["assetId"]
         data["versionId"] = asset_meta["versionId"]
-        data["canIterateInPlace"] = True
-        if isinstance(asset_meta.get("spec"), dict) and isinstance(asset_meta["spec"].get("layers"), list):
-            data["layerNames"] = [str(ly.get("name") or "") for ly in asset_meta["spec"]["layers"] if isinstance(ly, dict)]
+        if asset_meta.get("title"):
+            data["title"] = str(asset_meta["title"])
+        if asset_meta.get("exportDir"):
+            data["exportDir"] = str(asset_meta["exportDir"])
+        spec_obj = asset_meta.get("spec") if isinstance(asset_meta.get("spec"), dict) else None
+        has_layers = bool(spec_obj and isinstance(spec_obj.get("layers"), list) and spec_obj["layers"])
+        data["canIterateInPlace"] = has_layers
+        if spec_obj is not None:
+            if isinstance(spec_obj.get("layers"), list):
+                data["layerNames"] = [str(ly.get("name") or "") for ly in spec_obj["layers"] if isinstance(ly, dict)]
+            if isinstance(spec_obj.get("frames"), list):
+                data["frameNames"] = [str(fr.get("name") or "") for fr in spec_obj["frames"] if isinstance(fr, dict)]
+            if isinstance(spec_obj.get("palette"), dict):
+                data["palette"] = copy.deepcopy(spec_obj["palette"])
     summary = f"2D 资产 QA {'通过' if qa_rep['passed'] else '未通过'}（{len(target_paths)} 文件，{len(qa_rep['errors'])} 错误，{len(qa_rep['warnings'])} 告警）。"
     return _ok(summary, data, mutated=False, verified=bool(qa_rep["passed"]), status="verified" if qa_rep["passed"] else "qa_failed", extra=data)
 
@@ -1027,6 +1083,8 @@ def _handle_render_spec_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             "iteratedInPlace": iterated,
             "canIterateInPlace": True,
             "layerNames": [ly["name"] for ly in spec["layers"]],
+            "frameNames": [fr["name"] for fr in spec["frames"]],
+            "paletteKeys": sorted((spec.get("palette") or {}).keys()),
             "exportDir": export_dir_rel,
             "pngPaths": png_rels,
             "previewPath": preview_rel,

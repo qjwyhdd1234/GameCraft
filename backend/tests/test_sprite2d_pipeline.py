@@ -21,6 +21,7 @@ from gas.engines.sprite2d import (  # noqa: E402
     build_autotile_tileset,
     build_tilemap_layout,
     key_background_border_connected,
+    normalize_pixelspec,
     resolve_engine_budget,
 )
 
@@ -223,6 +224,57 @@ class TestSprite2DPipeline(unittest.TestCase):
             self.assertEqual(cap["data"]["engineBudget"]["mainPackageBudgetBytes"], 4 * 1024 * 1024)
         rb = resolve_engine_budget("roblox", total_bytes=100_000, max_dimension=2048)
         self.assertTrue(any("1024px" in w for w in rb["warnings"]))
+
+    def test_frame_validation_alias_and_qa_path_reverse_metadata(self) -> None:
+        # 1) Unknown frame key rejected explicitly (never silently duplicates frames)
+        bad_spec = {
+            "title": "BadFrames",
+            "width": 16,
+            "height": 16,
+            "palette": {"a": "#2244aa"},
+            "layers": [{"name": "body", "ops": [{"op": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "a"}]}],
+            "frames": [{"name": "f0", "bogusKey": {"body": [1, 0]}}],
+        }
+        with self.assertRaises(ValueError) as ctx_err:
+            normalize_pixelspec(bad_spec)
+        self.assertIn("bogusKey", str(ctx_err.exception))
+
+        # 2) Unknown layer referenced in offsets rejected explicitly
+        typo_spec = {
+            **bad_spec,
+            "frames": [{"name": "f0", "offsets": {"bdy_typo": [1, 0]}}],
+        }
+        with self.assertRaises(ValueError) as typo_err:
+            normalize_pixelspec(typo_spec)
+        self.assertIn("bdy_typo", str(typo_err.exception))
+
+        # 3) layerOffsets alias accepted cleanly
+        alias_spec = normalize_pixelspec(
+            {
+                **bad_spec,
+                "frames": [
+                    {"name": "f0", "layerOffsets": {}},
+                    {"name": "f1", "layerOffsets": {"body": [1, 0]}},
+                ],
+            }
+        )
+        self.assertEqual(alias_spec["frames"][1]["offsets"], {"body": [1, 0]})
+
+        # 4) sprite.qa(path=...) reverse-matches managed asset and returns assetId/versionId/layerNames/frameNames/palette
+        example = sprite2d.DETAILED_SCHEMAS["sprite.render_spec"]["example"]
+        created = asyncio.run(sprite2d.invoke(None, "sprite.render_spec", example, self.ctx))
+        self.assertTrue(created["ok"], created)
+        self.assertEqual(created["data"]["frameNames"], ["idle_0", "idle_1"])
+        self.assertIn("plume", created["data"]["paletteKeys"])
+        sheet_rel = created["data"]["outputPaths"]["atlasPath"]
+        qa = asyncio.run(sprite2d.invoke(None, "sprite.qa", {"path": sheet_rel}, self.ctx))
+        self.assertTrue(qa["ok"], qa)
+        self.assertEqual(qa["data"]["assetId"], created["data"]["assetId"])
+        self.assertEqual(qa["data"]["versionId"], created["data"]["versionId"])
+        self.assertTrue(qa["data"]["canIterateInPlace"])
+        self.assertEqual(qa["data"]["layerNames"], ["body", "plume"])
+        self.assertEqual(qa["data"]["frameNames"], ["idle_0", "idle_1"])
+        self.assertEqual(qa["data"]["palette"]["plume"], "#e43b44")
 
 
 if __name__ == "__main__":
