@@ -89,6 +89,7 @@ webPreview 是当前工程的预览连接快照，不是验证证据。running �
 
 
 _PRESERVED_SUMMARY_KEYS = (
+    "reconciliation",
     "query",
     "fileVersions",
     "totalMatches",
@@ -448,7 +449,7 @@ def _compact_result_entry(entry):
               "startLine", "endLine", "totalLines", "lineCount", "charOffset",
               "nextStartLine", "eof", "artifactId", "sourceRevision", "artifactDigest",
               "verifiedLevel", "changedKeys", "nextCursor", "prevCursor", "hasMore", "hasOlder", "hasNewer",
-              "truncated", "reusedObservation", "mutated", "verified", "undoable",
+              "truncated", "reusedObservation", "mutated", "verified", "undoable", "reconciliation",
               "receiptSummary", "receiptState", "lastRun", "currentRunId", "targetKind",
               "totalEvents", "returnedCount", "pageStartSeq", "pageEndSeq", "direction",
               "conflictDiagnostics", "recoveryPlanId", "diffPreview", "preservedManualEdits",

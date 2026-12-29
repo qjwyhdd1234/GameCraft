@@ -410,9 +410,22 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             key = journal.reserve(rid, tool, op_fp, step, resource=resource)
             if key is None:
                 return write_continuity.blocked(tool, target, effect)
-            ctx["_recordWriteProof"] = lambda proof: journal.record_write_proof(key,proof)
+            ctx["_recordWriteProof"] = lambda proof: journal.record_write_proof(key, resource, proof)
         else:
             key = journal.reserve(rid, tool, op_fp, step)
+        stage_resources = {}
+        if tool == "project.commit_stage" and hasattr(journal, "claim_stage_resources"):
+
+            def claim_stage_paths(stage_id, paths):
+                targets = [(write_continuity.resource_key(ctx, "project.patch", {"path": path}), path)
+                           for path in paths]
+                blocked = journal.claim_stage_resources(key, stage_id, targets)
+                if not blocked:
+                    stage_resources.update((path, resource_id) for resource_id, path in targets)
+                return blocked
+
+            ctx["_claimStagePaths"] = claim_stage_paths
+            ctx["_recordStageProof"] = lambda path, proof: journal.record_write_proof(key, stage_resources[path], proof)
         ctx["callId"] = key
         ctx["operationKey"] = key
 
@@ -466,6 +479,8 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             }
             if tool == "web.export":
                 report["exportRequestFingerprint"] = base_fp
+            if stage_resources:
+                report["stageId"] = args["stageId"]
             if tool == "operation.undo":
                 report.pop("undoToken", None)
                 r = {k: v for k, v in r.items() if k not in ("undoToken", "_internalUndoToken", "candidateContent")}
@@ -586,6 +601,9 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             journal.mark(key, "unknown")
             raise
         finally:
+            if tool == "project.commit_stage":
+                ctx.pop("_claimStagePaths", None)
+                ctx.pop("_recordStageProof", None)
             if resource:
                 ctx.pop("_recordWriteProof", None)
             if prev_boundary_cb is None:
@@ -734,7 +752,9 @@ async def reconcile(agent, project, session, token):
                     existing_res = {}
                 if not isinstance(existing_res, dict):
                     existing_res = {}
-                stage_id = str(existing_res.get("stageId") or "").strip()
+                stage_id = existing_res.get("stageId", "")
+                if "stageId" in existing_res and (not isinstance(stage_id, str) or not stage_id):
+                    continue
                 reports = files.reconcile_pending_stage_journals(
                     ctx["dataDir"],
                     ctx["root"],
@@ -742,6 +762,8 @@ async def reconcile(agent, project, session, token):
                     session_id=session,
                     run_id=token,
                     stage_id=stage_id,
+                    operation_id=op["id"],
+                    fingerprint=op["fingerprint"],
                     engine_kind=str(ctx.get("engineKind") or "web"),
                 )
                 for rep in reports:
@@ -808,6 +830,8 @@ async def reconcile(agent, project, session, token):
                 state="partial",
             )
         ops_out = []
+        affected_files = set()
+        stage_conflicts = []
         for r in j.writes(token):
             item = {"id": r["id"], "tool": r["tool"], "state": r["state"]}
             if r.get("result"):
@@ -815,6 +839,12 @@ async def reconcile(agent, project, session, token):
                     res_data = json.loads(r["result"])
                 except (TypeError, ValueError):
                     res_data = None
+                # A repeated check must still expose terminal conflicts, without
+                # rerunning a rollback or emitting another recovery event.
+                if (r["tool"] == "project.commit_stage" and r["state"] in ("partial", "unknown")
+                        and isinstance(res_data, dict)):
+                    affected_files.update(p for p in res_data.get("affectedFiles") or [] if isinstance(p, str))
+                    stage_conflicts.extend(c for c in res_data.get("conflicts") or [] if isinstance(c, dict))
                 if isinstance(res_data, dict) and res_data.get("draftId"):
                     item["draftId"] = res_data.get("draftId")
                     item["draftVersionId"] = res_data.get("draftVersionId")
@@ -825,14 +855,23 @@ async def reconcile(agent, project, session, token):
             "runId": token,
             "operations": ops_out,
         }
+        # Include still-unmatched batches in the aggregate, not just successful
+        # recoveries. The HTTP endpoint consumes these flattened fields.
+        stage_states = {o["state"] for o in ops_out if o["tool"] == "project.commit_stage"}
+        unresolved = bool(stage_states & {"sent", "unknown", "rolling_back", "undoing"})
+        if unresolved or stage_states & {"partial", "rolled_back"}:
+            final_stage_state = "unknown" if unresolved else ("partial" if "partial" in stage_states else "rolled_back")
+            out.update(stageStatus=final_stage_state, retryable=unresolved,
+                       affectedFiles=sorted(affected_files), conflicts=stage_conflicts)
         if stage_reconcile:
             out["stageReconcile"] = stage_reconcile
             if hasattr(j, "update_run_recovery"):
-                final_stage_state = (
-                    "unknown"
-                    if any(r.get("state") == "unknown" for r in stage_reconcile)
-                    else ("partial" if any(r.get("state") == "partial" for r in stage_reconcile) else "rolled_back")
-                )
+                other_states = {o["state"] for o in ops_out if o["tool"] != "project.commit_stage"}
+                run_state = final_stage_state
+                if other_states & {"sent", "unknown", "undoing"}:
+                    run_state = "unknown"
+                elif run_state == "rolled_back" and ("verified" in stage_states or other_states & {"verified", "partial"}):
+                    run_state = "partial"
                 j.update_run_recovery(
                     token,
                     deliverable={
@@ -845,7 +884,7 @@ async def reconcile(agent, project, session, token):
                     },
                     session=session,
                     project=project,
-                    state=final_stage_state,
+                    state=run_state,
                 )
         if recovered_drafts:
             primary = recovered_drafts[0]

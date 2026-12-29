@@ -718,6 +718,20 @@ export interface TurnMetrics {
   processedTokens?: number | null;
   reportedTotalTokens?: number | null;
   totalTokensBasis?: string;
+  completeTotalTokens?: number | null;
+  usageByPurpose?: Partial<Record<"primary" | "compaction", {
+    requests: number;
+    totalTokens: number | null;
+    costUsd?: number | null;
+    cacheHitPct?: number | null;
+  }>>;
+  compaction?: {
+    background?: boolean;
+    mode?: string;
+    foregroundMs?: number;
+    modelMs?: number;
+    installed?: boolean;
+  };
   costStatus?: "estimated" | "rate_unknown" | "usage_incomplete" | "usage_inconsistent";
   cacheReadStatus?: "known" | "partial" | "unknown";
   cacheHitPct?: number | null;

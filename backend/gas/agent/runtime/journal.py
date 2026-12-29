@@ -238,7 +238,7 @@ class Journal:
                 fingerprint TEXT,state TEXT,result TEXT,sequence INTEGER,
                 UNIQUE(run,fingerprint));
               CREATE TABLE IF NOT EXISTS agent_write_fences(
-                resource TEXT PRIMARY KEY, operation TEXT UNIQUE NOT NULL REFERENCES agent_operations(id),
+                resource TEXT PRIMARY KEY, operation TEXT NOT NULL REFERENCES agent_operations(id),
                 proof TEXT);
               CREATE TABLE IF NOT EXISTS agent_pending_plans(
                 id TEXT PRIMARY KEY,session TEXT NOT NULL,project TEXT NOT NULL,
@@ -282,6 +282,22 @@ class Journal:
               CREATE INDEX IF NOT EXISTS agent_approvals_by_session
                 ON agent_approvals(session,project,state);
             """)
+            # The first local build used one operation per target and vice
+            # versa. A staged commit needs several targets for one operation.
+            # Serialize schema inspection too: two startup processes may race.
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("""
+                SELECT 1 FROM pragma_index_list('agent_write_fences') i
+                JOIN pragma_index_info(i.name) col
+                WHERE i."unique"=1 AND col.name='operation'
+            """).fetchone():
+                conn.execute("ALTER TABLE agent_write_fences RENAME TO previous_write_fences")
+                conn.execute("""CREATE TABLE agent_write_fences(
+                    resource TEXT PRIMARY KEY, operation TEXT NOT NULL REFERENCES agent_operations(id),
+                    proof TEXT)""")
+                conn.execute("INSERT INTO agent_write_fences SELECT resource,operation,proof FROM previous_write_fences")
+                conn.execute("DROP TABLE previous_write_fences")
+            conn.execute("CREATE INDEX IF NOT EXISTS agent_write_fences_by_op ON agent_write_fences(operation)")
             task_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(agent_tasks)").fetchall()
             }
@@ -289,6 +305,7 @@ class Journal:
                 conn.execute(
                     "ALTER TABLE agent_tasks ADD COLUMN background_summary_json TEXT NOT NULL DEFAULT ''"
                 )
+            conn.commit()
             # A killed writer may have committed remotely. Never replay on startup.
             for row in conn.execute("SELECT run,scope FROM agent_runs WHERE state='running'").fetchall():
                 try:
@@ -385,10 +402,25 @@ class Journal:
             if state not in ("sent", "prepared", "partial", "unknown", "undoing"):
                 c.execute("DELETE FROM agent_write_fences WHERE operation=?", (key,))
 
-    def record_write_proof(self, key, proof):
+    def claim_stage_resources(self, key, stage_id, targets):
+        # Resolve paths only from the validated manifest. Reserve the entire
+        # set atomically before creating directories or publishing any member.
         with self.connect() as c:
-            if not c.execute("UPDATE agent_write_fences SET proof=? WHERE operation=? AND proof IS NULL",
-                             (encode(proof),key)).rowcount:
+            if not c.execute("UPDATE agent_operations SET result=? WHERE id=? AND tool='project.commit_stage' "
+                             "AND state='sent' AND result IS NULL", (encode({"stageId": stage_id}), key)).rowcount:
+                raise ValueError("Missing or changed stage reservation")
+            for resource, path in targets:
+                if not c.execute("INSERT OR IGNORE INTO agent_write_fences(resource,operation) VALUES(?,?)",
+                                 (resource,key)).rowcount:
+                    c.rollback()
+                    return path
+        return None
+
+    def record_write_proof(self, key, resource, proof):
+        with self.connect() as c:
+            if not c.execute("UPDATE agent_write_fences SET proof=? "
+                             "WHERE operation=? AND resource=? AND proof IS NULL",
+                             (encode(proof), key, resource)).rowcount:
                 raise ValueError("Missing or changed write reservation")
 
     def pending_fence(self, resource):
@@ -409,7 +441,7 @@ class Journal:
             # Keep the original outcome and its authorization unchanged. Store
             # a separate observation, not a synthetic successful write/undo.
             c.execute("INSERT INTO agent_events(run,at,kind,data) SELECT run,?,?,? FROM agent_operations WHERE id=?",
-                      (time.time(),"write.reconciled",encode(dict(observation,operationId=key)),key))
+                      (time.time(), "write.reconciled", encode(dict(observation, operationId=key, resource=resource)), key))
             return True
 
     def record_progress(self, key, progress):
@@ -430,7 +462,7 @@ class Journal:
             c.execute("UPDATE agent_operations SET result=? WHERE id=?", (encode(current), key))
 
     def update_run_recovery(self, rid, *, deliverable, session, project, state="partial"):
-        """Persist recovered draft reference onto agent_runs.response so restart/replay surfaces it."""
+        """Persist recovery evidence for restart/replay without inventing a deliverable."""
         if not rid or not isinstance(deliverable, dict):
             return
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -444,7 +476,43 @@ class Journal:
                 data = {}
             if not isinstance(data, dict):
                 data = {}
-            if not data:
+            if deliverable.get("type") == "stage_reconcile":
+                # A file rollback is not a saved model draft. Keep any original
+                # messages and other operations' receipts, including real drafts.
+                data.update(stageReconcile=deliverable["stageReconcile"], stageStatus=deliverable["status"],
+                            mutationStatus=state, mutated=state != "rolled_back", ok=False)
+                summary = "批量写入中断，已回滚。" if state == "rolled_back" else "批量写入中断，仍有待核对的操作。"
+                receipt = data.get("operationReceipt")
+                if not isinstance(receipt, dict) or not receipt:
+                    receipt = dict(operationId=rid, turnId=rid, projectId=project, sessionId=session,
+                                   status=state, conversationStatus="partial", mutationStatus=state,
+                                   mutated=data["mutated"], goalCoverage="unlisted", operationVerified=False,
+                                   allGoalsVerified=False, verifiedCount=0, verifiedTargets=[], undoable=False,
+                                   undoKind="none", undoToken=None, createdAt=now_iso,
+                                   hostSummary=summary)
+                    data.update(runId=rid, status="partial", conversationStatus="partial", undoable=False,
+                                operationReceipt=receipt)
+                    data.setdefault("receipts", []).append(receipt)
+                    data.setdefault("reply", "")
+                # JSON round-tripping splits the aggregate receipt into copies.
+                # Update only this turn's aggregate, not other operations or prose.
+                copies = [receipt, *(data.get("receipts") or [])]
+                for obj in (data, data.get("assistantMessage"), data.get("systemMessage")):
+                    if not isinstance(obj, dict):
+                        continue
+                    meta = obj if obj is data else obj.get("meta")
+                    if not isinstance(meta, dict):
+                        continue
+                    copies.append(meta.get("operationReceipt"))
+                    workflow = meta.get("workflow")
+                    if isinstance(workflow, dict):
+                        workflow.update(mutationStatus=state, mutated=data["mutated"])
+                        copies.append(workflow.get("operationReceipt"))
+                for copy in copies:
+                    if (isinstance(copy, dict) and copy.get("turnId", rid) == rid
+                            and copy.get("operationId") == receipt.get("operationId")):
+                        copy.update(mutationStatus=state, mutated=data["mutated"], status=state, hostSummary=summary)
+            elif not data:
                 receipt = {
                     "operationId": deliverable.get("operationId") or rid,
                     "turnId": rid,

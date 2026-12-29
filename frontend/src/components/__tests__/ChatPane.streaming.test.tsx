@@ -111,6 +111,18 @@ describe("Inline activity in the conversation", () => {
     expect(text).toContain("含推理 2.33k");
   });
 
+  it("distinguishes a measured main request from an unmetered concurrent summary", () => {
+    const metrics = { provider:"cli_agy", totalTokens:510, totalTokensBasis:"partial",
+      usageByPurpose:{ primary:{requests:1,totalTokens:510}, compaction:{requests:1,totalTokens:null} },
+      compaction:{ background:true, mode:"extract", foregroundMs:125 } };
+    const view = renderLiveChatPane({sending:false,messages:[{id:"reply",role:"assistant",session_id:"sess_stream",
+      content:"完成",created_at:"",tool_events:[],pick_ids:[],meta:{metrics}}]});
+    const text = view.container.querySelector(".ag-telemetry")?.textContent;
+    expect(text).toContain("主请求 510");
+    expect(text).toContain("后台摘要用量未知");
+    expect(text).not.toContain("摘要 0");
+  });
+
   it("distinguishes incomplete cache reports from zero hits and missing prices", () => {
     const metrics={provider:"cli_agy",cacheReadStatus:"partial" as const,cacheHitPct:null,
       costStatus:"rate_unknown" as const,costUsd:null};

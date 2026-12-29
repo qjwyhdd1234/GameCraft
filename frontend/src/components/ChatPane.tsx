@@ -860,6 +860,9 @@ function modelSummary(metrics: TurnMetrics) {
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
   const attempts = Array.isArray(metrics.attempts) ? metrics.attempts.length : metrics.attempts;
   const isAgy = metrics.provider === "cli_agy";
+  const primaryUsage = metrics.usageByPurpose?.primary;
+  const summaryUsage = metrics.usageByPurpose?.compaction;
+  const summaryLabel = metrics.compaction?.background ? "后台摘要" : "摘要";
   const totalLabel = metrics.totalTokensBasis === "partial" ? "已知部分 "
     : metrics.totalTokensBasis === "mixed" ? "混合口径 "
     : metrics.totalTokensBasis === "inconsistent" ? "待核对 "
@@ -914,6 +917,13 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
           {metrics.cacheWriteTokens != null && metrics.cacheWriteTokens > 0 && " · 缓存写入 " + fmtTokens(metrics.cacheWriteTokens)}
           {metrics.outputTokens != null && " · 输出 " + fmtTokens(metrics.outputTokens)}
           {(metrics.thinkingTokens ?? 0) > 0 && (isAgy ? "（含推理 " : "（推理 ") + fmtTokens(metrics.thinkingTokens) + "）"}
+        </span>
+      )}
+      {summaryUsage && (
+        <span className="ag-tel-item mono" title="分项已包含在上方统计中。摘要提前结束时，服务商可能不返回完整用量。">
+          {primaryUsage?.totalTokens != null ? "主请求 " + fmtTokens(primaryUsage.totalTokens) : "主请求用量未知"}
+          {" · " + summaryLabel + (summaryUsage.totalTokens != null ? " " + fmtTokens(summaryUsage.totalTokens) : "用量未知")}
+          {metrics.compaction?.foregroundMs != null && " · 前台等待 " + metrics.compaction.foregroundMs + " ms"}
         </span>
       )}
       {metrics.durationSec != null && (
