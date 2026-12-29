@@ -97,11 +97,26 @@ class WorkbenchJourneys(unittest.IsolatedAsyncioTestCase):
     async def test_godot_move_does_not_enable_undo_in_other_session(self):
         await self.post("multi-engine/godot/fixture")
         path = "multi-engine/execute"
-        move = await self.post(path, engine="godot", utterance="把中间那盏灯往右移2米", sessionId="alpha")
+        # W1 AI-native redline: natural-language utterance rejected with 410
+        r_spoken = await self.client.post(path, json={"engine": "godot", "utterance": "把中间那盏灯往右移2米", "sessionId": "alpha"})
+        self.assertEqual(r_spoken.status_code, 410, r_spoken.text[:200])
+        self.assertEqual(r_spoken.json().get("code"), "AI_NATIVE_STRUCTURED_ONLY")
+
+        move = await self.post(
+            path,
+            engine="godot",
+            action="move",
+            objectId="lamp_mid",
+            delta=[2, 0, 0],
+            expectedPosition=[0, 0, 0],
+            sessionId="alpha",
+        )
         self.assertTrue(move["ok"], move)
-        self.assertFalse((await self.post(path, engine="godot", utterance="撤销刚才的移动", sessionId="beta"))["ok"])
-        self.assertTrue((await self.post(path, engine="godot", utterance="撤销刚才的移动", sessionId="alpha"))["ok"])
-        self.assertFalse((await self.post(path, engine="godot", utterance="上传到 Open Cloud"))["ok"])
+        self.assertFalse((await self.post(path, engine="godot", action="undo", objectId="lamp_mid", sessionId="beta"))["ok"])
+        self.assertTrue((await self.post(path, engine="godot", action="undo", objectId="lamp_mid", sessionId="alpha"))["ok"])
+        self.assertFalse(
+            (await self.post(path, engine="godot", action="select", objectId="lamp_mid", operation="open_cloud_upload"))["ok"]
+        )
 
     async def test_cards_preserve_project_boundaries_and_use_actual_touches(self):
         for key, value in [("a", "蓝色萤火"), ("b", "旧营地")]:
