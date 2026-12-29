@@ -123,7 +123,7 @@ describe("JarvisHoloOrb", () => {
     const svg = orb.querySelector("svg");
     expect(svg).not.toBeNull();
     expect(svg?.querySelectorAll("circle").length).toBeGreaterThanOrEqual(4);
-    expect(svg?.querySelectorAll("line").length).toBe(24);
+    expect(svg?.querySelectorAll("line").length).toBe(36);
   });
 
   it.each<JarvisOrbMode>(["booting", "idle", "speaking", "listening", "awake", "processing"])(
@@ -152,7 +152,7 @@ describe("JarvisHoloOrb", () => {
     const hero = screen.getByTestId("jarvis-holo-orb");
     expect(hero.style.width).toBe("220px");
     expect(hero.style.height).toBe("220px");
-    expect(hero.querySelectorAll("svg line").length).toBe(24);
+    expect(hero.querySelectorAll("svg line").length).toBe(36);
   });
 
   it("renders frames with a mocked 2D canvas context and cleans up animation frame on unmount", () => {

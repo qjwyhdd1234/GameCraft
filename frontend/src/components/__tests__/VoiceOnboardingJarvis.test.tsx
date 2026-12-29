@@ -112,7 +112,7 @@ describe("VoiceOnboarding J.A.R.V.I.S. holographic overhaul", () => {
 
     const preludeOrb = screen.getByTestId("jarvis-holo-orb");
     expect(preludeOrb.getAttribute("data-mode")).toBe("booting");
-    expect(preludeOrb.getAttribute("data-size")).toBe("160");
+    expect(preludeOrb.getAttribute("data-size")).toBe("232");
     expect(chimeMock).toHaveBeenCalledWith("ignite");
     expect(prefetchMock).toHaveBeenCalled();
     expect(container.textContent).not.toMatch(/[🤖🎙✨🔊🔇]/);
@@ -125,7 +125,7 @@ describe("VoiceOnboarding J.A.R.V.I.S. holographic overhaul", () => {
 
     expect(screen.getByText("全息语音核心已在线")).toBeTruthy();
     const headerOrb = screen.getByTestId("jarvis-holo-orb");
-    expect(headerOrb.getAttribute("data-size")).toBe("96");
+    expect(headerOrb.getAttribute("data-size")).toBe("118");
     expect(container.textContent).not.toMatch(/[🤖🎙✨🔊🔇]/);
 
     // After gentle settle delay (~260ms), J.A.R.V.I.S. neural voice begins

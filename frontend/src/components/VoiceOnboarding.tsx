@@ -670,7 +670,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
         <div className="mc-onb-prelude" role="status" aria-live="polite">
           <JarvisHoloOrb
             mode="booting"
-            size={160}
+            size={232}
             energy={orbEnergy}
             ariaLabel="全息语音核心正在点火启动"
           />
@@ -699,7 +699,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
           <div className="mc-onb-orb-slot">
             <JarvisHoloOrb
               mode={orbMode}
-              size={96}
+              size={118}
               energy={orbEnergy}
               interactive={phase !== "models_gate"}
               onClick={() => {

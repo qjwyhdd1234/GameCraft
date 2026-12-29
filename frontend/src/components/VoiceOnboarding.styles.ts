@@ -105,7 +105,7 @@ export const VOICE_ONBOARDING_CSS = `
 }
 .mc-onb-orb-slot{
   flex-shrink:0;display:flex;align-items:center;justify-content:center;
-  width:96px;height:96px;
+  width:118px;height:118px;overflow:visible;
 }
 .mc-onb-header-meta{flex:1;min-width:0}
 .mc-onb-eyebrow{
