@@ -244,6 +244,8 @@ fi
   --hidden-import gas.engines.creation_flow \
   --hidden-import gas.engines.entity_inspector \
   --hidden-import gas.engines.forest \
+  --hidden-import gas.engines.run_stream_hub \
+  --hidden-import gas.engines.diagnostics_bundle \
   --hidden-import gas.agent.creator_workbench_tools \
   --hidden-import gas.agent.editor_tasks \
   --hidden-import gas.agent.model_strength \
@@ -262,7 +264,7 @@ if [[ -f "$PLIST" ]]; then
   /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$PLIST" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string GameCraft" "$PLIST"
-  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '0.10.14'))" 2>/dev/null || echo '0.10.14')"
+  APP_VER="$("$VENV_PY" -c "import json; print(json.load(open('$ROOT_DIR/version.json', encoding='utf-8')).get('version', '0.10.15'))" 2>/dev/null || echo '0.10.15')"
   APP_BUILD_VER="$("$VENV_PY" -c "
 import re, sys
 v = sys.argv[1].strip().lstrip('vV')
@@ -273,7 +275,7 @@ if m:
     print(f'{base}.{rev}' if rev else base)
 else:
     nums = re.findall(r'\d+', v)
-    print('.'.join(nums[:4]) if nums else '0.10.14')
+    print('.'.join(nums[:4]) if nums else '0.10.15')
 " "$APP_VER")"
   echo "  Info.plist 版本: CFBundleShortVersionString=$APP_VER | CFBundleVersion=$APP_BUILD_VER"
   /usr/libexec/PlistBuddy -c "Delete :CFBundleShortVersionString" "$PLIST" >/dev/null 2>&1 || true

@@ -153,7 +153,7 @@ TOOLS: list[tuple[str, str]] = [
     (
         "sprite.build_map_assets",
         "{kind:'autotile'|'parallax'|'layout',title,tileSize?:int,scheme?,materials?:obj,"
-        "width?:int,height?:int,layers?:arr,grid?:arr,exportFormats?:str[],outputDir?,assetId?,baseVersion?}",
+        "width?:int,height?:int,layers?:arr,grid?:int[][],exportFormats?:str[],outputDir?,assetId?,baseVersion?}",
     ),
     (
         "sprite.process_external",

@@ -325,7 +325,7 @@ describe("Stage 4 EnvironmentHealthPanel", () => {
 
   it("exports redacted diagnostics zip via POST, triggers Blob download, revokes URL, and toasts", async () => {
     const onToast = vi.fn();
-    const fakeBlob = new Blob(["PK\x03\x04zipdata"], { type: "application/zip" });
+    const fakeZipBytes = new TextEncoder().encode("PK\x03\x04zipdata");
     const createUrlSpy = vi.fn(() => "blob:http://localhost/diag-123");
     const revokeUrlSpy = vi.fn();
     const originalCreate = URL.createObjectURL;
@@ -343,7 +343,7 @@ describe("Stage 4 EnvironmentHealthPanel", () => {
         return makeJsonResponse(HEALTH_SAMPLE);
       }
       if (url === "/api/stage4/diagnostics/export") {
-        return new Response(fakeBlob, {
+        return new Response(fakeZipBytes, {
           status: 200,
           headers: {
             "Content-Type": "application/zip",

@@ -1,7 +1,7 @@
 {
-  "version": "0.10.14",
+  "version": "0.10.15",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
-  "publishedAt": "2026-12-29",
-  "notes": "GameCraft v0.10.14：全面升级 Agent 底层架构（Anthropic 3 断点滚动缓存、续传去重、clear_tool_uses 微压缩、Token 成本账本精准闭环、流式首字指标与批量域发现、跨会话长程进度续接、受控只读并发 Worker）；上线 AI 原生双模创意选项卡（QuestionCard / 原生 user.ask）与「推荐创意」；完善 2D 精灵（sprite2d）/纯 Python 音效（sfx2d）及外部 MCP 生图入库闭环；新增特性进度账本面板、外部 MCP 可视化管理与预设、小游戏 4MB 首包体检、内置 Godot 4 结构化引擎与 8 维度环境体检/脱敏诊断 ZIP 包；Golden Eval 门禁扩至 16 项。"
+  "publishedAt": "2026-12-30",
+  "notes": "GameCraft v0.10.15：全面完成双 AI 协作 Agent 核心架构加固与重磅语音体验升级——新增抗断线流式中枢（RunStreamHub + WS attach 无感重连续播与刷新续看）、沙盒命令实时流式输出（exec_output）、一等 Godot 4 工程创建与安全撤销、native_loop 多模态/审批暂停/上下文溢出自动压缩重试全量拉齐、只读工具并发池正式接入与 project.patch 行号锚定零重读补丁；重构 Codex 风格 Agent 排版输出与字体层级；全新升级电影级 7 层 Three.js GLSL J.A.R.V.I.S. 橙金色 3D 全息球体、全息序幕语音引导、沉稳管家全息男声（Web Audio DSP + 5 档试听）与「贾维」100% 双通高召回语音唤醒。"
 }

@@ -4,6 +4,25 @@ All notable changes to **GameCraft** are documented here.
 
 > **Version numbering note**: Earlier releases used `v1.0.x` (up to `v1.0.9` during the Dreamcraft → GameCraft rebrand). Starting with `v0.10`, release numbering was normalized to `0.x` to accurately reflect active pre-1.0 development.
 
+## [0.10.15] - 2026-12-30
+
+### Added
+- **Agent 核心运行时全面加固（Claude Code / Codex 架构对标）**：
+  - 新增会话级抗断线流式中枢 `RunStreamHub`、`GET /api/chat/sessions/{id}/active-run` 与 WebSocket `attach`/`stream_attached` 无感重连续播协议，瞬时断线或页面刷新不再中断后台任务或误判 `unknown`。
+  - 沙盒命令执行器支持实时增量 stdout/stderr 管道流式推送（`exec_output`）与 `godot4` 允许列表；`project.patch` 新增行号锚定编辑（CAS 保护）与失配附近带行号上下文诊断。
+  - `native_loop.py` 彻底拉齐多模态视觉附件透传、`awaiting_approval` 暂停/恢复、上下文溢出自动压缩 + 会话重建重试，以及 `budget_report` / `suggestedEngine`。
+  - 闭合 `operation.undo` 的 Godot 4 撤销链路，并将 `ReadOnlyWorkerPool` 正式接入双循环只读批次并发调度；前端新增一等 **Godot 4** 工程创建入口与视口支持。
+- **Agent 排版与阅读体验重构**：统一语义时间线 `AgentTimeline` 与 3 层对话布局，修复 Vite CSS 级联顺序、macOS 字体抗锯齿、标题对比度与旧式 `【...】` 段落升级，支持 `+N -M` 文件 Diff 徽章。
+- **电影级 J.A.R.V.I.S. 全息语音与唤醒体验**：
+  - 采用 7 层 Three.js + 自定义 GLSL 着色器打造橙金色 3D 全息投影球体（熔金核心、5 层球面数据弧带、正交电路导管、2,600 粒子声波星云、96 柱 3D 音频均衡环与电影横向眩光），取代原 Emoji 图标并加入全息点火序幕过渡。
+  - 默认升级为沉稳全息管家男声（`zh-CN-YunyangNeural` 调音 + Web Audio 全息声学 DSP 滤镜 + 5 档音色试听 + 后端 32 条 LRU 缓存），支持设置页随时重播引导。
+  - 升级「贾维」本地唤醒与引导识别（短词 160ms 静音上下文填充、`language="zh"` 双通复核、SenseVoice 混码修复与自适应抗混叠 VAD），6 种男女音色 36 条实测召回率达 100%。
+
+### Fixed
+- 修复 `Stage4GodotAndHealth.test.tsx` 在 Node 22 CI 环境下向 `Response` 传入 jsdom `Blob` 触发 `object.stream is not a function` 的跨平台测试失败。
+- 修复 `workspace_exec/runner.py` 在 Windows 下引用仅 POSIX 存在的 `signal.SIGKILL` 隐患。
+- 修复 `sprite.build_map_assets` 精简 Schema 遗失 `grid?:int[][]` 嵌套整数数组类型与 `黑甲为主色` 唤醒词防误触边界。
+
 ## [0.10.14] - 2026-12-29
 
 ### Added

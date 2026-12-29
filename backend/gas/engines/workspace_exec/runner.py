@@ -239,8 +239,8 @@ def _truncate_text(raw: bytes, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool
 
 def _kill_process(proc: asyncio.subprocess.Process, *, hard: bool) -> None:
     """Terminate or kill a subprocess (and its process group on POSIX when available)."""
-    sig = signal.SIGKILL if hard else signal.SIGTERM
     if os.name != "nt" and proc.pid:
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM) if hard else signal.SIGTERM
         try:
             os.killpg(proc.pid, sig)
             return

@@ -14,7 +14,7 @@ import httpx
 from .config import McpServerConfig, collect_secret_values, redact_secrets_in_text
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
-CLIENT_INFO = {"name": "GameCraft", "version": "0.10.14"}
+CLIENT_INFO = {"name": "GameCraft", "version": "0.10.15"}
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _MAX_STDIO_LINE_BYTES = 8 * 1024 * 1024  # 8 MiB ceiling for single JSON-RPC line

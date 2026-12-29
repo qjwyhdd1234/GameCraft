@@ -370,6 +370,8 @@ jobs:
             "--hidden-import", "gas.engines.procedural_tree",
             "--hidden-import", "gas.engines.entity_inspector",
             "--hidden-import", "gas.engines.forest",
+            "--hidden-import", "gas.engines.run_stream_hub",
+            "--hidden-import", "gas.engines.diagnostics_bundle",
             "--hidden-import", "gas.agent.creator_workbench_tools",
             "--hidden-import", "gas.agent.editor_tasks",
             "--hidden-import", "gas.agent.model_strength",

@@ -227,14 +227,14 @@ class TestGitCodeUpdater(unittest.TestCase):
         py = tomllib.loads((root / "backend" / "pyproject.toml").read_text(encoding="utf-8"))
 
         ver = vj["version"]
-        self.assertEqual(ver, "0.10.14")
+        self.assertEqual(ver, "0.10.15")
         self.assertEqual(__version__, ver)
         self.assertEqual(fe["version"], ver)
         self.assertEqual(el["version"], ver)
         py_ver = py["project"]["version"]
         self.assertEqual(Version(py_ver), Version(ver))
-        self.assertEqual(py_ver, "0.10.14")
-        self.assertTrue(Version("0.10.13") < Version(py_ver) < Version("0.10.15"))
+        self.assertEqual(py_ver, "0.10.15")
+        self.assertTrue(Version("0.10.14") < Version(py_ver) < Version("0.10.16"))
 
 
 if __name__ == "__main__":
