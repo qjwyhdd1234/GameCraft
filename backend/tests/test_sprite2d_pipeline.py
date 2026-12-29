@@ -211,9 +211,16 @@ class TestSprite2DPipeline(unittest.TestCase):
         self.assertFalse(r_bad["ok"])
         self.assertEqual(r_bad["code"], "INVALID_IMAGE")
 
-        # Engine budget checks
-        wx = resolve_engine_budget("wechat_minigame", total_bytes=600_000, max_dimension=2048)
-        self.assertTrue(wx["warnings"])
+        # Engine budget checks (both legacy names and canonical g0_contracts mini_wx / mini_tt)
+        for kind in ("wechat_minigame", "douyin_minigame", "mini_wx", "mini_tt"):
+            mb = resolve_engine_budget(kind, total_bytes=600_000, max_dimension=2048)
+            self.assertEqual(mb["engineKind"], kind)
+            self.assertEqual(mb["mainPackageBudgetBytes"], 4 * 1024 * 1024)
+            self.assertGreater(mb["mainPackageBudgetPct"], 0.0)
+            self.assertTrue(mb["warnings"])
+            cap = asyncio.run(sprite2d.invoke(None, "sprite.capabilities", {}, {**self.ctx, "engineKind": kind}))
+            self.assertTrue(cap["ok"])
+            self.assertEqual(cap["data"]["engineBudget"]["mainPackageBudgetBytes"], 4 * 1024 * 1024)
         rb = resolve_engine_budget("roblox", total_bytes=100_000, max_dimension=2048)
         self.assertTrue(any("1024px" in w for w in rb["warnings"]))
 

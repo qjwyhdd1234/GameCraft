@@ -501,6 +501,69 @@ class TestLocalEffectRuntime(unittest.TestCase):
             self.assertFalse(conflict["ok"])
             self.assertEqual(conflict["code"], "VERSION_CONFLICT")
 
+            # baseVersion alias works identically to expectedVersion on patch_layer & timeline
+            v_cur = created["data"]["versionId"]
+            stale_alias = asyncio.run(
+                effect.invoke(
+                    None,
+                    "effect.patch_layer",
+                    {"vfxId": "ver_vfx", "layerId": "l1", "baseVersion": "stale_v", "params": {"rate": 18}},
+                    ctx_a,
+                )
+            )
+            self.assertFalse(stale_alias["ok"])
+            self.assertEqual(stale_alias["code"], "VERSION_CONFLICT")
+
+            conflicting_guards = asyncio.run(
+                effect.invoke(
+                    None,
+                    "effect.patch_layer",
+                    {
+                        "vfxId": "ver_vfx",
+                        "layerId": "l1",
+                        "expectedVersion": v_cur,
+                        "baseVersion": "other_v",
+                        "params": {"rate": 18},
+                    },
+                    ctx_a,
+                )
+            )
+            self.assertFalse(conflicting_guards["ok"])
+            self.assertEqual(conflicting_guards["code"], "INVALID_ARGUMENT")
+
+            ok_patch = asyncio.run(
+                effect.invoke(
+                    None,
+                    "effect.patch_layer",
+                    {"vfxId": "ver_vfx", "layerId": "l1", "baseVersion": v_cur, "params": {"rate": 16}},
+                    ctx_a,
+                )
+            )
+            self.assertTrue(ok_patch["ok"], ok_patch)
+            v_after_patch = ok_patch["data"]["versionId"]
+
+            stale_tl = asyncio.run(
+                effect.invoke(
+                    None,
+                    "effect.timeline",
+                    {"vfxId": "ver_vfx", "baseVersion": v_cur, "durationSec": 3.5},
+                    ctx_a,
+                )
+            )
+            self.assertFalse(stale_tl["ok"])
+            self.assertEqual(stale_tl["code"], "VERSION_CONFLICT")
+
+            ok_tl = asyncio.run(
+                effect.invoke(
+                    None,
+                    "effect.timeline",
+                    {"vfxId": "ver_vfx", "baseVersion": v_after_patch, "durationSec": 3.5},
+                    ctx_a,
+                )
+            )
+            self.assertTrue(ok_tl["ok"], ok_tl)
+            self.assertEqual(ok_tl["data"]["timeline"]["durationSec"], 3.5)
+
     def test_contract_exports(self) -> None:
         expected = {"effect.list", "effect.inspect", "effect.create", "effect.patch_layer", "effect.timeline", "effect.preview"}
         self.assertEqual({n for n, _ in effect.TOOLS}, expected)

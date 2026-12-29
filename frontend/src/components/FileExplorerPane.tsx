@@ -16,6 +16,8 @@ import {
 import { api } from "../api";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import type { FileReadResult, WorkspaceFile } from "../types";
+import { parentDirOf } from "../utils/spritePreview";
+import { ImagePreviewStage } from "./ImagePreviewStage";
 
 interface Props {
   projectId: string;
@@ -325,13 +327,17 @@ export const FileExplorerPane: React.FC<Props> = ({
             )}
 
             {selectedKind === "image" && (
-              <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 20, background: "var(--bg-stage)", overflow: "auto" }}>
-                <img
-                  src={api.rawFileUrl(selectedPath, projectId)}
-                  alt={fileName}
-                  style={{ maxWidth: "100%", maxHeight: "100%", borderRadius: 6, border: "1px solid var(--border)" }}
-                />
-              </div>
+              <ImagePreviewStage
+                imagePath={selectedPath}
+                imageUrl={api.rawFileUrl(selectedPath, projectId)}
+                projectId={projectId}
+                alt={fileName}
+                siblingFiles={
+                  !loadingDir && cwd === parentDirOf(selectedPath)
+                    ? items.filter((it) => !it.isDir).map((it) => it.name)
+                    : undefined
+                }
+              />
             )}
 
             {selectedKind === "glb" && (

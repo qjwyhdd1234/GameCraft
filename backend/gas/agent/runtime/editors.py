@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any
 
 from .. import editor_tasks as tasks
@@ -555,7 +556,10 @@ class _Call:
 
     @property
     def store(self):
-        return workbench_service(AssetWorkbenchManager, self.ctx["dataDir"])
+        mgr = workbench_service(AssetWorkbenchManager, self.ctx["dataDir"])
+        if hasattr(mgr, "reload_state"):
+            mgr.reload_state()
+        return mgr
 
     async def snapshot(self, editor):
         self.check()
@@ -1012,10 +1016,50 @@ class _Call:
             next_cursor = f"mp1:{d_id}:{v_id}:{next_off}" if has_more else None
             return page, total, has_more, next_cursor
 
-        def _meta_fields(obj: dict) -> dict:
+        def _enrich_mesh_source(raw_ms: dict, *, is_historical: bool = False) -> dict:
+            ms = copy.deepcopy(raw_ms)
+            prim_names: list[str] = []
+            if isinstance(ms.get("primitiveNames"), list):
+                prim_names = [str(n).strip() for n in ms["primitiveNames"] if isinstance(n, str) and n.strip()]
+            recipe_rel = str(ms.get("recipePath") or "").strip()
+            raw_root = self.ctx.get("projectRoot") or self.ctx.get("root")
+            recipe_readable = False
+            if recipe_rel and raw_root:
+                try:
+                    rel_path = Path(recipe_rel)
+                    if not rel_path.is_absolute():
+                        root_res = Path(str(raw_root)).resolve()
+                        cand = (root_res / rel_path).resolve()
+                        if cand.is_relative_to(root_res) and cand.is_file():
+                            recipe_obj = json.loads(cand.read_text(encoding="utf-8"))
+                            if isinstance(recipe_obj, dict):
+                                r_prims = recipe_obj.get("primitives")
+                                if isinstance(r_prims, list):
+                                    extracted = [
+                                        str(p.get("name") or "").strip()
+                                        for p in r_prims
+                                        if isinstance(p, dict) and str(p.get("name") or "").strip()
+                                    ]
+                                    if extracted:
+                                        prim_names = extracted
+                                        recipe_readable = True
+                except (OSError, ValueError, TypeError):
+                    pass
+            if raw_root:
+                can_iterate = bool(not is_historical and not ms.get("geometryStale") and recipe_readable)
+            else:
+                can_iterate = bool(
+                    not is_historical and not ms.get("geometryStale") and bool(recipe_rel) and bool(prim_names)
+                )
+            ms["canIterateInPlace"] = can_iterate
+            if prim_names:
+                ms["primitiveNames"] = prim_names
+            return ms
+
+        def _meta_fields(obj: dict, *, is_historical: bool = False) -> dict:
             mats = obj.get("materials") if isinstance(obj.get("materials"), dict) else {}
             rig_obj = obj.get("rig") if isinstance(obj.get("rig"), dict) else {}
-            return {
+            out: dict[str, Any] = {
                 "materials": mats,
                 "materialRefs": sorted(mats.keys()),
                 "rig": rig_obj,
@@ -1025,8 +1069,14 @@ class _Call:
                     "socketCount": len(rig_obj.get("sockets") or obj.get("vfxSockets") or []),
                 },
                 **({"toonProfile": obj["toonProfile"]} if isinstance(obj.get("toonProfile"), dict) else {}),
-                **({"meshSource": obj["meshSource"]} if isinstance(obj.get("meshSource"), dict) else {}),
             }
+            if isinstance(obj.get("meshSource"), dict):
+                ms_enriched = _enrich_mesh_source(obj["meshSource"], is_historical=is_historical)
+                out["meshSource"] = ms_enriched
+                out["canIterateInPlace"] = bool(ms_enriched.get("canIterateInPlace"))
+                if isinstance(ms_enriched.get("primitiveNames"), list):
+                    out["primitiveNames"] = list(ms_enriched["primitiveNames"])
+            return out
 
         if req_version is not None and req_version != current["versionId"]:
             hist = self.store.get_draft_version(draft_id, req_version)
@@ -1058,7 +1108,7 @@ class _Call:
                 "previewRendered": False,
                 "studioApplied": False,
                 "studioPlacementPreflight": hist["studioPlacementPreflight"],
-                **_meta_fields(hist_state),
+                **_meta_fields(hist_state, is_historical=True),
             }
             res = _result(f"已只读读取历史版本 {hist['versionId']}。", data)
             if next_cursor:

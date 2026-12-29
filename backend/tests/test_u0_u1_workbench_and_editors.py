@@ -708,6 +708,119 @@ class TestU0U1WorkbenchAndEditors(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(del_ok["ok"])
             self.assertIsNone(vmgr_http.get_preset(vid, project_id="proj_a"))
 
+    async def test_model_inspect_exposes_inplace_mesh_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            data = proj / ".gamecraft"
+            recipe_dir = data / "assets" / "mesh_demo"
+            recipe_dir.mkdir(parents=True, exist_ok=True)
+            recipe_rel = ".gamecraft/assets/mesh_demo/recipe.json"
+            (proj / recipe_rel).write_text(
+                json.dumps(
+                    {
+                        "primitives": [
+                            {"name": "blade", "shape": "box"},
+                            {"name": "guard", "shape": "box"},
+                            {"name": "grip", "shape": "cylinder"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Out-of-scope file to confirm containment
+            outside = root / "outside_recipe.json"
+            outside.write_text(json.dumps({"primitives": [{"name": "secret"}]}), encoding="utf-8")
+
+            mgr = AssetWorkbenchManager(data)
+            draft = mgr.create_asset_draft(
+                name="SwordMesh",
+                category="weapons",
+                parts=[_part(0), _part(1)],
+                dimensions=[1.0, 2.0, 0.3],
+                color_hex="#AABBCC",
+                project_id="proj_a",
+                mesh_source={
+                    "backend": "sculta",
+                    "glbPath": ".gamecraft/assets/mesh_demo/model.glb",
+                    "recipePath": recipe_rel,
+                    "geometryStale": False,
+                },
+            )
+            ctx = {
+                "projectId": "proj_a",
+                "sessionId": "s1",
+                "runId": "r_insp_mesh",
+                "turnId": "r_insp_mesh",
+                "callId": "c_insp_mesh",
+                "engineKind": "roblox",
+                "mode": "agent",
+                "projectRoot": str(proj),
+                "dataDir": data,
+                "context_ok": lambda: True,
+            }
+
+            # 1) Active tip with valid in-scope recipe -> canIterateInPlace=True + primitiveNames
+            res = await editors.invoke(None, "model.inspect", {"draftId": draft["draftId"]}, ctx)
+            self.assertTrue(res["ok"], res)
+            d = res["data"]
+            self.assertTrue(d.get("canIterateInPlace"))
+            self.assertEqual(d.get("primitiveNames"), ["blade", "guard", "grip"])
+            self.assertTrue(d["meshSource"].get("canIterateInPlace"))
+            self.assertEqual(d["meshSource"].get("primitiveNames"), ["blade", "guard", "grip"])
+
+            # 2) Historical snapshot must never claim canIterateInPlace=True
+            v1 = draft["versionId"]
+            saved_v2 = mgr.save_version(
+                draft["draftId"],
+                parts=[_part(0), _part(1), _part(2)],
+                expected_version_id=v1,
+            )
+            self.assertTrue(saved_v2["ok"], saved_v2)
+            hist_res = await editors.invoke(
+                None, "model.inspect", {"draftId": draft["draftId"], "versionId": v1}, ctx
+            )
+            self.assertTrue(hist_res["ok"], hist_res)
+            self.assertFalse(hist_res["data"].get("canIterateInPlace"))
+            self.assertFalse(hist_res["data"]["meshSource"].get("canIterateInPlace"))
+
+            # 3) Geometry-stale or path-escape meshSource -> canIterateInPlace=False, never reads outside
+            stale_draft = mgr.create_asset_draft(
+                name="StaleMesh",
+                category="weapons",
+                parts=[_part(0), _part(1)],
+                dimensions=[1.0, 2.0, 0.3],
+                color_hex="#AABBCC",
+                project_id="proj_a",
+                mesh_source={
+                    "backend": "sculta",
+                    "recipePath": recipe_rel,
+                    "geometryStale": True,
+                },
+            )
+            stale_res = await editors.invoke(None, "model.inspect", {"draftId": stale_draft["draftId"]}, ctx)
+            self.assertTrue(stale_res["ok"], stale_res)
+            self.assertFalse(stale_res["data"].get("canIterateInPlace"))
+            self.assertFalse(stale_res["data"]["meshSource"].get("canIterateInPlace"))
+
+            escape_draft = mgr.create_asset_draft(
+                name="EscapeMesh",
+                category="weapons",
+                parts=[_part(0), _part(1)],
+                dimensions=[1.0, 2.0, 0.3],
+                color_hex="#AABBCC",
+                project_id="proj_a",
+                mesh_source={
+                    "backend": "sculta",
+                    "recipePath": "../outside_recipe.json",
+                    "geometryStale": False,
+                },
+            )
+            esc_res = await editors.invoke(None, "model.inspect", {"draftId": escape_draft["draftId"]}, ctx)
+            self.assertTrue(esc_res["ok"], esc_res)
+            self.assertFalse(esc_res["data"].get("canIterateInPlace"))
+            self.assertNotIn("primitiveNames", esc_res["data"])
+
 
 if __name__ == "__main__":
     unittest.main()
