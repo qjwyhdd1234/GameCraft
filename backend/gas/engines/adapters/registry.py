@@ -93,6 +93,8 @@ class EngineRegistry:
         return {"ok": True, "activeEngine": eid, "manifest": self._adapters[eid].voice_manifest()}
 
     def voice_capabilities_catalog(self) -> dict[str, Any]:
+        from .capability_manifest import build_all_engine_manifests
+
         active = self.get_active()
         engines: dict[str, Any] = {}
         for eid, ad in list(self._adapters.items()):
@@ -100,9 +102,20 @@ class EngineRegistry:
                 engines[eid] = ad.voice_manifest()
             except Exception as exc:
                 self._disabled[eid] = {"engineId": eid, "status": "disabled", "errors": [str(exc)]}
+        rbx_status = (engines.get("roblox") or {}).get("status") or {}
+        rbx_connected = bool(rbx_status.get("connected"))
+        active_id = active.engine_id if active else self.active_engine_id
+        manifests = build_all_engine_manifests(
+            active_engine=active_id or "roblox",
+            roblox_configured="roblox" in self._adapters,
+            roblox_connected=rbx_connected,
+            roblox_mode="Edit" if rbx_connected else "Disconnected",
+        )
         return {
             "activeEngine": active.engine_id if active else None,
             "activeCapabilities": (engines.get(active.engine_id, {}) or {}).get("capabilities", {}) if active else {},
+            "activeManifest": manifests.get(active_id or "roblox"),
+            "manifests": manifests,
             "engines": engines,
             "disabledEngines": dict(self._disabled),
         }

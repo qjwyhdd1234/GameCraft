@@ -339,10 +339,20 @@ class MultiEngineCommandRouter:
         return path
 
     def capabilities(self) -> Dict[str, Any]:
+        from .adapters.capability_manifest import build_all_engine_manifests
+
+        manifests = build_all_engine_manifests(
+            active_engine="roblox" if self.roblox is not None else "godot",
+            roblox_configured=self.roblox is not None,
+            roblox_connected=False,
+            roblox_mode="Disconnected",
+            godot_scene_path=self.godot.scene_path,
+        )
         return {
             "ok": True,
             "parityClaim": False,
             "engines": copy.deepcopy(ENGINE_CAPABILITIES),
+            "manifests": manifests,
             "adapters": {
                 "roblox": {
                     "configured": self.roblox is not None,
@@ -428,10 +438,21 @@ class MultiEngineCommandRouter:
             "reason": "" if scene_readable else ("unreadable_tscn" if scene_exists else "missing_tscn"),
             "note": "仅读写本地 .tscn 场景文件，无实时 Godot 编辑器视口连接，不记为实机支持。",
         }
+        from .adapters.capability_manifest import build_all_engine_manifests
+
+        manifests = build_all_engine_manifests(
+            active_engine="roblox" if roblox_status["connected"] else "godot",
+            roblox_configured=self.roblox is not None,
+            roblox_connected=bool(roblox_status["connected"]),
+            roblox_mode=str(roblox_status.get("mode") or ("Edit" if roblox_status["connected"] else "Disconnected")),
+            roblox_reason=str(roblox_status.get("reason") or ""),
+            godot_scene_path=self.godot.scene_path,
+        )
         return {
             "ok": True,
             "parityClaim": False,
             "adapters": {"roblox": roblox_status, "godot": godot_status},
+            "manifests": manifests,
             "engines": copy.deepcopy(ENGINE_CAPABILITIES),
         }
 

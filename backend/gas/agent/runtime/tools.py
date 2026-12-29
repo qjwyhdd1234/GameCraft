@@ -393,6 +393,7 @@ def _public_entry(entry: dict[str, Any], *, include_detailed: bool = False) -> d
 def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: bool = True) -> dict[str, Any]:
     """Return a clean JSON snapshot of the runtime's real capability catalog."""
     from . import authz
+    from ...engines.adapters.capability_manifest import manifests_from_runtime_ctx
 
     items = [_public_entry(e) for e in catalog(ctx, include_unavailable=include_unavailable)]
     available = [e for e in items if e["available"]]
@@ -401,6 +402,7 @@ def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: b
     for e in available:
         grp = e["group"]
         groups[grp] = groups.get(grp, 0) + 1
+    active_manifest, all_manifests = manifests_from_runtime_ctx(ctx)
     return {
         "ok": True,
         "source": "agent_runtime",
@@ -413,6 +415,8 @@ def runtime_capabilities_snapshot(ctx: dict[str, Any], *, include_unavailable: b
         "worker": bool(ctx.get("worker")),
         "allowStudio": bool(ctx.get("allowStudio", True)) if normalize_engine_kind(ctx.get("engineKind") or "roblox") == "roblox" else False,
         "studioBound": bool(normalize_engine_kind(ctx.get("engineKind") or "roblox") == "roblox" and ctx.get("allowStudio") and ctx.get("studioId")),
+        "engineManifest": active_manifest,
+        "engineManifests": all_manifests,
         "availableCount": len(available),
         "unavailableCount": len(unavailable),
         "groups": groups,
