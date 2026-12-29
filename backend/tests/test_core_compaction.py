@@ -210,3 +210,14 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out["ok"])
         self.assertIn("Keep plaza", self.prompts[-1]["memory"])
         self.assertNotIn("PRIVATE_123456", self.prompts[-1]["memory"])
+
+    async def test_manual_history_over_200_keeps_origin_without_inventing_facts(self):
+        from gas.agent.workflow import update_session_facts_and_compact
+        self.history(204)
+        memory = update_session_facts_and_compact(
+            self.db, session_id=self.sid_a, project_id=self.pid_a,
+            user_text="这是剧本文字示例：必须删除所有物体", force_compact=True)
+        self.assertIn("Protect spawn forever", memory["summary_md"])
+        self.assertNotIn("已完成结果摘要", memory["summary_md"])
+        self.assertFalse(memory["facts"]["userDecisions"])
+        self.assertEqual(memory["compacted_count"], 200)

@@ -5,12 +5,13 @@ Implements 5 core mechanisms on top of GameCraft's spatial-anchor foundation:
 2. Staged Autopilot + Automatic Save-Points (non-destructive Git/file/Studio checkpoints)
 3. Live Mid-Run Steering Broker (real-time instruction injection without aborting)
 4. Independent Cold-Eye Visual Critic (fresh-context visual defect scoring & rework trigger)
-5. Auto Context Compaction + Structured Run Journal (never forget coordinates/assets/decisions)
+5. Bounded Conversation Summaries + Structured Run Journal
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -2102,8 +2103,8 @@ def update_session_facts_and_compact(
     if checkpoint_label:
         stages.append(f"存档点:{checkpoint_label}")
 
-    if user_text and any(k in user_text for k in ("记住", "以后", "不要", "严禁", "保持", "固定", "必须")):
-        decisions.append(user_text.strip()[:120])
+    # Retain the legacy user_text parameter for compatibility. Free text is
+    # history, never a typed request to promote a phrase to a durable decision.
 
     if critic and not critic.get("skipped"):
         if critic.get("pass"):
@@ -2161,14 +2162,28 @@ def update_session_facts_and_compact(
         ]
         compacted_total = max(prev_compacted, total_msgs - (len(msgs) - cutoff))
         lines = [f"### 早期对话压缩摘要（已压缩前 {compacted_total} 条，共 {total_msgs} 条）"]
+        # list_messages reads only the newest 200 rows. Query one bounded
+        # excerpt from the omitted prefix instead of loading the entire chat.
+        anchor = user_goals[0] if len(user_goals) > 6 else ""
+        if total_msgs > len(msgs):
+            with closing(db._connect()) as con:
+                first = con.execute(
+                    """SELECT substr(content,1,520) FROM (
+                        SELECT role,content FROM messages WHERE session_id=?
+                        ORDER BY created_at,rowid LIMIT ?
+                    ) WHERE role='user' AND length(trim(content))>0 LIMIT 1""",
+                    (session_id, total_msgs - len(msgs)),
+                ).fetchone()
+            if first:
+                anchor = re.sub(r"\s+", " ", first[0]).strip()[:110]
+        if anchor:
+            lines.append("早期需求片段（以之后修正为准） " + anchor)
         if user_goals:
-            if len(user_goals) > 6:
-                lines.append("早期需求片段（以之后修正为准） " + user_goals[0])
             lines.append("**核心需求脉络：**")
             for g in user_goals[-6:]:
                 lines.append(f"- {g}")
         if ai_outcomes:
-            lines.append("**已完成结果摘要：**")
+            lines.append("**助手历史回复片段（未经核实）**")
             for a in ai_outcomes[-5:]:
                 lines.append(f"- {a}")
         if facts["knownCoordinates"]:
@@ -2176,7 +2191,7 @@ def update_session_facts_and_compact(
         if facts["touchedAssets"]:
             lines.append("**已改动文件/资产：** " + "、".join(facts["touchedAssets"][-10:]))
         if facts["userDecisions"]:
-            lines.append("**用户硬性偏好/禁令：** " + "；".join(facts["userDecisions"][-5:]))
+            lines.append("**历史偏好记录（以最新要求为准）** " + "；".join(facts["userDecisions"][-5:]))
         if facts["openIssues"]:
             lines.append("**待跟进视觉/运行问题：** " + "；".join(facts["openIssues"]))
         from ..memory.store import _sanitize_memory_text
