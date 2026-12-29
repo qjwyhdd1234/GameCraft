@@ -433,6 +433,13 @@ def summarize(r):
         for k in _PRESERVED_SUMMARY_KEYS:
             if k in result and result[k] is not None:
                 preserved[k] = result[k]
+        # Stage metadata is separate from file contents. Keep the whole bounded
+        # manifest when possible, without projecting arbitrary large lists.
+        if result.get("stageId"):
+            manifest = {k: result[k] for k in ("changes", "conflicts", "changedPaths")
+                        if isinstance(result.get(k), list)}
+            if len(encode(manifest)) <= 6000:
+                preserved.update(manifest)
         data_obj = result.get("data")
         if isinstance(data_obj, dict):
             preserved_data = {k: data_obj[k] for k in _PRESERVED_SUMMARY_KEYS if k in data_obj and data_obj[k] is not None}
@@ -769,6 +776,14 @@ def _safe_compact_prompt_tools(
             out[name] = text
         else:
             out[name] = text[: max_desc_chars - 1].rstrip(" ,;.") + "…"
+    # If the compact fallback grows, discard clipped prose before any argument
+    # signature. Full docs stay available via tools.describe; keep unit hints.
+    if sum(len(k) + len(v) + 6 for k, v in out.items()) > 8192:
+        for name, text in out.items():
+            if text.endswith("…"):
+                end = _find_balanced_brace_end(text)
+                if end >= 0 and end > 1:
+                    out[name] = text[:end + 1]
     return out
 
 

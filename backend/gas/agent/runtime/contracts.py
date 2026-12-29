@@ -94,6 +94,10 @@ def infer_operation_target(tool: str, args: dict | None = None, result: dict | N
     args = args if isinstance(args, dict) else {}
     result = result if isinstance(result, dict) else {}
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if tool.startswith("sprite."):
+        for src in (data, result, args):
+            if src.get("assetId"):
+                return normalize_target(str(src["assetId"]))
     for src in (result, data, args):
         for key in (
             "studioPath",
@@ -231,6 +235,9 @@ def infer_operation_effect(tool: str, args: dict | None = None) -> str:
     t = str(tool or "").strip().lower()
     if t == "operation.recover" and str((args or {}).get("mode", "")).strip().lower() == "preview":
         return "read"
+    if t.startswith("sprite.") or t == "model.reopen":
+        from .authz import operation_effect
+        return operation_effect(t)
     if t == "web.build":
         return "build"
     if t in ("web.export", "mini.export"):

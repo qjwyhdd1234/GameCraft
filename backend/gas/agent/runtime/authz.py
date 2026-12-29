@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import digest
+from . import sprite2d
+
+SPRITE_WRITES = frozenset(sprite2d.SCHEMAS) - sprite2d.READS
 
 READS: frozenset[str] = frozenset(
     (
@@ -60,10 +63,15 @@ READS: frozenset[str] = frozenset(
         "media.inspect_animation",
         "memory.query",
         "memory.continuity",
+        *sprite2d.READS,
     )
 )
 
 _EFFECTS: dict[str, str] = {
+    **sprite2d.EFFECTS,
+    # Opening the current draft changes the active preview, never the saved version.
+    "model.reopen": "open",
+    "operation.recover": "modify",
     "project.create": "create",
     "project.patch": "patch",
     "project.replace_file": "patch",
@@ -216,6 +224,9 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
         return str(args.get("action") or "output").strip()
     if tool.startswith("vfx."):
         return str(args.get("targetObjectId") or args.get("socketName") or args.get("vfxId") or args.get("undoToken") or "").strip()
+    if tool.startswith("sprite."):
+        return str(args.get("assetId") or args.get("path") or args.get("exportDir")
+                   or args.get("outputDir") or args.get("title") or "").strip()
     if tool.startswith("effect."):
         return str(args.get("vfxId") or "").strip()
     if tool.startswith("media."):
@@ -515,6 +526,8 @@ def authorize_operation(
         "project.stage",
         "project.commit_stage",
         "project.discard_stage",
+        *SPRITE_WRITES,
+        "operation.recover",
         "mesh.generate",
         "material.patch",
         "effect.create",

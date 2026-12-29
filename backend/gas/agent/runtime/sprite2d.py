@@ -204,7 +204,15 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "height": {"type": "integer", "required": False, "min": 4, "max": MAX_PIXELSPEC_SIZE, "default": 32},
             "scale": {"type": "integer", "required": False, "min": 1, "max": 8, "default": 1},
             "palette": {"type": "object", "required": False},
-            "layers": {"type": "array", "required": False, "maxItems": MAX_LAYERS},
+            "layers": {
+                "type": "array", "required": False, "maxItems": MAX_LAYERS,
+                "description": (
+                    "Each layer has a name and an ops array. Each drawing op has op and color "
+                    "(palette key or #RRGGBB). Rect/ellipse use x,y,w,h. Pixel uses x,y. "
+                    "Line uses x0,y0,x1,y1,width. Polygon uses points [[x,y],...]. "
+                    "Transparent canvas, integer coordinates, draw back to front."
+                ),
+            },
             "frames": {"type": "array", "required": False, "maxItems": MAX_FRAMES},
             "outline": {"type": "object", "required": False},
             "exportDir": {"type": "string", "required": False},
@@ -215,6 +223,13 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
             "layerPatches": {"type": "array", "required": False},
             "removeLayers": {"type": "array", "required": False},
             "addLayers": {"type": "array", "required": False},
+        },
+        "example": {
+            "title": "Marker", "width": 16, "height": 16,
+            "palette": {"ink": "#287ACC"},
+            "layers": [{"name": "mark", "ops": [
+                {"op": "ellipse", "x": 3, "y": 3, "w": 10, "h": 10, "color": "ink"},
+            ]}],
         },
         "forbiddenArgs": sorted(_FORBIDDEN_CODE_KEYS),
         "errorCodes": [

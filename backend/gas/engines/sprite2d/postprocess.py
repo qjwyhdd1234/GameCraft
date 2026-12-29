@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import cv2
 import numpy as np
 from PIL import Image
 
@@ -71,6 +70,9 @@ def key_background_border_connected(
     rgb = arr[:, :, :3].astype(np.int16)
     dist = np.max(np.abs(rgb - ref_rgb), axis=2)
     candidate_bg = ((dist <= tol) | (arr[:, :, 3] == 0)).astype(np.uint8)
+
+    # Keep application startup and tool discovery independent of OpenCV.
+    import cv2
 
     num_labels, labels = cv2.connectedComponents(candidate_bg, connectivity=4)
     if num_labels <= 1:

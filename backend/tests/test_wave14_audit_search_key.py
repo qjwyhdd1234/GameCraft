@@ -164,7 +164,10 @@ class TestWave141LoopCompactionLedgerAndDelivery(unittest.TestCase):
         compact = rtools.compact_prompt_tools(reg)
         self.assertIn("expect?:", compact["web.verify"])
         self.assertIn("batches", compact["model.create"])
-        self.assertLess(len(str(compact)), 6500)
+        # Keep the original catalog budget and measure the five new signatures separately.
+        base = {k: v for k, v in compact.items() if not k.startswith("sprite.")}
+        self.assertLess(len(str(base)), 6500)
+        self.assertLess(len(str(compact)) - len(str(base)), 1000)
 
     def test_goal_coverage_matches_verified_goal_ids_and_delivery_flags_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

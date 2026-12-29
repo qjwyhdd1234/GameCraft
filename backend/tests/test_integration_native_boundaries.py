@@ -12,7 +12,7 @@ from gas.agent.runtime.tool_bridge import ToolBridge, _result_from_dict
 from test_r5_r7_main_chain_runtime import _make_agent
 
 
-class RuntimeBoundary(unittest.IsolatedAsyncioTestCase):
+class RuntimeFixture:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -32,13 +32,15 @@ class RuntimeBoundary(unittest.IsolatedAsyncioTestCase):
         return ToolCallEnvelope(str(self.step), None, name, args, self.ctx["projectId"],
                                 self.ctx["sessionId"], "1", origin="model_native")
 
-    async def call(self, name, **args):
+    async def call(self, name, /, **args):
         call = self.envelope(name, args)
         return await self.bridge.execute(self.agent, self.ctx, call, step=self.step)
 
     def op(self, name):
         return next(row for row in self.agent.journal.writes(self.ctx["runId"]) if row["tool"] == name)
 
+
+class RuntimeBoundary(RuntimeFixture, unittest.IsolatedAsyncioTestCase):
     async def test_static_export_does_not_block_other_undo(self):
         (self.root / "src").mkdir(exist_ok=True)
         (self.root / "src/main.js").write_text("export function bootGame(port) { return 1; }")
@@ -102,9 +104,14 @@ class RuntimeBoundary(unittest.IsolatedAsyncioTestCase):
             view = _result_from_dict(self.envelope("project.stage", {}), raw).to_model_payload()
             self.assertNotIn("hidden", json.dumps(view))
             self.assertEqual({k: view["data"].get(k) for k in fields}, fields)
-            if n == 1:
-                self.assertEqual(view["data"]["changes"], [{"path":"a"}])
-                self.assertEqual(view["data"]["conflicts"], [])
+            self.assertEqual(view["data"]["changes"], [{"path":"a"}])
+            self.assertEqual(view["data"]["conflicts"], [])
+            self.assertEqual(view["data"]["changedPaths"], ["a"])
+        raw["changes"] = [{"path": "x" * 15000}]
+        data = _result_from_dict(self.envelope("project.stage_info", {}), raw).to_model_payload()["data"]
+        self.assertTrue(data["truncated"])
+        self.assertNotIn("changes", data)
+        self.assertEqual(data["stageId"], "st_a")
 
 
 class NativeShapes(unittest.TestCase):

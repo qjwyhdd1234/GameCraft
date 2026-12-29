@@ -1175,6 +1175,10 @@ async def undo_in_lock(
                 fn, name = vfx_entities.invoke, "entity.undo"
             elif op["tool"].startswith("project.") or op["tool"] == "operation.recover":
                 fn, name = files.invoke, "project.undo"
+            elif op["tool"] in authz.SPRITE_WRITES or (isinstance(key, str) and key.startswith("spriteundo:")):
+                from . import sprite2d
+
+                fn, name = sprite2d.invoke, "sprite.undo"
             elif op["tool"] in ("mesh.generate", "material.patch"):
                 from . import mesh as mesh_tools
 

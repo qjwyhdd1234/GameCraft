@@ -14,6 +14,7 @@ from . import (
     mini as mini_tools,
     operations,
     session_history,
+    sprite2d,
     playtest,
     scripts,
     tasks as task_tools,
@@ -77,9 +78,15 @@ READS = frozenset(
         "media.inspect_animation",
         "memory.query",
         "memory.continuity",
+        *sprite2d.READS,
     )
 )
 LABELS = {
+    **sprite2d.LABELS,
+    "model.inspect": "检查模型草稿与版本",
+    "model.list": "列出工程模型草稿",
+    "model.reopen": "打开模型草稿或历史快照",
+    "operation.recover": "预览或执行局部恢复",
     "scene.inspect": "读取实机对象",
     "scene.overview": "读取场景整体概览",
     "scene.probe": "探测地表与空间关系",
@@ -210,6 +217,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     editors_reason = "worker_forbidden" if is_worker else ""
     module_specs: list[tuple[Any, bool, str]] = [
         (project, True, ""),
+        (sprite2d, True, ""),
         (session_history, not is_worker and not ctx.get("memoryExplicitlyDisabled"),
          "worker_forbidden" if is_worker else "feature_disabled"),
         (evidence, True, ""),
@@ -289,6 +297,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                 tool_enabled = False
                 tool_reason = edit_reason
             elif is_worker and name in (
+                *authz.SPRITE_WRITES,
                 "memory.remember",
                 "memory.forget",
                 "project.stage",

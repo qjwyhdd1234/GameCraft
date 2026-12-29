@@ -83,8 +83,16 @@ def _infer_type_schema(type_hint: str) -> dict[str, Any]:
             kind = "number"  # coordinates, UVs and rotation vectors
         return {"type": "array", "items": {"type": kind}}
     hint = hint.split(" (", 1)[0].strip()
-    if "[]" in hint:
-        return {"type": "array", "items": _infer_type_schema(hint.split("|", 1)[0][:-2])}
+    # Pick the array representation when the same argument also accepts one object.
+    if hint.endswith("[]|object"):
+        hint = hint.removesuffix("|object")
+    if hint.endswith("[]"):
+        item = hint[:-2]
+        if item.startswith("(") and item.endswith(")"):
+            item = item[1:-1]
+        if item == "str|int":
+            item = "str"  # removeLayers also accepts a layer name
+        return {"type": "array", "items": _infer_type_schema(item)}
     if "|" in hint:
         opts = [o.strip().strip("'\"") for o in hint.split("|") if o.strip()]
         if opts and all(re.fullmatch(r"[A-Za-z0-9_.:/\-]+", o) for o in opts):
@@ -98,8 +106,8 @@ def _infer_type_schema(type_hint: str) -> dict[str, Any]:
         return {"type": "number"}
     if low in ("bool", "boolean", "true", "false"):
         return {"type": "boolean"}
-    if low in ("obj", "object") or hint in {
-        "Prim", "Patch", "Op", "Toon", "Layer", "Timeline", "Cue", "Part", "Edit", "Goal",
+    if low in ("obj", "object", "map") or hint in {
+        "Prim", "Patch", "Op", "Toon", "Layer", "Frame", "Timeline", "Cue", "Part", "Edit", "Goal",
     }:
         return {"type": "object"}
     if low in ("arr", "array"):
