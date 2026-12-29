@@ -181,6 +181,7 @@ def _module_for_name(name: str) -> str:
 def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[dict[str, Any]]:
     """Single source of truth for runtime tool definitions, availability, and handlers."""
     from . import authz, scene
+    from . import godot4
 
     is_worker = bool(ctx.get("worker"))
     ro = authz.is_read_only(ctx)
@@ -256,6 +257,8 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         ),
         (memory_tools, bool(memory_enabled), "" if memory_enabled else "feature_disabled"),
     ]
+    if engine_kind == "godot" or "godot" in (ctx.get("loadedDomains") or ()) or ctx.get("godotDomainEnabled") is True:
+        module_specs.append((godot4, True, ""))
     try:
         from . import mesh as _mesh_tools
 

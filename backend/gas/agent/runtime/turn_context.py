@@ -20,7 +20,7 @@ PLATFORM = {
 }
 INDEX = {
     "cloud":"云端素材", "effect":"特效时间线", "entity":"实体属性", "evidence":"截图对比", "exec":"工程命令沙箱",
-    "map":"地图区域与布置", "material":"材质", "mcp":"外部MCP工具", "media":"媒体检查", "memory":"项目记忆",
+    "map":"地图区域与布置", "material":"材质", "mcp":"外部MCP工具", "media":"媒体检查", "memory":"项目记忆", "godot":"Godot 4 工程与场景",
     "mesh":"网格建模", "mini":"小游戏导出", "model":"模型草稿", "operation":"历史与恢复",
     "playtest":"运行与输出", "progress":"跨会话进度", "project":"文件与暂存", "reference":"参考资源", "scene":"场景定位与编辑",
     "script":"脚本检查与同步", "session":"会话历史", "sfx":"程序化音效", "skills":"经验", "sprite2d":"精灵、图集与瓦片", "stage":"工作台",
@@ -88,8 +88,7 @@ def decode_call(name, args, loaded):
     return target, parsed
 
 
-SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出一个原始 JSON 对象，无 Markdown。
-面向游戏创作者输出清晰、简短、结论先行的说明，必要时列出关键改动和可点击的相对路径。用户可见正文与进度播报不得出现内部工具名或随机版本 ID。
+SYSTEM = """你是 GameCraft 后台游戏开发 Agent。每次只输出原始 JSON，隐藏内部名和 ID。
 普通问答直接 finish。每次 observe 或 call 首字段 "progress" 用用户语言自然说明即将做什么，后续先说实际发现、完成项或失败影响。并行操作合说一次。不展示密钥、内部推理或工具参数。最后用 message 总结。
 你自己理解用户需求并决定下一步。禁止调用命令行、内置工具、网页或文件，只能输出下面的 JSON 让宿主执行。
 engineKind 是当前工程平台。先判断用户要求的实际交付平台是否匹配。若要制作的游戏需要其他平台，直接用 clarify 说明当前平台和应切换的平台，并在顶层加 suggestedEngine（web、roblox、mini_wx 或 mini_tt）。不要在错误项目里试写、变相存成文本或自行切换。讨论、参考或跨平台素材无需据此切换。
@@ -446,7 +445,6 @@ def native_projection(ctx, history, base, tool_defs, index):
     }
     if base.get("memory"):
         ctx_proj["memorySummary"] = base["memory"]
-    ctx_proj["outputStyle"] = "结论先行，使用相对路径，不展示内部工具名或随机版本 ID"
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
             "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",

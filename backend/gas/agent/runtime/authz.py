@@ -8,6 +8,7 @@ from typing import Any
 
 from .contracts import digest
 from . import mcp_bridge, progress_tools, sfx2d, sprite2d, workspace_exec
+from . import godot4
 
 SPRITE_WRITES = frozenset(sprite2d.SCHEMAS) - sprite2d.READS
 PROGRESS_WRITES = frozenset(progress_tools.SCHEMAS) - progress_tools.READS
@@ -15,6 +16,7 @@ SFX_WRITES = frozenset(sfx2d.SCHEMAS) - sfx2d.READS
 MCP_WRITES = frozenset(mcp_bridge.SCHEMAS) - mcp_bridge.READS
 EXEC_WRITES = frozenset(workspace_exec.SCHEMAS) - workspace_exec.READS
 DEFERRED_EXTRA_WRITES = PROGRESS_WRITES | SFX_WRITES | MCP_WRITES | EXEC_WRITES
+GODOT_WRITES = frozenset(godot4.SCHEMAS) - godot4.READS
 
 READS: frozenset[str] = frozenset(
     (
@@ -553,6 +555,7 @@ def authorize_operation(
         "project.discard_stage",
         *SPRITE_WRITES,
         *DEFERRED_EXTRA_WRITES,
+        *GODOT_WRITES,
         "operation.recover",
         "mesh.generate",
         "material.patch",
