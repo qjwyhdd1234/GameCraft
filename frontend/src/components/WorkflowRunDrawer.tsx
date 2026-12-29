@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
 import type { AgentUsageLedgerResponse, SessionWorkflowState } from "../types";
+import { ProgressLedgerPanel } from "./ProgressLedgerPanel";
 
 type UsageScope = "session" | "project" | "global";
 
@@ -64,6 +65,7 @@ interface Props {
   refreshTick: number;
   onToast: (msg: string) => void;
   onRefreshDiff?: () => void;
+  onSendPrompt?: (text: string) => void;
 }
 
 export const WorkflowRunDrawer: React.FC<Props> = ({
@@ -72,6 +74,7 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
   refreshTick,
   onToast,
   onRefreshDiff,
+  onSendPrompt,
 }) => {
   const [state, setState] = useState<SessionWorkflowState | null>(null);
   const [loading, setLoading] = useState(false);
@@ -432,6 +435,14 @@ export const WorkflowRunDrawer: React.FC<Props> = ({
           </>
         )}
       </div>
+
+      {/* Section 0.5: Stage 2B Feature Progress Ledger (independent fail-soft) */}
+      <ProgressLedgerPanel
+        projectId={projectId}
+        refreshTick={refreshTick}
+        onToast={onToast}
+        onSendPrompt={onSendPrompt}
+      />
 
       {/* Section 1: Compacted Session Memory */}
       {loading && !state ? (

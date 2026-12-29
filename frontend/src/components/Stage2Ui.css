@@ -1,0 +1,552 @@
+/* ==========================================================================
+   Stage 2B UI Styles — Progress Ledger Panel & External MCP Manager
+   Supports both Dark and Light (:root[data-theme="light"]) themes.
+   ========================================================================== */
+
+/* ---------- Progress Ledger Panel ---------- */
+.s2-ledger-card {
+  gap: 10px;
+}
+
+.s2-ledger-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.s2-ledger-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.s2-ledger-rev {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ink-3);
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+}
+
+.s2-ledger-goal {
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--ink-2);
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+}
+
+.s2-ledger-goal-label {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.s2-ledger-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.s2-ledger-bar-track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
+}
+:root[data-theme="light"] .s2-ledger-bar-track {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.s2-ledger-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--green));
+  transition: width 220ms ease;
+}
+
+.s2-ledger-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.s2-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--ink-2);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+}
+.s2-count-pill strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+.s2-count-pill.verified {
+  color: var(--green);
+  border-color: rgba(52, 211, 153, 0.28);
+  background: var(--green-soft);
+}
+.s2-count-pill.verified strong {
+  color: var(--green);
+}
+.s2-count-pill.in_progress {
+  color: var(--accent);
+  border-color: rgba(99, 140, 255, 0.3);
+  background: var(--accent-soft);
+}
+.s2-count-pill.in_progress strong {
+  color: var(--accent);
+}
+.s2-count-pill.blocked {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.3);
+  background: var(--amber-soft);
+}
+.s2-count-pill.blocked strong {
+  color: var(--amber);
+}
+
+.s2-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.s2-filter-btn {
+  height: 23px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.s2-filter-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.s2-filter-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--border-focus);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.s2-ledger-empty,
+.s2-ledger-err {
+  font-size: 11.5px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  color: var(--ink-3);
+}
+.s2-ledger-err {
+  color: var(--pin);
+  border-color: rgba(251, 113, 133, 0.32);
+  background: var(--pin-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.s2-feature-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.s2-feature-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  transition: border-color 150ms ease, background 150ms ease;
+}
+.s2-feature-item.ready {
+  border-color: rgba(99, 140, 255, 0.42);
+  background: linear-gradient(180deg, var(--accent-soft), var(--bg-app));
+}
+:root[data-theme="light"] .s2-feature-item.ready {
+  border-color: rgba(37, 99, 235, 0.32);
+}
+
+.s2-feature-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.s2-feature-id {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.s2-feature-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.s2-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--ink-2);
+}
+.s2-badge.p0 {
+  color: var(--pin);
+  border-color: rgba(251, 113, 133, 0.34);
+  background: var(--pin-soft);
+}
+.s2-badge.p1 {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.34);
+  background: var(--amber-soft);
+}
+.s2-badge.p2 {
+  color: var(--ink-2);
+}
+.s2-badge.ready {
+  color: var(--accent);
+  border-color: rgba(99, 140, 255, 0.36);
+  background: var(--accent-soft);
+}
+.s2-badge.status-verified {
+  color: var(--green);
+  border-color: rgba(52, 211, 153, 0.32);
+  background: var(--green-soft);
+}
+.s2-badge.status-in_progress {
+  color: var(--accent);
+  border-color: rgba(99, 140, 255, 0.32);
+  background: var(--accent-soft);
+}
+.s2-badge.status-blocked {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.34);
+  background: var(--amber-soft);
+}
+.s2-badge.status-dropped {
+  color: var(--ink-3);
+  text-decoration: line-through;
+}
+.s2-badge.evidence {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.3);
+  background: var(--cyan-soft);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.s2-feature-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.s2-feature-criteria {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11px;
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+
+.s2-feature-note {
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.42;
+}
+
+.s2-feature-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.s2-status-select {
+  height: 23px;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.s2-verify-box,
+.s2-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+}
+
+.s2-form-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.s2-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 90px;
+  gap: 6px;
+}
+
+.s2-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* ---------- External MCP Tab inside McpGatewayPopover ---------- */
+.mcp-seg-tabs.mcp-seg-tabs-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.mcp-seg-tabs.mcp-seg-tabs-3 button {
+  padding: 0 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  gap: 4px;
+}
+
+.s2-mcp-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.s2-mcp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.s2-mcp-toolbar-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.s2-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.s2-mcp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+:root[data-theme="light"] .s2-mcp-card {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: var(--border-strong);
+}
+.s2-mcp-card.disabled {
+  opacity: 0.72;
+}
+
+.s2-mcp-card-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.s2-mcp-id {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.s2-mcp-endpoint {
+  font-size: 10.5px;
+  color: var(--ink-2);
+  word-break: break-all;
+  line-height: 1.4;
+}
+
+.s2-mcp-desc {
+  font-size: 11px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+.s2-mcp-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.s2-mcp-badge-write {
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.36);
+  background: var(--amber-soft);
+}
+.s2-mcp-badge-ro {
+  color: var(--green);
+  border-color: rgba(52, 211, 153, 0.3);
+  background: var(--green-soft);
+}
+.s2-mcp-badge-scope {
+  color: var(--cyan);
+  border-color: rgba(56, 189, 248, 0.28);
+  background: var(--cyan-soft);
+}
+.s2-mcp-badge-secret {
+  color: var(--purple);
+  border-color: rgba(167, 139, 250, 0.34);
+  background: rgba(167, 139, 250, 0.12);
+}
+
+.s2-mcp-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 1.42;
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: var(--amber-soft);
+}
+
+.s2-mcp-tools-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.s2-mcp-tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--border);
+}
+.s2-mcp-tool-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.s2-mcp-tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.s2-mcp-tool-name {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.s2-mcp-tool-desc {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  line-height: 1.38;
+}
+
+.s2-mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+}
+
+.s2-mcp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.s2-mcp-field label {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--ink-2);
+}
+
+.s2-mcp-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.s2-mcp-kv-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 4px;
+  align-items: center;
+}
+
+.s2-mcp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--ink-2);
+  cursor: pointer;
+}

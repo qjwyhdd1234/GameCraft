@@ -171,6 +171,7 @@ from .engines.spatial_studio import (
 )
 from .engines.studio_bridge import StudioBridge
 from .engines.entity_inspector import EntityInspector
+from .api_stage2_ui import create_stage2_ui_router
 from .engines.visual_parser import (
     build_hybrid_studio_regions,
     classify_visual_asset,
@@ -5035,7 +5036,13 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+        _audio_mimes = {
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+            ".ogg": "audio/ogg",
+        }
+        media_type = _audio_mimes.get(target.suffix.lower())
+        return FileResponse(str(target), media_type=media_type, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/workspace/read")
     async def workspace_read(path: str = Query(...), project_id: str | None = None):
@@ -8490,6 +8497,14 @@ def create_app(
     async def api_web_logs(projectId: str | None = None, limit: int = 50):
         proj, _root = _resolve_web_project(projectId)
         return _get_web_preview_mgr().logs(project_id=_pget(proj, "id"), limit=limit)
+
+    app.include_router(
+        create_stage2_ui_router(
+            cfg_store,
+            data_dir=Path(cfg_store.path).resolve().parent,
+            mcp_manager_getter=lambda: getattr(orchestrator, "_mcp_client_manager", None),
+        )
+    )
 
     brand_png = root_dir / "assets" / "gamecraft_app.png"
 

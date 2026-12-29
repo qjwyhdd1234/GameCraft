@@ -12,12 +12,22 @@ import {
   Folder,
   Loader2,
   RefreshCw,
+  Volume2,
 } from "lucide-react";
-import { api } from "../api";
+import { api, getAuthHeaders } from "../api";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import type { FileReadResult, WorkspaceFile } from "../types";
 import { parentDirOf } from "../utils/spritePreview";
+import { AudioWaveformPreview } from "./AudioWaveformPreview";
 import { ImagePreviewStage } from "./ImagePreviewStage";
+import {
+  SpriteAssetMetaBar,
+  matchSfxAsset,
+  matchSpriteAsset,
+  type Stage2AssetsResponse,
+  type Stage2SfxAsset,
+  type Stage2SpriteAsset,
+} from "./SpriteAssetMetaBar";
 
 interface Props {
   projectId: string;
@@ -26,9 +36,11 @@ interface Props {
   onImportImage: (relPath: string, name: string) => void;
   onOpenModelPath: (relPath: string) => void;
   onToast: (msg: string) => void;
+  onSendPrompt?: (text: string) => void;
 }
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const AUDIO_EXTS = new Set([".wav", ".mp3", ".ogg"]);
 const TEXT_EXTS = new Set([
   ".luau",
   ".lua",
@@ -60,19 +72,44 @@ export const FileExplorerPane: React.FC<Props> = ({
   onImportImage,
   onOpenModelPath,
   onToast,
+  onSendPrompt,
 }) => {
   const [cwd, setCwd] = useState(".");
   const [items, setItems] = useState<WorkspaceFile[]>([]);
   const [filter, setFilter] = useState("");
   const [loadingDir, setLoadingDir] = useState(false);
+  const [stage2Sprites, setStage2Sprites] = useState<Stage2SpriteAsset[]>([]);
+  const [stage2Sfx, setStage2Sfx] = useState<Stage2SfxAsset[]>([]);
 
   const [selectedPath, setSelectedPath] = useState("");
-  const [selectedKind, setSelectedKind] = useState<"none" | "text" | "image" | "glb" | "binary">("none");
+  const [selectedKind, setSelectedKind] = useState<"none" | "text" | "image" | "glb" | "audio" | "binary">("none");
   const [fileData, setFileData] = useState<FileReadResult | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [copied, setCopied] = useState(false);
   const dirSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
+  const assetsSeqRef = useRef(0);
+
+  const loadStage2Assets = async (pid: string) => {
+    if (!pid) {
+      setStage2Sprites([]);
+      setStage2Sfx([]);
+      return;
+    }
+    const seq = ++assetsSeqRef.current;
+    try {
+      const res = await fetch(`/api/stage2/assets?project_id=${encodeURIComponent(pid)}`, {
+        headers: getAuthHeaders(),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as Partial<Stage2AssetsResponse>;
+      if (assetsSeqRef.current !== seq) return;
+      setStage2Sprites(Array.isArray(data?.sprites) ? data.sprites : []);
+      setStage2Sfx(Array.isArray(data?.sfx) ? data.sfx : []);
+    } catch {
+      // Stage 2 assets metadata is optional; never block file browsing.
+    }
+  };
 
   const loadDir = async (dirPath: string) => {
     if (!projectId) return;
@@ -96,6 +133,11 @@ export const FileExplorerPane: React.FC<Props> = ({
 
     if (IMAGE_EXTS.has(ext)) {
       setSelectedKind("image");
+      setLoadingFile(false);
+      return;
+    }
+    if (AUDIO_EXTS.has(ext)) {
+      setSelectedKind("audio");
       setLoadingFile(false);
       return;
     }
@@ -126,10 +168,14 @@ export const FileExplorerPane: React.FC<Props> = ({
   useEffect(() => {
     dirSeqRef.current += 1;
     fileSeqRef.current += 1;
+    assetsSeqRef.current += 1;
     setSelectedPath("");
     setSelectedKind("none");
     setFileData(null);
+    setStage2Sprites([]);
+    setStage2Sfx([]);
     loadDir(".");
+    void loadStage2Assets(projectId);
   }, [projectId]);
 
   useEffect(() => {
@@ -142,6 +188,9 @@ export const FileExplorerPane: React.FC<Props> = ({
   const filteredItems = items.filter((it) => it.name.toLowerCase().includes(filter.trim().toLowerCase()));
   const lines = fileData ? fileData.content.split(/\r?\n/) : [];
   const fileName = selectedPath.split("/").slice(-1)[0] || "";
+  const selectedItem = items.find((it) => it.path === selectedPath);
+  const matchedSprite = selectedKind === "image" ? matchSpriteAsset(stage2Sprites, selectedPath) : null;
+  const matchedSfx = selectedKind === "audio" ? matchSfxAsset(stage2Sfx, selectedPath) : null;
 
   return (
     <div className="files-ide">
@@ -166,7 +215,14 @@ export const FileExplorerPane: React.FC<Props> = ({
             >
               {cwd}
             </span>
-            <button className="btn btn-ghost btn-icon sm" onClick={() => loadDir(cwd)} title="刷新目录">
+            <button
+              className="btn btn-ghost btn-icon sm"
+              onClick={() => {
+                loadDir(cwd);
+                void loadStage2Assets(projectId);
+              }}
+              title="刷新目录"
+            >
               <RefreshCw size={12} className={loadingDir ? "spin" : ""} />
             </button>
           </div>
@@ -214,6 +270,8 @@ export const FileExplorerPane: React.FC<Props> = ({
                   <Box size={13} color="var(--cyan)" style={{ flexShrink: 0 }} />
                 ) : IMAGE_EXTS.has(f.ext) ? (
                   <FileImage size={13} color="var(--purple)" style={{ flexShrink: 0 }} />
+                ) : AUDIO_EXTS.has(f.ext) ? (
+                  <Volume2 size={13} color="var(--green)" style={{ flexShrink: 0 }} />
                 ) : TEXT_EXTS.has(f.ext) ? (
                   <FileCode2 size={13} color="var(--accent)" style={{ flexShrink: 0 }} />
                 ) : (
@@ -327,16 +385,35 @@ export const FileExplorerPane: React.FC<Props> = ({
             )}
 
             {selectedKind === "image" && (
-              <ImagePreviewStage
-                imagePath={selectedPath}
-                imageUrl={api.rawFileUrl(selectedPath, projectId)}
+              <>
+                {matchedSprite && (
+                  <SpriteAssetMetaBar
+                    asset={matchedSprite}
+                    filePath={selectedPath}
+                    onSendPrompt={onSendPrompt}
+                  />
+                )}
+                <ImagePreviewStage
+                  imagePath={selectedPath}
+                  imageUrl={api.rawFileUrl(selectedPath, projectId)}
+                  projectId={projectId}
+                  alt={fileName}
+                  siblingFiles={
+                    !loadingDir && cwd === parentDirOf(selectedPath)
+                      ? items.filter((it) => !it.isDir).map((it) => it.name)
+                      : undefined
+                  }
+                />
+              </>
+            )}
+
+            {selectedKind === "audio" && (
+              <AudioWaveformPreview
                 projectId={projectId}
-                alt={fileName}
-                siblingFiles={
-                  !loadingDir && cwd === parentDirOf(selectedPath)
-                    ? items.filter((it) => !it.isDir).map((it) => it.name)
-                    : undefined
-                }
+                audioPath={selectedPath}
+                fileBytes={selectedItem?.bytes}
+                sfxAsset={matchedSfx}
+                onSendPrompt={onSendPrompt}
               />
             )}
 

@@ -9,22 +9,112 @@ import {
   KeyRound,
   Loader2,
   Mic,
+  Pencil,
   Play,
+  Plug,
+  Plus,
   RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
   Sparkles,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import {
+  stage2Api,
+  type ExternalMcpProbeResponse,
+  type ExternalMcpScope,
+  type ExternalMcpServer,
+  type ExternalMcpTransport,
+  type ExternalMcpUpsertPayload,
+} from "../apiStage2";
 import type { McpGatewayStatus, VoiceAgentStatus, VoiceSafetyPolicy } from "../types";
+import "./Stage2Ui.css";
+
+interface KvPair {
+  key: string;
+  value: string;
+}
+
+interface ExternalFormState {
+  isEdit: boolean;
+  scope: ExternalMcpScope;
+  serverId: string;
+  transport: ExternalMcpTransport;
+  enabled: boolean;
+  allowWrites: boolean;
+  timeoutSec: number;
+  description: string;
+  command: string;
+  argsText: string;
+  cwd: string;
+  url: string;
+  envPairs: KvPair[];
+  headerPairs: KvPair[];
+  preserveExistingSecrets: boolean;
+  existingEnvKeys: string[];
+  existingHeaderKeys: string[];
+}
+
+function emptyExternalForm(defaultScope: ExternalMcpScope): ExternalFormState {
+  return {
+    isEdit: false,
+    scope: defaultScope,
+    serverId: "",
+    transport: "stdio",
+    enabled: true,
+    allowWrites: false,
+    timeoutSec: 30,
+    description: "",
+    command: "",
+    argsText: "",
+    cwd: "",
+    url: "",
+    envPairs: [],
+    headerPairs: [],
+    preserveExistingSecrets: true,
+    existingEnvKeys: [],
+    existingHeaderKeys: [],
+  };
+}
+
+function parseArgsText(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.includes("\n")) {
+    return trimmed
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return trimmed.split(/\s+/).filter(Boolean);
+}
+
+function pairsToRecord(pairs: KvPair[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of pairs) {
+    const k = p.key.trim();
+    if (!k) continue;
+    out[k] = p.value;
+  }
+  return out;
+}
+
+function scopeLabel(source: string): string {
+  if (source === "project") return "工程级";
+  if (source === "global") return "全局";
+  return source === "ctx" ? "CTX" : source;
+}
 
 interface Props {
   status: McpGatewayStatus | null;
   voiceStatus?: VoiceAgentStatus | null;
-  initialTab?: "gemini" | "voice";
+  initialTab?: "gemini" | "voice" | "external";
+  projectId?: string;
   open: boolean;
   placement?: "bottom" | "top" | "island";
   hideTrigger?: boolean;
@@ -39,6 +129,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
   status,
   voiceStatus,
   initialTab = "gemini",
+  projectId,
   open,
   placement = "bottom",
   hideTrigger = false,
@@ -49,7 +140,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
   onToast,
 }) => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  const [activeTab, setActiveTab] = useState<"gemini" | "voice">(initialTab);
+  const [activeTab, setActiveTab] = useState<"gemini" | "voice" | "external">(initialTab);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedVoiceKey, setCopiedVoiceKey] = useState<string>("");
@@ -58,6 +149,19 @@ export const McpGatewayPopover: React.FC<Props> = ({
   const [showNamedCfg, setShowNamedCfg] = useState(false);
   const [namedOrigin, setNamedOrigin] = useState("");
   const [namedToken, setNamedToken] = useState("");
+
+  // External MCP state
+  const [extServers, setExtServers] = useState<ExternalMcpServer[]>([]);
+  const [extLoading, setExtLoading] = useState(false);
+  const [extError, setExtError] = useState("");
+  const [extBusyId, setExtBusyId] = useState("");
+  const [extWriteWarnId, setExtWriteWarnId] = useState<string | null>(null);
+  const [extProbeMap, setExtProbeMap] = useState<Record<string, ExternalMcpProbeResponse>>({});
+  const [extProbeLoadingId, setExtProbeLoadingId] = useState("");
+  const [extForm, setExtForm] = useState<ExternalFormState | null>(null);
+  const [extFormError, setExtFormError] = useState("");
+  const [extSaving, setExtSaving] = useState(false);
+  const extSeqRef = useRef(0);
 
   useEffect(() => {
     if (open) setActiveTab(initialTab);
@@ -73,6 +177,232 @@ export const McpGatewayPopover: React.FC<Props> = ({
       .then((st) => onVoiceStatusChangeRef.current?.(st))
       .catch(() => {});
   }, [open, activeTab]);
+
+  const loadExtServers = async () => {
+    const seq = ++extSeqRef.current;
+    setExtLoading(true);
+    setExtError("");
+    try {
+      const res = await stage2Api.getMcpServers(projectId);
+      if (extSeqRef.current !== seq) return;
+      if (res && res.ok !== false) {
+        setExtServers(Array.isArray(res.servers) ? res.servers : []);
+      } else {
+        setExtError(res?.error || "外部 MCP 列表暂不可用");
+      }
+    } catch (e: any) {
+      if (extSeqRef.current !== seq) return;
+      setExtError(e?.message ? `加载外部 MCP 失败：${e.message}` : "加载外部 MCP 失败");
+    } finally {
+      if (extSeqRef.current === seq) setExtLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || activeTab !== "external") return;
+    loadExtServers();
+    return () => {
+      extSeqRef.current += 1;
+    };
+  }, [open, activeTab, projectId]);
+
+  const buildTogglePayload = (
+    srv: ExternalMcpServer,
+    patch: { enabled?: boolean; allowWrites?: boolean }
+  ): ExternalMcpUpsertPayload => {
+    const scope: ExternalMcpScope = srv.source === "global" ? "global" : "project";
+    const base: ExternalMcpUpsertPayload = {
+      project_id: projectId,
+      scope,
+      serverId: srv.serverId,
+      transport: srv.transport,
+      enabled: patch.enabled ?? srv.enabled,
+      allowWrites: patch.allowWrites ?? srv.allowWrites,
+      timeoutSec: srv.timeoutSec,
+      description: srv.description,
+      preserveExistingSecrets: true,
+    };
+    if (srv.transport === "stdio") {
+      base.command = srv.command || "";
+      base.args = srv.args || [];
+      if (srv.cwd) base.cwd = srv.cwd;
+    } else {
+      base.url = srv.url || "";
+    }
+    return base;
+  };
+
+  const handleExtToggleEnabled = async (srv: ExternalMcpServer) => {
+    setExtBusyId(srv.serverId);
+    try {
+      const res = await stage2Api.upsertMcpServer(
+        buildTogglePayload(srv, { enabled: !srv.enabled })
+      );
+      if (!res || res.ok === false) {
+        onToast(`切换启用状态失败：${res?.error || "操作被拒绝"}`);
+        return;
+      }
+      onToast(`${srv.serverId} 已${srv.enabled ? "停用" : "启用"}`);
+      await loadExtServers();
+    } catch (e: any) {
+      onToast(`切换启用状态失败：${e?.message || String(e)}`);
+    } finally {
+      setExtBusyId("");
+    }
+  };
+
+  const handleExtToggleWrites = async (srv: ExternalMcpServer) => {
+    const nextAllow = !srv.allowWrites;
+    setExtBusyId(srv.serverId);
+    try {
+      const res = await stage2Api.upsertMcpServer(
+        buildTogglePayload(srv, { allowWrites: nextAllow })
+      );
+      if (!res || res.ok === false) {
+        onToast(`切换写入权限失败：${res?.error || "操作被拒绝"}`);
+        return;
+      }
+      if (nextAllow) {
+        setExtWriteWarnId(srv.serverId);
+        onToast(`已为 ${srv.serverId} 开启写入权限，请确认仅信任该外部服务`);
+      } else {
+        if (extWriteWarnId === srv.serverId) setExtWriteWarnId(null);
+        onToast(`已将 ${srv.serverId} 设为只读模式`);
+      }
+      await loadExtServers();
+    } catch (e: any) {
+      onToast(`切换写入权限失败：${e?.message || String(e)}`);
+    } finally {
+      setExtBusyId("");
+    }
+  };
+
+  const handleExtDelete = async (srv: ExternalMcpServer) => {
+    const scope: ExternalMcpScope = srv.source === "global" ? "global" : "project";
+    setExtBusyId(srv.serverId);
+    try {
+      const res = await stage2Api.deleteMcpServer(srv.serverId, scope, projectId);
+      if (!res || res.ok === false) {
+        onToast(`删除失败：${res?.error || res?.code || "删除未成功"}`);
+        return;
+      }
+      setExtProbeMap((prev) => {
+        const next = { ...prev };
+        delete next[srv.serverId];
+        return next;
+      });
+      onToast(`已删除外部 MCP：${srv.serverId}`);
+      await loadExtServers();
+    } catch (e: any) {
+      onToast(`删除失败：${e?.message || String(e)}`);
+    } finally {
+      setExtBusyId("");
+    }
+  };
+
+  const handleExtProbe = async (srv: ExternalMcpServer) => {
+    setExtProbeLoadingId(srv.serverId);
+    try {
+      const res = await stage2Api.probeMcpServerTools(srv.serverId, {
+        project_id: projectId,
+        refresh: true,
+      });
+      setExtProbeMap((prev) => ({ ...prev, [srv.serverId]: res }));
+      if (res?.ok) {
+        onToast(`已探测到 ${res.tools?.length || 0} 个工具`);
+      } else {
+        onToast(`探测失败：${res?.error || "无法获取工具列表"}`);
+      }
+    } catch (e: any) {
+      const errMsg = e?.message || String(e);
+      setExtProbeMap((prev) => ({
+        ...prev,
+        [srv.serverId]: { ok: false, serverId: srv.serverId, error: errMsg },
+      }));
+      onToast(`探测失败：${errMsg}`);
+    } finally {
+      setExtProbeLoadingId("");
+    }
+  };
+
+  const openExtEditForm = (srv: ExternalMcpServer) => {
+    setExtFormError("");
+    setExtForm({
+      isEdit: true,
+      scope: srv.source === "global" ? "global" : "project",
+      serverId: srv.serverId,
+      transport: srv.transport,
+      enabled: srv.enabled,
+      allowWrites: srv.allowWrites,
+      timeoutSec: srv.timeoutSec || 30,
+      description: srv.description || "",
+      command: srv.command || "",
+      argsText: (srv.args || []).join(" "),
+      cwd: srv.cwd || "",
+      url: srv.url || "",
+      envPairs: (srv.envKeys || []).map((k) => ({ key: k, value: "" })),
+      headerPairs: (srv.headerKeys || []).map((k) => ({ key: k, value: "" })),
+      preserveExistingSecrets: true,
+      existingEnvKeys: srv.envKeys || [],
+      existingHeaderKeys: srv.headerKeys || [],
+    });
+  };
+
+  const handleExtSaveForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!extForm) return;
+    const serverId = extForm.serverId.trim();
+    if (!serverId) {
+      setExtFormError("请填写服务 ID");
+      return;
+    }
+    if (extForm.transport === "stdio" && !extForm.command.trim()) {
+      setExtFormError("stdio 服务必须填写启动命令 command");
+      return;
+    }
+    if (extForm.transport === "http" && !extForm.url.trim()) {
+      setExtFormError("HTTP 服务必须填写端点 URL");
+      return;
+    }
+    const payload: ExternalMcpUpsertPayload = {
+      project_id: extForm.scope === "project" ? projectId : undefined,
+      scope: extForm.scope,
+      serverId,
+      transport: extForm.transport,
+      enabled: extForm.enabled,
+      allowWrites: extForm.allowWrites,
+      timeoutSec: Number(extForm.timeoutSec) || 30,
+      description: extForm.description.trim() || undefined,
+      preserveExistingSecrets: extForm.isEdit ? extForm.preserveExistingSecrets : true,
+    };
+    if (extForm.transport === "stdio") {
+      payload.command = extForm.command.trim();
+      payload.args = parseArgsText(extForm.argsText);
+      if (extForm.cwd.trim()) payload.cwd = extForm.cwd.trim();
+      const envObj = pairsToRecord(extForm.envPairs);
+      if (Object.keys(envObj).length > 0) payload.env = envObj;
+    } else {
+      payload.url = extForm.url.trim();
+      const headersObj = pairsToRecord(extForm.headerPairs);
+      if (Object.keys(headersObj).length > 0) payload.headers = headersObj;
+    }
+    setExtSaving(true);
+    setExtFormError("");
+    try {
+      const res = await stage2Api.upsertMcpServer(payload);
+      if (!res || res.ok === false) {
+        setExtFormError(res?.error || res?.code || "保存配置失败");
+        return;
+      }
+      setExtForm(null);
+      onToast(`已保存外部 MCP：${serverId}`);
+      await loadExtServers();
+    } catch (err: any) {
+      setExtFormError(err?.message || "保存配置失败");
+    } finally {
+      setExtSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (status?.namedTunnelOrigin) setNamedOrigin(status.namedTunnelOrigin);
@@ -273,8 +603,8 @@ export const McpGatewayPopover: React.FC<Props> = ({
                   top: 48,
                   left: "50%",
                   transform: "translateX(-50%)",
-                  width: 392,
-                  maxWidth: "92vw",
+                  width: activeTab === "external" ? 428 : 392,
+                  maxWidth: "94vw",
                   maxHeight: "76vh",
                   overflowY: "auto",
                   zIndex: 120,
@@ -284,7 +614,8 @@ export const McpGatewayPopover: React.FC<Props> = ({
                   position: "fixed",
                   top: 46,
                   right: 16,
-                  width: 376,
+                  width: activeTab === "external" ? 420 : 376,
+                  maxWidth: "94vw",
                   maxHeight: "76vh",
                   overflowY: "auto",
                   zIndex: 120,
@@ -293,7 +624,8 @@ export const McpGatewayPopover: React.FC<Props> = ({
                   position: "fixed",
                   bottom: 30,
                   left: 16,
-                  width: 376,
+                  width: activeTab === "external" ? 420 : 376,
+                  maxWidth: "94vw",
                   maxHeight: "76vh",
                   overflowY: "auto",
                   zIndex: 90,
@@ -304,10 +636,18 @@ export const McpGatewayPopover: React.FC<Props> = ({
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               {activeTab === "voice" ? (
                 <Mic size={13} color={voiceStatus?.externalVoiceActive ? "var(--green)" : "var(--accent)"} />
+              ) : activeTab === "external" ? (
+                <Plug size={13} color="var(--accent)" />
               ) : (
                 <Globe size={13} color={tunnelReady ? "var(--green)" : "var(--accent)"} />
               )}
-              <strong>{activeTab === "voice" ? "AI 语音直控接口" : "内置 MCP 连接"}</strong>
+              <strong>
+                {activeTab === "voice"
+                  ? "AI 语音直控接口"
+                  : activeTab === "external"
+                  ? "外部 MCP 管理"
+                  : "内置 MCP 连接"}
+              </strong>
               {activeTab === "gemini" && tunnelReady && (
                 <span
                   className="pill-mini"
@@ -343,7 +683,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
             </button>
           </div>
 
-          <div className="mcp-seg-tabs" role="tablist">
+          <div className="mcp-seg-tabs mcp-seg-tabs-3" role="tablist">
             <button
               type="button"
               role="tab"
@@ -364,9 +704,529 @@ export const McpGatewayPopover: React.FC<Props> = ({
               <Mic size={11} />
               <span>语音智能体直控</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "external"}
+              className={activeTab === "external" ? "active" : ""}
+              onClick={() => setActiveTab("external")}
+            >
+              <Plug size={11} />
+              <span>外部 MCP</span>
+            </button>
           </div>
 
-          {activeTab === "voice" ? (
+          {activeTab === "external" ? (
+            <div className="s2-mcp-pane" data-testid="mcp-external-pane">
+              <div className="s2-mcp-toolbar">
+                <span className="s2-mcp-toolbar-title">
+                  已配置服务 ({extServers.length})
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    data-testid="mcp-ext-add-btn"
+                    onClick={() => {
+                      setExtFormError("");
+                      setExtForm(emptyExternalForm(projectId ? "project" : "global"));
+                    }}
+                  >
+                    <Plus size={10} /> 新增服务
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-icon sm"
+                    onClick={loadExtServers}
+                    disabled={extLoading}
+                    title="刷新外部 MCP 列表"
+                  >
+                    <RefreshCw size={11} className={extLoading ? "spin" : ""} />
+                  </button>
+                </div>
+              </div>
+
+              {extForm && (
+                <form
+                  className="s2-mcp-form"
+                  onSubmit={handleExtSaveForm}
+                  data-testid="mcp-ext-form"
+                >
+                  <div className="s2-form-title">
+                    {extForm.isEdit ? `编辑服务 · ${extForm.serverId}` : "新增外部 MCP 服务"}
+                  </div>
+                  <div className="s2-mcp-form-row">
+                    <div className="s2-mcp-field">
+                      <label htmlFor="ext-mcp-scope">作用域</label>
+                      <select
+                        id="ext-mcp-scope"
+                        className="s2-status-select"
+                        style={{ height: 26, width: "100%" }}
+                        value={extForm.scope}
+                        disabled={extForm.isEdit}
+                        onChange={(e) =>
+                          setExtForm({ ...extForm, scope: e.target.value as ExternalMcpScope })
+                        }
+                      >
+                        <option value="project">工程级 (project)</option>
+                        <option value="global">全局 (global)</option>
+                      </select>
+                    </div>
+                    <div className="s2-mcp-field">
+                      <label htmlFor="ext-mcp-transport">传输类型</label>
+                      <select
+                        id="ext-mcp-transport"
+                        className="s2-status-select"
+                        style={{ height: 26, width: "100%" }}
+                        value={extForm.transport}
+                        onChange={(e) =>
+                          setExtForm({
+                            ...extForm,
+                            transport: e.target.value as ExternalMcpTransport,
+                          })
+                        }
+                      >
+                        <option value="stdio">stdio</option>
+                        <option value="http">http</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="s2-mcp-field">
+                    <label htmlFor="ext-mcp-id">服务 ID</label>
+                    <input
+                      id="ext-mcp-id"
+                      className="input mono"
+                      style={{ height: 26, fontSize: 11 }}
+                      placeholder="例如 blender-mcp / docs-search"
+                      value={extForm.serverId}
+                      disabled={extForm.isEdit}
+                      onChange={(e) => setExtForm({ ...extForm, serverId: e.target.value })}
+                    />
+                  </div>
+
+                  {extForm.transport === "stdio" ? (
+                    <>
+                      <div className="s2-mcp-field">
+                        <label htmlFor="ext-mcp-cmd">启动命令 (command)</label>
+                        <input
+                          id="ext-mcp-cmd"
+                          className="input mono"
+                          style={{ height: 26, fontSize: 11 }}
+                          placeholder="例如 npx 或 uvx"
+                          value={extForm.command}
+                          onChange={(e) => setExtForm({ ...extForm, command: e.target.value })}
+                        />
+                      </div>
+                      <div className="s2-mcp-field">
+                        <label htmlFor="ext-mcp-args">参数 (args，空格或换行分隔)</label>
+                        <input
+                          id="ext-mcp-args"
+                          className="input mono"
+                          style={{ height: 26, fontSize: 11 }}
+                          placeholder="例如 -y @modelcontextprotocol/server-filesystem ."
+                          value={extForm.argsText}
+                          onChange={(e) => setExtForm({ ...extForm, argsText: e.target.value })}
+                        />
+                      </div>
+                      <div className="s2-mcp-field">
+                        <label htmlFor="ext-mcp-cwd">工作目录 cwd（可选）</label>
+                        <input
+                          id="ext-mcp-cwd"
+                          className="input mono"
+                          style={{ height: 26, fontSize: 11 }}
+                          placeholder="留空默认工程根目录"
+                          value={extForm.cwd}
+                          onChange={(e) => setExtForm({ ...extForm, cwd: e.target.value })}
+                        />
+                      </div>
+                      <div className="s2-mcp-field">
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                          <label>环境变量 env（仅写入，留空保留旧密钥）</label>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              setExtForm({
+                                ...extForm,
+                                envPairs: [...extForm.envPairs, { key: "", value: "" }],
+                              })
+                            }
+                          >
+                            <Plus size={9} /> 添加键
+                          </button>
+                        </div>
+                        {extForm.envPairs.map((pair, idx) => (
+                          <div key={idx} className="s2-mcp-kv-row">
+                            <input
+                              className="input mono"
+                              style={{ height: 24, fontSize: 10.5 }}
+                              placeholder="KEY"
+                              value={pair.key}
+                              onChange={(e) => {
+                                const next = [...extForm.envPairs];
+                                next[idx] = { ...next[idx], key: e.target.value };
+                                setExtForm({ ...extForm, envPairs: next });
+                              }}
+                            />
+                            <input
+                              className="input mono"
+                              type="password"
+                              style={{ height: 24, fontSize: 10.5 }}
+                              placeholder={
+                                extForm.existingEnvKeys.includes(pair.key)
+                                  ? "留空保持原值"
+                                  : "VALUE"
+                              }
+                              value={pair.value}
+                              onChange={(e) => {
+                                const next = [...extForm.envPairs];
+                                next[idx] = { ...next[idx], value: e.target.value };
+                                setExtForm({ ...extForm, envPairs: next });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon sm"
+                              onClick={() =>
+                                setExtForm({
+                                  ...extForm,
+                                  envPairs: extForm.envPairs.filter((_, i) => i !== idx),
+                                })
+                              }
+                              title="移除该行"
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="s2-mcp-field">
+                        <label htmlFor="ext-mcp-url">端点 URL</label>
+                        <input
+                          id="ext-mcp-url"
+                          className="input mono"
+                          style={{ height: 26, fontSize: 11 }}
+                          placeholder="https://example.com/mcp"
+                          value={extForm.url}
+                          onChange={(e) => setExtForm({ ...extForm, url: e.target.value })}
+                        />
+                      </div>
+                      <div className="s2-mcp-field">
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                          <label>请求头 headers（仅写入，留空保留旧密钥）</label>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              setExtForm({
+                                ...extForm,
+                                headerPairs: [...extForm.headerPairs, { key: "", value: "" }],
+                              })
+                            }
+                          >
+                            <Plus size={9} /> 添加键
+                          </button>
+                        </div>
+                        {extForm.headerPairs.map((pair, idx) => (
+                          <div key={idx} className="s2-mcp-kv-row">
+                            <input
+                              className="input mono"
+                              style={{ height: 24, fontSize: 10.5 }}
+                              placeholder="Authorization"
+                              value={pair.key}
+                              onChange={(e) => {
+                                const next = [...extForm.headerPairs];
+                                next[idx] = { ...next[idx], key: e.target.value };
+                                setExtForm({ ...extForm, headerPairs: next });
+                              }}
+                            />
+                            <input
+                              className="input mono"
+                              type="password"
+                              style={{ height: 24, fontSize: 10.5 }}
+                              placeholder={
+                                extForm.existingHeaderKeys.includes(pair.key)
+                                  ? "留空保持原值"
+                                  : "Bearer ..."
+                              }
+                              value={pair.value}
+                              onChange={(e) => {
+                                const next = [...extForm.headerPairs];
+                                next[idx] = { ...next[idx], value: e.target.value };
+                                setExtForm({ ...extForm, headerPairs: next });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon sm"
+                              onClick={() =>
+                                setExtForm({
+                                  ...extForm,
+                                  headerPairs: extForm.headerPairs.filter((_, i) => i !== idx),
+                                })
+                              }
+                              title="移除该行"
+                            >
+                              <X size={10} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
+
+                  <div className="s2-mcp-form-row">
+                    <div className="s2-mcp-field">
+                      <label htmlFor="ext-mcp-timeout">超时 (秒)</label>
+                      <input
+                        id="ext-mcp-timeout"
+                        type="number"
+                        min={5}
+                        max={300}
+                        className="input mono"
+                        style={{ height: 26, fontSize: 11 }}
+                        value={extForm.timeoutSec}
+                        onChange={(e) =>
+                          setExtForm({ ...extForm, timeoutSec: Number(e.target.value) || 30 })
+                        }
+                      />
+                    </div>
+                    <div className="s2-mcp-field">
+                      <label htmlFor="ext-mcp-desc">说明（可选）</label>
+                      <input
+                        id="ext-mcp-desc"
+                        className="input"
+                        style={{ height: 26, fontSize: 11 }}
+                        placeholder="用途简介"
+                        value={extForm.description}
+                        onChange={(e) => setExtForm({ ...extForm, description: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label className="s2-mcp-check">
+                      <input
+                        type="checkbox"
+                        checked={extForm.allowWrites}
+                        onChange={(e) => setExtForm({ ...extForm, allowWrites: e.target.checked })}
+                      />
+                      <span>允许写入操作（allowWrites）</span>
+                    </label>
+                    {extForm.isEdit && (
+                      <label className="s2-mcp-check">
+                        <input
+                          type="checkbox"
+                          checked={extForm.preserveExistingSecrets}
+                          onChange={(e) =>
+                            setExtForm({ ...extForm, preserveExistingSecrets: e.target.checked })
+                          }
+                        />
+                        <span>保留已有密钥（留空字段不覆盖）</span>
+                      </label>
+                    )}
+                  </div>
+
+                  {extForm.allowWrites && (
+                    <div className="s2-mcp-warn">
+                      <ShieldAlert size={12} style={{ flexShrink: 0, marginTop: 1 }} />
+                      <span>安全提示：开启写入后该外部 MCP 服务可能修改文件或外部资源，请仅对可信服务开启。</span>
+                    </div>
+                  )}
+
+                  {extFormError && <div className="s2-ledger-err">{extFormError}</div>}
+
+                  <div className="s2-form-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={() => setExtForm(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-xs"
+                      disabled={extSaving}
+                      data-testid="mcp-ext-save-btn"
+                    >
+                      {extSaving ? <Loader2 size={10} className="spin" /> : <Check size={10} />}
+                      保存配置
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {extError ? (
+                <div className="s2-ledger-err" data-testid="mcp-ext-error">
+                  <span>{extError}</span>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={loadExtServers}>
+                    重试
+                  </button>
+                </div>
+              ) : extLoading && extServers.length === 0 ? (
+                <div className="s2-ledger-empty">正在读取外部 MCP 配置…</div>
+              ) : extServers.length === 0 ? (
+                <div className="s2-ledger-empty">
+                  暂未配置外部 MCP Server。点击「新增服务」接入 stdio 或 HTTP 工具服务。
+                </div>
+              ) : (
+                <div className="s2-mcp-list" data-testid="mcp-ext-list">
+                  {extServers.map((srv) => {
+                    const isBusy = extBusyId === srv.serverId;
+                    const isProbing = extProbeLoadingId === srv.serverId;
+                    const probeRes = extProbeMap[srv.serverId];
+                    const endpointText =
+                      srv.transport === "stdio"
+                        ? [srv.command, ...(srv.args || [])].filter(Boolean).join(" ")
+                        : srv.url || "";
+                    const keyNames = [...(srv.envKeys || []), ...(srv.headerKeys || [])];
+                    return (
+                      <div
+                        key={`${srv.source}:${srv.serverId}`}
+                        className={`s2-mcp-card${srv.enabled ? "" : " disabled"}`}
+                        data-testid={`mcp-ext-card-${srv.serverId}`}
+                      >
+                        <div className="s2-mcp-card-head">
+                          <span className="s2-mcp-id mono">{srv.serverId}</span>
+                          <span className="s2-badge s2-mcp-badge-scope">
+                            {scopeLabel(srv.source)}
+                          </span>
+                          <span className="s2-badge mono">
+                            {srv.transport === "http" ? "HTTP" : "stdio"}
+                          </span>
+                          <span
+                            className={`s2-badge ${
+                              srv.allowWrites ? "s2-mcp-badge-write" : "s2-mcp-badge-ro"
+                            }`}
+                          >
+                            {srv.allowWrites ? "允许写入" : "只读"}
+                          </span>
+                          {srv.hasSecrets && (
+                            <span className="s2-badge s2-mcp-badge-secret">
+                              <KeyRound size={9} /> 密钥已配置
+                            </span>
+                          )}
+                        </div>
+
+                        {endpointText && (
+                          <div className="s2-mcp-endpoint mono">{endpointText}</div>
+                        )}
+                        {srv.description && (
+                          <div className="s2-mcp-desc">{srv.description}</div>
+                        )}
+                        {keyNames.length > 0 && (
+                          <div className="s2-mcp-desc mono">
+                            键名：{keyNames.join(", ")}
+                          </div>
+                        )}
+
+                        {(srv.allowWrites || extWriteWarnId === srv.serverId) && (
+                          <div className="s2-mcp-warn" data-testid={`mcp-ext-warn-${srv.serverId}`}>
+                            <ShieldAlert size={11} style={{ flexShrink: 0, marginTop: 1 }} />
+                            <span>该服务已开启写入权限，调用工具可能修改本地或远端状态。</span>
+                          </div>
+                        )}
+
+                        <div className="s2-mcp-card-actions">
+                          <button
+                            type="button"
+                            className={`btn btn-xs ${srv.enabled ? "btn-primary" : "btn-ghost"}`}
+                            disabled={isBusy}
+                            onClick={() => handleExtToggleEnabled(srv)}
+                            data-testid={`mcp-ext-toggle-enabled-${srv.serverId}`}
+                          >
+                            {srv.enabled ? "已启用" : "已停用"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={isBusy}
+                            onClick={() => handleExtToggleWrites(srv)}
+                            data-testid={`mcp-ext-toggle-write-${srv.serverId}`}
+                          >
+                            {srv.allowWrites ? "切回只读" : "允许写入"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            disabled={isProbing}
+                            onClick={() => handleExtProbe(srv)}
+                            data-testid={`mcp-ext-probe-${srv.serverId}`}
+                          >
+                            {isProbing ? (
+                              <Loader2 size={10} className="spin" />
+                            ) : (
+                              <Search size={10} />
+                            )}
+                            探测工具
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            disabled={isBusy}
+                            onClick={() => openExtEditForm(srv)}
+                            data-testid={`mcp-ext-edit-${srv.serverId}`}
+                          >
+                            <Pencil size={10} /> 编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger-ghost btn-xs"
+                            disabled={isBusy}
+                            onClick={() => handleExtDelete(srv)}
+                            data-testid={`mcp-ext-delete-${srv.serverId}`}
+                          >
+                            <Trash2 size={10} /> 删除
+                          </button>
+                        </div>
+
+                        {probeRes && (
+                          <div
+                            className="s2-mcp-tools-box"
+                            data-testid={`mcp-ext-tools-${srv.serverId}`}
+                          >
+                            {!probeRes.ok ? (
+                              <div className="s2-ledger-err" style={{ border: "none", padding: 4 }}>
+                                探测失败：{probeRes.error || "未知错误"}
+                              </div>
+                            ) : !probeRes.tools || probeRes.tools.length === 0 ? (
+                              <div className="s2-mcp-tool-desc">未发现可用工具。</div>
+                            ) : (
+                              probeRes.tools.map((tool) => {
+                                const isReadOnly = tool.annotations?.readOnly !== false && !tool.annotations?.destructive;
+                                return (
+                                  <div key={tool.name} className="s2-mcp-tool-row">
+                                    <div className="s2-mcp-tool-head">
+                                      <span className="s2-mcp-tool-name mono">{tool.name}</span>
+                                      <span
+                                        className={`s2-badge ${
+                                          isReadOnly ? "s2-mcp-badge-ro" : "s2-mcp-badge-write"
+                                        }`}
+                                      >
+                                        {isReadOnly ? "只读" : "写入"}
+                                      </span>
+                                    </div>
+                                    {tool.description && (
+                                      <div className="s2-mcp-tool-desc">{tool.description}</div>
+                                    )}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : activeTab === "voice" ? (
             <div className="mcp-voice-pane">
               <div className="mcp-voice-status-box">
                 <div className="mcp-voice-stat-row">

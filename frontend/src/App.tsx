@@ -4348,6 +4348,7 @@ export default function App() {
           />
 
           <McpGatewayPopover
+            projectId={activeProjectId}
             status={mcpGatewayStatus}
             voiceStatus={voiceStatus}
             initialTab={mcpPopoverTab}
@@ -5375,6 +5376,7 @@ export default function App() {
                 setRightTab("canvas");
               }}
               onToast={showToast}
+              onSendPrompt={(prompt) => { void dispatchTurn(prompt); }}
             />
           )}
 
@@ -5443,6 +5445,7 @@ export default function App() {
               refreshTick={workflowRefreshTick}
               onToast={showToast}
               onRefreshDiff={refreshWorkspaceAfterRestore}
+              onSendPrompt={(prompt) => { void dispatchTurn(prompt); }}
             />
           )}
 
