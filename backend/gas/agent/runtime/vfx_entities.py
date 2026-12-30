@@ -31,6 +31,7 @@ from ...engines.asset_vfx_workbench import (
     validate_studio_target_refs,
 )
 from ...engines.entity_inspector import _validate as _validate_entity_changes, build_inspector_luau
+from ..creator_workbench_tools import workbench_service
 from .contracts import uid
 
 READS: frozenset[str] = frozenset({"entity.inspect"})
@@ -586,8 +587,9 @@ async def _handle_vfx_attach(agent: Any, args: dict[str, Any], ctx: dict[str, An
     if raw_layers is not None:
         effective_layers = _normalize_vfx_layers_input(raw_layers)
     elif ctx.get("dataDir"):
-        vw = VfxWorkbenchManager(Path(ctx["dataDir"]))
-        preset = vw.get_preset(vfx_id)
+        vw = workbench_service(VfxWorkbenchManager, Path(ctx["dataDir"]))
+        # None selects the manager's legacy unscoped lookup. An empty ID denies private presets.
+        preset = vw.get_preset(vfx_id, project_id=str(ctx.get("projectId") or "").strip())
         if preset:
             effective_layers = list(preset.get("layers") or [])
             vfx_name = str(args.get("name") or preset.get("name") or vfx_name)

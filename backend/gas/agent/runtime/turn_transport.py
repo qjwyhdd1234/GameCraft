@@ -2,12 +2,65 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+from typing import TYPE_CHECKING
 
 from .contracts import Decision
 from .turn_directory import TurnDirectory
+
+if TYPE_CHECKING:
+    from ...engines.workspace_exec.runner import WindowsProcessJob
+
+
+_PIPE_EOF_TIMEOUT_SEC = 1.0
+
+
+def _close_job(job: WindowsProcessJob | None) -> bool:
+    # A launcher may have exited while its descendants still own the pipes.
+    if job is not None:
+        with suppress(OSError, RuntimeError):
+            return job.close()
+    return False
+
+
+async def _discard_output(stream: asyncio.StreamReader) -> None:
+    while await stream.read(65536):
+        pass
+
+
+def terminate_process_tree(proc):
+    """Stop a CLI spawned in its own POSIX session, or its Windows process tree."""
+    if proc is None or proc.returncode is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        if pid == os.getpid():
+            return
+        try:
+            if os.name == "nt":
+                system_root = Path(os.environ.get("SystemRoot", ""))
+                if system_root.is_absolute():
+                    result = subprocess.run(
+                        [str(system_root / "System32" / "taskkill.exe"), "/F", "/T", "/PID", str(pid)],
+                        shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=2, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if result.returncode == 0:
+                        return
+            else:
+                os.killpg(pid, signal.SIGKILL)
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # taskkill can fail with a nonzero status even when the parent is still live.
+    if proc.returncode is None:
+        with suppress(OSError, RuntimeError):
+            proc.kill()
 
 
 def _stat(path):
@@ -83,6 +136,9 @@ class TurnTransport:
     def __init__(self, project_id, session_id):
         self.scope = (project_id, session_id)
         self.process = self.folder = self.login = None
+        self.process_job: WindowsProcessJob | None = None
+        self.stderr_task = None
+        self.stderr_chunks = []
         self.previous = self.identity = self.pool_options = self.pool_key = None
         self.started = self.cross_turn = self.terminal = False
         self.last_decision = self.profile = self.cid = ""
@@ -104,10 +160,11 @@ class TurnTransport:
         self.previous = {k: v for k, v in self.previous.items() if k in _FIXED + _LOADED}
 
     def take_over(self, parked):
-        for key in ("process", "folder", "login", "previous", "identity", "profile", "cid",
-                    "usage", "accumulated", "reuses"):
+        for key in ("process", "process_job", "folder", "stderr_task", "stderr_chunks", "login", "previous",
+                    "identity", "profile", "cid", "usage", "accumulated", "reuses"):
             setattr(self, key, getattr(parked, key))
-        parked.process = parked.folder = None
+        parked.process = parked.process_job = parked.folder = parked.stderr_task = None
+        parked.stderr_chunks = []
         self.cross_turn = True
         self.last_decision = "cross_turn"
 
@@ -253,9 +310,11 @@ class TurnTransport:
             self.folder = TurnDirectory(prefix="gc-model-")
         return Path(self.folder.name)
 
-    async def close(self):
-        proc, folder = self.process, self.folder
-        self.process = self.folder = self.previous = self.identity = None
+    def _detach(self):
+        resources = self.process, self.process_job, self.folder, self.stderr_task
+        self.process = self.process_job = self.folder = self.previous = self.identity = None
+        self.stderr_task = None
+        self.stderr_chunks = []
         self.pool_key = None
         self.cross_turn = self.terminal = False
         self.last_decision = self.profile = self.cid = ""
@@ -263,20 +322,59 @@ class TurnTransport:
         self.sent_results.clear()
         self.reuses = self.accumulated = 0
         self.usage = {}
+        return resources
+
+    def close_stale(self):
+        """The owning loop is closed. Do not touch its pipes, tasks or waiters."""
+        proc, job, folder, _ = self._detach()
         try:
-            if proc is not None and proc.returncode is None:
-                proc.stdin.close()
-                try:
-                    await asyncio.wait_for(proc.wait(), 1.5)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                    await proc.wait()
-                    if asyncio.current_task().cancelling():
-                        raise
+            if not _close_job(job):
+                terminate_process_tree(proc)
         finally:
             if folder is not None:
                 folder.cleanup()
+
+    async def close(self):
+        # An unpooled planner can also outlive its caller's event loop.
+        if self.stderr_task is not None:
+            owner = self.stderr_task.get_loop()
+            if owner is not asyncio.get_running_loop():
+                if owner.is_closed():
+                    self.close_stale()
+                return
+        proc, job, folder, reader = self._detach()
+        readers = [reader] if reader is not None else []
+        try:
+            if not _close_job(job) and proc is not None and proc.returncode is None:
+                # Keep the parent alive until taskkill can enumerate descendants.
+                await asyncio.to_thread(terminate_process_tree, proc)
+            if proc is not None:
+                if proc.stdin is not None:
+                    with suppress(OSError):
+                        proc.stdin.close()
+                with suppress(asyncio.TimeoutError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), 1.5)
+                # Python 3.13 can complete wait() before either pipe disconnects.
+                # Resume a paused stdout pipe, but keep the existing stderr consumer.
+                stdout = getattr(proc, "stdout", None)
+                if stdout is not None:
+                    readers.append(asyncio.create_task(_discard_output(stdout)))
+                if reader is None and getattr(proc, "stderr", None) is not None:
+                    readers.append(asyncio.create_task(_discard_output(proc.stderr)))
+            if readers:
+                await asyncio.wait(readers, timeout=_PIPE_EOF_TIMEOUT_SEC)
+        finally:
+            try:
+                for task in readers:
+                    if not task.done():
+                        task.cancel()
+                if readers:
+                    await asyncio.gather(*readers, return_exceptions=True)
+            finally:
+                # As in workspace_exec, release any inherited handles still open at timeout.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    with suppress(OSError, RuntimeError, ValueError):
+                        transport.close()
+                if folder is not None:
+                    folder.cleanup()

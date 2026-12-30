@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import time
 import uuid
@@ -2542,6 +2541,20 @@ async def _execute_cli(
     return await invoke(project_root)
 
 
+async def _drain_cli_stderr(stream, chunks: list[bytearray], on_activity=None) -> None:
+    """Drain for the life of the process without retaining the request or its callbacks."""
+    if stream is None:
+        return
+    while chunk := await stream.read(65536):
+        if on_activity is not None:
+            on_activity()
+        if not chunks:
+            chunks.append(bytearray())
+        room = 256 * 1024 - len(chunks[0])
+        if room:
+            chunks[0].extend(chunk[:room])
+
+
 async def _stream_cli_process(
     provider: str, prompt: str, project_root: Path, engine_cfg: dict[str, Any],
     model: str, effort: str, mode: str, attached_images: list[Path] | None,
@@ -2669,6 +2682,8 @@ async def _stream_cli_process(
     if live:
         live.process = proc
         if not reused:
+            from ..engines.workspace_exec.runner import WindowsProcessJob
+            live.process_job = WindowsProcessJob(proc)
             live.stats["plannerStarts"] = live.stats.get("plannerStarts", 0) + 1
     paused = False
     attempt.update(cli_process_started=not reused, process_reused=reused, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
@@ -2687,24 +2702,7 @@ async def _stream_cli_process(
                 if not live:
                     proc.stdin.close()
 
-    def _terminate_proc_tree() -> None:
-        if proc.returncode is not None:
-            return
-        try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    timeout=5,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    from .runtime.turn_transport import terminate_process_tree
 
     t0 = time.perf_counter()
     attempt["_stream_started_at"] = t0
@@ -3211,19 +3209,14 @@ async def _stream_cli_process(
                     elif isinstance(ev.get("usage"), dict):
                         usage_info = ev["usage"]
 
-    stderr_chunks: list[bytes] = []
+    # Only a resident AGY process outlives a request. Reset its bounded
+    # diagnostic buffer, never its single pipe reader, on checkout.
+    stderr_chunks: list[bytearray] = live.stderr_chunks if live else []
+    stderr_chunks.clear()
 
-    async def _read_stderr() -> None:
+    def _note_stderr_activity():
         nonlocal last_activity_ts
-        if not proc.stderr:
-            return
-        while True:
-            chunk = await proc.stderr.read(65536)
-            if not chunk:
-                break
-            last_activity_ts = time.perf_counter()
-            if sum(len(c) for c in stderr_chunks) < 256 * 1024:
-                stderr_chunks.append(chunk)
+        last_activity_ts = time.perf_counter()
 
     eff_req = max(15, int(timeout or 360))
     idle_timeout = min(eff_req, 300) if eff_req < 180 else max(300, min(eff_req, 480))
@@ -3238,8 +3231,12 @@ async def _stream_cli_process(
     async def _run_with_activity_watchdog() -> None:
         nonlocal timeout_reason, last_activity_ts, last_brain_mtime
         t_out = asyncio.create_task(_read_stdout())
-        t_err = asyncio.create_task(_read_stderr())
-        tasks = {t_out, t_err, asyncio.create_task(_send_prompt()), asyncio.create_task(proc.wait())}
+        tasks = {t_out, asyncio.create_task(_send_prompt()), asyncio.create_task(proc.wait())}
+        if live:
+            if live.stderr_task is None:
+                live.stderr_task = asyncio.create_task(_drain_cli_stderr(proc.stderr, stderr_chunks))
+        else:
+            tasks.add(asyncio.create_task(_drain_cli_stderr(proc.stderr, stderr_chunks, _note_stderr_activity)))
         try:
             pending = tasks.copy()
             while pending:
@@ -3321,14 +3318,14 @@ async def _stream_cli_process(
         else:
             rc = await proc.wait()
     except asyncio.CancelledError:
-        await asyncio.to_thread(_terminate_proc_tree)
+        await asyncio.to_thread(terminate_process_tree, proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
             pass
         raise
     except asyncio.TimeoutError:
-        await asyncio.to_thread(_terminate_proc_tree)
+        await asyncio.to_thread(terminate_process_tree, proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
@@ -3356,7 +3353,7 @@ async def _stream_cli_process(
         }
     finally:
         if not attempt.get("planner_paused") and proc.returncode is None:
-            await asyncio.to_thread(_terminate_proc_tree)
+            await asyncio.to_thread(terminate_process_tree, proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
