@@ -1,5 +1,6 @@
 """Mutable evidence ledger for one model turn."""
 
+import sqlite3
 import time
 from pathlib import Path
 from . import delivery, intake, read_freshness
@@ -11,6 +12,44 @@ from .result_projector import (
     _strip_internal_fields,
 )
 from .turn_lifecycle import _record_user_preview
+
+
+def recent_assets(journal, ctx, binding):
+    """Historical CAS references, never evidence of current state or permission.
+
+    Operation history omits versionId and completed turns have no resumeContext.
+    Select only public scalar handles from the last completed turn in this binding.
+    """
+    if ctx.get("worker") or intake.read_only(ctx) or not hasattr(journal, "connect"):
+        return []
+    try:
+        with journal.connect() as db:
+            rows = db.execute("""
+                WITH prior AS (
+                    SELECT run, state, scope FROM agent_runs
+                    WHERE session=? AND project=? AND state!='running'
+                    ORDER BY updated DESC, rowid DESC LIMIT 1
+                )
+                SELECT o.tool, json_extract(o.result, '$.assetId') AS asset,
+                       json_extract(o.result, '$.versionId') AS version,
+                       json_extract(o.result, '$.exportDir') AS folder
+                FROM agent_operations o JOIN prior p ON o.run=p.run
+                WHERE p.state='completed' AND json_extract(p.scope, '$.projectBinding')=?
+                  AND json_extract(p.scope, '$.worker')=0 AND o.state='verified'
+                  AND json_extract(o.result, '$.canIterateInPlace')=1
+                ORDER BY o.sequence DESC LIMIT 4
+            """, (ctx["sessionId"], ctx["projectId"], binding)).fetchall()
+    except sqlite3.Error:
+        return []
+    handles = {}
+    for tool, asset, version, folder in rows:
+        if not all(isinstance(x, str) and 0 < len(x) <= 128 for x in (tool, asset, version)):
+            continue
+        ref = dict(tool=tool, assetId=asset, versionId=version)
+        if isinstance(folder, str) and len(folder) <= 200:
+            ref["exportDir"] = folder
+        handles.setdefault(asset, ref)
+    return list(handles.values())
 
 
 class TurnLedger:

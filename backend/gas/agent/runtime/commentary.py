@@ -5,7 +5,11 @@ import re
 from .provider_contracts import strip_sensitive_payload
 
 
-_PREFIX = re.compile(r'^\s*(?:\x60{3}json\s*)?\{\s*(?:"kind"\s*:\s*"(?:observe|call)"\s*,\s*)?"progress"\s*:\s*(?=")')
+_PREFIX = re.compile(
+    r'^\s*(?:\x60{3}(?:json)?\s*)?\{\s*'
+    r'(?:"kind"\s*:\s*"(?:observe|call)"\s*,\s*'
+    r'(?:"tool"\s*:\s*"[a-zA-Z0-9_.-]+"\s*,\s*)?)?"progress"\s*:\s*(?=")'
+)
 _ANSWER = re.compile(
     r'^\s*(?:\x60{3}json\s*)?\{\s*"kind"\s*:\s*"finish"\s*,\s*'
     r'(?:"outcome"\s*:\s*"(?:answer|completed|cannot_complete|declined)"\s*,\s*)?'
@@ -51,7 +55,7 @@ def read_prefix(prefix):
             return ""
         end = max(partial.rfind(c) for c in "。！？；，\n") + 1
         return public_note(partial[:end])
-    if not prefix[end:].lstrip().startswith(","):
+    if not prefix[end:].lstrip().startswith((",", "}")):
         return ""
     return public_note(value)
 
@@ -101,8 +105,8 @@ async def publish(ctx, emit, turn_tel, step, value, after_tools, *, promote=Fals
         notes.append(note)
     turn_tel.mark_event("firstModelText")
     turn_tel.mark_first_useful()
-    turn_tel.mark_first_user_visible("text")
     await emit({"type": "assistant_commentary", "source": "model", "promote": promote, **note})
+    turn_tel.mark_first_user_visible("text")
 
 
 def dedupe_terminal_reply(ctx, reply):

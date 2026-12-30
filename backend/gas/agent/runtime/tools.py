@@ -19,6 +19,7 @@ from . import (
     session_history,
     sfx2d,
     sprite2d,
+    godot4,
     playtest,
     scripts,
     tasks as task_tools,
@@ -90,6 +91,9 @@ READS = frozenset(
         *workspace_exec.READS,
     )
 )
+# Godot declares passive observations, but they still require the host's
+# transaction/approval gate. Never promote them into the global READS allowlist.
+BATCH_READS = READS | (godot4.READS & {"godot.inspect", "godot.read_scene"})
 LABELS = {
     **sprite2d.LABELS,
     **mcp_bridge.LABELS,
@@ -182,7 +186,6 @@ def _module_for_name(name: str) -> str:
 def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[dict[str, Any]]:
     """Single source of truth for runtime tool definitions, availability, and handlers."""
     from . import authz, scene
-    from . import godot4
 
     is_worker = bool(ctx.get("worker"))
     ro = authz.is_read_only(ctx)
@@ -470,6 +473,103 @@ def registry(ctx: dict[str, Any]) -> dict[str, tuple[str, Any]]:
         entry["name"]: (entry["description"], entry["_handler"])
         for entry in catalog(ctx, include_unavailable=False)
     }
+
+
+def discovery_view(agent, ctx, live, *, data=None):
+    """Remember names only. Never persist results, handlers, grants or user arguments."""
+    from . import turn_context
+
+    ctx["_loadedNames"] = ()
+    sid = ctx.get("sessionId")
+    if not sid or not ctx.get("projectId"):
+        return {}
+    cache = vars(agent).setdefault("_tool_discovery", {})
+    previous, names = cache.pop(sid, (None, ()))
+    if not turn_context.enabled(ctx) or ctx.get("worker"):
+        ctx.pop("_priorAssets", None)
+        return {}
+    # A changed boundary replaces the session entry, including transitions back
+    # to a previous mode. The live registry remains authoritative at dispatch.
+    from .contracts import digest
+    scope = digest([str(ctx.get(k)) for k in (
+        "projectId", "rootIdentity", "projectRoot", "scopeEpoch", "scopeBootId", "bindingRev",
+        "userId", "engineKind", "mode", "previewOnly", "readOnly", "allowStudio", "studioId",
+        "studioMode", "activeEditor", "lockedFields", "lockedObjects", "lockedPartPaths",
+        "editableFields", "requireApprovalTools", "approvalId", "approvals", "approval",
+    )] + [sorted(live)])
+    if previous != scope:
+        ctx.pop("_priorAssets", None)
+        names = ()
+    known = dict.fromkeys(names)
+    if isinstance(data, dict):
+        for item in data.get("tools") or [data.get("tool")]:
+            if not isinstance(item, dict) or item.get("available") is not True:
+                continue
+            name = item.get("name")
+            if name in live and (not name.endswith(".undo") or name == "operation.undo"):
+                known.pop(name, None)
+                known[name] = None
+    # Keep recent whole signatures, without ever truncating an argument contract.
+    view = {}
+    remaining = 6000
+    for name in reversed(known):
+        desc = live[name][0]
+        cost = len(name) + len(desc) + 6
+        if cost <= remaining:
+            view[name] = desc
+            remaining -= cost
+        if len(view) == 48:
+            break
+    # Domain signatures alone often say only "layers?:arr". Include bounded
+    # nested argument guidance from the current public schema, never examples.
+    if view and data is None:
+        for entry in catalog(ctx, include_unavailable=False):
+            name = entry["name"]
+            if name not in view:
+                continue
+            details = _public_entry(entry, include_detailed=True).get("detailedSchema")
+            args = details.get("args") if isinstance(details, dict) else None
+            if not isinstance(args, dict):
+                continue
+            for key, spec in args.items():
+                if not isinstance(spec, dict) or not isinstance(spec.get("description"), str):
+                    continue
+                hint = f" {key}: {spec['description']}"
+                if len(hint) <= min(remaining, 480):
+                    view[name] += hint
+                    remaining -= len(hint)
+    # Limit the prompt, not the set of permitted calls already loaded on
+    # the native wire. This set is bounded by the live registry.
+    ctx["_loadedNames"] = tuple(known)
+    if known:
+        cache[sid] = (scope, tuple(known))
+    if len(cache) > 32:
+        cache.pop(next(iter(cache)))
+    return dict(sorted(view.items()))
+
+
+def project_discovery(agent, ctx, registry, base, events):
+    from . import turn_context
+    from .provider_contracts import strip_sensitive_payload
+
+    loaded = discovery_view(agent, ctx, registry)
+    for key in ("loadedTools", "loadedDomains", "priorAssetVersions"):
+        base.pop(key, None)
+    if not loaded:
+        return loaded
+    base["loadedTools"] = loaded
+    # Domain aliases (e.g. sprite2d vs sprite.*) must be explicit. A partial
+    # projection must never advertise a whole domain as loaded.
+    remaining = {name.partition(".")[0] for name in registry.keys() - loaded.keys()
+                 if not name.endswith(".undo")}
+    groups = {name.partition(".")[0] for name in loaded} - remaining
+    if groups:
+        base["loadedDomains"] = sorted(groups | {a for a, g in turn_context.ALIASES.items() if g in groups})
+    if not any(ev.get("mutated") for ev in events):
+        refs = [r for r in ctx.get("_priorAssets", ()) if r["tool"] in loaded]
+        if refs:
+            base["priorAssetVersions"] = strip_sensitive_payload(refs)
+    return loaded
 
 
 def _balanced_arg_block_end(text: str) -> int:

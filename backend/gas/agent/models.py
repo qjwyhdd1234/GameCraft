@@ -2904,7 +2904,11 @@ async def _stream_cli_process(
                             raise RuntimeError("模型会话标识已变化，已丢弃本次回复。")
                         # Only an approved read-only observation can keep stdin open.
                         # Writes and final replies still require clean EOF + exit 0.
-                        decision = planner_decision(final_response, live.previous["tools"]) if final_response else "empty"
+                        available = set(live.previous["tools"])
+                        loaded = live.previous.get("loadedTools")
+                        if isinstance(loaded, dict):
+                            available.update(loaded)
+                        decision = planner_decision(final_response, available) if final_response else "empty"
                         if (completed and not invalid_output and not result_error and not denied_actions
                                 and found_cid and final_response and cli_first_input_sec is not None
                                 and attempt.get("reported_model") in (None, "", model)

@@ -82,7 +82,7 @@ class TurnTransport:
                 reset = "context_limit"
             else:
                 reset = next((k for k in (
-                    "tools", "engineKind", "user", "role", "readOnly", "mode", "steering",
+                    "tools", "toolDomains", "project", "engineKind", "user", "role", "readOnly", "mode", "steering",
                     "userCorrections", "pendingUserCorrection", "previewOnly", "origin",
                     "focused", "editor", "localHighlight", "selections", "highlightVersion",
                     "studio", "studioMode",
@@ -90,7 +90,9 @@ class TurnTransport:
             if not reset:
                 # Replace the entire dynamic state, including missing fields. Never
                 # carry results, ledger, budget or corrections across frames.
-                shared = {k for k in ("tools", "user", "history", "preferences", "memoryFragment",
+                shared = {k for k in ("tools", "toolDomains", "project", "loadedDomains", "loadedTools",
+                                      "priorAssetVersions", "progressSummary",
+                                      "user", "history", "preferences", "memoryFragment",
                                       "memory", "capabilityAdvice", "capabilitySelection",
                                       "capabilitySelectionPrompt", "resumeContext")
                           if k in obj and obj[k] == old.get(k) and k in old}

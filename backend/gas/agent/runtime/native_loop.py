@@ -236,9 +236,9 @@ async def _execute_native_batch_with_cache(
                 spans[rest] = (now_p, now_p)
             break
 
-        if calls[idx].name in tools.READS:
+        if calls[idx].name in tools.BATCH_READS:
             end = idx
-            while end < n and calls[end].name in tools.READS:
+            while end < n and calls[end].name in tools.BATCH_READS:
                 end += 1
             read_slice = calls[idx:end]
             slice_seen: set[str] = set()
@@ -495,7 +495,6 @@ async def _run_native_adapter_loop(
     reverse = native_tool_schema.build_name_reverse_map(tool_defs)
     tool_catalog_ref = native_tool_schema.compute_tool_catalog_ref(tool_defs)
     index = turn_context.domain_index(tools.registry(ctx), native=True) if layered else ""
-    loaded = set()
     watch = ProgressWatch()
     recovery = ctx["_nativeRecovery"] = {"compactionCount": 0, "sessionRebuildCount": 0}
     rebuilding = False
@@ -521,6 +520,11 @@ async def _run_native_adapter_loop(
             break
         if not ctx["context_ok"]():
             raise ValueError("当前工程或会话已改变，已停止。")
+        if (step == 1 and ctx.get("_compaction")) or (events and events[-1].get("tool") in (
+                "progress.plan", "progress.update", "operation.undo")):
+            await asyncio.to_thread(turn_context.refresh_progress, ctx, base)
+        tools.project_discovery(agent, ctx, tools.registry(ctx), base, events)
+        loaded = ctx.get("_loadedNames", ())
         ctx_proj = turn_context.native_projection(ctx, history, base, tool_defs, index)
         if cancel_event is not None and cancel_event.is_set():
             cancel_started_at = time.perf_counter()
@@ -975,10 +979,7 @@ async def _run_native_adapter_loop(
                                 )
                             )
                         if ce.name == "tools.describe" and re_env.ok:
-                            data = re_env.data
-                            for entry in data.get("tools") or [data.get("tool")]:
-                                if isinstance(entry, dict) and entry.get("available"):
-                                    loaded.add(entry["name"])
+                            tools.discovery_view(agent, ctx, tools.registry(ctx), data=re_env.data)
                         await adapter.submit_tool_result(session_handle, re_env)
                     watch.record(mixed_fps)
                     continue
@@ -1277,10 +1278,7 @@ async def _run_native_adapter_loop(
                     if "_nativeFirstVerifySec" not in ctx:
                         ctx["_nativeFirstVerifySec"] = round(time.monotonic() - start, 3)
                 if ce.name == "tools.describe" and re_env.ok:
-                    data = re_env.data
-                    for entry in data.get("tools") or [data.get("tool")]:
-                        if isinstance(entry, dict) and entry.get("available"):
-                            loaded.add(entry["name"])
+                    tools.discovery_view(agent, ctx, tools.registry(ctx), data=re_env.data)
                 await adapter.submit_tool_result(session_handle, re_env)
             if cancel_event is not None and cancel_event.is_set():
                 post_cancel_at = time.perf_counter()

@@ -19,6 +19,7 @@ import threading
 from typing import Any
 import uuid
 
+from .telemetry import first_user_visible_seconds
 from .. import __version__
 from ..config import LOGS_DIR as _DEFAULT_LOGS_DIR
 
@@ -486,9 +487,7 @@ def render_turn_report_md(record: dict[str, Any]) -> str:
     phases = metrics.get("phaseTimings") or {}
     tel_md = metrics.get("turnTelemetry") if isinstance(metrics.get("turnTelemetry"), dict) else {}
     first_prev = phases.get("firstPreviewSec", metrics.get("firstPreviewSec"))
-    first_user_visible = metrics.get("firstUserVisibleSec", phases.get("firstUserVisibleSec"))
-    if first_user_visible is None and isinstance(tel_md.get("firstUserVisibleMs"), (int, float)):
-        first_user_visible = float(tel_md["firstUserVisibleMs"]) / 1000.0
+    first_user_visible = first_user_visible_seconds(metrics)
     route_sec = phases.get("routeDoneSec")
     setup_sec = phases.get("setupDoneSec")
     cache_saved = metrics.get("cacheSavedUsd")
@@ -700,6 +699,7 @@ def record_turn_diagnostic(
         "traceback": (traceback_text or "")[:2800],
         "archivedScripts": list(archived_scripts or [])[-10:],
     }
+    record["metrics"]["firstUserVisibleSec"] = first_user_visible_seconds(record["metrics"])
     record = _safe_diagnostic(record)
     record["findings"] = analyze_turn_diagnostics(record)
     report_md = render_turn_report_md(record)

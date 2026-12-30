@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import threading
 import time
 from typing import Any
+
+
+def first_user_visible_seconds(metrics: dict[str, Any]) -> float | None:
+    """Resolve current and legacy public milestones, preserving unknown and zero."""
+    sources = [metrics] + [metrics.get(k) for k in (
+        "efficiencyProfile", "turnTelemetry", "milestones", "phaseTimings")]
+    for key, scale in (("firstUserVisibleSec", 1), ("firstUserVisibleMs", 1000)):
+        for source in sources:
+            value = source.get(key) if isinstance(source, dict) else None
+            if type(value) in (float, int) and 0 <= value and math.isfinite(value):
+                return round(value / scale, 3)
+    return None
+
 
 # Standard list pricing (USD per 1M tokens). Output rate includes thinking/reasoning tokens.
 _BUILTIN_RATES: list[dict[str, Any]] = [
@@ -641,10 +655,7 @@ class AgentUsageLedger:
             else:
                 eff_retries = gap
 
-        first_user_visible_sec = opt_sec(
-            first_from((m, eff, turn_summary, phase_timings), "firstUserVisibleSec"),
-            first_from((turn_summary, eff, m), "firstUserVisibleMs"),
-        )
+        first_user_visible_sec = first_user_visible_seconds(m)
         first_write_sec = opt_sec(
             first_from((m, eff, turn_summary, phase_timings), "firstWriteSec"),
             first_from((turn_summary, eff, m), "firstWriteMs"),

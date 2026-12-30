@@ -30,7 +30,7 @@ ALIASES = {"sprite2d":"sprite"}
 # These two signatures describe the native wire only. Decode them before ToolBridge
 # classifies calls, so a wrapped write cannot masquerade as a read or run in parallel.
 WIRE = {
-    "tools.load": "{domain:string} get currently permitted tools for a domain",
+    "tools.load": "{domain?:string,domains?:string[]} Supply domain or batch all required domains in domains",
     "tools.call": "{tool:string,argsJson:string} run a loaded dotted tool with a JSON-encoded argument object",
 }
 USER_ASK_TOOL = "user.ask"
@@ -51,9 +51,28 @@ def core_names(ctx):
 def domain_index(names, *, native):
     groups = {name.partition(".")[0] for name in names}
     entries = [key+"="+desc for key,desc in INDEX.items() if ALIASES.get(key,key) in groups]
-    how = ("tools.load(domain) → tools.call(tool,argsJson)" if native else
-           "tools.describe(domain) → call returned dotted tool directly")
+    how = ("tools.load(domain) / tools.load(domains=[...]) → tools.call(tool,argsJson)" if native else
+           "tools.describe(domain) / tools.describe(domains=[...]) → call returned dotted tool directly")
+    how += ("。先查 loadedDomains 和 loadedTools，已加载域直接调用，禁止重复查询。只批量查询缺少的域。"
+            "priorAssetVersions 是上轮已核验资产的历史版本，可作原地迭代的 baseVersion，冲突须重新核对。")
+    if not native:
+        how += "仅缺少详细参数时用 tools.describe(names=[...]) 一次补齐。"
     return how + " | " + " ".join(entries)
+
+
+def fold_discovery(row, loaded, registry):
+    if not isinstance(row, dict) or row.get("tool") != "tools.describe" or not row.get("ok"):
+        return row
+    data = row.get("data")
+    if not isinstance(data, dict):
+        return row
+    entries = data.get("tools") or [data.get("tool")]
+    if any(isinstance(item, dict) and item.get("available") and item.get("name") not in registry
+           for item in entries):
+        return {"tool": row["tool"], "ok": True, "stale": True, "summary": "工具范围已改变，旧签名已失效。"}
+    if data.get("domains") and all(isinstance(item, dict) and item.get("name") in loaded for item in entries):
+        return dict(row, data={"domains": data["domains"], "see": "loadedTools"})
+    return row
 
 
 def wait_for_studio(name, args):
@@ -69,12 +88,11 @@ def wait_for_studio(name, args):
 
 def decode_call(name, args, loaded):
     if name == "tools.load":
-        valid_domains = isinstance(args.get("domain"), str) and bool(args["domain"].strip())
-        valid_domains = valid_domains or (
-            isinstance(args.get("domains"), list) and bool(args["domains"])
-            and all(isinstance(x, str) and x.strip() for x in args["domains"])
-        )
-        if set(args) - {"domain", "domains"} or not valid_domains:
+        domains = args.get("domains", [])
+        if (not args or set(args) - {"domain", "domains"}
+                or ("domain" in args and (not isinstance(args["domain"], str) or not args["domain"].strip()))
+                or ("domains" in args and (not isinstance(domains, list) or not domains
+                                           or not all(isinstance(x, str) and x.strip() for x in domains)))):
             raise ValueError("Expected a tool domain or domains")
         return "tools.describe", args
     if name != "tools.call":
@@ -97,8 +115,8 @@ resumeContext 是同一工程会话的历史记录。若用户续接任务，核
 预览服务启动不代表试玩验证通过，未达目标须如实说明。
 webPreview 是当前工程的预览连接快照，不是验证证据。running 为 false 时没有可观察的预览帧，无需重复检查连接或请求 web.observe_frame。
 自主组合工具。独立读取尽量合并，已核验的回读直接作证。
-观察 {"kind":"observe","tool":"工具名","args":{}}；多个独立只读观察可合并为 {"kind":"observe","calls":[{"tool":"工具名","args":{}},...]}（最多4项，仅限只读工具）。
-申请操作 {"kind":"call","tool":"工具名","args":{}}。
+观察 {"progress":"…","kind":"observe","tool":"工具名","args":{}}；多个独立只读观察可合并为 {"progress":"…","kind":"observe","calls":[{"tool":"工具名","args":{}},...]}（最多4项，仅限只读工具）。
+申请操作 {"progress":"…","kind":"call","tool":"工具名","args":{}}。
 提问 {"kind":"clarify","message":"..."}；给方案选项 {"kind":"propose","message":"..."}；只读查询、审阅或问答结束 {"kind":"finish","outcome":"answer","message":"..."}。
 可选字段：taskId（引用当前活跃任务编号）、goals（多目标操作清单，数组项为 {"id","target","effect"}）、goalId（本次调用对应的目标 id）、outcome（仅 finish 可选。仅当本轮确有核验过的写入才可用 "completed"；成功读取后回答用 "answer"；无法完成用 "cannot_complete"，拒绝用 "declined"）。
 目标的 label/description 写用户意图，target 只填经观察确认的路径或对象标识。尚不确定时先观察，勿把句子填入 target。写入使用工具契约中的 effect（如 modify），每个目标 id 唯一。同一任务改口或绑定有误，调用 task.revise 的 updates 显式 replace/keep/cancel/add，替换使用新 id。目标完成要有匹配的实测回执。
@@ -143,7 +161,25 @@ def _task_prompt_view(task):
 
 def serialize_model_payload(payload: dict) -> str:
     """Measure and send the exact same representation. Keep digest encoding separate."""
-    return context_budget.serialize_payload_stable(payload) if isinstance(payload, dict) else encode(payload)
+    if not isinstance(payload, dict):
+        return encode(payload)
+    # Extend the budget serializer's order for fields otherwise sorted after budget.
+    ordered = {}
+    for key in context_budget._PAYLOAD_ORDER:
+        if key == "engineKind":
+            for extra in ("toolDomains", "project"):
+                if extra in payload:
+                    ordered[extra] = payload[extra]
+        if key == "editor":
+            for extra in ("progressSummary", "loadedDomains", "loadedTools", "priorAssetVersions"):
+                if extra in payload:
+                    ordered[extra] = payload[extra]
+        if key in payload:
+            ordered[key] = payload[key]
+    ordered.update((k, payload[k]) for k in sorted(payload.keys() - ordered.keys()))
+    if isinstance(ordered.get("tools"), dict):
+        ordered["tools"] = dict(sorted(ordered["tools"].items()))
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def _find_balanced_brace_end(text: str) -> int:
@@ -404,34 +440,52 @@ def build_base(ctx, req, history, edits, results):
         steering=edits,
         results=results,
     )
+    refresh_progress(ctx, base)
+    return base
+
+
+def refresh_progress(ctx, base):
     summary = progress_summary(ctx)
     if summary:
         base["progressSummary"] = summary
-    return base
+    else:
+        base.pop("progressSummary", None)
 
 
 def progress_summary(ctx):
     """Return a bounded, read-only continuity hint from the project ledger."""
     root = ctx.get("projectRoot") or ctx.get("root")
     pid = str(ctx.get("projectId") or "").strip()
-    if not root or not pid:
+    if not root or not pid or ctx.get("worker"):
         return None
     try:
         from ...engines.progress_ledger import ProgressLedgerStore
         row = ProgressLedgerStore(Path(str(root)).resolve(), pid).read()
         counts = row.get("counts") or {}
         features = row.get("features") or []
+        if not features and not row.get("goal"):
+            return None
         active = [str(f.get("title") or f.get("id") or "").strip() for f in features
                   if f.get("status") in ("pending", "in_progress") and str(f.get("title") or f.get("id") or "").strip()]
         payload = {
             "goal": str(row.get("goal") or "")[:180],
             "counts": {k: counts.get(k, 0) for k in ("total", "verified", "in_progress", "pending", "blocked", "dropped")},
             "nextReadyFeatureIds": [str(x) for x in (row.get("nextReadyFeatureIds") or [])[:5]],
-            "activeTitles": active[:5],
+            "activeTitles": [title[:80] for title in active[:5]],
         }
-        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        return text[:600]
-    except (OSError, ValueError, PermissionError):
+        payload = strip_sensitive_payload(payload)
+        # Never clip the JSON wire or split an identifier into another valid ID.
+        while len(text := json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) > 600:
+            if payload["activeTitles"]:
+                payload["activeTitles"].pop()
+            elif len(payload["goal"]) > 60:
+                payload["goal"] = payload["goal"][:60]
+            elif payload["nextReadyFeatureIds"]:
+                payload["nextReadyFeatureIds"].pop()
+            else:
+                return None
+        return text
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -448,7 +502,7 @@ def native_projection(ctx, history, base, tool_defs, index):
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
             "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",
-            "progressSummary", "approvalContext") if base.get(k)}
+            "progressSummary", "loadedDomains", "loadedTools", "priorAssetVersions", "approvalContext") if base.get(k)}
     view["studioMode"] = ctx.get("studioMode")
     if index and ctx.get("allowStudio"):
         # A late Studio binding may add whole domains after the prefix has frozen.

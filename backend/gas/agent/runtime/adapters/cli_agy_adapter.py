@@ -287,9 +287,8 @@ def _build_cli_prompt(
     parts: list[str] = []
     if request.context_projection:
         safe_ctx = strip_sensitive_payload(request.context_projection)
-        parts.append(
-            "[context]\n" + json.dumps(safe_ctx, ensure_ascii=False, separators=(",", ":"))
-        )
+        from ..turn_context import serialize_model_payload
+        parts.append("[context]\n" + serialize_model_payload(safe_ctx))
     if pending_tool_results:
         parts.append(
             "[tool_results]\n"

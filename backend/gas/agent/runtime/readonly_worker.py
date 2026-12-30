@@ -38,7 +38,7 @@ class ReadOnlyWorkerPool:
     def context(base: dict[str, Any] | None = None) -> dict[str, Any]:
         ctx = dict(base or {})
         ctx.update(worker=True, mode="ask", readOnly=True, previewOnly=True)
-        for private in ("approval", "approvalId", "_writeLockHeld", "_allowInternalUndoToken", "persistProgress"):
+        for private in ("approval", "approvalId", "approvals", "_writeLockHeld", "_allowInternalUndoToken", "persistProgress"):
             ctx.pop(private, None)
         return ctx
 
@@ -86,31 +86,76 @@ async def run_read_batch(agent, ctx, calls, callback, on_error, *, max_workers=M
                 return False
         return True
 
-    if len(calls) < 2 or not all(independent(*call) for call in calls):
-        results = []
-        for i in range(len(calls)):
-            if ctx.get("_cancelEvent") is not None and ctx["_cancelEvent"].is_set():
-                results.append(on_error(i, "CANCELLED", time.perf_counter()))
-            else:
-                results.append(await callback(i, ctx))
-        return results
-
+    cancel = ctx.get("_cancelEvent")
+    epoch = ctx.get("scopeEpoch")
     started = {}
+    results = []
 
-    async def execute(i, worker):
+    def stopped():
+        if cancel is not None and cancel.is_set():
+            return "CANCELLED"
+        if ctx.get("scopeEpoch") != epoch or (callable(ctx.get("context_ok")) and not ctx["context_ok"]()):
+            return "TOOL_SCOPE_DENIED"
+        return ""
+
+    async def execute(i, read_ctx):
         started[i] = time.perf_counter()
-        if ctx.get("_cancelEvent") is not None and ctx["_cancelEvent"].is_set():
-            return on_error(i, "CANCELLED", started[i])
-        if (worker.get("scopeEpoch") != ctx.get("scopeEpoch")
-                or (callable(ctx.get("context_ok")) and not ctx["context_ok"]())):
-            return on_error(i, "TOOL_SCOPE_DENIED", started[i])
-        worker["_parallelFileRead"] = True
-        return await callback(i, worker)
+        if code := stopped():
+            return on_error(i, code, started[i])
+        if read_ctx is not ctx:
+            read_ctx["_parallelFileRead"] = True
+        if cancel is None:
+            value = await callback(i, read_ctx)
+            if code := stopped():
+                return on_error(i, code, started[i])
+            return value
+        # Cancel the awaiter even if a bounded filesystem thread is finishing.
+        # Never let a late result reach the next barrier.
+        async def guarded():
+            if code := stopped():
+                return on_error(i, code, started[i])
+            value = await callback(i, read_ctx)
+            if code := stopped():
+                return on_error(i, code, started[i])
+            return value
+
+        task = asyncio.create_task(guarded())
+        try:
+            while not task.done():
+                if cancel.is_set():
+                    return on_error(i, "CANCELLED", started[i])
+                await asyncio.wait((task,), timeout=.02)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     pool = ReadOnlyWorkerPool(max_workers=max_workers)
-    entries = await pool.run(range(len(calls)), execute, context=dict(ctx))
-    return [r.value if r.ok else on_error(r.index, "READ_TIMEOUT" if r.timed_out else "READ_FAILED",
-                                          started[r.index]) for r in entries]
+    while len(results) < len(calls):
+        start = len(results)
+        if code := stopped():
+            results.extend(on_error(i, code, time.perf_counter()) for i in range(start, len(calls)))
+            break
+        name, args = calls[start]
+        if (name not in tools.BATCH_READS or not isinstance(args, dict)
+                or authz.operation_effect(name) != "read"
+                or not authz.authorize_operation(ctx, name, args)["allowed"]):
+            results.append(on_error(start, "TOOL_SCOPE_DENIED", time.perf_counter()))
+            continue
+        # Recompute after each stateful observation or pending write fence.
+        end = start
+        while end < len(calls) and independent(*calls[end]):
+            end += 1
+        if end - start < 2:
+            results.append(await execute(start, ctx))
+            continue
+        entries = await pool.run(range(start, end), execute, context=dict(ctx))
+        for row in entries:
+            i = start + row.index
+            results.append(row.value if row.ok else on_error(
+                i, "READ_TIMEOUT" if row.timed_out else "READ_FAILED", started[i]))
+    return results
 
 
 async def fanout_readonly(items, callback, *, context=None, max_workers=MAX_WORKERS, timeout_sec=15.0):

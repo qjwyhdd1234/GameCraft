@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -74,7 +75,7 @@ from .turn_context import (
     project_prompt_budget,
     serialize_model_payload,
 )
-from .turn_ledger import TurnLedger
+from .turn_ledger import TurnLedger, recent_assets
 from .turn_lifecycle import (
     _EXPLORATORY_READ_TOOLS,
     _FATAL_CONVERGENCE_CODES,
@@ -778,11 +779,7 @@ async def run(agent, req):
 
     async def status(text):
         seq = agent.journal.event(rid, "status", {"text": text})
-        # A status emitted to the client is the first genuinely visible
-        # progress signal when a provider has not produced public model text.
-        turn_tel.mark_event("firstTransportChunk")
-        turn_tel.mark_first_useful()
-        turn_tel.mark_first_user_visible("text")
+        # Connection/wait labels are neither model output nor useful work.
         await emit(dict(type="status", seq=seq, text=text))
 
     def ensure_task(initial_status="active", open_question=""):
@@ -886,6 +883,8 @@ async def run(agent, req):
         )
         if prior_run:
             base["resumeContext"] = strip_sensitive_payload(prior_run)
+        elif getattr(agent, "_tool_discovery", {}).get(sid):
+            ctx["_priorAssets"] = await asyncio.to_thread(recent_assets, agent.journal, ctx, scope["projectBinding"])
         requested_domain = str(req.get("workflow_domain") or "auto").strip().lower() or "auto"
         # Keep an explicit UI hint visible to the model, while making the
         # routing decision and sequence entirely model-owned.  This payload is
@@ -1193,9 +1192,9 @@ async def run(agent, req):
                                 and not agent.steer_broker.has_pending(sid) and ctx["context_ok"]()):
                             draft = text
                             turn_tel.mark_event("firstModelText")
+                            await emit({"type":"assistant_draft", "source":"model", "step":step, "text":text})
                             turn_tel.mark_first_user_visible("text")
                             turn_tel.mark_first_useful()
-                            await emit({"type":"assistant_draft", "source":"model", "step":step, "text":text})
                 if receiving:
                     return
                 if event.get("type") == "status" and event.get("code") == "connected":
@@ -1297,7 +1296,11 @@ async def run(agent, req):
                 )
                 error_reason = reply
                 break
+            if (step == 1 and ctx.get("_compaction")) or (events and events[-1].get("tool") in (
+                    "progress.plan", "progress.update", "operation.undo")):
+                await asyncio.to_thread(turn_context.refresh_progress, ctx, base)
             registry = tools.registry(ctx)
+            loaded = tools.project_discovery(agent, ctx, registry, base, events)
             ctx_budget_enabled = context_budget.is_context_budget_enabled()
             # Authorization is live on every step. Only verified descriptions are reusable.
             prompt_registry = registry
@@ -1361,7 +1364,14 @@ async def run(agent, req):
             ctx["expectedHighlightVersion"] = step_start_hl_ver
             if results and ctx.get("root"):
                 results[:] = await asyncio.to_thread(revalidate_reads, ctx["root"], results)
-            compact_payload, prompt_breakdown = _compact_prompt_payload(base, latest_batch_size=latest_batch_size)
+            # Keep the receipt, but send a domain list only once when its entire
+            # contract is already present. Preserve named detailed schemas.
+            prompt_base = base
+            if turn_context.enabled(ctx) and results:
+                prompt_base = dict(base, results=[
+                    turn_context.fold_discovery(row, loaded, registry) for row in results
+                ])
+            compact_payload, prompt_breakdown = _compact_prompt_payload(prompt_base, latest_batch_size=latest_batch_size)
             delivered_count = min(len(results), max(3, latest_batch_size))
             if ctx_budget_enabled:
                 if hasattr(policy, "resolve_model_window_tokens"):
@@ -1383,8 +1393,14 @@ async def run(agent, req):
                 seg_metrics = context_budget.measure_payload_segments(
                     SYSTEM,
                     compact_payload,
-                    prev_serialized=prev_model_prompt_text,
                 )
+                # Measure the exact extended wire order, including domain metadata.
+                model_prompt_text = serialize_model_payload(compact_payload)
+                if prev_model_prompt_text is not None:
+                    prefix = os.path.commonprefix((prev_model_prompt_text, model_prompt_text))
+                    seg_metrics.update(stablePrefixChars=len(prefix),
+                                       stablePrefixUtf8Bytes=len(prefix.encode("utf-8")),
+                                       stablePrefixRatio=round(len(prefix) / len(model_prompt_text), 4))
                 prompt_breakdown = {
                     **prompt_breakdown,
                     "segments": seg_metrics.get("segments"),
@@ -1418,7 +1434,8 @@ async def run(agent, req):
             decision_after_reject = ledger.first_reject_at is not None
             ctx["_currentPromptBreakdown"] = prompt_breakdown
             ctx["_currentDecisionStep"] = step
-            model_prompt_text = serialize_model_payload(compact_payload)
+            if not ctx_budget_enabled:
+                model_prompt_text = serialize_model_payload(compact_payload)
             prev_model_prompt_text = model_prompt_text
             try:
                 raw = await _decide_with_progress(
@@ -1622,7 +1639,7 @@ async def run(agent, req):
                 batch_ok, bad_tools, batch_err = read_freshness.validate_observe_batch(
                     list(d.calls),
                     registry=registry,
-                    reads_set=tools.READS,
+                    reads_set=tools.BATCH_READS,
                 )
                 if not batch_ok:
                     err_msg = batch_err or f"观察批量请求仅允许只读工具，包含不可用或写操作工具：{', '.join(bad_tools)}"
@@ -1644,7 +1661,8 @@ async def run(agent, req):
                     cache_stats_local: dict[str, int] = {}
 
                     async def _exec_sub():
-                        sub_dec = Decision(kind="observe", tool=call_item["tool"], args=call_item["args"], message="")
+                        kind = "observe" if call_item["tool"] in tools.READS else "call"
+                        sub_dec = Decision(kind=kind, tool=call_item["tool"], args=call_item["args"], message="")
                         return await transactions.execute(agent, read_ctx, sub_dec, registry, step)
 
                     res_item, cache_hit, dur_sec, inv_reason = await read_freshness.lookup_or_execute(
@@ -1834,6 +1852,8 @@ async def run(agent, req):
                                             queue.pop(0)
                                     if isinstance(br.get("data"), dict):
                                         br["data"]["visualAttachedForNextTurn"] = True
+                    if b_tool == "tools.describe" and br.get("ok"):
+                        tools.discovery_view(agent, ctx, registry, data=br.get("data"))
                     results.append(dict(tool=b_tool, **_summarize_with_tel(br, turn_tel)))
                     if len(results) > max(8, len(d.calls)):
                         results.pop(0)
@@ -1973,6 +1993,8 @@ async def run(agent, req):
                     turn_tel.mark_first_useful()
                 elif not r.get("ok"):
                     turn_tel.mark_first_user_visible("error")
+            if d.tool == "tools.describe" and r.get("ok"):
+                tools.discovery_view(agent, ctx, registry, data=r.get("data"))
             if ledger.first_reject_at is not None:
                 post_reject_tool_calls += 1
             if r.get("mutated"):
@@ -2817,6 +2839,7 @@ async def run(agent, req):
         "cdpDiscoverSec": turn_tel_summary.get("cdpDiscoverSec"),
     }
     metrics.update(
+        firstUserVisibleSec=first_user_visible_sec,
         validResponses=valid,
         attempts=metrics["modelRequests"],
         firstPreviewSec=first_preview_ack_sec,
