@@ -12,6 +12,7 @@ from .adapters.request_state import input_allowance
 from .continuity import ProgressWatch
 from .contracts import (
     _clean_qcard_text,
+    digest,
     infer_operation_effect,
     infer_operation_target,
     infer_write_intent_digest,
@@ -31,7 +32,7 @@ from .result_projector import _canonical_obs_fingerprint, extract_diff_stats
 from .telemetry import TurnTelemetry
 from .readonly_worker import run_read_batch
 from .tool_bridge import ToolBridge, _read_error, _STALE_OR_CONFLICT_CODES, _envelope_error
-from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _reconcile_recovered_write_failures
+from .turn_lifecycle import _MODEL_IDLE_SEC, _NO_PROGRESS, _cas_retry_digest, _reconcile_recovered_write_failures
 
 
 def _collect_native_attachments(ctx: dict) -> list[dict]:
@@ -287,7 +288,7 @@ async def _execute_native_batch_with_cache(
 
             batch_res = await run_read_batch(
                 agent, ctx, [(c.name, c.arguments) for c in read_slice], _run_read, read_error,
-                max_workers=bridge.max_parallel_reads,
+                max_workers=bridge.max_parallel_reads, cancel_event=cancel_event,
             )
             for offset, (env_res, hit, cstats, span) in enumerate(batch_res):
                 results[idx + offset] = env_res
@@ -523,7 +524,7 @@ async def _run_native_adapter_loop(
         if (step == 1 and ctx.get("_compaction")) or (events and events[-1].get("tool") in (
                 "progress.plan", "progress.update", "operation.undo")):
             await asyncio.to_thread(turn_context.refresh_progress, ctx, base)
-        tools.project_discovery(agent, ctx, tools.registry(ctx), base, events)
+        tools.project_discovery(agent, ctx, tools.registry(ctx), base, events, native=True)
         loaded = ctx.get("_loadedNames", ())
         ctx_proj = turn_context.native_projection(ctx, history, base, tool_defs, index)
         if cancel_event is not None and cancel_event.is_set():
@@ -538,6 +539,12 @@ async def _run_native_adapter_loop(
             exit_kind, state, reply = "cancelled", "cancelled", "已停止后续操作。"
             break
 
+        # Wire history can lose older call/result blocks during compaction.
+        # Carry confirmed writes independently of the recent operations window.
+        if verified_writes:
+            ctx_proj["dynamic"]["verifiedWrites"] = strip_sensitive_payload([
+                {"tool": w["tool"], "target": str(w.get("target") or "")[:160]} for w in verified_writes[-8:]
+            ])
         if rebuilding:
             _recovery_projection(ctx_proj, events, loaded)
             recovery["compactionCount"] += 1
@@ -604,10 +611,10 @@ async def _run_native_adapter_loop(
                     chunk = str(ev.payload.get("text") or "")
                     if chunk:
                         turn_tel.mark_event("firstTransportChunk")
-                        if first_delta_ms is None:
+                        if chunk.strip() and first_delta_ms is None:
                             first_delta_ms = (time.perf_counter() - m_start) * 1000
                         text_chunks.append(chunk)
-                        if not first_text_emitted:
+                        if chunk.strip() and not first_text_emitted:
                             first_text_emitted = True
                             turn_tel.mark_event("firstModelText")
                             turn_tel.mark_first_useful()
@@ -616,8 +623,6 @@ async def _run_native_adapter_loop(
                     lbl = str(ev.payload.get("message") or "").strip()
                     if lbl:
                         turn_tel.mark_event("firstTransportChunk")
-                        turn_tel.mark_first_useful()
-                        turn_tel.mark_first_user_visible("text")
                         await status(lbl)
                 elif ev.type == "model_tool_call":
                     turn_tel.mark_event("firstTransportChunk")
@@ -704,6 +709,7 @@ async def _run_native_adapter_loop(
             if provider_ok and first_delta_ms is not None:
                 acc.record_ttft(first_delta_ms / 1000.0)
             acc.add_usage(usage or None, source="normalized", model=model_binding.model_id,
+                          effective_effort=model_req.wire_metrics.get("effectiveEffort"),
                           responded=provider_ok, attempt_id=f"{rid}_s{attempt}")
             prov_kwargs = dict(
                 provider=model_binding.provider_id, model=model_binding.model_id,
@@ -980,6 +986,8 @@ async def _run_native_adapter_loop(
                             )
                         if ce.name == "tools.describe" and re_env.ok:
                             tools.discovery_view(agent, ctx, tools.registry(ctx), data=re_env.data)
+                        elif re_env.ok and ce.name not in turn_context.core_names(ctx):
+                            tools.discovery_view(agent, ctx, tools.registry(ctx), used=ce.name)
                         await adapter.submit_tool_result(session_handle, re_env)
                     watch.record(mixed_fps)
                     continue
@@ -1151,7 +1159,8 @@ async def _run_native_adapter_loop(
                             "errorCode":r.error_code, "summary":r.summary}) for c,r in zip(pending_calls,res_envs)]
                          if not any(r.mutated for r in res_envs) else [])
             for ce, re_env, is_cache_hit, (sp_start, sp_end) in zip(pending_calls, res_envs, cache_hits_flags, tool_spans):
-                eff = infer_operation_effect(ce.name, ce.arguments)
+                eff = ("read" if authz.operation_effect(ce.name) == "read"
+                       else infer_operation_effect(ce.name, ce.arguments))
                 if re_env.ok and re_env.verified and re_env.mutated:
                     eff = delivery.confirmed_effect(ce.name, eff, re_env.data)
                 tgt = infer_operation_target(ce.name, ce.arguments, re_env.data)
@@ -1196,6 +1205,16 @@ async def _run_native_adapter_loop(
                         seq=_next_seq(),
                     )
                 )
+                # Only a verified retry of the same scoped read can resolve
+                # that failure. Never clear writes or unrelated observations.
+                query_key = digest([pid, sid, ctx.get("scopeEpoch"), ctx.get("studioId"),
+                                    ce.name, ce.arguments]) if eff == "read" and ce.name in tools.BATCH_READS else ""
+                if query_key and re_env.ok and re_env.verified and not re_env.mutated:
+                    unresolved_failures[:] = [
+                        f for f in unresolved_failures
+                        if not (f.get("queryKey") == query_key and f.get("effect") == "read"
+                                and f.get("mutated") is False and f.get("runId") == rid)
+                    ]
                 if re_env.status == "awaiting_approval":
                     exit_kind = state = "awaiting_approval"
                     reply = re_env.summary
@@ -1253,8 +1272,11 @@ async def _run_native_adapter_loop(
                         dict(
                             tool=ce.name,
                             target=tgt,
+                            queryKey=query_key,
                             writeIntentDigest=infer_write_intent_digest(ce.name, ce.arguments) if eff != "read" else "",
-                            errorCode=re_env.error_code or "TOOL_EXECUTION_FAILED",
+                            casRetryDigest=_cas_retry_digest(ce.name, ce.arguments),
+                            errorCode=(re_fail_data.get("code") if ce.name == "operation.undo" else None)
+                            or re_env.error_code or "TOOL_EXECUTION_FAILED",
                             effect=eff,
                             status=re_env.status,
                             mutated=re_env.mutated,
@@ -1279,6 +1301,8 @@ async def _run_native_adapter_loop(
                         ctx["_nativeFirstVerifySec"] = round(time.monotonic() - start, 3)
                 if ce.name == "tools.describe" and re_env.ok:
                     tools.discovery_view(agent, ctx, tools.registry(ctx), data=re_env.data)
+                elif re_env.ok and (re_env.mutated or ce.name not in turn_context.core_names(ctx)):
+                    tools.discovery_view(agent, ctx, tools.registry(ctx), used=ce.name)
                 await adapter.submit_tool_result(session_handle, re_env)
             if cancel_event is not None and cancel_event.is_set():
                 post_cancel_at = time.perf_counter()

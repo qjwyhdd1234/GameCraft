@@ -212,6 +212,7 @@ _PROVIDER_TO_TABLE_KEY: dict[str, str] = {
     "anthropic": "anthropic_messages",
     "claude": "anthropic_messages",
     "gemini": "gemini_native",
+    "gemini_api": "gemini_native",
     "google": "gemini_native",
     "agy": "cli_agy",
     "antigravity": "cli_agy",

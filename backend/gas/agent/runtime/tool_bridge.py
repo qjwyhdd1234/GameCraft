@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import authz, tools as runtime_tools, transactions
+from .journal import retryable_rejection
 from .readonly_worker import run_read_batch
 from .contracts import infer_operation_effect, infer_operation_target
 from .provider_contracts import (
@@ -220,8 +221,10 @@ class ToolBridge:
         is_read = self._is_read_tool(call.name)
 
         # 6. Write idempotency guard (never replay an already-executed write in this turn).
-        idem_key = str(call.idempotency_key or "").strip()
-        if not is_read and idem_key and idem_key in self._write_results_by_idem:
+        # Host-gated observations must still enter transactions, with fresh data.
+        observation = is_read or authz.operation_effect(call.name) == "read"
+        idem_key = "" if observation else str(call.idempotency_key or "").strip()
+        if idem_key and idem_key in self._write_results_by_idem:
             prev = self._write_results_by_idem[idem_key]
             return ToolResultEnvelope(
                 call_id=call.call_id,
@@ -270,6 +273,7 @@ class ToolBridge:
             tool=call.name,
             args=call.arguments,
             tool_event_id=f"{ctx.get('runId')}_{step}_{call.call_id}",
+            cancel_event=cancel_event,
         )
         try:
             raw_res = await transactions.execute(
@@ -320,7 +324,7 @@ class ToolBridge:
                 if len(queue) < 16:
                     queue.append({k: visual.get(k) for k in ("path", "sha256", "evidenceId", "mimeType")})
         envelope = _result_from_dict(call, raw_res)
-        if not is_read and idem_key:
+        if idem_key and not retryable_rejection(envelope.status, raw_res):
             self._write_results_by_idem[idem_key] = envelope
         return envelope
 
@@ -390,7 +394,7 @@ class ToolBridge:
                 results[idx:end] = await run_read_batch(
                     agent, ctx, [(c.name, c.arguments) for c in read_slice], _run_read,
                     lambda i, code, start: _read_error(read_slice[i], code),
-                    max_workers=self.max_parallel_reads,
+                    max_workers=self.max_parallel_reads, cancel_event=cancel_event,
                 )
                 idx = end
                 continue

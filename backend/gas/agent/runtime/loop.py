@@ -75,7 +75,7 @@ from .turn_context import (
     project_prompt_budget,
     serialize_model_payload,
 )
-from .turn_ledger import TurnLedger, recent_assets
+from .turn_ledger import TurnLedger, recent_turn_references
 from .turn_lifecycle import (
     _EXPLORATORY_READ_TOOLS,
     _FATAL_CONVERGENCE_CODES,
@@ -83,6 +83,7 @@ from .turn_lifecycle import (
     _NON_CACHEABLE_READ_TOOLS,
     _NO_PROGRESS,
     _REQUIRED_VERIFICATION_READ_TOOLS,
+    _cas_retry_digest,
     _check_web_delivery,
     _clear_resolved_read_failures,
     _export_stamp,
@@ -619,6 +620,7 @@ async def decide(client, prompt, acc, ctx, agent):
 
 
 async def run(agent, req):
+    req = providers_mod.normalize_gemini_request(agent, req)
     ctx, client = intake.resolve(agent, req)
     sid, pid = ctx["sessionId"], ctx["projectId"]
     binding = client.binding
@@ -883,8 +885,10 @@ async def run(agent, req):
         )
         if prior_run:
             base["resumeContext"] = strip_sensitive_payload(prior_run)
-        elif getattr(agent, "_tool_discovery", {}).get(sid):
-            ctx["_priorAssets"] = await asyncio.to_thread(recent_assets, agent.journal, ctx, scope["projectBinding"])
+        if getattr(agent, "_tool_discovery", {}).get(sid):
+            ctx["_priorAssets"], ctx["_priorWrites"] = await asyncio.to_thread(
+                recent_turn_references, agent.journal, ctx, scope["projectBinding"]
+            )
         requested_domain = str(req.get("workflow_domain") or "auto").strip().lower() or "auto"
         # Keep an explicit UI hint visible to the model, while making the
         # routing decision and sequence entirely model-owned.  This payload is
@@ -1854,6 +1858,8 @@ async def run(agent, req):
                                         br["data"]["visualAttachedForNextTurn"] = True
                     if b_tool == "tools.describe" and br.get("ok"):
                         tools.discovery_view(agent, ctx, registry, data=br.get("data"))
+                    elif br.get("ok") and b_tool not in turn_context.core_names(ctx):
+                        tools.discovery_view(agent, ctx, registry, used=b_tool)
                     results.append(dict(tool=b_tool, **_summarize_with_tel(br, turn_tel)))
                     if len(results) > max(8, len(d.calls)):
                         results.pop(0)
@@ -1995,6 +2001,8 @@ async def run(agent, req):
                     turn_tel.mark_first_user_visible("error")
             if d.tool == "tools.describe" and r.get("ok"):
                 tools.discovery_view(agent, ctx, registry, data=r.get("data"))
+            elif r.get("ok") and (r.get("mutated") or d.tool not in turn_context.core_names(ctx)):
+                tools.discovery_view(agent, ctx, registry, used=d.tool)
             if ledger.first_reject_at is not None:
                 post_reject_tool_calls += 1
             if r.get("mutated"):
@@ -2444,6 +2452,8 @@ async def run(agent, req):
                             "projectId": pid,
                             "studioId": str(ctx.get("studioId") or ""),
                             "writeIntentDigest": op_write_intent,
+                            **({"casRetryDigest": _cas_retry_digest(d.tool, d.args)}
+                               if d.tool == "godot.patch_scene" and newly_recovered else {}),
                             **({"localSaved": True} if data.get("localSaved") is True else {}),
                             **(
                                 {"compensatesOperationId": r.get("compensatesOperationId") or data.get("compensatesOperationId")}
@@ -2514,6 +2524,7 @@ async def run(agent, req):
                     queryKey=op_qkey,
                     queryText=op_qtext,
                     writeIntentDigest=op_write_intent,
+                    casRetryDigest=_cas_retry_digest(d.tool, d.args),
                     expectKey=ledger._verify_expect_key(d.args) if d.tool == "web.verify" else "",
                     errorCode=str(r.get("errorCode") or r.get("code") or ""),
                     effect=op_effect,

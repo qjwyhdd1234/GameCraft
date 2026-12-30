@@ -220,6 +220,20 @@ def probe_process_liveness(pid: int | None, expected_start: float | None = None)
     return "alive"
 
 
+def needs_reconciliation(result):
+    return isinstance(result, dict) and bool(
+        result.get("outcomeUnknown") or result.get("requiresReconcile")
+        or result.get("mutationStatus") in ("unknown", "partial")
+    )
+
+
+def retryable_rejection(state, result):
+    """A missing mutation flag is not evidence that no write took place."""
+    return (state == "rejected" and isinstance(result, dict)
+            and result.get("ok") is False and result.get("mutated") is False
+            and not needs_reconciliation(result))
+
+
 class Journal:
     def __init__(self, db):
         self.db = db
@@ -393,12 +407,17 @@ class Journal:
         return key
 
     def mark(self, key, state, result=None):
+        if state == "rejected" and needs_reconciliation(result):
+            state = "unknown"
         with self.connect() as c:
+            # Release only a confirmed non-write, atomically with its terminal
+            # state. Keep the audit row and the original digest as its prefix.
             c.execute(
-                "UPDATE agent_operations SET state=?,result=coalesce(?,result) WHERE id=?",
-                (state, encode(result) if result is not None else None, key),
+                "UPDATE agent_operations SET state=?,result=coalesce(?,result),"
+                "fingerprint=CASE WHEN ? AND state='sent' THEN fingerprint || ':' || id ELSE fingerprint END "
+                "WHERE id=?",
+                (state, encode(result) if result is not None else None, retryable_rejection(state, result), key),
             )
-
             if state not in ("sent", "prepared", "partial", "unknown", "undoing"):
                 c.execute("DELETE FROM agent_write_fences WHERE operation=?", (key,))
 
@@ -957,7 +976,12 @@ class Journal:
             row = c.execute("SELECT response FROM agent_runs WHERE run=?", (rid,)).fetchone()
             if not row or not row["response"]:
                 return
-            data = json.loads(row["response"])
+            try:
+                data = json.loads(row["response"])
+            except (TypeError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
 
             def _patch_ops_list(ops_list):
                 if not isinstance(ops_list, list):
@@ -1398,6 +1422,16 @@ class Journal:
                 and verified.get("writeIntentDigest")
                 and failure.get("writeIntentDigest") == verified["writeIntentDigest"]
             )
+            # A CAS refresh changes the exact intent. Require the call receipt
+            # above and the matching path and operations from the verified retry.
+            cas_retry = bool(
+                v_tool == f_tool == "godot.patch_scene"
+                and failure.get("studioId") == verified.get("studioId")
+                and failure.get("status") == "rejected"
+                and str(failure.get("errorCode") or "").upper() in ("VERSION_CONFLICT", "TOOL_VERSION_CONFLICT")
+                and verified.get("casRetryDigest")
+                and failure.get("casRetryDigest") == verified["casRetryDigest"]
+            )
             local_asset_retry = bool(
                 failure.get("studioId") == verified.get("studioId")
                 and f_tool == v_tool
@@ -1423,7 +1457,7 @@ class Journal:
                 and isinstance(verified.get("undoneOperationIds"), list)
                 and bool(failure.get("target") and failure["target"] in verified["undoneOperationIds"])
             )
-            if exact_intent or local_asset_retry or undo_compensation or undo_receipt_retry:
+            if exact_intent or cas_retry or local_asset_retry or undo_compensation or undo_receipt_retry:
                 return True
         recovered_refs = verified.get("recoveredRefs")
         if isinstance(recovered_refs, list) and recovered_refs:

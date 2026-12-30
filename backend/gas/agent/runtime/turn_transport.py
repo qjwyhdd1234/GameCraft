@@ -90,8 +90,8 @@ class TurnTransport:
             if not reset:
                 # Replace the entire dynamic state, including missing fields. Never
                 # carry results, ledger, budget or corrections across frames.
-                shared = {k for k in ("tools", "toolDomains", "project", "loadedDomains", "loadedTools",
-                                      "priorAssetVersions", "progressSummary",
+                shared = {k for k in ("tools", "toolDomains", "project", "loadedDomains", "loadedTools", "loadedToolSchemas",
+                                      "priorAssetVersions", "priorVerifiedWrites", "progressSummary",
                                       "user", "history", "preferences", "memoryFragment",
                                       "memory", "capabilityAdvice", "capabilitySelection",
                                       "capabilitySelectionPrompt", "resumeContext")

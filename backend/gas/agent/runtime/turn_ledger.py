@@ -14,42 +14,49 @@ from .result_projector import (
 from .turn_lifecycle import _record_user_preview
 
 
-def recent_assets(journal, ctx, binding):
+def recent_turn_references(journal, ctx, binding):
     """Historical CAS references, never evidence of current state or permission.
 
     Operation history omits versionId and completed turns have no resumeContext.
-    Select only public scalar handles from the last completed turn in this binding.
+    Select only public scalar handles from recent settled turns in this binding.
     """
-    if ctx.get("worker") or intake.read_only(ctx) or not hasattr(journal, "connect"):
-        return []
+    if ctx.get("worker") or intake.read_only(ctx) or ctx.get("readOnly") or not hasattr(journal, "connect"):
+        return [], []
     try:
         with journal.connect() as db:
             rows = db.execute("""
                 WITH prior AS (
-                    SELECT run, state, scope FROM agent_runs
+                    SELECT run, state, scope, updated, rowid AS ordinal FROM agent_runs
                     WHERE session=? AND project=? AND state!='running'
-                    ORDER BY updated DESC, rowid DESC LIMIT 1
+                    ORDER BY updated DESC, rowid DESC LIMIT 10
                 )
                 SELECT o.tool, json_extract(o.result, '$.assetId') AS asset,
                        json_extract(o.result, '$.versionId') AS version,
-                       json_extract(o.result, '$.exportDir') AS folder
+                       json_extract(o.result, '$.exportDir') AS folder,
+                       json_extract(o.result, '$.canIterateInPlace') AS iterable,
+                       json_extract(o.result, '$.target') AS target
                 FROM agent_operations o JOIN prior p ON o.run=p.run
-                WHERE p.state='completed' AND json_extract(p.scope, '$.projectBinding')=?
+                WHERE p.state IN ('completed','partial','cancelled') AND json_extract(p.scope, '$.projectBinding')=?
                   AND json_extract(p.scope, '$.worker')=0 AND o.state='verified'
-                  AND json_extract(o.result, '$.canIterateInPlace')=1
-                ORDER BY o.sequence DESC LIMIT 4
+                  AND json_extract(o.result, '$.mutated')=1
+                ORDER BY p.updated DESC, p.ordinal DESC, o.sequence DESC, o.rowid DESC LIMIT 32
             """, (ctx["sessionId"], ctx["projectId"], binding)).fetchall()
     except sqlite3.Error:
-        return []
+        return [], []
     handles = {}
-    for tool, asset, version, folder in rows:
+    writes = []
+    for tool, asset, version, folder, iterable, target in rows:
+        if len(writes) < 6 and isinstance(tool, str):
+            writes.append(dict(tool=tool, target=target[:160] if isinstance(target, str) else ""))
+        if not iterable or len(handles) >= 4:
+            continue
         if not all(isinstance(x, str) and 0 < len(x) <= 128 for x in (tool, asset, version)):
             continue
         ref = dict(tool=tool, assetId=asset, versionId=version)
         if isinstance(folder, str) and len(folder) <= 200:
             ref["exportDir"] = folder
         handles.setdefault(asset, ref)
-    return list(handles.values())
+    return list(handles.values()), writes
 
 
 class TurnLedger:

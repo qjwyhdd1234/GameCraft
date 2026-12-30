@@ -377,7 +377,7 @@ def infer_model_vendor(model_id: str, provider: str = "", protocol: str = "") ->
                 return vendor
     if prov == "cli_codex" or prov.startswith("openai"):
         return ("openai", "OpenAI")
-    if prov in ("gemini_api", "cli_gemini") or proto == "gemini":
+    if prov in ("gemini", "gemini_api", "cli_gemini") or proto == "gemini":
         return ("google", "Google")
     if prov == "cli_claude" or proto == "anthropic" or "anthropic" in prov:
         return ("anthropic", "Anthropic")
@@ -545,6 +545,8 @@ def _heuristic_effort_spec(model_id: str) -> tuple[list[str], str]:
         return (["low", "medium", "high", "xhigh"], "high")
     if leaf.startswith(("gemini-4",)):
         return (["low", "medium", "high", "xhigh"], "high")
+    if leaf == "gemini-3.8-flash":
+        return (["low", "medium", "high"], "medium")
     if leaf.startswith(("gemini-2.5-pro", "gemini-2.5-flash", "gemini-3")):
         return (["low", "medium", "high"], "high")
     if leaf.startswith(("claude-opus-4", "claude-opus-5", "claude-sonnet-4", "claude-sonnet-5")):
@@ -568,7 +570,7 @@ def enrich_catalog_models(
     prov = str(provider or "").strip()
     proto = str(protocol or "").strip().lower()
     if not proto:
-        proto = {"gemini_api": "gemini", "openai_compat": "openai", "cli_codex": "cli_codex"}.get(prov, "")
+        proto = {"gemini": "gemini", "gemini_api": "gemini", "openai_compat": "openai", "cli_codex": "cli_codex"}.get(prov, "")
     is_cli_codex = prov == "cli_codex"
     is_http_api = not prov.startswith("cli_")
     codex_meta = _codex_model_metadata_map() if (is_cli_codex or is_http_api) else {}
@@ -707,7 +709,7 @@ def resolve_api_effort(
         return req
     eff_proto = str(protocol or "").strip().lower()
     if not eff_proto:
-        eff_proto = {"gemini_api": "gemini", "openai_compat": "openai"}.get(str(provider or "").strip(), "openai")
+        eff_proto = {"gemini": "gemini", "gemini_api": "gemini", "openai_compat": "openai"}.get(str(provider or "").strip(), "openai")
     legal = _API_PROTOCOL_LEGAL_EFFORTS.get(
         eff_proto,
         frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max")),

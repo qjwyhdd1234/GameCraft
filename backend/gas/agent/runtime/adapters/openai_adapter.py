@@ -291,6 +291,7 @@ class OpenAIProviderAdapter:
         headers = self._build_headers()
 
         emitted_any_tool = False
+        assistant_text_parts: list[str] = []
         attempt = 0
         pool = self._pool or get_http_pool()
         client = None
@@ -338,8 +339,6 @@ class OpenAIProviderAdapter:
                         # Parse SSE events incrementally
                         pending_fn_calls: dict[str, dict[str, Any]] = {}
                         chat_tool_calls: dict[int, dict[str, Any]] = {}
-                        assistant_text_parts: list[str] = []
-                        completed_emitted = False
                         stop_reason = "end_turn"
                         event_name = ""
 
@@ -419,6 +418,15 @@ class OpenAIProviderAdapter:
                                             source="openai", usage=usage, turn_id=tid, session_id=sid,
                                             seq=_next_seq(),
                                         )
+                                    if not emitted_any_tool and not any(t.strip() for t in assistant_text_parts):
+                                        # Some gateways include public text only in the terminal event.
+                                        from ...models import extract_responses_output
+
+                                        text, _, _ = extract_responses_output(resp_obj)
+                                        if not text:
+                                            raise RequestRejected("Responses 返回空流，保留上一份历史。")
+                                        assistant_text_parts.append(text)
+                                        yield make_text_delta(turn_id=tid, session_id=sid, text=text, seq=_next_seq())
                                     st["_response_tokens"] = int(usage.get("total_tokens") or (
                                         int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)))
                                     prepared.commit()
@@ -429,7 +437,8 @@ class OpenAIProviderAdapter:
                                         stop_reason=stop_reason,
                                         seq=_next_seq(),
                                     )
-                                    completed_emitted = True
+                                    session.touch()
+                                    return
                                 elif etype == "error":
                                     err_obj = chunk.get("error") if isinstance(chunk.get("error"), dict) else {}
                                     msg = str(err_obj.get("message") or chunk.get("message") or "OpenAI stream error")
@@ -499,22 +508,21 @@ class OpenAIProviderAdapter:
                         elif proto != "openai_responses" and assistant_text_parts:
                             st["messages"].append({"role": "assistant", "content": "".join(assistant_text_parts)})
 
-                        if not completed_emitted:
-                            if proto == "openai_responses":
-                                raise RequestRejected("Responses 未收到完成事件，保留上一份历史。")
-                            if not (assistant_text_parts or chat_tool_calls):
-                                raise RequestRejected("Chat 返回空流，保留上一份历史。")
-                            prepared.commit()
-                            yield make_turn_completed(
-                                turn_id=tid,
-                                session_id=sid,
-                                stop_reason=stop_reason,
-                                seq=_next_seq(),
-                            )
+                        if proto == "openai_responses":
+                            raise RequestRejected("Responses 未收到完成事件，保留上一份历史。")
+                        if not chat_tool_calls and not any(t.strip() for t in assistant_text_parts):
+                            raise RequestRejected("Chat 返回空流，保留上一份历史。")
+                        prepared.commit()
+                        yield make_turn_completed(
+                            turn_id=tid,
+                            session_id=sid,
+                            stop_reason=stop_reason,
+                            seq=_next_seq(),
+                        )
                         session.touch()
                         return
                 except httpx.TimeoutException as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    if attempt < self._max_retries and not emitted_any_tool and not assistant_text_parts:
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue
@@ -527,7 +535,7 @@ class OpenAIProviderAdapter:
                     )
                     return
                 except httpx.RequestError as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    if attempt < self._max_retries and not emitted_any_tool and not assistant_text_parts:
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue

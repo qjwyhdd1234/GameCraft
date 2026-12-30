@@ -143,6 +143,12 @@ def resolve_model_rate(model: str) -> dict[str, Any] | None:
     for r in pool:
         if key == r["model"]:
             return r
+    # https://aistudio.google.com/docs/pricing#gemini-3.8-flash
+    # Exact text SKU only. Lite, TTS and other siblings have separate tariffs.
+    if key == "gemini-3.8-flash":
+        if time.gmtime().tm_year < 2027:
+            return {"model": key, "input": 0.75, "cache": 0.075, "output": 3.75}
+        return {"model": key, "input": 1.50, "cache": 0.15, "output": 7.50}
     best: dict[str, Any] | None = None
     for r in pool:
         prefix = r["model"]

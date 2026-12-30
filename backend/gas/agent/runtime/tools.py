@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -188,7 +189,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
     from . import authz, scene
 
     is_worker = bool(ctx.get("worker"))
-    ro = authz.is_read_only(ctx)
+    ro = authz.is_read_only(ctx) or ctx.get('readOnly') is True
     engine_kind = normalize_engine_kind(ctx.get("engineKind") or "roblox")
     is_roblox_engine = engine_kind == "roblox"
     flags = resolve_engine_feature_flags(engine_kind, ctx)
@@ -475,7 +476,10 @@ def registry(ctx: dict[str, Any]) -> dict[str, tuple[str, Any]]:
     }
 
 
-def discovery_view(agent, ctx, live, *, data=None):
+_HOT_TOOL_LIMIT = 4
+
+
+def discovery_view(agent, ctx, live, *, data=None, used=None, schemas=None, native=False):
     """Remember names only. Never persist results, handlers, grants or user arguments."""
     from . import turn_context
 
@@ -484,9 +488,10 @@ def discovery_view(agent, ctx, live, *, data=None):
     if not sid or not ctx.get("projectId"):
         return {}
     cache = vars(agent).setdefault("_tool_discovery", {})
-    previous, names = cache.pop(sid, (None, ()))
+    previous, names, promoted = cache.pop(sid, (None, (), ()))
     if not turn_context.enabled(ctx) or ctx.get("worker"):
         ctx.pop("_priorAssets", None)
+        ctx.pop("_priorWrites", None)
         return {}
     # A changed boundary replaces the session entry, including transitions back
     # to a previous mode. The live registry remains authoritative at dispatch.
@@ -499,20 +504,34 @@ def discovery_view(agent, ctx, live, *, data=None):
     )] + [sorted(live)])
     if previous != scope:
         ctx.pop("_priorAssets", None)
-        names = ()
+        ctx.pop("_priorWrites", None)
+        names = promoted = ()
     known = dict.fromkeys(names)
+    hot = dict.fromkeys(promoted)
+
+    def remember(name, *, promote):
+        if name not in live or (name.endswith(".undo") and name != "operation.undo"):
+            return
+        known.pop(name, None)
+        known[name] = None
+        if promote:
+            hot.pop(name, None)
+            hot[name] = None
+
+    if used and used not in turn_context.core_names(ctx):
+        remember(used, promote=True)
     if isinstance(data, dict):
         for item in data.get("tools") or [data.get("tool")]:
             if not isinstance(item, dict) or item.get("available") is not True:
                 continue
-            name = item.get("name")
-            if name in live and (not name.endswith(".undo") or name == "operation.undo"):
-                known.pop(name, None)
-                known[name] = None
+            remember(item.get("name"), promote="tool" in data or "missing" in data)
+    # Successful calls and individually requested tools outrank a later bulk listing.
+    promoted = tuple(hot)[-_HOT_TOOL_LIMIT:]
     # Keep recent whole signatures, without ever truncating an argument contract.
     view = {}
     remaining = 6000
-    for name in reversed(known):
+    order = dict.fromkeys((*reversed(promoted), *reversed(known)))
+    for name in order:
         desc = live[name][0]
         cost = len(name) + len(desc) + 6
         if cost <= remaining:
@@ -522,12 +541,15 @@ def discovery_view(agent, ctx, live, *, data=None):
             break
     # Domain signatures alone often say only "layers?:arr". Include bounded
     # nested argument guidance from the current public schema, never examples.
-    if view and data is None:
-        for entry in catalog(ctx, include_unavailable=False):
-            name = entry["name"]
-            if name not in view:
+    if view and data is None and used is None:
+        entries = {e["name"]: e for e in catalog(ctx, include_unavailable=False) if e["name"] in view}
+        details_by_name = {name: _public_entry(entries[name], include_detailed=True).get("detailedSchema")
+                           for name in view if name in entries}
+        if schemas is not None:
+            schemas.update(_hot_schemas(view, details_by_name, promoted, native))
+        for name, details in details_by_name.items():
+            if schemas and name in schemas:
                 continue
-            details = _public_entry(entry, include_detailed=True).get("detailedSchema")
             args = details.get("args") if isinstance(details, dict) else None
             if not isinstance(args, dict):
                 continue
@@ -541,22 +563,54 @@ def discovery_view(agent, ctx, live, *, data=None):
     # Limit the prompt, not the set of permitted calls already loaded on
     # the native wire. This set is bounded by the live registry.
     ctx["_loadedNames"] = tuple(known)
-    if known:
-        cache[sid] = (scope, tuple(known))
+    # A core write can need a scoped historical reference without loading
+    # any deferred tool. Keep only its scope, never its arguments or result.
+    if known or previous == scope or (used in live and used not in READS):
+        cache[sid] = (scope, tuple(known), promoted)
     if len(cache) > 32:
         cache.pop(next(iter(cache)))
     return dict(sorted(view.items()))
 
 
-def project_discovery(agent, ctx, registry, base, events):
+def _hot_schemas(view, details, promoted, native):
+    """Rebuild whole contracts, preferring recent detailed schemas to signatures."""
+    from .native_tool_schema import _compact_schema_to_json_schema
+    from .provider_contracts import strip_sensitive_payload
+
+    schemas = {}
+    budget = 12000 if native else 6000
+    # Stable sort keeps recency within a priority class.
+    for name in sorted(details, key=lambda n: (n not in promoted, not details[n])):
+        detail = details[name]
+        if not detail:
+            schema = _compact_schema_to_json_schema(view[name])
+        elif native:
+            schema = detail
+        else:
+            schema = {k: v for k, v in detail.items() if k in ("args", "forbiddenArgs")}
+        candidate = {**schemas, name: strip_sensitive_payload(schema)}
+        if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))) <= budget:
+            schemas = candidate
+        if len(schemas) == _HOT_TOOL_LIMIT:
+            break
+    return dict(sorted(schemas.items()))
+
+
+def project_discovery(agent, ctx, registry, base, events, *, native=False):
     from . import turn_context
     from .provider_contracts import strip_sensitive_payload
 
-    loaded = discovery_view(agent, ctx, registry)
-    for key in ("loadedTools", "loadedDomains", "priorAssetVersions"):
+    schemas = {}
+    loaded = discovery_view(agent, ctx, registry, schemas=schemas, native=native)
+    for key in ("loadedTools", "loadedDomains", "priorAssetVersions", "loadedToolSchemas", "priorVerifiedWrites"):
         base.pop(key, None)
+    writes = [w for w in ctx.get("_priorWrites", ()) if w["tool"] in registry]
+    if writes:
+        base["priorVerifiedWrites"] = strip_sensitive_payload(writes)
     if not loaded:
         return loaded
+    if schemas:
+        base["loadedToolSchemas"] = schemas
     base["loadedTools"] = loaded
     # Domain aliases (e.g. sprite2d vs sprite.*) must be explicit. A partial
     # projection must never advertise a whole domain as loaded.

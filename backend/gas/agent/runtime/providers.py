@@ -107,13 +107,32 @@ def _as_optional_bool(value):
     return None
 
 
+def normalize_gemini_request(agent, req):
+    """Resolve the two names before intake chooses a model and native opt-in."""
+    aliases = ("gemini", "gemini_api")
+    selected = req.get("provider_override") or req.get("provider")
+    model = req.get("model_override") or req.get("model")
+    if selected and selected not in aliases:
+        return req
+    if not selected or not model:
+        engine = agent.config_store.load()["engine"]
+        selected = selected or engine.get("provider")
+        if not selected:
+            selected = (agent.db.get_session(req["session_id"]) or {}).get("provider")
+        if selected not in aliases:
+            return req
+        if not model and engine.get("provider") in aliases:
+            model = engine.get("model")
+    return dict(req, provider_override="gemini_api", model_override=model or "")
+
+
 class Provider:
     def __init__(self, engine, provider, model, effort):
         self.engine = dict(engine)
         self.channel = {}
         if provider == "cli_codex":
             model = model or m.codex_default_model()
-        elif provider == "gemini_api":
+        elif provider in ("gemini", "gemini_api"):
             model = model or engine.get("geminiModel")
         elif provider == "openai_compat":
             model = model or engine.get("openaiModel")
@@ -638,7 +657,7 @@ class Provider:
         proto = (
             ch.get("protocol", "openai")
             if ch
-            else {"gemini_api": "gemini", "openai_compat": "openai"}.get(b.provider)
+            else {"gemini": "gemini", "gemini_api": "gemini", "openai_compat": "openai"}.get(b.provider)
         )
         key = ch.get("apiKey", "") if ch else cfg.get("openaiApiKey", "")
         url = ch.get("baseUrl", "") if ch else cfg.get("openaiBaseUrl", "")

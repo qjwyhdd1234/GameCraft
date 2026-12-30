@@ -69,7 +69,7 @@ class ReadOnlyWorkerPool:
         return sorted(results, key=lambda result: result.index)
 
 
-async def run_read_batch(agent, ctx, calls, callback, on_error, *, max_workers=MAX_WORKERS):
+async def run_read_batch(agent, ctx, calls, callback, on_error, *, max_workers=MAX_WORKERS, cancel_event=None):
     """Run an already delimited read segment. Stateful observations stay on the host."""
     from . import authz, tools, write_continuity
 
@@ -86,7 +86,7 @@ async def run_read_batch(agent, ctx, calls, callback, on_error, *, max_workers=M
                 return False
         return True
 
-    cancel = ctx.get("_cancelEvent")
+    cancel = cancel_event if cancel_event is not None else ctx.get("_cancelEvent")
     epoch = ctx.get("scopeEpoch")
     started = {}
     results = []

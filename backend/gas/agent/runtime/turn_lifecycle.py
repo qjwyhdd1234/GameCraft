@@ -341,6 +341,13 @@ _FATAL_CONVERGENCE_CODES: frozenset[str] = frozenset(
 )
 
 
+def _cas_retry_digest(tool, args):
+    """Evidence identity only. Authorization and write dedup still include the exact version."""
+    if tool == "godot.patch_scene" and args.get("expectedVersion") and args.get("ops"):
+        return digest([tool, args.get("path"), args["ops"]])
+    return ""
+
+
 def _reconcile_recovered_write_failures(
     unresolved_failures: list[dict],
     *,
@@ -449,8 +456,31 @@ def _reconcile_recovered_write_failures(
         same_target = bool(f_tgt) and (f_tgt in verified_targets)
         same_tool_and_intent = (f.get("tool") == tool_name) and bool(intent) and (f_intent == intent)
         exact_retry = same_project and same_studio and same_target and same_tool_and_intent and provably_unmutated
-        if tool_name == "operation.undo" and f_code == "OPERATION_NOT_FOUND":
+        if tool_name == "operation.undo" and (
+            f_code == "OPERATION_NOT_FOUND" or (f_code == "UNDO_CONFLICT" and a_obj.get("operationId"))
+        ):
+            # Identical arguments and target cannot substitute for an undo receipt.
             exact_retry = False
+        same_run_rejection = (
+            not require_non_empty_studio_id and same_project and same_studio
+            and pid and sess and sess == f_sess and cur_rid and cur_rid == f_rid
+            and f.get("tool") == tool_name and f.get("status") == "rejected"
+            and f.get("mutated") is False
+        )
+        # A refreshed CAS version changes the exact request digest. Require the
+        # same path and patch plus the version actually used by the engine.
+        cas_retry = (
+            same_run_rejection and tool_name == "godot.patch_scene"
+            and f_code in ("VERSION_CONFLICT", "TOOL_VERSION_CONFLICT") and same_target
+            and f.get("casRetryDigest") and f["casRetryDigest"] == _cas_retry_digest(tool_name, a_obj)
+            and d_obj.get("previousVersion") == a_obj.get("expectedVersion")
+            and d_obj.get("version") and d_obj["version"] != d_obj["previousVersion"]
+        )
+        undo_retry = (
+            same_run_rejection and tool_name == "operation.undo" and f_code == "UNDO_CONFLICT"
+            and same_tool_and_intent and isinstance(restored_ids, list)
+            and a_obj.get("operationId") and a_obj["operationId"] in restored_ids
+        )
         compensation_match = (
             tool_name == "operation.recover" and f.get("tool") == "operation.undo"
             and f_code == "UNDO_CONFLICT" and provably_unmutated
@@ -460,6 +490,8 @@ def _reconcile_recovered_write_failures(
         )
         if (
             compensation_match
+            or undo_retry
+            or cas_retry
             or candidate_chain_match
             or same_turn_local_asset_retry
             or same_turn_undo_receipt_match

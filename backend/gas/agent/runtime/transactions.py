@@ -1,10 +1,13 @@
 """Guarded host execution with write-ahead records, readback and scoped undo."""
 
+import asyncio
+from contextlib import AsyncExitStack
 import json
 from pathlib import Path
 from .. import editor_tasks as tasks
 from . import authz, write_continuity
 from .contracts import digest, infer_operation_effect, infer_operation_target, uid
+from .journal import needs_reconciliation
 from .tools import READS
 
 
@@ -98,6 +101,33 @@ def validate_target_ref_boundary(
     return None
 
 
+async def _enter_write_lock(stack, lock, cancel):
+    """Cancel only lock acquisition. Never interrupt an in-flight mutation."""
+    if cancel is None:
+        await stack.enter_async_context(lock)
+        return True
+    if cancel.is_set():
+        return False
+    # Preserve FIFO order and release even if cancellation races acquisition.
+    waiter = asyncio.create_task(stack.enter_async_context(lock))
+    try:
+        while not waiter.done():
+            if cancel.is_set():
+                return False
+            await asyncio.wait((waiter,), timeout=.02)
+        waiter.result()
+        return not cancel.is_set()
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+
+
+def _cancelled_write(target, effect):
+    return dict(ok=False, verified=False, mutated=False, status="cancelled", code="CANCELLED",
+                summary="已取消，未提交写入。", target=target, effect=effect)
+
+
 def check_write_commit_boundary(
     agent,
     ctx: dict,
@@ -108,6 +138,9 @@ def check_write_commit_boundary(
     initial_steering_seq: int | None = None,
 ) -> dict | None:
     """Re-verify context, pending user steer, steeringSeq, pending pick, highlight version, and bound targetRef generation right before write commit."""
+    cancel = ctx.get("_cancelEvent")
+    if cancel is not None and cancel.is_set():
+        return _cancelled_write(target, effect)
     cur_steer_seq = tasks.read_steering_seq(ctx)
     baseline_steer_seq = _min_steer_seq(
         initial_steering_seq,
@@ -239,7 +272,10 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
         }
 
     pre_lock_steer_seq = tasks.read_steering_seq(ctx)
-    async with agent.write_lock:
+    cancel = ctx.get("_cancelEvent") or getattr(decision, "cancel_event", None)
+    async with AsyncExitStack() as stack:
+        if not await _enter_write_lock(stack, agent.write_lock, cancel):
+            return _cancelled_write(target, effect)
         is_task_op = tool.startswith("task.")
         if not is_task_op:
             abort = check_write_commit_boundary(
@@ -337,7 +373,10 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             ctx["approvalId"] = ""
             ctx["approval"] = None
         rid = ctx["runId"]
-        if tool == "playtest.control":
+        if authz.operation_effect(tool) == "read":
+            # A fresh host observation still needs authorization and the lock.
+            op_fp = digest([tool, uid("observe")])
+        elif tool == "playtest.control":
             op_fp = digest([tool, args, step])
         elif tool in ("web.build", "web.export", "web.verify", "web.preview", "mini.export", "memory.remember"):
             rev_token = str(ctx.get("sourceRevision") or "")
@@ -479,7 +518,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
             elif r.get("ok") is True and r.get("verified") is True:
                 state = "verified" if r.get("mutated") else "no_change"
             else:
-                state = "unknown" if r.get("mutated") else "rejected"
+                state = "unknown" if r.get("mutated") or needs_reconciliation(r) else "rejected"
             op_target = str(infer_operation_target(tool, args, r) or target)
             internal_undo_token = r.get("_internalUndoToken") if tool == "operation.recover" else None
             report = {

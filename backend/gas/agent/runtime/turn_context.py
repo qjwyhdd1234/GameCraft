@@ -171,7 +171,7 @@ def serialize_model_payload(payload: dict) -> str:
                 if extra in payload:
                     ordered[extra] = payload[extra]
         if key == "editor":
-            for extra in ("progressSummary", "loadedDomains", "loadedTools", "priorAssetVersions"):
+            for extra in ("progressSummary", "loadedDomains", "loadedTools", "loadedToolSchemas", "priorAssetVersions", "priorVerifiedWrites"):
                 if extra in payload:
                     ordered[extra] = payload[extra]
         if key in payload:
@@ -502,7 +502,7 @@ def native_projection(ctx, history, base, tool_defs, index):
 
     view = {k: base[k] for k in ("engineKind", "mode", "previewOnly", "files", "selections",
             "focused", "editor", "task", "preferences", "steering", "memoryFragment", "resumeContext",
-            "progressSummary", "loadedDomains", "loadedTools", "priorAssetVersions", "approvalContext") if base.get(k)}
+            "progressSummary", "loadedDomains", "loadedTools", "loadedToolSchemas", "priorAssetVersions", "priorVerifiedWrites", "approvalContext") if base.get(k)}
     view["studioMode"] = ctx.get("studioMode")
     if index and ctx.get("allowStudio"):
         # A late Studio binding may add whole domains after the prefix has frozen.

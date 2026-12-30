@@ -50,7 +50,7 @@ class GeminiProviderAdapter:
         self,
         *,
         provider_id: str = "gemini",
-        model_id: str = "gemini-2.5-pro",
+        model_id: str = "gemini-3.8-flash",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         api_key: str = "",
         account_scope: str | None = None,
@@ -207,6 +207,10 @@ class GeminiProviderAdapter:
         gen_cfg: dict[str, Any] = {}
         if request.max_output_tokens:
             gen_cfg["maxOutputTokens"] = int(request.max_output_tokens)
+        effort = str(request.effort or session.binding.effort or "").lower()
+        if model == "gemini-3.8-flash" and effort in ("low", "medium", "high"):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": effort.upper()}
+            request.wire_metrics["effectiveEffort"] = effort
         if gen_cfg:
             body["generationConfig"] = gen_cfg
         return url, fit_body(body, st, request, "gemini")
@@ -251,7 +255,7 @@ class GeminiProviderAdapter:
         )
 
         headers = self._build_headers()
-        emitted_any_tool = False
+        emitted_output = False
         attempt = 0
 
         pool = self._pool or get_http_pool()
@@ -281,7 +285,7 @@ class GeminiProviderAdapter:
                             if (
                                 _is_retryable_status(resp.status_code)
                                 and attempt < self._max_retries
-                                and not emitted_any_tool
+                                and not emitted_output
                             ):
                                 attempt += 1
                                 await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
@@ -336,10 +340,13 @@ class GeminiProviderAdapter:
                                     if not isinstance(part, dict):
                                         continue
                                     if part.get("thought") is True:
+                                        if part.get("thoughtSignature"):
+                                            model_parts.append(dict(part))  # private replay only
                                         continue
                                     if "text" in part and part["text"]:
                                         txt = str(part["text"])
-                                        model_parts.append({"text": txt})
+                                        emitted_output = True  # retries would duplicate already streamed text
+                                        model_parts.append(dict(part))
                                         yield make_text_delta(turn_id=tid, session_id=sid, text=txt, seq=_next_seq())
                                     elif isinstance(part.get("functionCall"), dict):
                                         fc = part["functionCall"]
@@ -350,7 +357,7 @@ class GeminiProviderAdapter:
                                         if fc.get("id"):
                                             st["provider_ids"].add(cid)
                                         model_parts.append(dict(part))
-                                        emitted_any_tool = True
+                                        emitted_output = True
                                         stop_reason = "tool_calls"
                                         yield make_tool_call(
                                             turn_id=tid,
@@ -361,8 +368,11 @@ class GeminiProviderAdapter:
                                             origin="model_native",
                                             seq=_next_seq(),
                                         )
+                                    elif part.get("thoughtSignature"):
+                                        model_parts.append(dict(part))
 
-                        if not model_parts:
+                        if not any(not p.get("thought") and (str(p.get("text") or "").strip()
+                                   or p.get("functionCall")) for p in model_parts):
                             raise RequestRejected("Gemini 返回空流，保留上一份历史。")
                         st["contents"].append({"role": "model", "parts": model_parts})
                         if usage_snapshot:
@@ -380,7 +390,10 @@ class GeminiProviderAdapter:
                         session.touch()
                         return
                 except httpx.TimeoutException as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    # A read timeout may follow minutes of paid generation. Only
+                    # retry timeouts that occurred before dispatching the POST.
+                    if (isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                            and attempt < self._max_retries and not emitted_output):
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue
@@ -393,7 +406,7 @@ class GeminiProviderAdapter:
                     )
                     return
                 except httpx.RequestError as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    if attempt < self._max_retries and not emitted_output:
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue

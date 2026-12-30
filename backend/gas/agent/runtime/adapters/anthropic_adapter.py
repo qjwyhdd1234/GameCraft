@@ -352,7 +352,7 @@ class AnthropicProviderAdapter:
         )
 
         headers = self._build_headers()
-        emitted_any_tool = False
+        emitted_output = False
         attempt = 0
 
         pool = self._pool or get_http_pool()
@@ -382,7 +382,7 @@ class AnthropicProviderAdapter:
                             if (
                                 _is_retryable_status(resp.status_code)
                                 and attempt < self._max_retries
-                                and not emitted_any_tool
+                                and not emitted_output
                             ):
                                 attempt += 1
                                 await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
@@ -447,6 +447,7 @@ class AnthropicProviderAdapter:
                                     init_txt = str(cb.get("text") or "")
                                     active_blocks[idx] = {"type": "text", "text": init_txt}
                                     if init_txt:
+                                        emitted_output = True
                                         yield make_text_delta(turn_id=tid, session_id=sid, text=init_txt, seq=_next_seq())
                             elif etype == "content_block_delta":
                                 idx = int(chunk.get("index") or 0)
@@ -454,9 +455,9 @@ class AnthropicProviderAdapter:
                                 dtype = str(delta.get("type") or "")
                                 if dtype == "text_delta":
                                     txt = str(delta.get("text") or "")
-                                    if txt:
-                                        if idx in active_blocks and active_blocks[idx]["type"] == "text":
-                                            active_blocks[idx]["text"] += txt
+                                    if txt and idx in active_blocks and active_blocks[idx]["type"] == "text":
+                                        active_blocks[idx]["text"] += txt
+                                        emitted_output = True
                                         yield make_text_delta(turn_id=tid, session_id=sid, text=txt, seq=_next_seq())
                                 elif dtype == "input_json_delta":
                                     part_json = str(delta.get("partial_json") or "")
@@ -483,7 +484,7 @@ class AnthropicProviderAdapter:
                                             "input": parsed_args,
                                         }
                                     )
-                                    emitted_any_tool = True
+                                    emitted_output = True
                                     yield make_tool_call(
                                         turn_id=tid,
                                         session_id=sid,
@@ -505,7 +506,9 @@ class AnthropicProviderAdapter:
                                 yield make_error(turn_id=tid, session_id=sid, message=msg, seq=_next_seq())
                                 return
 
-                        if active_blocks or not assistant_content:
+                        if active_blocks or not any(
+                            b["type"] == "tool_use" or b["text"].strip() for b in assistant_content
+                        ):
                             raise RequestRejected("Anthropic 返回空流或未闭合的内容块，保留上一份历史。")
                         st["messages"].append({"role": "assistant", "content": assistant_content})
                         if usage_snapshot:
@@ -523,7 +526,7 @@ class AnthropicProviderAdapter:
                         session.touch()
                         return
                 except httpx.TimeoutException as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    if attempt < self._max_retries and not emitted_output:
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue
@@ -536,7 +539,7 @@ class AnthropicProviderAdapter:
                     )
                     return
                 except httpx.RequestError as exc:
-                    if attempt < self._max_retries and not emitted_any_tool:
+                    if attempt < self._max_retries and not emitted_output:
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue
