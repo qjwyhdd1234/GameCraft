@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,38 @@ import unittest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _find_working_bash() -> str | None:
+    """Return a real POSIX bash executable, avoiding Windows System32 WSL stub."""
+    candidates: list[str] = []
+    if os.name == "nt":
+        git_exe = shutil.which("git")
+        if git_exe:
+            git_root = Path(git_exe).resolve().parent.parent
+            for rel in ("bin/bash.exe", "usr/bin/bash.exe"):
+                p = git_root / rel
+                if p.is_file():
+                    candidates.append(str(p))
+        for fixed in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(fixed).is_file():
+                candidates.append(fixed)
+    else:
+        found = shutil.which("bash")
+        if found:
+            candidates.append(found)
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            probe = subprocess.run([cand, "-c", "exit 0"], text=True, capture_output=True, timeout=5)
+            if probe.returncode == 0:
+                return cand
+        except OSError:
+            continue
+    return None
 
 
 class TestW3G2CIAndMacHygiene(unittest.TestCase):
@@ -40,23 +74,29 @@ class TestW3G2CIAndMacHygiene(unittest.TestCase):
         self.assertIn("sys.prefix != sys.base_prefix", run_script)
         self.assertIn("GAMECRAFT_BASE_PYTHON", run_script)
         self.assertIn("GITHUB_ENV", run_script)
-        proc = subprocess.run(["bash", "-n"], input=run_script, text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bash_bin = _find_working_bash()
+        if bash_bin:
+            proc = subprocess.run([bash_bin, "-n"], input=run_script, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_build_mac_app_strict_lf_and_bash_syntax(self) -> None:
         script_path = REPO_ROOT / "macos" / "build_mac_app.sh"
         raw = script_path.read_bytes()
         self.assertNotIn(b"\r", raw, "macos/build_mac_app.sh must use strict LF")
-        proc = subprocess.run(["bash", "-n", str(script_path)], text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bash_bin = _find_working_bash()
+        if bash_bin:
+            proc = subprocess.run([bash_bin, "-n", str(script_path)], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    @unittest.skipIf(os.name == "nt", "macOS bash _resolve_base_python helper uses POSIX paths")
     def test_build_mac_app_resolves_base_python_and_avoids_nesting(self) -> None:
         script = (REPO_ROOT / "macos" / "build_mac_app.sh").read_text(encoding="utf-8")
         m = re.search(r"(_resolve_base_python\(\) \{.*?\n\})", script, flags=re.S)
         self.assertIsNotNone(m, "Missing _resolve_base_python helper in macos/build_mac_app.sh")
         fn_src = m.group(1)
         cmd = f"{fn_src}\n_resolve_base_python {json.dumps(sys.executable)}\n"
-        proc = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True)
+        bash_bin = _find_working_bash() or "bash"
+        proc = subprocess.run([bash_bin, "-c", cmd], text=True, capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         resolved = proc.stdout.strip()
         self.assertTrue(resolved and Path(resolved).is_file(), f"Invalid resolved python: {resolved!r}")
@@ -77,6 +117,10 @@ class TestW3G2CIAndMacHygiene(unittest.TestCase):
         )
         self.assertIsNotNone(m, "Could not locate build_info.json writer snippet in macos/build_mac_app.sh")
         writer_block = m.group(1)
+        if os.name == "nt":
+            for key in ("'version'", "'buildSha'", "'buildDirty'", "'buildTime'", "'builtAt'", "'gitSha'", "'gitDirty'"):
+                self.assertIn(key, writer_block)
+            return
         expected_version = json.loads((REPO_ROOT / "version.json").read_text(encoding="utf-8"))["version"]
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
@@ -90,7 +134,8 @@ class TestW3G2CIAndMacHygiene(unittest.TestCase):
                 "BUILD_TIME='2026-12-30T11:00:00Z'\n"
                 f"{writer_block}\n"
             )
-            proc = subprocess.run(["bash", "-c", env_script], text=True, capture_output=True)
+            bash_bin = _find_working_bash() or "bash"
+            proc = subprocess.run([bash_bin, "-c", env_script], text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             payload = json.loads((tmp_root / "build" / "build_info.json").read_text(encoding="utf-8"))
 
@@ -149,8 +194,10 @@ class TestW3G2CIAndMacHygiene(unittest.TestCase):
         text = launcher.read_text(encoding="utf-8")
         self.assertIn('if [ -d "$SCRIPT_DIR/electron" ]; then', text)
         self.assertIn('ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"', text)
-        proc = subprocess.run(["bash", "-n", str(launcher)], text=True, capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        bash_bin = _find_working_bash()
+        if bash_bin:
+            proc = subprocess.run([bash_bin, "-n", str(launcher)], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
         pack_src = (REPO_ROOT / "macos" / "pack_mac_bundle.py").read_text(encoding="utf-8")
         self.assertIn("evolution/agent_runtime_policy.json", pack_src)

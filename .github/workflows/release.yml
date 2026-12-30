@@ -198,6 +198,8 @@ jobs:
           (cd dist && shasum -a 256 -c SHA256SUMS-macos-arm64.txt)
 
       - name: Upload macOS ARM64 release assets
+        id: upload_macos_assets
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
@@ -207,6 +209,27 @@ jobs:
             dist/build-manifest-macos-*.json
             dist/SHA256SUMS-macos-*.txt
           if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 30
+
+      - name: Wait before retrying macOS artifact upload
+        if: steps.upload_macos_assets.outcome != 'success'
+        run: sleep 10
+
+      - name: Upload macOS ARM64 release assets (retry)
+        if: steps.upload_macos_assets.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/GameCraft-*-macOS-*.dmg
+            dist/GameCraft-*-macOS-*.zip
+            dist/build-manifest-macos-*.json
+            dist/SHA256SUMS-macos-*.txt
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
           retention-days: 30
 
       - name: Clean self-hosted macOS build outputs

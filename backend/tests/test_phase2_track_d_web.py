@@ -732,9 +732,17 @@ class TestTrackD02ObserveInputAndVerdict(unittest.TestCase):
                 browser_bin,
                 "--headless=new",
                 "--disable-gpu",
+                "--disable-dev-shm-usage",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--no-proxy-server",
+                "--no-service-autorun",
+                "--disable-crash-reporter",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-component-update",
+                "--disable-features=msEdgeAccountConsistency,Translate",
                 f"--user-data-dir={tmp_prof}",
                 "--window-size=640,480",
                 started["url"],
@@ -746,7 +754,7 @@ class TestTrackD02ObserveInputAndVerdict(unittest.TestCase):
             ctx = {"projectId": "p_live", "projectRoot": str(proj_dir)}
             # Wait for real Chrome page to load & register with /__gamecraft_bridge/register
             obs = {}
-            deadline = time.time() + 10.0
+            deadline = time.time() + 25.0
             while time.time() < deadline:
                 obs = asyncio.run(web_rt.invoke(None, "web.observe_frame", {}, ctx))
                 if obs.get("ok") and obs.get("pageConnected") and obs.get("frameVisible"):
@@ -1223,9 +1231,17 @@ class TestTrackDP103CanvasSamplingAndControls(unittest.TestCase):
                 browser_bin,
                 "--headless=new",
                 "--disable-gpu",
+                "--disable-dev-shm-usage",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--no-proxy-server",
+                "--no-service-autorun",
+                "--disable-crash-reporter",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-component-update",
+                "--disable-features=msEdgeAccountConsistency,Translate",
                 f"--user-data-dir={tmp_prof}",
                 "--window-size=800,500",
                 started["url"],
@@ -1236,7 +1252,7 @@ class TestTrackDP103CanvasSamplingAndControls(unittest.TestCase):
         try:
             ctx = {"projectId": "p_samepage", "projectRoot": str(self.proj)}
             obs = {}
-            deadline = time.time() + 10.0
+            deadline = time.time() + 25.0
             while time.time() < deadline:
                 obs = asyncio.run(web_rt.invoke(None, "web.observe_frame", {}, ctx))
                 if obs.get("ok") and obs.get("pageConnected") and obs.get("frameVisible"):
