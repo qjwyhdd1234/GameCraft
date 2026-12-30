@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from ...memory import (
     DEFAULT_FRAGMENT_MAX_CHARS,
@@ -17,6 +17,7 @@ from ...memory import (
     summarize_project_continuity,
 )
 from ...memory.index import normalize_project_root
+from .authz import is_read_only
 from .g0_contracts import ScopeRef, make_error
 
 SCHEMAS: dict[str, str] = {
@@ -52,8 +53,11 @@ def _get_store(ctx: dict[str, Any], *, create: bool = False) -> ProjectMemorySto
 
     Read-only probes (create=False) NEVER create .gamecraft/ or memory.sqlite3.
     Write creation (create=True) is only allowed when memoryEnabled is not False
-    and mode is not read-only ('ask').
+    and the host has not requested read-only or preview mode.
     """
+    if create and (is_read_only(ctx) or ctx.get("memoryEnabled") is False
+                   or str(ctx.get("memoryMode") or "").strip().lower() == "off"):
+        return None
     store = ctx.get("memoryStore")
     if isinstance(store, ProjectMemoryStore):
         if create and store.read_only:
@@ -69,16 +73,24 @@ def _get_store(ctx: dict[str, Any], *, create: bool = False) -> ProjectMemorySto
     else:
         return None
 
-    if not create:
-        return ProjectMemoryStore.open_readonly(target)
+    if create:
+        return ProjectMemoryStore(target)
+    try:
+        return ProjectMemoryStore(target, read_only=True)
+    except FileNotFoundError:
+        return None
 
-    if ctx.get("memoryEnabled") is False:
-        return None
-    if str(ctx.get("memoryMode") or "").strip().lower() == "off":
-        return None
-    if str(ctx.get("mode") or "agent").strip().lower() == "ask":
-        return None
-    return ProjectMemoryStore(target)
+
+async def _write_memory(
+    name: str, write: Callable[..., dict[str, Any]], **kwargs: Any,
+) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(write, **kwargs)
+    except (sqlite3.Error, OSError):
+        return make_error(
+            "TARGET_UNAVAILABLE", name, "Project memory write failed.",
+            scope_ref=ScopeRef(projectId=kwargs["project_id"]),
+        )
 
 
 def _wrap_tx(
@@ -94,7 +106,7 @@ def _wrap_tx(
     out: dict[str, Any] = {
         "ok": ok,
         "verified": ok,
-        "mutated": bool(mutated) if ok else False,
+        "mutated": bool(ok and mutated and not res.get("idempotentReplay")),
         "status": "verified" if ok else str(res.get("status") or "rejected"),
         "summary": summary,
         "data": data,
@@ -161,39 +173,21 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
     is_write = name in _WRITE_TOOLS
-    mode = str(ctx.get("mode") or "agent").strip().lower()
-    if is_write and mode == "ask":
+    if is_write and is_read_only(ctx):
         err = make_error(
             "CAPABILITY_DENIED",
             name,
-            "Memory writes are disabled in ask (read-only) mode.",
+            "Memory writes are disabled in read-only or preview mode.",
             scope_ref=ScopeRef(projectId=pid),
             safe_details={"reason": "read_only_mode"},
         )
         return _wrap_tx(err, mutated=False, summary=err["error"])
 
-    db_path_raw = ctx.get("memoryDbPath")
-    root_raw = ctx.get("projectRoot") or ctx.get("root")
-    candidate_db = (
-        Path(db_path_raw)
-        if db_path_raw
-        else (Path(root_raw).resolve() / ".gamecraft" / "memory.sqlite3" if root_raw else None)
-    )
-    db_file_exists = bool(candidate_db is not None and candidate_db.is_file())
+    project_root = ctx.get("projectRoot") or ctx.get("root")
     try:
-        store = _get_store(ctx, create=is_write)
+        # Schema migration or a writer holding the shared path lock can block.
+        store = await asyncio.to_thread(_get_store, dict(ctx), create=is_write)
     except (sqlite3.Error, OSError):
-        err = make_error(
-            "TARGET_UNAVAILABLE",
-            name,
-            "Project memory database is unreadable or corrupted; continuing in degraded mode.",
-            scope_ref=ScopeRef(projectId=pid),
-        )
-        err["code"] = "MEMORY_DB_CORRUPT"
-        err["degraded"] = True
-        return _wrap_tx(err, mutated=False, summary=err["error"], top_scalars=("degraded",))
-
-    if store is None and db_file_exists and not isinstance(ctx.get("memoryStore"), ProjectMemoryStore):
         err = make_error(
             "TARGET_UNAVAILABLE",
             name,
@@ -206,7 +200,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
 
     cur_rev = str(ctx.get("sourceRevision") or "")
     engine_kind = str(ctx.get("engineKind") or "roblox").strip().lower() or "roblox"
-    norm_root = normalize_project_root(root_raw)
+    norm_root = normalize_project_root(project_root)
     prev_pid = str(ctx.get("previousProjectId") or "").strip()
     prev_root = normalize_project_root(ctx.get("previousProjectRoot"))
     project_switched = bool((prev_pid and prev_pid != pid) or (prev_root and norm_root and prev_root != norm_root))
@@ -214,13 +208,13 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
     # Unified revision resolution (non-web engines never fall back to web asset hashing).
     dep_versions: dict[str, str] | None = None
     deleted_refs: list[str] | None = None
-    if root_raw and (ctx.get("_sourceRevisionDirty") or engine_kind in ("web", "mini_wx", "mini_tt")):
+    if project_root and (ctx.get("_sourceRevisionDirty") or engine_kind in ("web", "mini_wx", "mini_tt")):
         rev_info = await asyncio.to_thread(
             resolve_revision,
             {
                 "projectId": pid,
                 "engineKind": engine_kind,
-                "projectRoot": str(root_raw),
+                "projectRoot": str(project_root),
                 "sourceRevision": cur_rev,
                 "studioId": ctx.get("studioId", ""),
                 "sceneIdentityKey": ctx.get("sceneIdentityKey", ""),
@@ -310,7 +304,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 cursor=str(args.get("cursor") or ""),
                 dependency_versions=dep_versions,
                 deleted_refs=deleted_refs,
-                project_root=norm_root or None,
+                project_root=project_root,
                 memory_enabled=True,
                 max_chars=DEFAULT_QUERY_MAX_CHARS,
                 max_tokens=DEFAULT_QUERY_MAX_TOKENS,
@@ -346,7 +340,7 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
                 max_tokens=DEFAULT_FRAGMENT_MAX_TOKENS,
                 dependency_versions=dep_versions,
                 deleted_refs=deleted_refs,
-                project_root=norm_root or None,
+                project_root=project_root,
                 memory_enabled=True,
             )
         except (sqlite3.Error, OSError):
@@ -398,7 +392,8 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             expected_rev = expected_rev_raw
 
         deps = args.get("dependencies") if isinstance(args.get("dependencies"), list) else None
-        res = await asyncio.to_thread(
+        res = await _write_memory(
+            name,
             store.remember,
             project_id=pid,
             category=str(args.get("category") or "journal"),
@@ -417,21 +412,22 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             supersedes=str(args.get("supersedes") or "").strip(),
             source_turn_id=str(ctx.get("runId") or ""),
             dependencies=deps,
-            project_root=norm_root or None,
+            project_root=project_root,
         )
         return _wrap_tx(
             res,
             mutated=bool(res.get("ok")),
-            summary=f"已保存工程记忆：{res.get('title')}" if res.get("ok") else str(res.get("error") or "保存记忆失败。"),
+            summary=f"已保存工程记忆：{res.get('title') or res.get('memoryId')}" if res.get("ok") else str(res.get("error") or "保存记忆失败。"),
         )
 
     if name == "memory.forget":
-        res = await asyncio.to_thread(
+        res = await _write_memory(
+            name,
             store.forget,
             project_id=pid,
             memory_id=str(args.get("memoryId") or ""),
             request_id=str(args.get("requestId") or ctx.get("idempotencyKey") or ""),
-            project_root=norm_root or None,
+            project_root=project_root,
         )
         return _wrap_tx(
             res,

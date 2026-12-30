@@ -36,7 +36,6 @@ from collections import OrderedDict, deque
 import io
 import json
 import math
-import os
 from pathlib import Path
 import re
 import struct
@@ -52,7 +51,7 @@ import numpy as np
 import websockets
 
 from ..config import APP_DATA_DIR, ConfigStore
-from .proxy import create_async_http_client, resolve_proxy_settings
+from .proxy import _matches_no_proxy, create_async_http_client, resolve_proxy_settings
 from .voice_adapter import CREATIVE_TOOLS, ENGINE_NEUTRAL_TOOLS, VOICE_MCP_INSTRUCTIONS, VOICE_MCP_TOOL_SPECS, VoiceAdapterEngine
 from .voice_intent_engine import sanitize_spoken_summary
 from .voice_navigation import match_navigation
@@ -658,6 +657,26 @@ def _clean_json_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+async def _finish_before_cancel(task: asyncio.Future[Any]) -> Any:
+    """Let a stateful worker or a cleanup finish before propagating cancellation."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def _cancel_and_wait(*tasks: asyncio.Task[Any] | None) -> None:
+    # A Live reader may initiate its own upstream shutdown.
+    current = asyncio.current_task()
+    owned = [task for task in tasks if task is not None and task is not current]
+    for task in owned:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+    if owned:
+        await _finish_before_cancel(asyncio.gather(*owned, return_exceptions=True))
+
+
 class VoiceRealtimeEngine:
     """Manages GameCraft's built-in dual-engine real-time voice + zero-mode context gate."""
 
@@ -672,20 +691,13 @@ class VoiceRealtimeEngine:
         self.voice_adapter = voice_adapter
         self._broadcast = broadcast
 
-        # Live runtime state
-        self._active_sessions: int = 0
-        self._listening: bool = False
-        self._speaking: bool = False
-        self._gate_state: str = "idle"  # idle | guarding | hot_duplex | yielded
-        self._hot_until: float = 0.0
-        self._last_ai_spoke_at: float = 0.0
-        self._last_transcript: dict[str, Any] | None = None
-
-        # Rolling 15-second diarized context buffer (owner + bystander/phone speech)
-        self._context_ring: deque[dict[str, Any]] = deque(maxlen=16)
-
-        # Active 5-second silent Dynamic Island suggestion pill (medium confidence)
-        self._active_suggestion: dict[str, Any] | None = None
+        # One desktop microphone and one UI suggestion slot. A new socket takes
+        # ownership only after the previous bridge and its children have exited.
+        self._session_lock = asyncio.Lock()
+        self._session_task: asyncio.Task[None] | None = None
+        self._session_ws: Any = None
+        self._background: set[asyncio.Task[Any]] = set()
+        self._closing = False
 
         # Owner local voiceprint embedding (WeSpeaker / 3D-Speaker)
         self._owner_embedding: list[float] | None = self._load_voiceprint()
@@ -695,7 +707,6 @@ class VoiceRealtimeEngine:
         self._sherpa_asr: Any = None
         self._sherpa_asr_zh: Any = None
         self._sherpa_spk: Any = None
-        self._sherpa_vad: Any = None
         self._tts_epoch: int = 0
         self._tts_task: asyncio.Task | None = None
         self._tts_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
@@ -709,25 +720,53 @@ class VoiceRealtimeEngine:
 
         # Multi-Account Key Pool & Auto-Fallback state (Free-tier anti-rate-limit!)
         self._active_key_idx: int = 0
-        self._active_live_model: str = ""
         self._key_cooldowns: dict[tuple[int, str], float] = {}
         self._model_cooldowns: dict[str, float] = {}
         self._asr_model_cooldowns: dict[str, float] = {}
-        self._last_asr_error: str = ""
         self._decision_gate_disabled_until: float = 0.0
-        self._fallback_notice: str = ""
-        self._fallback_notice_ts: float = 0.0
-        self._last_vision_push_ts: float = 0.0
-        self._last_vision_frame_id: int = 0
         self._wb_stage_frame_jpeg: bytes = b""
         self._wb_stage_frame_id: int = 0
         self._wb_stage_frame_ts: float = 0.0
         self._wb_stage_editor: str = ""
-        self._live_transcript_sources: dict[str, str] = {}
         self._transcript_log_ring: deque[dict[str, Any]] = deque(maxlen=200)
+        self._reset_session()
+
+    def _reset_session(self) -> None:
+        self._active_sessions = 0
+        self._listening = False
+        self._speaking = False
+        self._gate_state = "idle"
+        self._hot_until = 0.0
+        self._last_ai_spoke_at = 0.0
+        self._last_transcript: dict[str, Any] | None = None
+        self._context_ring: deque[dict[str, Any]] = deque(maxlen=16)
+        self._active_suggestion: dict[str, Any] | None = None
+        self._sherpa_vad: Any = None
+        self._active_live_model = ""
+        self._last_asr_error = ""
+        self._fallback_notice = ""
+        self._fallback_notice_ts = 0.0
+        self._last_vision_push_ts = 0.0
+        self._last_vision_frame_id = 0
+        self._reset_live_turn()
+
+    def _reset_live_turn(self) -> None:
+        # Transcript IDs and unfinished fragments belong to one upstream.
+        self._live_transcript_sources: dict[str, str] = {}
         self._live_ai_turn_buf: list[str] = []
         self._live_turn_model: str = ""
         self._live_turn_tools: list[str] = []
+
+    def _track(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        def finished(done: asyncio.Task[Any]) -> None:
+            self._background.discard(done)
+            if not done.cancelled():
+                # A peer can disconnect during the reader's last status send.
+                done.exception()
+
+        self._background.add(task)
+        task.add_done_callback(finished)
+        return task
 
     # ------------------------------------------------------------------
     # Persistent Settings & Model Discovery
@@ -888,11 +927,11 @@ class VoiceRealtimeEngine:
     # On-Demand Local ONNX Model Downloader (Silero VAD + SenseVoice + 3D-Speaker)
     # ------------------------------------------------------------------
     async def start_model_download(self) -> dict[str, Any]:
-        if self._download_task and not self._download_task.done():
+        if self._closing or (self._download_task and not self._download_task.done()):
             return self.local_models_status()
         self._download_state = {"downloading": True, "stage": "准备下载本地语音模型…", "progress": 2, "error": ""}
-        await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         self._download_task = asyncio.create_task(self._download_models_bg(), name="GAS-VoiceModelDL")
+        await self._emit_ui({"type": "voice_live_status", "live": self.status()})
         return self.local_models_status()
 
     async def _download_file(self, client: httpx.AsyncClient, url: str, dest: Path, label: str, p_start: int, p_end: int) -> None:
@@ -920,10 +959,10 @@ class VoiceRealtimeEngine:
         tmp.replace(dest)
 
     async def _download_models_bg(self) -> None:
-        VOICE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        paths = self._model_paths()
-        net_cfg = self.config_store.load().get("network") or {}
         try:
+            VOICE_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+            paths = self._model_paths()
+            net_cfg = self.config_store.load().get("network") or {}
             async with create_async_http_client(network_cfg=net_cfg, timeout=300.0) as client:
                 if not paths["vad"].is_file():
                     self._download_state["stage"] = "下载 Silero VAD (2MB)…"
@@ -954,14 +993,17 @@ class VoiceRealtimeEngine:
                                 tf.extract(mem, VOICE_MODELS_DIR)
                         tar_dest.unlink(missing_ok=True)
 
-                    await asyncio.to_thread(_extract)
+                    await _finish_before_cancel(asyncio.create_task(asyncio.to_thread(_extract), name="GAS-VoiceExtract"))
 
             self._download_state = {"downloading": False, "stage": "本地语音模型已全部就绪", "progress": 100, "error": ""}
             self._sherpa_asr = None
             self._sherpa_asr_zh = None
             self._sherpa_spk = None
+        except asyncio.CancelledError:
+            self._download_state.update(downloading=False, stage="", progress=0)
+            raise
         except Exception as exc:
-            self._download_state = {"downloading": False, "stage": "", "progress": 0, "error": str(exc)[:180]}
+            self._download_state = {"downloading": False, "stage": "", "progress": 0, "error": type(exc).__name__}
         finally:
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
@@ -1107,6 +1149,12 @@ class VoiceRealtimeEngine:
         except Exception:
             return rms >= 0.007
 
+    async def _detect_speech(self, pcm_bytes: bytes, rms: float) -> bool:
+        # Cancelling to_thread alone cannot stop ONNX. Finish this frame before
+        # clearing the detector, so a late initialization cannot reach the next WS.
+        worker = asyncio.create_task(asyncio.to_thread(self._is_speech_chunk, pcm_bytes, rms), name="GAS-VoiceVAD")
+        return await _finish_before_cancel(worker)
+
     def _ensure_sensevoice(self) -> Any:
         with self._asr_lock:
             return self._load_sensevoice()
@@ -1213,11 +1261,11 @@ class VoiceRealtimeEngine:
         if not asr_models:
             asr_models = ["gemini-3.5-flash-lite"]
         try:
-            async with create_async_http_client(network_cfg=net_cfg, timeout=15.0) as client:
+            async with create_async_http_client(network_cfg=net_cfg, timeout=15.0, target_url=base, follow_redirects=False) as client:
                 for asr_model in asr_models:
                     r = await client.post(
                         f"{base}/v1beta/models/{asr_model}:generateContent",
-                        params={"key": key},
+                        headers={"x-goog-api-key": key},
                         json={
                             "contents": [
                                 {
@@ -1248,9 +1296,11 @@ class VoiceRealtimeEngine:
                     elif r.status_code in (429, 503) and len(keys) > 1:
                         self._active_key_idx = (self._active_key_idx + 1) % len(keys)
                         key = keys[self._active_key_idx]
-                    self._last_asr_error = f"云端语音识别 {asr_model} HTTP {r.status_code}: {r.text[:120]}"
+                    # Never relay provider bodies or exception text. Both can
+                    # echo request headers, URLs or proxy credentials.
+                    self._last_asr_error = f"云端语音识别 {asr_model} HTTP {r.status_code}"
         except Exception as exc:
-            self._last_asr_error = f"云端语音识别异常: {type(exc).__name__} {str(exc)[:100]}".strip()
+            self._last_asr_error = f"云端语音识别异常: {type(exc).__name__}"
         return ("", "", "none")
 
     # ------------------------------------------------------------------
@@ -1344,7 +1394,7 @@ class VoiceRealtimeEngine:
             }
             net_cfg = self.config_store.load().get("network") or {}
             try:
-                async with create_async_http_client(network_cfg=net_cfg, timeout=2.2) as client:
+                async with create_async_http_client(network_cfg=net_cfg, timeout=2.2, target_url=base, follow_redirects=False) as client:
                     r = await client.post(
                         f"{base}/v1beta/decisions",
                         headers={"x-goog-api-key": key},
@@ -1413,6 +1463,20 @@ class VoiceRealtimeEngine:
     # ------------------------------------------------------------------
     # Execute Routed Intent -> VoiceAdapter 9 Primitives
     # ------------------------------------------------------------------
+    def _redact_tool_failure(self, result: dict[str, Any]) -> dict[str, Any]:
+        from .diagnostics_bundle import redact_diagnostics_text
+
+        # Adapter exceptions can be repeated in both the error and spoken reply.
+        try:
+            keys, _ = _get_all_gemini_keys_and_base(self.config_store)
+        except (AttributeError, OSError, ValueError):
+            keys = []
+        safe = dict(result)
+        for field in ("error", "spokenSummary"):
+            if isinstance(safe.get(field), str):
+                safe[field] = redact_diagnostics_text(safe[field], extra_secrets=keys)
+        return safe
+
     async def execute_routed_utterance(
         self,
         utterance: str,
@@ -1430,13 +1494,16 @@ class VoiceRealtimeEngine:
         text = utterance.strip()
         # Call VoiceAdapter marked as builtin so it doesn't self-suppress built-in mic!
         self.voice_adapter.touch_client(client_name="GameCraft 内置语音", transport="ws", client_id="builtin:island", builtin=True)
-        return await self.voice_adapter.call_tool(
+        result = await self.voice_adapter.call_tool(
             "gamecraft_voice_dispatch",
             {"instruction": text},
             client_name="GameCraft 内置语音",
             transport="ws",
             client_id="builtin:island",
         )
+        if result.get("error"):
+            return await asyncio.to_thread(self._redact_tool_failure, result)
+        return result
 
     async def process_local_utterance(
         self,
@@ -1551,20 +1618,25 @@ class VoiceRealtimeEngine:
     # ------------------------------------------------------------------
     # Edge-TTS Neural Voice Synthesis (Zero-Cost, <300ms, CN+EN Bilingual)
     # ------------------------------------------------------------------
-    def _cancel_tts(self) -> None:
+    def _cancel_tts(self) -> asyncio.Task[Any] | None:
         self._tts_epoch += 1
-        if self._tts_task and not self._tts_task.done():
-            self._tts_task.cancel()
-        self._tts_task = None
+        task, self._tts_task = self._tts_task, None
+        if task and not task.done() and not task.cancelling():
+            task.cancel()
+        return task
 
     def _queue_tts(self, spoken: str, send_ws: Any) -> None:
         # Keep receiving microphone and interruption events during synthesis.
-        self._cancel_tts()
+        previous = self._cancel_tts()
+        if self._closing:
+            return
         epoch = self._tts_epoch
         profile = resolve_tts_profile(self.get_settings().get("ttsVoice") or DEFAULT_TTS_VOICE)
 
         async def speak() -> None:
             try:
+                if previous and not previous.done():
+                    await asyncio.wait({previous})
                 audio = await self.synthesize_edge_tts_b64(spoken)
                 if audio and epoch == self._tts_epoch and not self.voice_adapter.external_voice_active():
                     await send_ws({
@@ -1579,7 +1651,7 @@ class VoiceRealtimeEngine:
                 # The reply is already visible. The client may have disconnected.
                 return
 
-        self._tts_task = asyncio.create_task(speak())
+        self._tts_task = self._track(asyncio.create_task(speak(), name="GAS-VoiceTTS"))
 
     async def synthesize_edge_tts_b64(
         self,
@@ -1744,17 +1816,54 @@ class VoiceRealtimeEngine:
         return {"ok": True, "asrBackend": backend, "cloudFallback": allow_fb, **parsed}
 
     async def handle_live_websocket(self, websocket: Any) -> None:
-        await websocket.accept()
-        self._active_sessions += 1
-        self._listening = True
-        settings = self.get_settings()
-        engine = settings["engine"]
-        self._active_live_model = ""
-        self._gate_state = "connecting" if engine == "gemini_live" and settings["hasGeminiKey"] else "guarding"
-        self._hot_until = 0.0
-        await self._emit_ui({"type": "voice_live_status", "live": self.status()})
-
+        async with self._session_lock:
+            if self._closing:
+                await websocket.close(code=1001)
+                return
+            await self._stop_session()
+            await websocket.accept()
+            self._session_ws = websocket
+            self._active_sessions = 1
+            self._listening = True
+            task = asyncio.create_task(self._serve_live_websocket(websocket), name="GAS-VoiceSession")
+            self._session_task = task
         try:
+            # The bridge is ours to cancel, the ASGI request task is not.
+            await asyncio.wait({task})
+        finally:
+            async with self._session_lock:
+                if self._session_task is task:
+                    await self._stop_session()
+                    await self._emit_ui({"type": "voice_live_status", "live": self.status()})
+
+    async def _stop_session(self) -> None:
+        """Drain the current owner under _session_lock before resetting its state."""
+        await _cancel_and_wait(self._session_task, self._cancel_tts())
+        await _cancel_and_wait(*self._background)
+        if self._session_ws is not None:
+            try:
+                await asyncio.wait_for(self._session_ws.close(), timeout=1.0)
+            except Exception:
+                pass  # The peer may already have disconnected.
+        self._session_task = None
+        self._session_ws = None
+        self._reset_session()
+
+    async def shutdown(self) -> None:
+        """Stop accepting Live sessions and join all voice-owned work."""
+        self._closing = True
+        async with self._session_lock:
+            await self._stop_session()
+            await _cancel_and_wait(self._download_task)
+            self._download_task = None
+            self._download_state["downloading"] = False
+
+    async def _serve_live_websocket(self, websocket: Any) -> None:
+        try:
+            settings = self.get_settings()
+            engine = settings["engine"]
+            self._gate_state = "connecting" if engine == "gemini_live" and settings["hasGeminiKey"] else "guarding"
+            await self._emit_ui({"type": "voice_live_status", "live": self.status()})
             await websocket.send_json({"type": "ready", "status": self.status()})
             if engine == "fusion_auto" and settings["hasGeminiKey"]:
                 await self._run_fusion_auto_bridge(websocket, settings)
@@ -1767,18 +1876,9 @@ class VoiceRealtimeEngine:
                 await self._run_local_hybrid_bridge(websocket, settings)
         except Exception as exc:
             try:
-                await websocket.send_json({"type": "error", "message": str(exc)[:220]})
+                await websocket.send_json({"type": "error", "message": f"实时语音连接异常: {type(exc).__name__}"})
             except Exception:
                 pass
-        finally:
-            self._active_sessions = max(0, self._active_sessions - 1)
-            if self._active_sessions == 0:
-                self._cancel_tts()
-                self._listening = False
-                self._speaking = False
-                self._gate_state = "idle"
-                self._hot_until = 0.0
-            await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
     @staticmethod
     def _match_local_workspace_or_system(text: str) -> tuple[str, dict[str, Any]] | None:
@@ -2011,25 +2111,40 @@ class VoiceRealtimeEngine:
             "进度查 gamecraft_voice_poll_status。只用一句简短中文反馈，任务已提交不代表完成。")
         return fn_decls, system_inst
 
+    def _live_proxy(self, base: str) -> str | None:
+        cfg = resolve_proxy_settings(self.config_store.load().get("network"))
+        if _matches_no_proxy(base, cfg.get("effectiveNoProxy") or ""):
+            return None
+        return cfg.get("effectiveProxy") or None
+
+    @staticmethod
+    async def _open_live_ws(url: str, api_key: str, proxy: str | None, timeout: float) -> Any:
+        # websockets 13 uses the legacy header name. Only 15+ can supply a
+        # per-connection proxy. Never silently bypass an explicitly set proxy.
+        major = int(websockets.__version__.split(".")[0])
+        options: dict[str, Any] = {}
+        options["additional_headers" if major >= 14 else "extra_headers"] = {"x-goog-api-key": api_key}
+        if major >= 15:
+            options["proxy"] = proxy
+        elif proxy:
+            raise RuntimeError("WebSocket proxy requires websockets 15")
+        return await websockets.connect(url, open_timeout=timeout, max_size=8 * 1024 * 1024, **options)
+
     def _build_gemini_live_setup(
         self,
         settings: dict[str, Any],
         *,
         api_key: str | None = None,
         model_override: str | None = None,
+        use_proxy: bool | None = None,
     ) -> tuple[str, dict[str, Any], bool]:
-        default_key, base = _get_gemini_key_and_base(self.config_store)
-        key = api_key or default_key
+        _, base = _get_gemini_key_and_base(self.config_store)
         model = model_override or settings["liveModel"]
         ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-        live_url = f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={key}"
+        live_url = f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         model_name = f"models/{model}"
-
-        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
-        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
-        if eff_proxy:
-            os.environ["HTTPS_PROXY"] = eff_proxy
-            os.environ["HTTP_PROXY"] = eff_proxy
+        if use_proxy is None:
+            use_proxy = bool(self._live_proxy(base))
 
         fn_decls, system_inst = self._build_live_tools_and_prompt()
         setup_msg: dict[str, Any] = {
@@ -2042,14 +2157,14 @@ class VoiceRealtimeEngine:
                 "tools": [{"functionDeclarations": fn_decls}],
             }
         }
-        return live_url, setup_msg, bool(eff_proxy)
+        return live_url, setup_msg, use_proxy
 
     async def _connect_live_interactions_duplex(
         self,
         api_key: str,
         base: str,
         model: str,
-        use_proxy: bool,
+        proxy: str | None,
     ) -> tuple[Any, str]:
         """Connect to Gemini Live Interactions API WebSocket (required for `gemini-live-duplex-1`)."""
         fn_decls, system_inst = self._build_live_tools_and_prompt()
@@ -2063,13 +2178,7 @@ class VoiceRealtimeEngine:
             for f in fn_decls
         ]
         ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
-        ws_url = f"{ws_base}/v1beta/interactions/live?key={api_key}"
-        ws_live = await websockets.connect(
-            ws_url,
-            proxy=use_proxy,
-            open_timeout=6,
-            max_size=8 * 1024 * 1024,
-        )
+        ws_url = f"{ws_base}/v1beta/interactions/live"
         create_ev = {
             "event_type": "interaction.create",
             "model": model,
@@ -2081,18 +2190,17 @@ class VoiceRealtimeEngine:
                 "audio_config": {"input_stream": "audio/pcm;rate=16000"},
             },
         }
-        await ws_live.send(json.dumps(create_ev))
-        raw_ack = await asyncio.wait_for(ws_live.recv(), timeout=6.0)
-        ack_txt = raw_ack.decode("utf-8", errors="replace") if isinstance(raw_ack, (bytes, bytearray)) else str(raw_ack)
-        ack = json.loads(ack_txt)
-        if ack.get("event_type") == "error" or ack.get("error"):
-            try:
-                await ws_live.close()
-            except Exception:
-                pass
-            raise RuntimeError(f"Live Interactions error: {json.dumps(ack, ensure_ascii=False)[:240]}")
-        interaction_id = str(ack.get("interaction_id") or ack.get("id") or "")
-        return ws_live, interaction_id
+        ws_live = await self._open_live_ws(ws_url, api_key, proxy, 6.0)
+        try:
+            await ws_live.send(json.dumps(create_ev))
+            ack = json.loads(await asyncio.wait_for(ws_live.recv(), timeout=6.0))
+            if not isinstance(ack, dict) or ack.get("event_type") == "error" or ack.get("error"):
+                raise RuntimeError("Live Interactions quota" if _is_rate_limit_error(ack) else "Live Interactions error")
+            return ws_live, str(ack.get("interaction_id") or ack.get("id") or "")
+        except (Exception, asyncio.CancelledError):
+            # Ownership hasn't passed to the bridge. No interaction was established.
+            await self._close_live_ws(ws_live, "bidi")
+            raise
 
     async def _connect_with_key_rotation(
         self,
@@ -2109,14 +2217,7 @@ class VoiceRealtimeEngine:
             await send_ws({"type": "live_fallback", "model": "local_hybrid", "message": "暂无可用的 Live 连接，已改用本地语音。"})
             return None
 
-        proxy_cfg = resolve_proxy_settings(self.config_store.load().get("network"))
-        eff_proxy = proxy_cfg.get("effectiveProxy") or ""
-        if eff_proxy:
-            os.environ["HTTPS_PROXY"] = eff_proxy
-            os.environ["HTTP_PROXY"] = eff_proxy
-        use_proxy = bool(eff_proxy)
-
-        last_err = ""
+        proxy = await asyncio.to_thread(self._live_proxy, base)
         tried = 0
         # Bound initial connection time across models. Do not accumulate a series of six-second waits.
         deadline = time.monotonic() + 8.0
@@ -2131,25 +2232,19 @@ class VoiceRealtimeEngine:
             ws_live = None
             try:
                 if model == "gemini-live-duplex-1":
-                    ws_live, inter_id = await asyncio.wait_for(
-                        self._connect_live_interactions_duplex(api_key, base, model, use_proxy), remaining
-                    )
+                    async with asyncio.timeout(remaining):
+                        ws_live, inter_id = await self._connect_live_interactions_duplex(api_key, base, model, proxy)
                     proto = "interactions"
                 else:
                     live_url, setup_msg, _ = self._build_gemini_live_setup(
-                        settings, api_key=api_key, model_override=model
+                        settings, model_override=model, use_proxy=bool(proxy)
                     )
-                    ws_live = await websockets.connect(
-                        live_url,
-                        proxy=use_proxy,
-                        open_timeout=min(4.0, remaining),
-                        max_size=8 * 1024 * 1024,
-                    )
+                    ws_live = await self._open_live_ws(live_url, api_key, proxy, min(4.0, remaining))
                     await ws_live.send(json.dumps(setup_msg))
                     ack = json.loads(await asyncio.wait_for(ws_live.recv(), timeout=max(0.1, min(4.0, deadline - time.monotonic()))))
                     if not isinstance(ack, dict) or "error" in ack or not isinstance(ack.get("setupComplete"), dict):
                         code = (ack.get("error") or {}).get("code") if isinstance(ack, dict) and isinstance(ack.get("error"), dict) else ""
-                        raise RuntimeError(f"Live setup failed {code}")
+                        raise RuntimeError(f"Live setup failed {code if isinstance(code, int) else ''}")
                     inter_id = ""
                     proto = "bidi"
 
@@ -2170,8 +2265,7 @@ class VoiceRealtimeEngine:
                     await self._close_live_ws(ws_live, "bidi")
                 if isinstance(exc, asyncio.CancelledError):
                     raise
-                last_err = str(exc)
-                low_err = last_err.lower()
+                low_err = str(exc).lower()
                 if _is_rate_limit_error(exc):
                     self._mark_key_model_limited(kidx, model, f"Key #{kidx + 1} ({model}) 触发限流，正在自动切换…")
                 elif any(tok in low_err for tok in ("404", "1008", "not found", "not supported", "invalid argument", "model_not_found")):
@@ -2289,15 +2383,21 @@ class VoiceRealtimeEngine:
         return True
 
     async def _close_live_ws(self, ws_live: Any, proto: str) -> None:
-        try:
+        async def close() -> None:
             if proto == "interactions":
-                await asyncio.wait_for(ws_live.send(json.dumps({"event_type": "interaction.complete"})), timeout=0.4)
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(ws_live.close(), timeout=0.6)
-        except Exception:
-            pass
+                try:
+                    await asyncio.wait_for(ws_live.send(json.dumps({"event_type": "interaction.complete"})), timeout=0.4)
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(ws_live.close(), timeout=0.6)
+            except Exception:
+                # A stalled close handshake must not leave the TCP socket alive.
+                transport = getattr(ws_live, "transport", None)
+                if transport is not None:
+                    transport.abort()
+
+        await _finish_before_cancel(asyncio.create_task(close(), name="GAS-VoiceLiveClose"))
 
     async def _send_local_spoken_reply(
         self,
@@ -2371,9 +2471,15 @@ class VoiceRealtimeEngine:
             if not (set(tools) & exec_tools) and re.search(r"已(?:为你|为您)?(?:分派|派发|提交|启动|开始).{0,14}(?:任务|重建|制作|修改|生成|建模)", txt):
                 self._append_voice_log({"role": "system", "event": "fake_dispatch_detected", "text": txt, "tools": tools})
                 try:
-                    asyncio.create_task(self._emit_ui({"type": "voice_toast", "text": "⚠️ 语音助手只口头说已派发但未真正调工具，请说「立刻派发执行」或用手动指令框发送"}))
-                except Exception:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
                     pass
+                else:
+                    toast = {"type": "voice_toast", "text": "⚠️ 语音助手只口头说已派发但未真正调工具，请说「立刻派发执行」或用手动指令框发送"}
+                    self._track(loop.create_task(self._emit_ui(toast), name="GAS-VoiceToast"))
+
+    async def get_recent_transcript_log_async(self, limit: int = 80) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.get_recent_transcript_log, limit=limit)
 
     def get_recent_transcript_log(self, limit: int = 80) -> list[dict[str, Any]]:
         n = max(1, min(int(limit or 80), 400))
@@ -2411,6 +2517,8 @@ class VoiceRealtimeEngine:
             args = {"instruction": original, "request_id": turn.request_id}
         self.voice_adapter.touch_client(client_name=client_name, transport="ws", client_id=client_id, builtin=True)
         result = await self.voice_adapter.call_tool(name, args, client_name=client_name, transport="ws", client_id=client_id)
+        if result.get("error"):
+            result = await asyncio.to_thread(self._redact_tool_failure, result)
         result.pop("_mcpImageBase64", None)
         result.pop("_mcpImageMime", None)
         if call_id:
@@ -2650,20 +2758,23 @@ class VoiceRealtimeEngine:
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
 
         async def _close_hot_live(reason: str = "idle_timeout") -> None:
-            nonlocal gws, gws_reader_task, gws_proto
-            t = gws_reader_task
-            gws_reader_task = None
-            if t and not t.done():
-                t.cancel()
-            ws_live = gws
-            proto_closing = gws_proto
-            gws = None
+            nonlocal gws, gws_reader_task
+            reader, gws_reader_task = gws_reader_task, None
+            ws_live, gws = gws, None
+            proto = gws_proto
+            was_hot = self._gate_state == "hot_duplex"
+            if was_hot:
+                self._gate_state = "guarding"
+                self._hot_until = 0.0
             hot_spk_buf.clear()
-            if self._gate_state == "hot_duplex":
+            try:
+                await _cancel_and_wait(reader)
+            finally:
+                if ws_live is not None:
+                    await self._close_live_ws(ws_live, proto)
+            if was_hot and reason != "session_end" and gws is None:
                 await _set_gate("guarding", 0.0)
                 await _send({"type": "hot_window_closed", "reason": reason})
-            if ws_live is not None:
-                asyncio.create_task(self._close_live_ws(ws_live, proto_closing), name="GAS-FusionLiveClose")
 
         async def _open_hot_live(opening_utterance: str = "", opening_pcm: bytes = b"") -> bool:
             nonlocal gws, gws_reader_task, gws_proto, gws_model, gws_key_idx
@@ -2694,6 +2805,7 @@ class VoiceRealtimeEngine:
                 return False
             ws_live, proto, active_model, kidx, _inter_id = conn_res
 
+            self._reset_live_turn()
             gws = ws_live
             gws_proto = proto
             gws_model = active_model
@@ -2733,13 +2845,14 @@ class VoiceRealtimeEngine:
                             refresh_hot=True,
                         )
                 except asyncio.CancelledError:
-                    pass
+                    return
                 except Exception as exc:
                     if _is_rate_limit_error(exc):
                         self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} ({active_model}) 触发限流，已自动轮换")
+                if gws is ws_live:
                     await _close_hot_live("upstream_closed")
 
-            gws_reader_task = asyncio.create_task(_read_gemini(), name="GAS-FusionLiveReader")
+            gws_reader_task = self._track(asyncio.create_task(_read_gemini(), name="GAS-FusionLiveReader"))
             if opening_pcm and proto == "interactions":
                 try:
                     for off in range(0, len(opening_pcm), 3200):
@@ -2943,7 +3056,7 @@ class VoiceRealtimeEngine:
                                 await _flush_guarded_pcm(force_addressed=True)
                         continue
 
-                    if self._is_speech_chunk(raw_bytes, rms):
+                    if await self._detect_speech(raw_bytes, rms):
                         if not in_speech:
                             in_speech = True
                             speech_frames = 0
@@ -2983,7 +3096,7 @@ class VoiceRealtimeEngine:
                     await _send({"type": "pong", "gateState": self._gate_state})
                 elif mtype == "barge_in":
                     self._speaking = False
-                    self._cancel_tts()
+                    await _cancel_and_wait(self._cancel_tts())
                 elif mtype == "close_hot":
                     await _close_hot_live("manual_close")
                 elif mtype == "ptt_start":
@@ -3022,9 +3135,10 @@ class VoiceRealtimeEngine:
                             bool(data.get("forceAddressed", False)),
                         )
         finally:
-            if hot_guard_task and not hot_guard_task.done():
-                hot_guard_task.cancel()
-            await _close_hot_live("session_end")
+            try:
+                await _cancel_and_wait(hot_guard_task)
+            finally:
+                await _close_hot_live("session_end")
 
     async def _run_local_hybrid_bridge(self, websocket: Any, settings: dict[str, Any]) -> None:
         """Receives 16kHz Int16 PCM frames or simulated text turns, runs VAD -> Voiceprint -> ASR -> Decision-2 -> TTS."""
@@ -3092,7 +3206,7 @@ class VoiceRealtimeEngine:
                     continue
 
                 # Same quiet-speech detector and pre-roll as fusion mode.
-                if self._is_speech_chunk(raw_bytes, rms):
+                if await self._detect_speech(raw_bytes, rms):
                     if not in_speech:
                         for chunk in pre_roll:
                             pcm_buf.extend(chunk)
@@ -3133,7 +3247,7 @@ class VoiceRealtimeEngine:
                 await _send({"type": "pong"})
             elif mtype == "barge_in":
                 self._speaking = False
-                self._cancel_tts()
+                await _cancel_and_wait(self._cancel_tts())
             elif mtype == "ptt_start":
                 listen_mode = "push_to_talk"
                 ptt_active = True
@@ -3174,7 +3288,9 @@ class VoiceRealtimeEngine:
             return
 
         gws, proto, active_model, kidx, _inter_id = conn_res
+        self._reset_live_turn()
         self._gate_state = "hot_duplex"
+        tasks: list[asyncio.Task[Any]] = []
         try:
             await websocket.send_json(
                 {
@@ -3185,7 +3301,14 @@ class VoiceRealtimeEngine:
                 }
             )
             await self._emit_ui({"type": "voice_live_status", "live": self.status()})
-            asyncio.create_task(self._maybe_push_live_viewport_frame(gws, proto, settings, force=True))
+            frame_requested = asyncio.Event()
+
+            async def _push_frames() -> None:
+                await self._maybe_push_live_viewport_frame(gws, proto, settings, force=True)
+                while True:
+                    await frame_requested.wait()
+                    frame_requested.clear()
+                    await self._maybe_push_live_viewport_frame(gws, proto, settings)
 
             async def _client_to_gemini() -> None:
                 while True:
@@ -3197,7 +3320,7 @@ class VoiceRealtimeEngine:
                         if self.voice_adapter.external_voice_active():
                             continue
                         if _rms_energy(raw_bytes) >= 0.015:
-                            asyncio.create_task(self._maybe_push_live_viewport_frame(gws, proto, settings))
+                            frame_requested.set()
                         await self._send_live_audio_chunk(gws, proto, raw_bytes)
                     elif msg.get("text"):
                         try:
@@ -3212,7 +3335,7 @@ class VoiceRealtimeEngine:
                                 force_addressed=True, send_ws=_send,
                             )
                         elif data.get("type") == "barge_in":
-                            self._cancel_tts()
+                            await _cancel_and_wait(self._cancel_tts())
                         elif data.get("type") == "ping":
                             await websocket.send_json({"type": "pong"})
 
@@ -3237,12 +3360,10 @@ class VoiceRealtimeEngine:
                         refresh_hot=False,
                     )
 
-            t1 = asyncio.create_task(_client_to_gemini())
-            t2 = asyncio.create_task(_gemini_to_client())
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            tasks.append(asyncio.create_task(_client_to_gemini(), name="GAS-VoiceUplink"))
+            tasks.append(asyncio.create_task(_gemini_to_client(), name="GAS-VoiceDownlink"))
+            tasks.append(asyncio.create_task(_push_frames(), name="GAS-VoiceViewport"))
+            done, _ = await asyncio.wait(tasks[:2], return_when=asyncio.FIRST_COMPLETED)
             for d in done:
                 if d.cancelled():
                     continue
@@ -3252,4 +3373,7 @@ class VoiceRealtimeEngine:
                         self._mark_key_model_limited(kidx, active_model, f"Key #{kidx + 1} ({active_model}) 限流，已自动切 Key")
                     raise exc
         finally:
-            await self._close_live_ws(gws, proto)
+            try:
+                await _cancel_and_wait(*tasks)
+            finally:
+                await self._close_live_ws(gws, proto)

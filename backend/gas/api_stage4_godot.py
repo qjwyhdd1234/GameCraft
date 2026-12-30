@@ -103,10 +103,10 @@ def create_stage4_godot_router(cfg_store: Any, *, data_dir: Path) -> APIRouter:
 
     @router.get("/api/stage4/godot/inspect")
     async def stage4_godot_inspect(project_id: str | None = Query(default=None)) -> dict[str, Any]:
-        pid, root = _resolve_project(project_id)
-        info = inspect_godot_project(root)
-        cli = _public_cli_summary(detect_godot4_cli())
-        mcp_bridge = detect_godot_mcp_integration(data_dir=data_dir_path, project_root=root)
+        pid, root = await asyncio.to_thread(_resolve_project, project_id)
+        info = await asyncio.to_thread(inspect_godot_project, root)
+        cli = _public_cli_summary(await asyncio.to_thread(detect_godot4_cli))
+        mcp_bridge = await asyncio.to_thread(detect_godot_mcp_integration, data_dir=data_dir_path, project_root=root)
         payload = {
             "ok": True,
             "projectId": pid,
@@ -124,8 +124,8 @@ def create_stage4_godot_router(cfg_store: Any, *, data_dir: Path) -> APIRouter:
         project_id: str | None = Query(default=None),
         path: str = Query(...),
     ) -> Any:
-        _, root = _resolve_project(project_id)
-        res = read_tscn_scene(root, path)
+        _, root = await asyncio.to_thread(_resolve_project, project_id)
+        res = await asyncio.to_thread(read_tscn_scene, root, path)
         scrubbed = _scrub_abs_paths(res, root)
         if not res.get("ok"):
             return JSONResponse(status_code=_status_for_error_code(str(res.get("code") or "")), content=scrubbed)
@@ -133,8 +133,9 @@ def create_stage4_godot_router(cfg_store: Any, *, data_dir: Path) -> APIRouter:
 
     @router.post("/api/stage4/godot/scene/patch")
     async def stage4_godot_scene_patch(req: ScenePatchReq) -> Any:
-        _, root = _resolve_project(req.project_id)
-        res = patch_tscn_scene(
+        _, root = await asyncio.to_thread(_resolve_project, req.project_id)
+        res = await asyncio.to_thread(
+            patch_tscn_scene,
             root,
             req.path,
             expected_version=req.expectedVersion,
@@ -148,7 +149,7 @@ def create_stage4_godot_router(cfg_store: Any, *, data_dir: Path) -> APIRouter:
     @router.post("/api/stage4/godot/verify")
     async def stage4_godot_verify(req: GodotVerifyReq | None = None) -> dict[str, Any]:
         project_id = req.project_id if req is not None else None
-        _, root = _resolve_project(project_id)
+        _, root = await asyncio.to_thread(_resolve_project, project_id)
         res = await asyncio.to_thread(run_godot4_headless_check, root)
         return _scrub_abs_paths(res, root)
 

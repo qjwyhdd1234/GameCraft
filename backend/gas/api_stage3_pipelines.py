@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import re
 from typing import Any
@@ -88,9 +89,9 @@ def create_stage3_pipelines_router(cfg_store: Any) -> APIRouter:
         platform: str | None = Query(default=None),
         export_dir: str | None = Query(default=None),
     ) -> Any:
-        proj, root = _resolve_project(project_id)
+        proj, root = await asyncio.to_thread(_resolve_project, project_id)
         plat = _resolve_platform(proj, platform)
-        result = audit_minigame_package(root, plat, export_dir=export_dir)
+        result = await asyncio.to_thread(audit_minigame_package, root, plat, export_dir=export_dir)
         scrubbed = _scrub_abs_paths(result, root)
         if not result.get("ok"):
             return JSONResponse(status_code=400, content=scrubbed)
@@ -98,11 +99,11 @@ def create_stage3_pipelines_router(cfg_store: Any) -> APIRouter:
 
     @router.post("/api/stage3/minigame/export")
     async def stage3_minigame_export(req: MinigameExportReq) -> dict[str, Any]:
-        proj, root = _resolve_project(req.project_id)
+        proj, root = await asyncio.to_thread(_resolve_project, req.project_id)
         plat = _resolve_platform(proj, req.platform)
         pid = str(proj.get("id") or root.name)
 
-        export_res = export_minigame_project(root, platform=plat, project_id=pid)
+        export_res = await asyncio.to_thread(export_minigame_project, root, platform=plat, project_id=pid)
         export_rel: str | None = None
         if export_res.get("ok") and export_res.get("exportDir"):
             try:
@@ -110,7 +111,7 @@ def create_stage3_pipelines_router(cfg_store: Any) -> APIRouter:
             except (OSError, ValueError):
                 export_rel = None
 
-        audit_res = audit_minigame_package(root, plat, export_dir=export_rel)
+        audit_res = await asyncio.to_thread(audit_minigame_package, root, plat, export_dir=export_rel)
         scrubbed_export = _scrub_abs_paths(export_res, root)
         scrubbed_audit = _scrub_abs_paths(audit_res, root)
 
