@@ -20,7 +20,6 @@ type SemanticKind = "read" | "edit" | "build" | "verify" | "run" | "other";
 
 interface SemanticMeta {
   kind: SemanticKind;
-  verb: string;
   label: string;
 }
 
@@ -41,15 +40,6 @@ const WEB_ACTION_LABELS: Record<string, { label: string; kind: SemanticKind }> =
   input: { label: "测试游戏操作", kind: "verify" },
   verify: { label: "验证游戏操作", kind: "verify" },
   export: { label: "导出游戏包", kind: "build" },
-};
-
-const VERB_CHIP: Record<SemanticKind, string> = {
-  read: "读",
-  edit: "改",
-  build: "建",
-  verify: "验",
-  run: "跑",
-  other: "步",
 };
 
 const KIND_SUMMARY_LABEL: Record<SemanticKind, string> = {
@@ -121,7 +111,6 @@ function describeSemanticTool(rawTool: string): SemanticMeta {
 
   const make = (kind: SemanticKind, label: string): SemanticMeta => ({
     kind,
-    verb: VERB_CHIP[kind],
     label,
   });
 
@@ -490,8 +479,6 @@ function SemanticStepRail({
                   : undefined
               }
             >
-              <span className={`ag-tl-dot is-${status}`} aria-hidden="true" />
-              <span className={`ag-tl-verb is-${meta.kind}`}>{meta.verb}</span>
               <span className="ag-tl-step-label">{meta.label}</span>
               {target &&
                 (onClickFileLink && FILE_TARGET_RE.test(target) ? (
@@ -649,15 +636,12 @@ export function AgentTurnActivity({
       while (cursor < Math.min(steps.length, end)) {
         const a = steps[cursor++];
         const statusText = a.status === "running" ? "进行中" : a.status === "ok" ? "完成" : "未通过";
-        const meta = describeSemanticTool(a.tool);
         const target = resolveTargetChip(a);
         const diff = extractItemDiffStats(a);
         const summary = a.summary && summarizeToolOutput(sanitizeModelStreamDelta(a.summary));
         rows.push(
           <li key={`action-${a.id || cursor}`} className={`gc-step-${a.status} ag-tl-live-row`}>
             <div className="ag-tl-live-row-head">
-              <span className={`ag-tl-dot is-${a.status}`} aria-hidden="true" />
-              <span className={`ag-tl-verb is-${meta.kind}`}>{meta.verb}</span>
               <strong>{sanitizeModelStreamDelta(toolCaption(a))}</strong>
               {target &&
                 (onClickFileLink && FILE_TARGET_RE.test(target) ? (
@@ -774,7 +758,6 @@ export function AgentModelUpdates({
       return;
     }
     const { primary, breakdown } = groupSemanticCaption(group);
-    const firstKind = describeSemanticTool(group[0].tool).kind;
     const groupDiff = summarizeToolDiffStats(group);
     const totalSec = group.reduce(
       (acc, item) => acc + (typeof item.duration_sec === "number" ? item.duration_sec : 0),
@@ -785,9 +768,6 @@ export function AgentModelUpdates({
     blocks.push(
       <details key={`tools-${offset}`} className="gc-inline-actions ag-tl-group">
         <summary className="ag-tl-group-summary">
-          {group.length === 1 && (
-            <span className={`ag-tl-verb is-${firstKind}`}>{VERB_CHIP[firstKind]}</span>
-          )}
           <span className="ag-tl-summary-text">{primary}</span>
           {singleTarget && (
             <span className="ag-tl-target-chip" title={singleTarget}>

@@ -243,6 +243,9 @@ describe("AgentTurnHistory", () => {
     expect(summary.textContent).toContain("12s");
 
     fireEvent.click(summary);
+    // Step rail should never render single-character verb chips or status dots
+    expect(container.querySelectorAll(".ag-tl-verb")).toHaveLength(0);
+    expect(container.querySelectorAll(".ag-tl-dot")).toHaveLength(0);
     // Older 2 steps collapsed by default
     expect(screen.queryByRole("button", { name: "1.js" })).toBeNull();
     expect(screen.getByRole("button", { name: "10.js" })).toBeTruthy();
@@ -300,6 +303,8 @@ describe("AgentTurnHistory", () => {
     expect(btn.textContent).toContain("重连中");
     fireEvent.click(btn);
     const panel = screen.getByTestId("activity-steps");
+    expect(panel.querySelectorAll(".ag-tl-verb")).toHaveLength(0);
+    expect(panel.querySelectorAll(".ag-tl-dot")).toHaveLength(0);
     expect(panel.textContent).toContain("生成 2D 像素精灵");
     expect(panel.textContent).toContain("合成程序化音效");
     expect(panel.textContent).toContain("修改 Godot 场景");

@@ -97,6 +97,7 @@
 .msg-block.assistant.ag-assistant-msg .md-body,
 .msg-block.assistant.ag-assistant-msg .dc-live-md-wrap {
   font-size: 14px;
+  font-weight: 440;
   line-height: 1.62;
   color: var(--ink);
 }
@@ -128,7 +129,7 @@
   font-weight: 500;
   line-height: 20px;
   letter-spacing: -0.005em;
-  color: color-mix(in srgb, var(--ink) 56%, transparent);
+  color: var(--ink-2);
   user-select: none;
   transition: color 150ms var(--ease-apple);
 }
@@ -300,10 +301,10 @@ button[aria-expanded="true"] > .ag-tl-chevron {
 }
 
 .ag-tl-live-summary {
-  margin: 2px 0 0 18px !important;
+  margin: 2px 0 0 0 !important;
   font-size: 11.5px !important;
   line-height: 1.5;
-  color: var(--ink-3) !important;
+  color: var(--ink-2) !important;
 }
 
 .ag-tl-live-note {
@@ -312,9 +313,9 @@ button[aria-expanded="true"] > .ag-tl-chevron {
 
 .ag-tl-live-note .md-body,
 .gc-model-updates .md-body {
-  font-size: 13px !important;
-  line-height: 1.62 !important;
-  color: var(--ink-2) !important;
+  font-size: 13.5px !important;
+  line-height: 1.66 !important;
+  color: var(--ink) !important;
 }
 
 .ag-tl-live-note .md-body > :first-child,
@@ -356,9 +357,9 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   flex-direction: column;
   gap: 7px;
   min-width: 0;
-  color: var(--ink-2);
-  font-size: 13px;
-  line-height: 1.6;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.64;
 }
 
 .ag-tl-note {
@@ -383,7 +384,7 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   gap: 5px 7px;
   max-width: 100%;
   width: fit-content;
-  padding: 3px 8px 3px 5px;
+  padding: 3px 8px;
   border-radius: 7px;
   background: var(--ag-soft-surface);
   border: 1px solid var(--ag-soft-border);
@@ -440,9 +441,9 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   padding: 2px 7px 2px 2px;
   border-radius: 6px;
   font-size: 12.5px;
-  font-weight: 480;
+  font-weight: 500;
   line-height: 20px;
-  color: var(--ink-3);
+  color: var(--ink-2);
   cursor: pointer;
   user-select: none;
   transition: color 140ms ease, background 140ms ease;
@@ -466,7 +467,7 @@ button[aria-expanded="true"] > .ag-tl-chevron {
 }
 
 .gc-turn-history[open] > summary {
-  color: var(--ink-2);
+  color: var(--ink);
 }
 
 .gc-turn-history.ag-tl-history > .ag-tl-history-body {
@@ -477,9 +478,9 @@ button[aria-expanded="true"] > .ag-tl-chevron {
 }
 
 .gc-turn-history.ag-tl-history > .ag-tl-history-body.has-rail {
-  padding-inline-start: 0;
-  border-inline-start: none;
-  margin-left: 2px;
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--ag-rail-line-strong);
+  margin-left: 6px;
 }
 
 /* Override legacy border-inline-start: 2px on nested model-updates inside turn-history */
@@ -529,17 +530,6 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   min-width: 0;
 }
 
-.ag-tl-rail::before {
-  content: "";
-  position: absolute;
-  left: 6.5px;
-  top: 8px;
-  bottom: 8px;
-  width: 1px;
-  background: var(--ag-rail-line-strong);
-  pointer-events: none;
-}
-
 .ag-tl-step {
   position: relative;
   display: flex;
@@ -552,7 +542,7 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 3.5px 7px 3.5px 2px;
+  padding: 3.5px 7px 3.5px 5px;
   border-radius: 6px;
   font-size: 12px;
   line-height: 18px;
@@ -584,90 +574,9 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   }
 }
 
-/* Micro Status Dot (Clean 7px dot with subtle surface cutout ring) */
-.ag-tl-dot {
-  position: relative;
-  z-index: 2;
-  width: 10px;
-  height: 10px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-surface);
-}
-
-.ag-tl-dot::after {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--ink-3);
-}
-
-.ag-tl-dot.is-ok::after {
-  background: var(--green);
-}
-
-.ag-tl-dot.is-running::after {
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
-.ag-tl-dot.is-err::after {
-  background: var(--pin);
-}
-
-/* Semantic Verb Mini-Pill (读 / 改 / 建 / 验 / 跑 / 步) */
-.ag-tl-verb {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 17px;
-  padding: 0 4.5px;
-  border-radius: 4.5px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-  flex-shrink: 0;
-  letter-spacing: 0.01em;
-}
-
-.ag-tl-verb.is-read {
-  color: var(--ag-verb-read-ink);
-  background: var(--ag-verb-read-bg);
-}
-
-.ag-tl-verb.is-edit {
-  color: var(--ag-verb-edit-ink);
-  background: var(--ag-verb-edit-bg);
-}
-
-.ag-tl-verb.is-build {
-  color: var(--ag-verb-build-ink);
-  background: var(--ag-verb-build-bg);
-}
-
-.ag-tl-verb.is-verify {
-  color: var(--ag-verb-verify-ink);
-  background: var(--ag-verb-verify-bg);
-}
-
-.ag-tl-verb.is-run {
-  color: var(--ag-verb-run-ink);
-  background: var(--ag-verb-run-bg);
-}
-
-.ag-tl-verb.is-other {
-  color: var(--ag-verb-other-ink);
-  background: var(--ag-verb-other-bg);
-}
-
 .ag-tl-step-label {
   color: var(--ink);
-  font-weight: 480;
+  font-weight: 500;
   flex-shrink: 0;
 }
 
@@ -708,7 +617,7 @@ button.ag-tl-target-chip:hover {
 }
 
 .ag-tl-step-detail {
-  color: var(--ink-3);
+  color: var(--ink-2);
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -718,7 +627,7 @@ button.ag-tl-target-chip:hover {
 }
 
 .ag-tl-step-effect {
-  color: var(--ink-3);
+  color: var(--ink-2);
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -774,12 +683,12 @@ button.ag-tl-target-chip:hover {
 /* --- Expand More/Less Toggle Button --- */
 .ag-tl-more-btn {
   align-self: flex-start;
-  margin: 2px 0 3px 18px;
+  margin: 2px 0 3px 5px;
   padding: 2px 8px;
   border: 1px solid var(--ag-soft-border);
   border-radius: 5px;
   background: transparent;
-  color: var(--ink-3);
+  color: var(--ink-2);
   font-family: inherit;
   font-size: 11px;
   font-weight: 500;
@@ -788,14 +697,14 @@ button.ag-tl-target-chip:hover {
 }
 
 .ag-tl-more-btn:hover {
-  color: var(--ink-2);
+  color: var(--ink);
   background: var(--ag-soft-surface-hover);
   border-color: var(--ag-soft-border-hover);
 }
 
 /* --- Step Raw Output Drawer --- */
 .ag-tl-raw-box {
-  margin: 2px 0 5px 18px;
+  margin: 2px 0 5px 5px;
   border-radius: 12px;
   border: 1px solid var(--ag-soft-border);
   background: var(--ag-soft-surface);
@@ -969,7 +878,7 @@ button.ag-tl-target-chip:hover {
   font-weight: 500;
   line-height: 22px;
   min-height: 22px;
-  color: var(--ink-3);
+  color: var(--ink-2);
   gap: 5px;
 }
 
@@ -1281,10 +1190,10 @@ button.ag-tl-target-chip:hover {
   box-shadow: none;
   font-size: 11px;
   font-weight: 480;
-  color: var(--ink-3);
+  color: var(--ink-2);
   cursor: default;
   user-select: none;
-  opacity: 0.62;
+  opacity: 0.88;
   transition: opacity 150ms var(--ease-apple), color 140ms ease;
 }
 

@@ -7,24 +7,24 @@
 .ag-assistant-msg .md-body.md-editorial,
 .chat-feed .md-body.md-editorial,
 .md-body.md-editorial {
-  --md-prose-ink: #d7dbe3;
-  --md-heading-ink: #f4f6fa;
+  --md-prose-ink: #f3f5fa;
+  --md-heading-ink: #ffffff;
   font-family: var(--font-sans);
   font-size: 15px;
-  font-weight: 400;
+  font-weight: 440;
   line-height: 1.78;
-  letter-spacing: 0.008em;
+  letter-spacing: 0.006em;
   color: var(--md-prose-ink);
   word-break: normal;
   overflow-wrap: break-word;
-  -webkit-font-smoothing: antialiased;
 }
 
 :root[data-theme="light"] .ag-assistant-msg .md-body.md-editorial,
 :root[data-theme="light"] .chat-feed .md-body.md-editorial,
 :root[data-theme="light"] .md-body.md-editorial {
-  --md-prose-ink: #24292f;
-  --md-heading-ink: #0d1117;
+  --md-prose-ink: #090b10;
+  --md-heading-ink: #020617;
+  color: var(--md-prose-ink);
 }
 
 @container chatpane (max-width: 520px) {
@@ -208,7 +208,7 @@
 }
 
 .md-body.md-editorial .md-list li::marker {
-  color: var(--ink-3);
+  color: var(--ink-2);
 }
 
 .md-body.md-editorial .md-task-list {
@@ -665,24 +665,28 @@
 :root[data-theme="light"] .md-body.md-editorial h1,
 :root[data-theme="light"] .md-body.md-editorial h2,
 :root[data-theme="light"] .md-body.md-editorial h3,
+:root[data-theme="light"] .md-body.md-editorial h4,
 :root[data-theme="light"] .md-body.md-editorial strong {
-  color: var(--ink);
+  color: var(--md-heading-ink);
+}
+
+:root[data-theme="light"] .md-body.md-editorial {
+  color: var(--md-prose-ink);
 }
 
 :root[data-theme="light"] .md-body.md-editorial h2 {
-  border-bottom-color: rgba(15, 23, 42, 0.08);
+  border-bottom-color: rgba(15, 23, 42, 0.1);
 }
 
-:root[data-theme="light"] .md-body.md-editorial h4,
 :root[data-theme="light"] .md-body.md-editorial h5,
 :root[data-theme="light"] .md-body.md-editorial h6 {
   color: var(--ink-2);
 }
 
 :root[data-theme="light"] .md-body.md-editorial code.md-inline-code {
-  background: #f1f3f6;
-  border-color: rgba(15, 23, 42, 0.09);
-  color: #1f2937;
+  background: #edf1f6;
+  border-color: rgba(15, 23, 42, 0.11);
+  color: #0f172a;
 }
 
 :root[data-theme="light"] .md-body.md-editorial .md-file-chip {
@@ -751,7 +755,7 @@
 
 :root[data-theme="light"] .md-body.md-editorial .code-card pre {
   background: transparent;
-  color: #1f2937;
+  color: #0f172a;
 }
 
 :root[data-theme="light"] .md-body.md-editorial .code-diff-stat-add {
