@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected
-from ..turn_context import native_body, native_request
+from .request_state import PreparedHistory, RequestRejected, build_native_body, record_image_dispatch
+from ..turn_context import native_request
+from ...models import parse_tool_arguments_json, resolve_api_effort
 
 from .. import native_tool_schema as schema
 
 import asyncio
 import json
-import time
 import uuid
 from typing import Any, AsyncIterator
 
@@ -45,14 +45,9 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code in (429, 500, 502, 503, 504, 529)
 
 
-def _safe_json_loads(raw: str) -> dict[str, Any]:
-    if not raw or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    except Exception:
-        return {}
+def _argument_fragment(value: Any) -> str:
+    # Preserve explicit false, null and arrays for validation instead of treating them as missing.
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 class OpenAIProviderAdapter:
@@ -184,7 +179,11 @@ class OpenAIProviderAdapter:
         tools = request.context_projection.get("tools") if isinstance(request.context_projection, dict) else None
         catalog = bool(tools and "providerName" in tools[0])
         context = schema.native_context(request.context_projection)
-        effort = request.effort or session.binding.effort
+        model = session.binding.model_id or self.model_id
+        effort = resolve_api_effort(self.provider_id, model, request.effort or session.binding.effort,
+                                    protocol="openai_responses" if proto == "openai_responses" else "openai")
+        if effort:
+            request.wire_metrics["effectiveEffort"] = effort
 
         if proto == "openai_responses":
             url = f"{self.base_url}/responses"
@@ -202,7 +201,7 @@ class OpenAIProviderAdapter:
             if request.user_text:
                 inputs.append({"role": "user", "content": request.user_text})
             body: dict[str, Any] = {
-                "model": session.binding.model_id or self.model_id,
+                "model": model,
                 "input": inputs,
                 "stream": True,
             }
@@ -219,7 +218,7 @@ class OpenAIProviderAdapter:
             if request.max_output_tokens:
                 body["max_output_tokens"] = int(request.max_output_tokens)
             body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
-            return url, native_body(body, st, request, "responses")
+            return url, build_native_body(self, session.binding, body, st, request, "responses")
 
         # openai_chat / openai_compat
         url = f"{self.base_url}/chat/completions"
@@ -236,7 +235,7 @@ class OpenAIProviderAdapter:
         if request.user_text:
             st["messages"].append({"role": "user", "content": request.user_text})
         body = {
-            "model": session.binding.model_id or self.model_id,
+            "model": model,
             "messages": list(st["messages"]),
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -245,10 +244,12 @@ class OpenAIProviderAdapter:
             body["tools"] = schema.to_openai_chat_tools(tools) if catalog else tools
         if context:
             body["messages"].insert(0, {"role": "system", "content": context})
+        if effort:
+            body["reasoning_effort"] = effort
         if request.max_output_tokens:
-            body["max_tokens"] = int(request.max_output_tokens)
+            body["max_completion_tokens" if effort else "max_tokens"] = int(request.max_output_tokens)
         body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
-        return url, native_body(body, st, request, "openai")
+        return url, build_native_body(self, session.binding, body, st, request, "openai")
 
     async def run_turn(
         self,
@@ -316,6 +317,7 @@ class OpenAIProviderAdapter:
                     return
                 try:
                     async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        record_image_dispatch(request)
                         if resp.status_code >= 400:
                             err_bytes = await resp.aread()
                             err_text = err_bytes.decode("utf-8", errors="replace")[:400]
@@ -384,12 +386,12 @@ class OpenAIProviderAdapter:
                                         pending_fn_calls[iid] = {
                                             "call_id": str(item.get("call_id") or iid or f"call_{uuid.uuid4().hex[:8]}"),
                                             "name": str(item.get("name") or ""),
-                                            "arguments": str(item.get("arguments") or ""),
+                                            "arguments": _argument_fragment(item.get("arguments", "")),
                                         }
                                 elif etype == "response.function_call_arguments.delta":
                                     iid = str(chunk.get("item_id") or "")
                                     if iid in pending_fn_calls:
-                                        pending_fn_calls[iid]["arguments"] += str(chunk.get("delta") or "")
+                                        pending_fn_calls[iid]["arguments"] += _argument_fragment(chunk.get("delta"))
                                 elif etype == "response.output_item.done":
                                     item = chunk.get("item") if isinstance(chunk.get("item"), dict) else {}
                                     if item.get("type") == "function_call":
@@ -397,7 +399,7 @@ class OpenAIProviderAdapter:
                                         rec = pending_fn_calls.pop(iid, {})
                                         cid = str(item.get("call_id") or rec.get("call_id") or f"call_{uuid.uuid4().hex[:8]}")
                                         fname = str(item.get("name") or rec.get("name") or "")
-                                        raw_args = str(item.get("arguments") or rec.get("arguments") or "")
+                                        raw_args = _argument_fragment(item.get("arguments", "")) or rec.get("arguments")
                                         emitted_any_tool = True
                                         stop_reason = "tool_calls"
                                         yield make_tool_call(
@@ -405,7 +407,7 @@ class OpenAIProviderAdapter:
                                             session_id=sid,
                                             call_id=cid,
                                             name=fname,
-                                            arguments=_safe_json_loads(raw_args),
+                                            arguments=parse_tool_arguments_json(raw_args),
                                             origin="model_native",
                                             seq=_next_seq(),
                                         )
@@ -473,8 +475,8 @@ class OpenAIProviderAdapter:
                                     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                                     if fn.get("name"):
                                         rec["name"] += str(fn["name"])
-                                    if fn.get("arguments"):
-                                        rec["arguments"] += str(fn["arguments"])
+                                    if "arguments" in fn:
+                                        rec["arguments"] += _argument_fragment(fn["arguments"])
                                 finish = ch0.get("finish_reason")
                                 if finish:
                                     stop_reason = str(finish)
@@ -502,7 +504,7 @@ class OpenAIProviderAdapter:
                                     session_id=sid,
                                     call_id=cid,
                                     name=rec["name"],
-                                    arguments=_safe_json_loads(rec["arguments"]),
+                                    arguments=parse_tool_arguments_json(rec["arguments"]),
                                     origin="model_native",
                                     seq=_next_seq(),
                                 )
@@ -524,7 +526,8 @@ class OpenAIProviderAdapter:
                         session.touch()
                         return
                 except httpx.TimeoutException as exc:
-                    if attempt < self._max_retries and not emitted_any_tool and not assistant_text_parts:
+                    if (isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                            and attempt < self._max_retries and not emitted_any_tool and not assistant_text_parts):
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue

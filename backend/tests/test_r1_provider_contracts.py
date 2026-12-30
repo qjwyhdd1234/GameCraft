@@ -254,7 +254,7 @@ class TestR1ProviderContracts(unittest.TestCase):
         self.assertFalse(compat_caps.native_tool_calls)
         self.assertFalse(compat_caps.streaming)
 
-        # Precedence: api_capabilities > protocol > channel_cfg > engine_cfg > fallback.
+        # Precedence: api_capabilities > channel_cfg > engine_cfg > protocol > fallback.
         merged = discover_provider_capabilities(
             ProviderDiscoveryRequest(
                 provider_id="custom",
@@ -265,10 +265,11 @@ class TestR1ProviderContracts(unittest.TestCase):
                 api_capabilities={"nativeToolCalls": False, "maxOutputTokens": 12000, "capabilityRevision": "r9"},
             )
         )
-        self.assertFalse(merged.native_tool_calls)  # api overrides protocol & channel
-        self.assertFalse(merged.vision_input)  # protocol json_compat explicitly sets vision_input=False over engine_cfg
+        self.assertFalse(merged.native_tool_calls)  # api overrides channel/protocol
+        self.assertTrue(merged.vision_input)  # engine_cfg overrides protocol json_compat default
+        self.assertFalse(merged.streaming)  # untouched protocol json_compat default still applies
         self.assertEqual(merged.max_output_tokens, 12000)  # api wins over protocol
-        self.assertEqual(merged.max_context_tokens, 32768)  # protocol overrides channel/engine
+        self.assertEqual(merged.max_context_tokens, 48000)  # channel_cfg overrides engine_cfg and protocol
         self.assertEqual(merged.source, "api_capabilities")
         self.assertEqual(merged.capability_revision, "r9")
 

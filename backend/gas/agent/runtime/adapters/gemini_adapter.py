@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected
-from ..turn_context import native_body, native_request
+from .request_state import PreparedHistory, RequestRejected, build_native_body, record_image_dispatch
+from ..turn_context import native_request
+from ...models import TOOL_ARG_PARSE_ERROR_KEY, resolve_api_effort
 
 from .. import native_tool_schema as schema
 
@@ -99,21 +100,13 @@ class GeminiProviderAdapter:
         return ev
 
     async def discover(self, request: ProviderDiscoveryRequest) -> ProviderCapabilities:
-        api_caps = request.api_capabilities if request.api_capabilities is not None else self._api_capabilities
-        ch_cfg = request.channel_cfg or self._channel_cfg
-        # Respect explicit channel/API declaration when native tools are unsupported.
-        ch_caps = ch_cfg.get("capabilities") if isinstance(ch_cfg.get("capabilities"), dict) else {}
-        if api_caps is None and (
-            ch_caps.get("nativeToolCalls") is False or ch_caps.get("native_tool_calls") is False
-        ):
-            api_caps = {"nativeToolCalls": False}
         eff_req = ProviderDiscoveryRequest(
             provider_id=request.provider_id or self.provider_id,
             model_id=request.model_id or self.model_id,
             protocol=request.protocol or self.protocol,
             engine_cfg=request.engine_cfg or self._engine_cfg,
-            channel_cfg=ch_cfg,
-            api_capabilities=api_caps,
+            channel_cfg=request.channel_cfg or self._channel_cfg,
+            api_capabilities=request.api_capabilities if request.api_capabilities is not None else self._api_capabilities,
         )
         return discover_provider_capabilities(eff_req)
 
@@ -209,13 +202,22 @@ class GeminiProviderAdapter:
         gen_cfg: dict[str, Any] = {}
         if request.max_output_tokens:
             gen_cfg["maxOutputTokens"] = int(request.max_output_tokens)
-        effort = str(request.effort or session.binding.effort or "").lower()
-        if model == "gemini-3.8-flash" and effort in ("low", "medium", "high"):
-            gen_cfg["thinkingConfig"] = {"thinkingLevel": effort.upper()}
+        effort = resolve_api_effort(self.provider_id, model, request.effort or session.binding.effort,
+                                    protocol="gemini")
+        leaf = model.lower().rsplit("/", 1)[-1]
+        if effort in ("low", "medium", "high"):
+            if leaf.startswith(("gemini-2.5-pro", "gemini-2.5-flash")):
+                budget = {"low": 1024, "medium": 2048, "high": 4096}[effort]
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
+            elif leaf.startswith(("gemini-3", "gemini-4")):
+                if leaf.startswith("gemini-3-pro") and effort == "medium":
+                    effort = "high"
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": effort.upper()}
+        if "thinkingConfig" in gen_cfg:
             request.wire_metrics["effectiveEffort"] = effort
         if gen_cfg:
             body["generationConfig"] = gen_cfg
-        return url, native_body(body, st, request, "gemini")
+        return url, build_native_body(self, session.binding, body, st, request, "gemini")
 
     async def run_turn(
         self,
@@ -281,6 +283,7 @@ class GeminiProviderAdapter:
                     return
                 try:
                     async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        record_image_dispatch(request)
                         if resp.status_code >= 400:
                             err_bytes = await resp.aread()
                             err_text = err_bytes.decode("utf-8", errors="replace")[:400]
@@ -353,7 +356,9 @@ class GeminiProviderAdapter:
                                     elif isinstance(part.get("functionCall"), dict):
                                         fc = part["functionCall"]
                                         fname = str(fc.get("name") or "")
-                                        fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                        fargs = fc.get("args", {})
+                                        if not isinstance(fargs, dict):
+                                            fargs = {TOOL_ARG_PARSE_ERROR_KEY: "Expected functionCall.args object"}
                                         cid = str(fc.get("id") or f"gem_call_{uuid.uuid4().hex[:8]}")
                                         st["call_id_to_name"][cid] = fname
                                         if fc.get("id"):

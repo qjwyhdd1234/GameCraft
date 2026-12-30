@@ -1,16 +1,6 @@
 """Normalized provider capability discovery (Batch R1).
 
-Precedence (highest -> lowest):
-1. Explicit API-reported capabilities (`api_capabilities`)
-2. Protocol-declared capability table
-3. Explicit user configuration overrides (`channel_cfg` / `engine_cfg`)
-4. Conservative fallback
-
-Wait — per spec §4.2, priority order is:
-1. `api_capabilities` (provider API returned)
-2. protocol-declared table
-3. explicit user config overrides (`channel_cfg` / `engine_cfg`)
-4. conservative fallback
+Precedence per field: API > channel > engine > protocol > fallback.
 Never guesses permissions or capabilities from model name substrings.
 """
 
@@ -230,6 +220,10 @@ def _extract_known_fields(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     out: dict[str, Any] = {}
+    for key in ("supportsVision", "supportsImages", "vision"):
+        if isinstance(raw.get(key), bool):
+            out["vision_input"] = raw[key]
+            break
     for snake, camel in _BOOL_FIELDS:
         if snake in raw and isinstance(raw[snake], bool):
             out[snake] = raw[snake]
@@ -260,14 +254,7 @@ def _select_protocol_key(req: ProviderDiscoveryRequest) -> str | None:
 
 
 def discover_provider_capabilities(req: ProviderDiscoveryRequest) -> ProviderCapabilities:
-    """Resolve normalized capabilities following strict 4-tier precedence.
-
-    Higher tiers win per field:
-    1. `api_capabilities`
-    2. protocol-declared table
-    3. user explicit overrides (`channel_cfg` over `engine_cfg`, also checking nested `capabilities`)
-    4. conservative fallback
-    """
+    """Apply defaults before explicit overrides, reporting the highest contributing source."""
     merged: dict[str, Any] = dict(_CONSERVATIVE_FALLBACK)
     applied_sources: list[str] = []
 
@@ -276,33 +263,16 @@ def discover_provider_capabilities(req: ProviderDiscoveryRequest) -> ProviderCap
             merged.update(values)
             applied_sources.append(label)
 
-    # Layer 3 (lowest non-fallback): user explicit overrides (engine_cfg < channel_cfg).
-    eng_overrides = _extract_known_fields(
-        req.engine_cfg.get("capabilities") if isinstance(req.engine_cfg.get("capabilities"), dict) else req.engine_cfg
-    )
-    _apply(eng_overrides, "engine_cfg")
-    ch_overrides = _extract_known_fields(
-        req.channel_cfg.get("capabilities") if isinstance(req.channel_cfg.get("capabilities"), dict) else req.channel_cfg
-    )
-    _apply(ch_overrides, "channel_cfg")
-
-    # Layer 2: declared protocol capability table.
     proto_key = _select_protocol_key(req)
     if proto_key and proto_key in _PROTOCOL_TABLES:
         _apply(_PROTOCOL_TABLES[proto_key], f"protocol:{proto_key}")
 
-    # Layer 1 (highest): live API-reported capabilities.
-    api_vals = _extract_known_fields(req.api_capabilities)
-    _apply(api_vals, "api_capabilities")
-
-    if not applied_sources:
-        source = "fallback"
-    elif "api_capabilities" in applied_sources:
-        source = "api_capabilities"
-    elif any(s.startswith("protocol:") for s in applied_sources):
-        source = next(s for s in reversed(applied_sources) if s.startswith("protocol:"))
-    else:
-        source = applied_sources[-1]
+    for label, config in (("engine_cfg", req.engine_cfg), ("channel_cfg", req.channel_cfg)):
+        overrides = _extract_known_fields(config)
+        overrides.update(_extract_known_fields(config.get("capabilities")))
+        _apply(overrides, label)
+    _apply(_extract_known_fields(req.api_capabilities), "api_capabilities")
+    source = applied_sources[-1] if applied_sources else "fallback"
 
     cap_rev = str(
         (req.api_capabilities or {}).get("capabilityRevision")

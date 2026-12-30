@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 from contextlib import aclosing
 from itertools import count
+from ..models import TOOL_ARG_PARSE_ERROR_KEY
 from . import authz, commentary, delivery, intake, native_tool_schema, provider_events as pe_mod, read_freshness, tools
 from .adapters.request_state import input_allowance
 from .continuity import ProgressWatch
@@ -42,8 +43,10 @@ def _collect_native_attachments(ctx: dict) -> list[dict]:
     ctx["_nativeRefsConsumed"] = True
     if not refs and not pending:
         return []
-    if (ctx.get("providerCapabilities") or {}).get("visionInput") is False:
-        ctx.update(visualInputUnsupported=True, visualUnsupportedCode="VISION_UNAVAILABLE")
+    caps = ctx.get("providerCapabilities") or {}
+    if caps.get("visionInput", caps.get("vision_input")) is False:
+        ctx.update(visualInputUnsupported=True, visualUnsupportedCode="image_unavailable")
+        ctx["_nativeVisualUnavailable"] = True
         return []
     seen = ctx.setdefault("_consumedVisualAttachments", set())
     remaining = 20 * 1024 * 1024
@@ -77,6 +80,42 @@ def _collect_native_attachments(ctx: dict) -> list[dict]:
             images.append(dict(path=str(path), bytes_data=raw, bytes=len(raw), sha256=sha,
                                evidenceId=spec.get("evidenceId"), mimeType=mime))
     return images
+
+
+def _record_native_images(agent, ctx, request, attempt, provider_ok):
+    from .turn_context import _visual_state
+
+    metrics = request.wire_metrics
+    images = request.attachments
+    unavailable = ctx.pop("_nativeVisualUnavailable", False)
+    if not images and not unavailable:
+        return None
+    submitted = bool(images and metrics.get("imageSubmitted") and metrics.get("imageBytes"))
+    received = submitted and provider_ok
+    metrics.update(imageSubmitted=submitted, imageResponseReceived=received,
+                   imageBytes=metrics["imageBytes"] if submitted else 0)
+    vs = _visual_state(ctx)
+    vs.update(imagePrepared=bool(images), imageSubmitted=submitted, imageResponseReceived=received,
+              visualReviewed=False, visualAssessment=None, latestSubmittedEvidenceIds=[])
+    if not submitted:
+        if metrics.get("visualStatus") == "prepared":
+            metrics["visualStatus"] = "attempted_failed"
+            vs["reviewStatus"] = "attempted_failed"
+            agent.journal.event(request.turn_id, "model.visual_rejected", {"attempt": attempt})
+            return 0
+        metrics["visualStatus"] = vs["reviewStatus"] = "image_unavailable"
+        ctx.update(visualInputUnsupported=True, visualUnsupportedCode="image_unavailable")
+        agent.journal.event(request.turn_id, "model.visual_unsupported", {
+            "attempt": attempt, "code": "image_unavailable",
+        })
+        return 0
+    records = [{k: a.get(k) for k in ("evidenceId", "bytes", "sha256", "mimeType")} for a in images]
+    vs.update(reviewStatus="pending" if received else "attempted_failed",
+              latestSubmittedEvidenceIds=[a["evidenceId"] for a in records if a["evidenceId"]])
+    agent.journal.event(request.turn_id, "model.visual_submitted", {"attempt": attempt, "images": records})
+    if received:
+        ctx.setdefault("providerReceivedImages", []).extend(records)
+    return metrics["imageBytes"]
 
 
 def _recovery_projection(projection, events, loaded):
@@ -549,14 +588,6 @@ async def _run_native_adapter_loop(
             _recovery_projection(ctx_proj, events, loaded)
             recovery["compactionCount"] += 1
         attachments = _collect_native_attachments(ctx)
-        if attachments:
-            vs = turn_context._visual_state(ctx)
-            vs.update(imagePrepared=True, imageSubmitted=True, visualReviewed=False, reviewStatus="pending",
-                      latestSubmittedEvidenceIds=[a["evidenceId"] for a in attachments if a["evidenceId"]])
-            agent.journal.event(rid, "model.visual_submitted", {
-                "attempt": attempt, "images": [{k: a[k] for k in ("evidenceId", "bytes", "sha256", "mimeType")}
-                                               for a in attachments],
-            })
         model_req = ModelRequest(
             turn_id=rid,
             project_id=pid,
@@ -632,14 +663,24 @@ async def _run_native_adapter_loop(
                         raise ValueError("模型请求的工具未在本次目录中注册。")
                     t_name = reverse[t_name]
                     t_args = ev.payload.get("arguments")
-                    t_name, t_args = turn_context.decode_call(t_name, t_args or {}, loaded)
+                    # Abort before accepting the provider history or dispatching any
+                    # sibling call. Never expose a malformed argument preview in the error.
+                    if not isinstance(t_args, dict) or TOOL_ARG_PARSE_ERROR_KEY in t_args:
+                        turn_error = {"errorCategory": "TOOL_ARGUMENT_INVALID",
+                                      "message": "模型工具参数不是完整的 JSON 对象，本批调用未执行。"}
+                        break
+                    t_name, t_args = turn_context.decode_call(t_name, t_args, loaded)
+                    if TOOL_ARG_PARSE_ERROR_KEY in t_args:
+                        turn_error = {"errorCategory": "TOOL_ARGUMENT_INVALID",
+                                      "message": "模型工具参数解析失败，本批调用未执行。"}
+                        break
                     idem_key = f"{rid}:{call_id}:{t_name}"
                     pending_calls.append(
                         ToolCallEnvelope(
                             call_id=call_id,
                             provider_call_id=str(ev.payload.get("providerCallId") or call_id),
                             name=t_name,
-                            arguments=t_args if isinstance(t_args, dict) else {},
+                            arguments=t_args,
                             project_id=pid,
                             session_id=sid,
                             scope_epoch=str(ctx.get("scopeEpoch") or ""),
@@ -685,6 +726,7 @@ async def _run_native_adapter_loop(
             model_total_sec += time.monotonic() - m_mono
             # Even timeouts and providers without usage metadata cost wall time.
             ctx["_nativeModelSec"] = model_total_sec
+            image_bytes = _record_native_images(agent, ctx, model_req, attempt, provider_ok)
             if model_req.wire_metrics:
                 wm = dict(model_req.wire_metrics)
                 ctx["_wireBudget"] = wm
@@ -721,8 +763,8 @@ async def _run_native_adapter_loop(
                 usage_source=model_binding.protocol, provider_reported=bool(usage),
                 attempt_id=f"{rid}_s{attempt}", decision_step=step, ok=provider_ok,
             )
-            if attachments and _accepts_kwarg(turn_tel.record_provider, "image_bytes"):
-                prov_kwargs["image_bytes"] = sum(a["bytes"] for a in attachments)
+            if image_bytes is not None and _accepts_kwarg(turn_tel.record_provider, "image_bytes"):
+                prov_kwargs["image_bytes"] = image_bytes
             if accepts_cache_write:
                 prov_kwargs["cache_write_tokens"] = usage.get("cache_write_tokens")
             turn_tel.record_provider(**prov_kwargs)
@@ -778,8 +820,6 @@ async def _run_native_adapter_loop(
             turn_tel.mark_first_user_visible("error")
             break
 
-        if attachments:
-            turn_context._visual_state(ctx)["imageResponseReceived"] = provider_ok
         valid += 1
         if agent.steer_broker.has_pending(sid):
             # Discard the old proposal before dispatch. The provider still needs

@@ -210,7 +210,12 @@ class WireRoundTrip(unittest.IsolatedAsyncioTestCase):
                     prefixes.add(json.dumps([static,b["tools"],b.get("prompt_cache_key")]))
                     self.assertEqual(json.dumps(b).count("live_frame_"), 1)
                     if i:
-                        self.assertIn(f"result_{i-1}", json.dumps(wire[-2]))
+                        if adapter.protocol in ("anthropic_messages", "gemini_native"):
+                            self.assertIn(wire[-2]["role"], ("assistant", "model"))
+                            self.assertEqual(wire[-1]["role"], "user")
+                            self.assertIn(f"result_{i-1}", json.dumps(wire[-1]))
+                        else:
+                            self.assertIn(f"result_{i-1}", json.dumps(wire[-2]))
                     result = ToolResultEnvelope(calls[0]["callId"], True, True, False, "ok", f"result_{i}")
                     await adapter.submit_tool_result(session, result)
                 self.assertEqual(len(prefixes), 1)
