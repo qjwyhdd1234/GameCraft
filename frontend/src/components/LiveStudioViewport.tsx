@@ -111,7 +111,6 @@ export const LiveStudioViewport: React.FC<Props> = ({
   const [locateInput, setLocateInput] = useState("");
   const [locating, setLocating] = useState(false);
   const [freezing, setFreezing] = useState(false);
-  const [showCropGuide, setShowCropGuide] = useState(false);
   const pendingFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
   const displayedFrameMetaRef = useRef<ViewportFrameMeta | null>(null);
   const renderedFrameSeqRef = useRef(0);
@@ -1604,16 +1603,6 @@ export const LiveStudioViewport: React.FC<Props> = ({
           左键点选 · 右键环绕 · WASD/QE 飞行 · F 聚焦 · 1~6 切机位 · 滚轮缩放 · 或直接动嘴指挥
         </div>
       </div>
-
-      {showCropGuide && (
-        <button
-          type="button"
-          onClick={() => setShowCropGuide(false)}
-          style={{ position: "absolute", top: 48, right: 12, zIndex: 11 }}
-        >
-          关闭校准
-        </button>
-      )}
     </div>
   );
 };

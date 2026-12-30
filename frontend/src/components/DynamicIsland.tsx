@@ -1,5 +1,5 @@
 import { WAKE_WORD_PRESETS, WakePresetId } from "../hooks/siriWakeUtils";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -1246,9 +1246,8 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
                               className="di-nv-err-btn"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                fetch("/api/system/open-mic-settings", {
+                                apiFetch("/api/system/open-mic-settings", {
                                   method: "POST",
-                                  headers: getAuthHeaders(),
                                 }).catch(() => {});
                               }}
                             >

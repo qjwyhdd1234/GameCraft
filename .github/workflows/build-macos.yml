@@ -31,20 +31,33 @@ jobs:
             /opt/homebrew/bin/python3.13 \
             "$(command -v python3 2>/dev/null || true)"; do
             if [ -n "$cand" ] && [ -x "$cand" ]; then
-              VER="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
-              case "$VER" in
-                3.11|3.12|3.13)
-                  PY_BIN="$cand"
-                  break
-                  ;;
-              esac
+              RESOLVED="$("$cand" -c 'import os, pathlib, sys
+          ver = (sys.version_info.major, sys.version_info.minor)
+          if ver not in ((3, 11), (3, 12), (3, 13)):
+              raise SystemExit(1)
+          if sys.prefix != sys.base_prefix:
+              base = getattr(sys, "_base_executable", "") or ""
+              if base and os.access(base, os.X_OK):
+                  print(base)
+                  raise SystemExit(0)
+              alt = pathlib.Path(sys.base_prefix) / "bin" / f"python{ver[0]}.{ver[1]}"
+              if alt.is_file() and os.access(alt, os.X_OK):
+                  print(str(alt))
+                  raise SystemExit(0)
+              raise SystemExit(1)
+          print(sys.executable)' 2>/dev/null || true)"
+              if [ -n "$RESOLVED" ] && [ -x "$RESOLVED" ]; then
+                PY_BIN="$RESOLVED"
+                break
+              fi
             fi
           done
           if [ -z "$PY_BIN" ]; then
-            echo "::error::No supported Python 3.11-3.13 interpreter found on macOS runner"
+            echo "::error::No supported Python 3.11-3.13 base interpreter found on macOS runner"
             exit 1
           fi
           echo "Using base Python: $PY_BIN ($("$PY_BIN" --version))"
+          echo "GAMECRAFT_BASE_PYTHON=$PY_BIN" >> "$GITHUB_ENV"
           CI_VENV="${RUNNER_TEMP:-/tmp}/gc_ci_venv"
           rm -rf "$CI_VENV"
           "$PY_BIN" -m venv "$CI_VENV"

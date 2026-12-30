@@ -10,7 +10,6 @@ import type {
   ContentClass,
   ConflictDiagnostics,
   CustomRule,
-  DesktopAppInfo,
   DiffResponse,
   FileReadResult,
   GenexBoardData,
@@ -96,6 +95,65 @@ export function getAuthHeaders(extra?: Record<string, string>): Record<string, s
   };
 }
 
+export interface ApiFetchInit extends RequestInit {
+  timeoutMs?: number;
+}
+
+export function apiFetch(input: string, init?: ApiFetchInit): Promise<Response> {
+  const { timeoutMs, headers, signal, ...rest } = init || {};
+  const extraHeaders: Record<string, string> = {};
+  if (headers) {
+    if (headers instanceof Headers) {
+      headers.forEach((value, key) => {
+        extraHeaders[key] = value;
+      });
+    } else if (Array.isArray(headers)) {
+      for (const [key, value] of headers) {
+        extraHeaders[key] = value;
+      }
+    } else {
+      Object.assign(extraHeaders, headers);
+    }
+  }
+  const mergedHeaders = getAuthHeaders(extraHeaders);
+  if (!timeoutMs || timeoutMs <= 0) {
+    const reqInit: RequestInit = {
+      ...rest,
+      headers: mergedHeaders,
+      ...(signal !== undefined ? { signal } : {}),
+    };
+    return fetch(input, reqInit);
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      ac.abort();
+    } catch {}
+  }, timeoutMs);
+  const onParentAbort = () => {
+    try {
+      ac.abort();
+    } catch {}
+  };
+  if (signal) {
+    if (signal.aborted) {
+      ac.abort();
+    } else {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  return fetch(input, {
+    ...rest,
+    headers: mergedHeaders,
+    signal: ac.signal,
+  }).finally(() => {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onParentAbort);
+    }
+  });
+}
+
 export class CancelableOp {
   readonly id: string;
   readonly label: string;
@@ -133,9 +191,8 @@ export class CancelableOp {
       this.ac.abort();
     } catch {}
     if (this._started && !this._finished) {
-      fetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, {
+      apiFetch(`/api/ops/${encodeURIComponent(this.id)}/cancel`, {
         method: "POST",
-        headers: getAuthHeaders(),
       }).catch(() => {});
     }
   }
@@ -280,8 +337,6 @@ export const api = {
     req<AppConfig>("/api/config", { method: "PATCH", body: JSON.stringify(patch) }),
   newGameProject: (expectedProjectId: string, kind: GameEngine, name: string) =>
     req<AppConfig>("/api/projects/new-game", { method: "POST", body: JSON.stringify({ expectedProjectId, kind, name }) }),
-  newWebProject: (expectedProjectId: string) =>
-    req<AppConfig>("/api/projects/new-web", { method: "POST", body: JSON.stringify({ expectedProjectId }) }),
   addProject: (root: string, name?: string, kind = "roblox") =>
     req<AppConfig>("/api/projects", { method: "POST", body: JSON.stringify({ root, name, kind }) }),
 
@@ -459,11 +514,6 @@ export const api = {
       onnxruntimeInstalled: boolean;
       weightsReady: boolean;
     }>("/api/vision/sam-status"),
-  segmentPoint: (snapshotId: string, u: number, v: number) =>
-    req<{ ok: boolean; silhouette: { polygons: Array<Array<[number, number]>>; box: number[]; centroid: [number, number] } }>(
-      `/api/snapshots/${snapshotId}/segment-point`,
-      { method: "POST", body: JSON.stringify({ u, v }) }
-    ),
   refineSegment: (
     snapshotId: string,
     payload: {
@@ -497,11 +547,6 @@ export const api = {
     req<{ ok: boolean; snapshot: Snapshot; pick: SpatialPick }>("/api/snapshots/upload-image", {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, data_url: dataUrl, title }),
-    }),
-  importProjectImage: (projectId: string, relPath: string, title = "") =>
-    req<{ ok: boolean; snapshot: Snapshot }>("/api/snapshots/import-image", {
-      method: "POST",
-      body: JSON.stringify({ project_id: projectId, rel_path: relPath, title }),
     }),
   deleteSnapshot: (snapshotId: string) =>
     req<{ ok: boolean; deletedId: string; removedFiles?: number }>(
@@ -565,27 +610,10 @@ export const api = {
       body: JSON.stringify(payload),
       ...withCtrl(ctrl),
     }),
-  upsertBuildStep: (payload: {
-    project_id?: string;
-    step_id: string;
-    status?: string;
-    title?: string;
-    note?: string;
-    proof_path?: string;
-    summary?: string;
-  }) =>
-    req<{ ok: boolean; step: any; builds: GenexState["builds"]; stats: Record<string, number> }>("/api/builds/step", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
   deleteBuildStep: (stepId: string, projectId?: string) =>
     req<{ ok: boolean; removed: number; builds: GenexState["builds"] }>(
       `/api/builds/step/${encodeURIComponent(stepId)}${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`,
       { method: "DELETE" }
-    ),
-  getNextBuildStep: (projectId?: string) =>
-    req<{ ok: boolean; nextStep: any | null; stats: Record<string, number>; summary: string }>(
-      `/api/builds/next${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`
     ),
 
   rawFileUrl: (relPath: string, projectId?: string) =>
@@ -636,13 +664,6 @@ export const api = {
   getDiff: (projectId?: string) =>
     req<DiffResponse>(`/api/diff${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
 
-  listDesktopApps: () => req<{ ok: boolean; apps?: DesktopAppInfo[]; error?: string }>("/api/desktop-ui/apps"),
-  captureDesktopWindow: (app: string, projectId?: string) =>
-    req<{ ok: boolean; snapshot?: Snapshot; path?: string; error?: string }>("/api/desktop-ui/screenshot", {
-      method: "POST",
-      body: JSON.stringify({ app, project_id: projectId }),
-    }),
-
   // Dual-Speed Workflow APIs
   steerSession: (sessionId: string, message: string, request_id: string) =>
     req<{ ok: boolean; note: { id: string; text: string; createdAt: string }; pendingCount: number }>(
@@ -667,12 +688,6 @@ export const api = {
       `/api/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
       { method: "POST", body: JSON.stringify(payload), ...withCtrl(ctrl) }
     ),
-  runVisualCritic: (payload: { project_id?: string; snapshot_id: string; goal?: string }, ctrl?: ReqControl) =>
-    req<{ ok: boolean; critic: Record<string, any> }>("/api/workflow/critic", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      ...withCtrl(ctrl),
-    }),
 
   // GitCode Auto-Updater & Network Proxy / Clash Node APIs
   getNetworkProxy: () => req<NetworkProxyStatus>("/api/network/proxy"),
@@ -739,8 +754,6 @@ export const api = {
     req<StudioCompanionStatus>("/api/studio/companion/uninstall", { method: "POST", ...withCtrl(ctrl) }),
 
   // Unified Operation Cancel API
-  cancelOp: (opId: string) =>
-    req<{ ok: boolean; cancelled: boolean }>(`/api/ops/${encodeURIComponent(opId)}/cancel`, { method: "POST" }),
   cancelAllOps: (opts?: { stop_workers?: boolean; stop_playtest?: boolean }) =>
     req<{ ok: boolean; cancelledCount: number }>(
       `/api/ops/cancel-all?stop_workers=${opts?.stop_workers ? "true" : "false"}&stop_playtest=${opts?.stop_playtest ? "true" : "false"}`,
@@ -885,18 +898,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  ingestGeminiWebImage: (payload: {
-    projectId?: string;
-    sessionId?: string;
-    srcPath?: string;
-    dataBase64?: string;
-    filename?: string;
-    note?: string;
-  }) =>
-    req<{ ok: boolean; snapshot: Snapshot; relPath: string; message?: ChatMessage }>(
-      "/api/gemini-web/ingest-image",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
   ingestLatestDownload: (payload?: { projectId?: string; sessionId?: string }) =>
     req<{ ok: boolean; snapshot: Snapshot; relPath: string; message?: ChatMessage }>(
       "/api/gemini-web/ingest-latest-download",
@@ -968,18 +969,6 @@ export const api = {
     req<{ ok: boolean; embedded: boolean; visible: boolean; geminiTitle: string; url?: string }>("/api/gemini-embed/reload", {
       method: "POST",
     }),
-  getGeminiDockStatus: () =>
-    req<{
-      ok: boolean;
-      available: boolean;
-      browserName: string;
-      browserPath: string;
-      docked: boolean;
-      geminiWindowFound: boolean;
-      geminiTitle: string;
-      ratio: number;
-      url: string;
-    }>("/api/gemini-dock/status"),
   openGeminiDock: (payload?: { url?: string; ratio?: number }) =>
     req<{
       ok: boolean;
@@ -995,8 +984,6 @@ export const api = {
     }),
   undockGeminiDock: () =>
     req<{ ok: boolean; docked: boolean }>("/api/gemini-dock/undock", { method: "POST" }),
-  focusGeminiDock: () =>
-    req<{ ok: boolean; focused: boolean; title: string }>("/api/gemini-dock/focus", { method: "POST" }),
 
   // AI-Native Voice Control Port
   getVoiceAgentStatus: () => req<{ ok: boolean } & VoiceAgentStatus>("/api/voice-agent/status"),
@@ -1058,15 +1045,6 @@ export const api = {
       `/api/voice-live/suggestion/${encodeURIComponent(suggestionId)}/accept`,
       { method: "POST" }
     ),
-  simulateVoiceUtterance: (payload: {
-    text: string;
-    speaker?: "owner" | "other";
-    forceAddressed?: boolean;
-  }) =>
-    req<Record<string, any>>("/api/voice-live/simulate", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
 
   // Cockpit Tools Antigravity Account Switcher
   getCockpitAccounts: () => req<CockpitAccountsResponse>("/api/cockpit/accounts"),
@@ -1169,11 +1147,6 @@ export const api = {
     req<WebPreviewState>(
       `/api/web/state${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`
     ),
-  buildWebProject: (projectId?: string) =>
-    req<{ ok: boolean; build?: any; state: WebPreviewState }>("/api/web/build", {
-      method: "POST",
-      body: JSON.stringify(projectId ? { projectId } : {}),
-    }),
   startWebPreview: (projectId?: string, opts?: { artifactId?: string; autoBuild?: boolean }) =>
     req<{ ok: boolean; error?: string; preview?: any; state: WebPreviewState }>("/api/web/preview/start", {
       method: "POST",
@@ -1236,10 +1209,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(projectId ? { projectId } : {}),
     }),
-  getWebLogs: (projectId?: string, limit = 50) =>
-    req<{ ok: boolean; running: boolean; logs: Array<{ ts: number; level: string; source: string; message: string }> }>(
-      `/api/web/logs?limit=${limit}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ""}`
-    ),
 
   // Phase 2 Track C-07: Project long-term memory management
   listProjectMemories: async (

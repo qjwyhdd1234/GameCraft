@@ -15,7 +15,7 @@ import {
   Scissors,
   Volume2,
 } from "lucide-react";
-import { api, getAuthHeaders } from "../api";
+import { api, apiFetch } from "../api";
 import { setActiveDragItem, startNativeCanvasDrag } from "../dragBridge";
 import type { FileReadResult, WorkspaceFile } from "../types";
 import { parentDirOf } from "../utils/spritePreview";
@@ -101,9 +101,7 @@ export const FileExplorerPane: React.FC<Props> = ({
     }
     const seq = ++assetsSeqRef.current;
     try {
-      const res = await fetch(`/api/stage2/assets?project_id=${encodeURIComponent(pid)}`, {
-        headers: getAuthHeaders(),
-      });
+      const res = await apiFetch(`/api/stage2/assets?project_id=${encodeURIComponent(pid)}`);
       if (!res.ok) return;
       const data = (await res.json()) as Partial<Stage2AssetsResponse>;
       if (assetsSeqRef.current !== seq) return;

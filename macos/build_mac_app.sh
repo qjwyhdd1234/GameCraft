@@ -19,9 +19,32 @@ if [[ "$ARCH" != "arm64" ]]; then
   echo "  [提示] 当前终端为 ${ARCH}；若在 Apple Silicon Mac 上运行，请勿用 Rosetta 终端打开。"
 fi
 
-# 查找 Python 3.11 ~ 3.13（优先 3.12，兼容 CI setup-python 与 Apple Silicon onnxruntime/sherpa-onnx wheel）
+# 查找 Python 3.11 ~ 3.13 基础解释器（优先 3.12，避免在已激活或 CI 虚拟环境内嵌套创建 .venv-mac）
+_resolve_base_python() {
+  local cand="$1"
+  [[ -n "$cand" && -x "$cand" ]] || return 1
+  "$cand" -c '
+import os, pathlib, sys
+ver = (sys.version_info.major, sys.version_info.minor)
+if ver not in ((3, 11), (3, 12), (3, 13)):
+    raise SystemExit(1)
+if sys.prefix != sys.base_prefix:
+    base = getattr(sys, "_base_executable", "") or ""
+    if base and os.access(base, os.X_OK):
+        print(base)
+        raise SystemExit(0)
+    alt = pathlib.Path(sys.base_prefix) / "bin" / f"python{ver[0]}.{ver[1]}"
+    if alt.is_file() and os.access(alt, os.X_OK):
+        print(str(alt))
+        raise SystemExit(0)
+    raise SystemExit(1)
+print(os.path.realpath(sys.executable))
+' 2>/dev/null
+}
+
 PYTHON_BIN=""
 for cand in \
+  "${GAMECRAFT_BASE_PYTHON:-}" \
   "$(command -v python3.12 2>/dev/null || true)" \
   /opt/homebrew/bin/python3.12 \
   /usr/local/bin/python3.12 \
@@ -32,24 +55,21 @@ for cand in \
   /opt/homebrew/bin/python3.13 \
   /usr/local/bin/python3.13 \
   "$(command -v python3 2>/dev/null || true)"; do
-  if [[ -n "$cand" && -x "$cand" ]]; then
-    VER="$("$cand" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
-    case "$VER" in
-      3.11|3.12|3.13)
-        PYTHON_BIN="$cand"
-        break
-        ;;
-    esac
+  if RESOLVED_PY="$(_resolve_base_python "$cand")"; then
+    if [[ -n "$RESOLVED_PY" && -x "$RESOLVED_PY" ]]; then
+      PYTHON_BIN="$RESOLVED_PY"
+      break
+    fi
   fi
 done
 
 if [[ -z "$PYTHON_BIN" ]]; then
-  echo "[错误] 未找到 Python 3.11 ~ 3.13。"
+  echo "[错误] 未找到 Python 3.11 ~ 3.13 基础解释器。"
   echo "请先在终端执行：brew install python@3.12"
   echo "（如未安装 Homebrew，可访问 https://brew.sh 或官网安装 Python 3.12）"
   exit 1
 fi
-echo "  使用 Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
+echo "  使用基础 Python: $PYTHON_BIN ($("$PYTHON_BIN" --version))"
 
 echo "[2/6] 准备隔离虚拟环境 (.venv-mac) 并安装原生依赖..."
 VENV_DIR="$ROOT_DIR/.venv-mac"
@@ -136,11 +156,26 @@ BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 mkdir -p "$ROOT_DIR/build"
 "$VENV_PY" -c "
 import json, pathlib, sys
-p = pathlib.Path(sys.argv[1]) / 'build' / 'build_info.json'
+root = pathlib.Path(sys.argv[1])
+p = root / 'build' / 'build_info.json'
+sha = sys.argv[2]
+dirty = int(sys.argv[3]) > 0
+build_time = sys.argv[4]
+version = '0.10.15'
+vfile = root / 'version.json'
+if vfile.is_file():
+    try:
+        version = str(json.loads(vfile.read_text(encoding='utf-8')).get('version') or version).strip() or version
+    except Exception:
+        pass
 p.write_text(json.dumps({
-    'gitSha': sys.argv[2],
-    'gitDirty': int(sys.argv[3]) > 0,
-    'buildTime': sys.argv[4],
+    'version': version,
+    'buildSha': sha,
+    'buildDirty': dirty,
+    'buildTime': build_time,
+    'builtAt': build_time,
+    'gitSha': sha,
+    'gitDirty': dirty,
 }, ensure_ascii=False, indent=2), encoding='utf-8')
 " "$ROOT_DIR" "$GIT_SHA" "$GIT_DIRTY" "$BUILD_TIME"
 ADD_DATA_ARGS+=(--add-data "$ROOT_DIR/build/build_info.json:.")

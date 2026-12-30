@@ -16,6 +16,7 @@ vi.mock("../EntityInspector", () => ({
 vi.mock("../../api", () => ({
   getLocalAuthToken: () => "",
   getAuthHeaders: (extra?: Record<string, string>) => ({ ...(extra || {}) }),
+  apiFetch: (input: string, init?: RequestInit) => fetch(input, init),
   withWsAuthToken: (url: string) => url,
   api: {
     getProjectFiles: vi.fn().mockResolvedValue({ files: [] }),

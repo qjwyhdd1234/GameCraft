@@ -10,7 +10,7 @@ import {
   Undo2,
   Volume2,
 } from "lucide-react";
-import { api, getAuthHeaders } from "../api";
+import { api, apiFetch } from "../api";
 import {
   QaStatusBadge,
   formatShortTime,
@@ -115,7 +115,7 @@ export const AudioWaveformPreview: React.FC<Props> = ({
 
     setWaveLoading(true);
     const url = `/api/stage2/sfx/waveform?project_id=${encodeURIComponent(projectId)}&path=${encodeURIComponent(audioPath)}&bars=64`;
-    fetch(url, { headers: getAuthHeaders() })
+    apiFetch(url)
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as WaveformResponse;

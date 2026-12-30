@@ -13,6 +13,10 @@ dist_build/
 dist-mac/
 *.spec
 .pytest_cache/
+.ruff_cache/
+release-assets/
+*.dmg
+tmp_*
 
 # Node / Frontend
 node_modules/

@@ -15,7 +15,7 @@ import {
   ShieldAlert,
   Terminal,
 } from "lucide-react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import "./Stage4Panels.css";
 
 export type HealthCheckStatus = "ok" | "warn" | "missing";
@@ -215,7 +215,7 @@ export const EnvironmentHealthPanel: React.FC<Props> = ({
     setHealthError("");
     try {
       const url = `/api/stage4/health/environment?project_id=${encodeURIComponent(projectId || "")}`;
-      const res = await fetch(url, { headers: getAuthHeaders() });
+      const res = await apiFetch(url);
       let data: EnvironmentHealthResponse | null = null;
       try {
         data = (await res.json()) as EnvironmentHealthResponse;
@@ -246,7 +246,7 @@ export const EnvironmentHealthPanel: React.FC<Props> = ({
     setGodotError("");
     try {
       const url = `/api/stage4/godot/inspect?project_id=${encodeURIComponent(projectId || "")}`;
-      const res = await fetch(url, { headers: getAuthHeaders() });
+      const res = await apiFetch(url);
       let data: GodotInspectResponse | null = null;
       try {
         data = (await res.json()) as GodotInspectResponse;
@@ -296,9 +296,9 @@ export const EnvironmentHealthPanel: React.FC<Props> = ({
     setExportError("");
     let objectUrl = "";
     try {
-      const res = await fetch("/api/stage4/diagnostics/export", {
+      const res = await apiFetch("/api/stage4/diagnostics/export", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_id: projectId }),
       });
       if (!res.ok) {
@@ -345,9 +345,9 @@ export const EnvironmentHealthPanel: React.FC<Props> = ({
     setVerifying(true);
     setVerifyError("");
     try {
-      const res = await fetch("/api/stage4/godot/verify", {
+      const res = await apiFetch("/api/stage4/godot/verify", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_id: projectId }),
       });
       let data: GodotVerifyResponse | null = null;

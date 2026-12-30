@@ -1,0 +1,572 @@
+/* ==========================================================================
+   GameCraft — Cursor / Codex Flagship Charcoal IDE Design System
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+  --bg-app: #090a0d;
+  --bg-sidebar: #090a0d;
+  --bg-panel: #101218;
+  --bg-surface: #12141a;
+  --bg-elevated: #181b23;
+  --bg-hover: #1e212a;
+  --bg-active: #252936;
+  --bg-stage: #08090c;
+
+  --border: rgba(255, 255, 255, 0.065);
+  --border-strong: rgba(255, 255, 255, 0.115);
+  --border-focus: rgba(112, 150, 255, 0.52);
+
+  --ink: #f6f8fc;
+  --ink-2: #c9d1e0;
+  --ink-3: #96a0b5;
+
+  --accent: #638cff;
+  --accent-hover: #7aa0ff;
+  --accent-soft: rgba(99, 140, 255, 0.11);
+
+  --cyan: #38bdf8;
+  --cyan-soft: rgba(56, 189, 248, 0.11);
+  --green: #34d399;
+  --green-soft: rgba(52, 211, 153, 0.11);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.12);
+  --pin: #fb7185;
+  --pin-soft: rgba(251, 113, 133, 0.13);
+  --purple: #a78bfa;
+
+  --axis-x: #f87171;
+  --axis-y: #4ade80;
+  --axis-z: #60a5fa;
+
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 16px;
+  --r-lg: 22px;
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.34);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.66);
+
+  /* Apple Clear Liquid Glass Tokens (Dark — Transparent Crystal) */
+  --ease-apple: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.38, 0.64, 1);
+  --ease-fluid: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-fast: 170ms;
+  --dur-base: 260ms;
+  --dur-slow: 320ms;
+
+  --glass-bg: linear-gradient(150deg, rgba(38, 48, 74, 0.42) 0%, rgba(14, 18, 30, 0.32) 52%, rgba(26, 33, 52, 0.4) 100%);
+  --glass-bg-strong: linear-gradient(150deg, rgba(34, 42, 64, 0.56) 0%, rgba(14, 18, 28, 0.48) 52%, rgba(24, 30, 48, 0.54) 100%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(28, 35, 54, 0.36) 0%, rgba(15, 19, 30, 0.28) 100%);
+  --glass-menu-blur: blur(32px) saturate(190%) brightness(1.04);
+  --glass-border: rgba(255, 255, 255, 0.24);
+  --glass-highlight:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.34),
+    inset 0 -1.5px 1px rgba(170, 205, 255, 0.14),
+    inset 1px 0 1px rgba(255, 255, 255, 0.14),
+    inset -1px 0 1px rgba(255, 255, 255, 0.08);
+  --glass-blur: blur(12px) saturate(220%) brightness(1.06);
+  --glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+
+  --composer-bg: linear-gradient(155deg, rgba(34, 42, 64, 0.46) 0%, rgba(18, 22, 34, 0.38) 100%);
+  --composer-focus-bg: linear-gradient(155deg, rgba(38, 47, 72, 0.58) 0%, rgba(20, 25, 38, 0.5) 100%);
+  --user-bubble-bg: #20242f;
+  --send-bg: #f1f3f8;
+  --send-ink: #0b0c0f;
+
+  --shimmer-base: rgba(255, 255, 255, 0.04);
+  --shimmer-glow: rgba(255, 255, 255, 0.095);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco, "Cascadia Code", Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-app: #f2f4f7;
+  --bg-sidebar: #f2f4f7;
+  --bg-panel: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-hover: #e7ebf2;
+  --bg-active: #dfe4ed;
+  --bg-stage: #f4f6f9;
+
+  --border: rgba(15, 23, 42, 0.072);
+  --border-strong: rgba(15, 23, 42, 0.13);
+  --border-focus: rgba(37, 99, 235, 0.44);
+
+  --ink: #090b10;
+  --ink-2: #2b3240;
+  --ink-3: #4c5566;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.08);
+
+  --cyan: #0284c7;
+  --cyan-soft: rgba(2, 132, 199, 0.09);
+  --green: #16a34a;
+  --green-soft: rgba(22, 163, 74, 0.1);
+  --amber: #d97706;
+  --amber-soft: rgba(217, 119, 6, 0.11);
+  --pin: #e11d48;
+  --pin-soft: rgba(225, 29, 72, 0.1);
+  --purple: #7c3aed;
+
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.09);
+  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.14);
+
+  /* Apple Clear Liquid Glass Tokens (Light — Water-Clear Transparent Crystal) */
+  --glass-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.36) 0%, rgba(242, 248, 255, 0.2) 52%, rgba(255, 255, 255, 0.32) 100%);
+  --glass-bg-strong: linear-gradient(150deg, rgba(255, 255, 255, 0.56) 0%, rgba(246, 250, 255, 0.38) 52%, rgba(255, 255, 255, 0.5) 100%);
+  --glass-menu-bg: linear-gradient(158deg, rgba(255, 255, 255, 0.42) 0%, rgba(242, 247, 255, 0.3) 100%);
+  --glass-menu-blur: blur(32px) saturate(190%) brightness(1.03);
+  --glass-border: rgba(255, 255, 255, 0.84);
+  --glass-highlight:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.98),
+    inset 0 -1.5px 2px rgba(255, 255, 255, 0.52),
+    inset 1.5px 0 1px rgba(255, 255, 255, 0.68),
+    inset -1.5px 0 1px rgba(255, 255, 255, 0.48);
+  --glass-blur: blur(11px) saturate(215%) brightness(1.05);
+  --glass-shadow: 0 0 0 0.75px rgba(15, 23, 42, 0.11), 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
+
+  --composer-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.44) 0%, rgba(245, 249, 255, 0.28) 100%);
+  --composer-focus-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.62) 0%, rgba(248, 251, 255, 0.46) 100%);
+  --user-bubble-bg: #eff2f6;
+  --send-bg: #111318;
+  --send-ink: #ffffff;
+
+  --shimmer-base: rgba(15, 23, 42, 0.05);
+  --shimmer-glow: rgba(15, 23, 42, 0.11);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* ---------- Animations (macOS / Apple Fluid Motion) ---------- */
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes pulseDot {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  55% {
+    opacity: 0.55;
+    transform: scale(1.18);
+  }
+}
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes applePopoverDown {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes applePopoverUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes appleBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes appleModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.968);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes appleLightboxIn {
+  from {
+    opacity: 0;
+    transform: scale(0.945);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes appleDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(22px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes appleViewEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes appleMsgIn {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes appleDecisionIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes appleToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes shimmerSweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+@keyframes aiBreathAura {
+  0%, 100% {
+    opacity: 0.88;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes contourBreathe {
+  0%, 100% {
+    fill: rgba(244, 63, 94, 0.18);
+    stroke-width: 2.5;
+    filter: drop-shadow(0 0 6px rgba(244, 63, 94, 0.65));
+  }
+  50% {
+    fill: rgba(244, 63, 94, 0.31);
+    stroke-width: 3.1;
+    filter: drop-shadow(0 0 14px rgba(244, 63, 94, 0.95));
+  }
+}
+@keyframes pinRipple {
+  0% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+}
+@keyframes snapLinePop {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.92;
+  }
+}
+@keyframes shotFadeIn {
+  from {
+    opacity: 0.25;
+    transform: scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.spin {
+  animation: spin 0.85s linear infinite;
+}
+
+/* ---------- Shell & Topbar (Subtle Ambient Backdrop for Liquid Glass) ---------- */
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background:
+    radial-gradient(58% 42% at 16% 0%, rgba(99, 140, 255, 0.095), transparent 68%),
+    radial-gradient(50% 42% at 86% 4%, rgba(167, 139, 250, 0.075), transparent 68%),
+    var(--bg-app);
+}
+:root[data-theme="light"] .app-shell {
+  background:
+    radial-gradient(58% 42% at 16% 0%, rgba(59, 130, 246, 0.075), transparent 68%),
+    radial-gradient(50% 42% at 86% 4%, rgba(139, 92, 246, 0.055), transparent 68%),
+    var(--bg-app);
+}
+
+.topbar {
+  height: 40px;
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 1fr minmax(210px, 390px) 1fr;
+  align-items: center;
+  padding: 0 0 0 10px;
+  gap: 10px;
+  background: var(--bg-app);
+  border-bottom: none;
+  user-select: none;
+  z-index: 30;
+}
+
+/* macOS Unified Transparent Titlebar (traffic lights float cleanly inside .topbar-left) */
+.app-shell.mac-unified-shell .topbar {
+  padding: 0 12px 0 8px;
+}
+.app-shell.mac-unified-shell .topbar-left {
+  padding-left: 70px;
+}
+.app-shell.mac-unified-shell .tb-corner-slot.is-sidebar-open {
+  width: 158px;
+}
+
+/* Native Cursor / Windows 11 Frameless Window Controls */
+.win-controls {
+  display: inline-flex;
+  align-items: stretch;
+  height: 40px;
+  margin-left: 4px;
+}
+
+.win-btn {
+  width: 44px;
+  height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s;
+}
+.win-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+.win-btn.close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
+/* Frameless 8-direction Invisible Resize Handles */
+.resize-grip {
+  position: fixed;
+  z-index: 105;
+}
+.resize-grip.n  { top: 0; left: 8px; right: 8px; height: 4px; cursor: n-resize; }
+.resize-grip.s  { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: s-resize; }
+.resize-grip.w  { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: w-resize; }
+.resize-grip.e  { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: e-resize; }
+.resize-grip.nw { top: 0; left: 0; width: 9px; height: 9px; cursor: nw-resize; }
+.resize-grip.ne { top: 0; right: 0; width: 9px; height: 9px; cursor: ne-resize; }
+.resize-grip.sw { bottom: 0; left: 0; width: 9px; height: 9px; cursor: sw-resize; }
+.resize-grip.se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: se-resize; }
+
+.topbar-left,
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.topbar-right {
+  justify-content: flex-end;
+}
+
+.brand-menu-trigger {
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.92;
+  transition: background 150ms var(--ease-apple), border-color 150ms ease, box-shadow 150ms ease, opacity 140ms ease;
+}
+.brand-menu-trigger:hover,
+.brand-menu-trigger.open {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 2px 8px rgba(0, 0, 0, 0.22);
+  opacity: 1;
+}
+:root[data-theme="light"] .brand-menu-trigger:hover,
+:root[data-theme="light"] .brand-menu-trigger.open {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(255, 255, 255, 0.92);
+  box-shadow: inset 0 1px 0 #ffffff, 0 0 0 1px rgba(15, 23, 42, 0.065), 0 3px 10px rgba(15, 23, 42, 0.06);
+}
+.brand-menu-caret {
+  color: var(--ink-3);
+  transition: transform 160ms var(--ease-apple), color 140ms ease;
+}
+.brand-menu-trigger:hover .brand-menu-caret,
+.brand-menu-trigger.open .brand-menu-caret {
+  color: var(--ink-2);
+}
+.brand-menu-trigger.open .brand-menu-caret {
+  transform: rotate(180deg);
+}
+
+.tb-brand-pop {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: 0;
+  width: 242px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--glass-bg-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight), var(--glass-shadow);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: applePopoverDown 140ms var(--ease-apple) both;
+}
+.tb-brand-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px 7px;
+  color: var(--ink);
+}
+.tb-brand-name {
+  font-size: 12.5px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+.tb-brand-ver {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.055);
+}
+:root[data-theme="light"] .tb-brand-ver {
+  background: rgba(15, 23, 42, 0.055);
+}
+.tb-overview-row.danger:hover {
+  background: rgba(251, 113, 133, 0.12);
+  color: var(--pin);
+}
+
+.slash-sep {
+  color: var(--ink-3);
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+/* Command Palette Trigger in Center */
+
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--ink-3);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
