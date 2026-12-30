@@ -785,7 +785,9 @@ export function AgentModelUpdates({
     blocks.push(
       <details key={`tools-${offset}`} className="gc-inline-actions ag-tl-group">
         <summary className="ag-tl-group-summary">
-          <span className={`ag-tl-verb is-${firstKind}`}>{VERB_CHIP[firstKind]}</span>
+          {group.length === 1 && (
+            <span className={`ag-tl-verb is-${firstKind}`}>{VERB_CHIP[firstKind]}</span>
+          )}
           <span className="ag-tl-summary-text">{primary}</span>
           {singleTarget && (
             <span className="ag-tl-target-chip" title={singleTarget}>
@@ -911,18 +913,11 @@ export function AgentTurnHistory({
   if (!notes?.length && !events.length) return null;
 
   const hasNotes = Boolean(notes?.length);
-  const firstKind = events.length > 0 ? describeSemanticTool(events[0].tool).kind : "other";
 
   return (
     <details className="gc-turn-history ag-tl-history">
       <summary>
-        {sync ? (
-          <span className="ag-tl-summary-ico" aria-hidden="true">
-            <SquareTerminal size={13} />
-          </span>
-        ) : events.length > 0 ? (
-          <span className={`ag-tl-verb is-${firstKind}`}>{VERB_CHIP[firstKind]}</span>
-        ) : (
+        {sync && (
           <span className="ag-tl-summary-ico" aria-hidden="true">
             <SquareTerminal size={13} />
           </span>

@@ -235,6 +235,7 @@ describe("AgentTurnHistory", () => {
     );
 
     const summary = container.querySelector(".gc-turn-history > summary")!;
+    expect(summary.querySelector(".ag-tl-verb")).toBeNull();
     expect(summary.textContent).toContain("Gemini 网页同步 · 已完成 10 步");
     expect(summary.textContent).toContain("读取 8 · 修改 2");
     expect(summary.textContent).toContain("+18");
