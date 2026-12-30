@@ -8331,6 +8331,7 @@ def create_app(
         export_web_project as _export_web_project,
         inspect_web_project as _inspect_web_project,
     )
+    from .engines.web.builder import ArtifactError, resolve_artifact_dir
     from .engines.web.builder import verify_artifact_integrity as _verify_web_artifact
 
     _set_web_event_broadcaster(_broadcast_event)
@@ -8425,6 +8426,22 @@ def create_app(
         entries.sort(reverse=True)
         return [path for _, path in entries[:10]]
 
+    def _recent_web_builds(root: Path, pid: str) -> list[Path]:
+        builds = root / ".gamecraft" / "builds"
+        try:
+            if builds.resolve() != builds or not builds.is_dir():
+                return []
+            candidates = sorted(builds.iterdir(), reverse=True)[:10]
+        except (OSError, RuntimeError):
+            return []
+        result = []
+        for candidate in candidates:
+            try:
+                result.append(resolve_artifact_dir(root, candidate.name, project_id=pid))
+            except ArtifactError:
+                continue
+        return result
+
     def _compose_web_state(proj: Any, root: Path) -> dict[str, Any]:
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
@@ -8433,11 +8450,12 @@ def create_app(
         cur_rev = str(insp.get("sourceRevision") or "")
         running_rev = str(st.get("sourceRevision") or "")
         stale = bool(st.get("running") and cur_rev and running_rev and cur_rev != running_rev)
-        builds_dir = root / ".gamecraft" / "builds"
         safe_exports_dir = _safe_exports_dir(root)
-        builds = sorted([d.name for d in builds_dir.iterdir() if d.is_dir()], reverse=True)[:10] if builds_dir.is_dir() else []
+        builds = [item.name for item in _recent_web_builds(root, pid)]
         exports = _recent_web_exports(safe_exports_dir, root_boundary=root)
-        latest_art = str(st.get("latestArtifactId") or (builds[0] if builds else ""))
+        latest_art = str(st.get("latestArtifactId") or "")
+        if latest_art not in builds:
+            latest_art = builds[0] if builds else ""
         mem_export = _safe_export_zip(str(st.get("lastExportZipPath") or "").strip(), safe_exports_dir)
         last_export = str(mem_export) if mem_export is not None else (exports[0] if exports else "")
         return {
@@ -8492,24 +8510,25 @@ def create_app(
         force_reload = bool(body.get("forceReload", False))
         source_rev = ""
         artifact_dig = ""
+        if artifact_id:
+            try:
+                serve_dir = resolve_artifact_dir(root, artifact_id, project_id=pid)
+            except ArtifactError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         build_seq, control_epoch = mgr.begin_start_intent(project_id=pid)
         if artifact_id:
-            serve_dir = root / ".gamecraft" / "builds" / artifact_id
             intact, mf, err_msg = _verify_web_artifact(serve_dir)
             if not intact:
                 raise HTTPException(status_code=400, detail=f"Invalid build artifact: {err_msg}")
             source_rev = str(mf.get("sourceRevision") or "")
             artifact_dig = str(mf.get("artifactDigest") or "")
         else:
-            builds_dir = root / ".gamecraft" / "builds"
-            existing = sorted([d.name for d in builds_dir.iterdir() if d.is_dir()], reverse=True) if builds_dir.is_dir() else []
-            if not auto_build and existing:
-                artifact_id = existing[0]
-                serve_dir = builds_dir / artifact_id
+            existing = [] if auto_build else _recent_web_builds(root, pid)
+            if existing:
+                serve_dir = existing[0]
                 intact, mf, err_msg = _verify_web_artifact(serve_dir)
-                if not intact:
-                    auto_build = True
-                else:
+                if intact:
+                    artifact_id = serve_dir.name
                     source_rev = str(mf.get("sourceRevision") or "")
                     artifact_dig = str(mf.get("artifactDigest") or "")
             if auto_build or not artifact_id:
@@ -8606,34 +8625,17 @@ def create_app(
         pid = _pget(proj, "id")
         mgr = _get_web_preview_mgr()
         artifact_id = str(body.get("artifactId") or "").strip()
-        if artifact_id:
-            snap_dir = root / ".gamecraft" / "builds" / artifact_id
-            intact, mf, err_msg = _verify_web_artifact(snap_dir)
-            if not intact:
-                state = await asyncio.to_thread(_compose_web_state, proj, root)
-                return {
-                    "ok": False,
-                    "code": "STALE_REVISION",
-                    "error": f"指定的构建快照校验失败：{err_msg}",
-                    "export": {"ok": False, "code": "STALE_REVISION", "error": err_msg, "artifactId": artifact_id},
-                    "state": state,
-                }
-            mf_pid = str(mf.get("projectId") or "").strip()
-            if mf_pid and mf_pid != pid:
-                state = await asyncio.to_thread(_compose_web_state, proj, root)
-                return {
-                    "ok": False,
-                    "code": "SCOPE_CHANGED",
-                    "error": f"构建快照 {artifact_id} 不属于当前工程 {pid}。",
-                    "export": {"ok": False, "code": "SCOPE_CHANGED", "artifactId": artifact_id},
-                    "state": state,
-                }
+        # The builder owns path, project and integrity checks. Never join a
+        # caller-supplied artifact ID here or read the snapshot a second time.
         res = await asyncio.to_thread(_export_web_project, root, artifact_id=artifact_id, project_id=pid)
         if res.get("ok") and res.get("exportZipPath"):
             mgr.record_export(project_id=pid, zip_path=str(res["exportZipPath"]))
             _emit_web_preview_event(pid, "export", root=root)
         state = await asyncio.to_thread(_compose_web_state, proj, root)
-        return {"ok": bool(res.get("ok")), "export": res, "state": state}
+        response = {"ok": bool(res.get("ok")), "export": res, "state": state}
+        if not res.get("ok"):
+            response.update(code=res.get("code"), error=res.get("error"))
+        return response
 
     @app.post("/api/web/export/open-dir")
     async def api_web_export_open_dir(body: dict[str, Any] = Body(default={})):
