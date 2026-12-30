@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -166,12 +167,28 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         if name == "godot.read_scene":
             if set(args) != {"path"}:
                 return _err("INVALID_ARGUMENT", "godot.read_scene 需要 path。")
-            return _ok("已读取 Godot 场景。", read_tscn_scene(root, str(args["path"])))
+            result = read_tscn_scene(root, str(args["path"]))
+            if not result.get("ok"):
+                return dict(_err(result.get("code", "INVALID_SCENE"), result.get("error", "读取场景失败。")), data=result)
+            return _ok("已读取 Godot 场景。", result)
         if name == "godot.verify":
-            if set(args) - {"headless"}:
+            headless = args.get("headless", True)
+            if set(args) - {"headless"} or not isinstance(headless, bool):
                 return _err("INVALID_ARGUMENT", "godot.verify 参数无效。")
-            result = run_godot4_headless_check(root) if args.get("headless", True) else lint_godot_project_static(root)
-            return _ok("已完成 Godot 工程验证。", result)
+            if headless and (ctx.get("mode", "agent") != "agent" or ctx.get("readOnly")
+                             or ctx.get("previewOnly") or ctx.get("worker")):
+                return _err("READ_ONLY", "当前上下文不能启动 Godot。")
+            check = run_godot4_headless_check if headless else lint_godot_project_static
+            result = await asyncio.to_thread(check, root)
+            evidence = {k: result[k] for k in ("cliRan", "exitCode", "diagnostics") if k in result}
+            issues = result.get("diagnostics") or result.get("staticLint", result).get("errors") or []
+            errors = [i for i in issues if isinstance(i, dict) and i.get("severity") == "error"]
+            if errors or not result.get("ok") or (headless and (not result.get("cliRan") or result.get("exitCode") != 0)):
+                reason = errors[0].get("message") if errors else None
+                message = reason or result.get("error") or result.get("note") or "Godot 工程验证失败。"
+                code = "HEADLESS_UNAVAILABLE" if headless and result.get("ok") and not result.get("cliRan") else "VERIFY_FAILED"
+                return dict(_err(code, message), data=result, **evidence)
+            return _ok("Godot 无头验证通过。" if headless else "Godot 静态检查通过。", result, extra=evidence)
         if name == "godot.patch_scene":
             if (set(args) - {"path", "ops", "expectedVersion"} or not isinstance(args.get("ops"), list)
                     or ("expectedVersion" in args and (not isinstance(args["expectedVersion"], str)

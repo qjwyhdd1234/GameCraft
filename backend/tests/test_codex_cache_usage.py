@@ -30,7 +30,16 @@ class PrefixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context_budget.serialize_payload_stable(obj), second)
         prefix = len(commonprefix([first, second]))
         self.assertEqual(context_budget.measure_payload_segments("sys", obj, prev_serialized=first)["stablePrefixChars"], prefix)
-        self.assertGreater(prefix, 14000)
+        # The append-only results window precedes the trimmable history.
+        self.assertIn(obj["resumeContext"]["note"], first[:prefix])
+        self.assertEqual(prefix, first.index('"results":[') + len('"results":['))
+        self.assertEqual((first[prefix], second[prefix]), ("1", "2"))
+
+        # A task-only update also retains the previous results and history.
+        progress = loop.serialize_model_payload(dict(obj, task={"progress": 3}))
+        progress_prefix = len(commonprefix([second, progress]))
+        self.assertGreater(progress_prefix, 14000)
+        self.assertEqual(progress_prefix, second.index('"task":{"progress":') + len('"task":{"progress":'))
 
     async def test_delta_shares_only_equal_context_and_resets_on_target_change(self):
         t = TurnTransport("p", "s")

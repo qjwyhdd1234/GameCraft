@@ -38,12 +38,11 @@ class RobloxEngineAdapter(EngineAdapter):
         detail = "Roblox Studio bridge idle"
         if self._studio_bridge is not None:
             try:
-                st = self._studio_bridge.status() if callable(getattr(self._studio_bridge, "status", None)) else {}
-                connected = bool(st.get("connected") or st.get("studioConnected"))
-                detail = str(st.get("detail") or ("Connected to Roblox Studio" if connected else "Waiting for Roblox Studio"))
+                connected = bool(self._studio_bridge.has_live_connection())
+                detail = "Studio bridge connected" if connected else "Waiting for Roblox Studio"
             except Exception as exc:
                 detail = f"Bridge probe error: {exc}"
-        return {"installed": True, "connected": connected, "ready": True, "detail": detail}
+        return {"installed": True, "connected": connected, "ready": connected, "detail": detail}
 
     def viewport_status(self) -> dict[str, Any]:
         if self._viewport_stream is not None and callable(getattr(self._viewport_stream, "status", None)):

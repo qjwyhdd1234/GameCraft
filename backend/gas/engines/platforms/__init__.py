@@ -726,6 +726,18 @@ def check_model_preflight(
     }
 
 
+def _run_blender_audit(project_root: Path, **kwargs: Any) -> dict[str, Any]:
+    try:
+        from ..blender_runner import run_blender_mesh_qa
+
+        result = run_blender_mesh_qa(project_root, **kwargs)
+        if result.get("ok") and not isinstance((result.get("report") or {}).get("pass"), bool):
+            return {"ok": False, "error": "Blender 未返回有效的深检报告。"}
+        return result
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _blender_audit_to_preflight(
     project_root: Path,
     target: Path,
@@ -737,13 +749,12 @@ def _blender_audit_to_preflight(
     ground_z: float | None = None,
 ) -> dict[str, Any]:
     """Run headless Blender mesh_qa_audit.py and wrap findings into standard preflight schema."""
-    from ..blender_runner import run_blender_mesh_qa
 
     pid = normalize_platform_id(platform)
     budget = get_platform_budget(pid)
     prof = "roblox" if pid == "roblox" else "game"
     is_blend = target.suffix.lower() == ".blend"
-    bres = run_blender_mesh_qa(
+    bres = _run_blender_audit(
         project_root,
         model_path=None if is_blend else target,
         blend_file=target if is_blend else None,
@@ -831,11 +842,10 @@ def _merge_blender_deep_audit(
     ground_z: float | None = None,
 ) -> dict[str, Any]:
     """Augment fast pure-Python GLB preflight with deterministic Blender BMesh/BVHTree checks."""
-    from ..blender_runner import run_blender_mesh_qa
 
     pid = normalize_platform_id(platform)
     prof = "roblox" if pid == "roblox" else "game"
-    bres = run_blender_mesh_qa(
+    bres = _run_blender_audit(
         project_root,
         model_path=target,
         profile=prof,
@@ -843,19 +853,22 @@ def _merge_blender_deep_audit(
         max_tris=max_triangles,
         ground_z=ground_z,
     )
+    single.setdefault("path", target.name)
     metrics = dict(single.get("metrics") or {})
+    issues = list(single.get("issues") or [])
     if not bres.get("ok"):
         metrics["blenderAuditAvailable"] = bool(bres.get("available", False))
-        metrics["blenderAuditNote"] = str(bres.get("error") or "Blender 不可用，已跳过深度回读")[:200]
-        single["metrics"] = metrics
-        return single
-
-    rep = bres.get("report") or {}
-    metrics["blenderAuditAvailable"] = True
-    metrics["blenderAudit"] = rep
+        metrics["blenderAuditNote"] = str(bres.get("error") or "Blender 深检未执行")[:200]
+        issues.append({"severity": "error", "code": "blender_mesh_qa_failed",
+                       "message": f"Blender 深检失败：{metrics['blenderAuditNote']}"})
+        rep = {}
+    else:
+        rep = bres["report"]
+        metrics.update(blenderAuditAvailable=True, blenderAudit=rep)
+        if not rep["pass"] and not (rep.get("errors") or rep.get("skipped")):
+            issues.append({"severity": "error", "code": "blender_qa_failed", "message": "Blender 深检未通过。"})
     single["metrics"] = metrics
 
-    issues = list(single.get("issues") or [])
     existing_codes = {str(i.get("code") or "") for i in issues}
     for msg in rep.get("errors") or []:
         mstr = str(msg)
@@ -878,7 +891,7 @@ def _merge_blender_deep_audit(
     single["issues"] = issues
     single["errorCount"] = err_n
     single["warningCount"] = warn_n
-    single["passed"] = err_n == 0 and bool(rep.get("pass", True))
+    single["passed"] = bool(single.get("passed") and err_n == 0 and rep.get("pass"))
     if not single["passed"] and "通过" in str(single.get("summary") or "") and "不通过" not in str(single.get("summary") or ""):
         single["summary"] = str(single["summary"]).replace("通过", f"不通过（深度体检 {err_n} 项阻断）", 1)
     elif single["passed"]:
@@ -948,7 +961,7 @@ def check_project_models(
                     ground_z=ground_z,
                 )
         single["mode"] = "single"
-        single["models"] = [single]
+        single["models"] = [dict(single)]
         single["totalModels"] = 1
         single["passedCount"] = 1 if single["passed"] else 0
         single["failedCount"] = 0 if single["passed"] else 1
@@ -1006,6 +1019,11 @@ def check_project_models(
             max_texture_side=max_texture_side,
             display_path=rel,
         )
+        if deep_audit or accessory or ground_z is not None:
+            rep = _merge_blender_deep_audit(
+                rep, project_root, p, platform=pid, max_triangles=max_triangles,
+                accessory=accessory, ground_z=ground_z,
+            )
         models.append(rep)
         for iss in rep.get("issues") or []:
             flat_issues.append({**iss, "path": rel})
@@ -1155,15 +1173,18 @@ class BasePlatformAdapter:
         changed_files: list[str] | None = None,
     ) -> dict[str, Any]:
         return {
-            "ok": True,
-            "passed": True,
+            "ok": False,
+            "passed": False,
+            "executed": False,
+            "error": "unsupported",
             "platform": self.platform_id,
+            "mode": "unsupported",
             "toolsUsed": [],
             "missingTools": [],
             "checkedCount": 0,
             "errors": [],
             "warnings": [],
-            "summary": f"当前平台（{self.display_name}）尚未启用专用脚本静态检查适配器（已自动放行）。",
+            "summary": f"当前平台（{self.display_name}）尚未启用专用脚本静态检查适配器。",
             "fixPrompt": "",
         }
 
@@ -1188,17 +1209,25 @@ class BasePlatformAdapter:
         accessory: bool = False,
         ground_z: float | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
-            check_project_models,
-            project_root,
-            platform=self.platform_id,
-            rel_path=rel_path,
-            max_triangles=max_triangles,
-            max_texture_side=max_texture_side,
-            deep_audit=deep_audit,
-            accessory=accessory,
-            ground_z=ground_z,
-        )
+        try:
+            return await asyncio.to_thread(
+                check_project_models,
+                project_root,
+                platform=self.platform_id,
+                rel_path=rel_path,
+                max_triangles=max_triangles,
+                max_texture_side=max_texture_side,
+                deep_audit=deep_audit,
+                accessory=accessory,
+                ground_z=ground_z,
+            )
+        except PermissionError:
+            raise
+        except Exception as exc:
+            if self.platform_id == "roblox":
+                raise
+            return {"ok": False, "passed": False, "platform": self.platform_id,
+                    "error": str(exc), "summary": "模型检查未完成。"}
 
     async def check_security(
         self,
@@ -1210,8 +1239,10 @@ class BasePlatformAdapter:
         studio_id: str | None = None,
     ) -> dict[str, Any]:
         return {
-            "ok": True,
-            "passed": True,
+            "ok": False,
+            "passed": False,
+            "executed": False,
+            "error": "unsupported",
             "platform": self.platform_id,
             "mode": "unsupported",
             "remoteCount": 0,
@@ -1232,8 +1263,10 @@ class BasePlatformAdapter:
         studio_id: str | None = None,
     ) -> dict[str, Any]:
         return {
-            "ok": True,
-            "passed": True,
+            "ok": False,
+            "passed": False,
+            "executed": False,
+            "error": "unsupported",
             "platform": self.platform_id,
             "mode": "unsupported",
             "devices": [],
@@ -1248,7 +1281,25 @@ class BasePlatformAdapter:
 class GenericPlatformAdapter(BasePlatformAdapter):
     def __init__(self, platform_id: str) -> None:
         self.platform_id = normalize_platform_id(platform_id)
-        self.display_name = get_platform_budget(self.platform_id)["displayName"]
+        self.display_name = PLATFORM_MODEL_BUDGETS.get(self.platform_id, {}).get("displayName", self.platform_id)
+
+    async def check_scripts(self, project_root: Path, *, all_files: bool = False,
+                            changed_files: list[str] | None = None) -> dict[str, Any]:
+        if self.platform_id != "godot":
+            return await super().check_scripts(project_root, all_files=all_files, changed_files=changed_files)
+        try:
+            from ..godot4 import lint_godot_project_static
+
+            result = await asyncio.to_thread(lint_godot_project_static, project_root)
+            passed = result.get("ok") is True and not result.get("errors")
+            return {**result, "passed": passed, "platform": self.platform_id, "mode": "static",
+                    "checkedCount": result.get("checkedScripts", 0) + result.get("checkedScenes", 0),
+                    "toolsUsed": ["godot_static"], "missingTools": [], "fixPrompt": "",
+                    "summary": "Godot 静态检查通过。" if passed else "Godot 静态检查未通过。"}
+        except Exception as exc:
+            return {"ok": False, "passed": False, "platform": self.platform_id, "mode": "static",
+                    "error": str(exc), "errors": [{"message": str(exc)}], "warnings": [],
+                    "checkedCount": 0, "summary": f"Godot 静态检查失败：{exc}", "fixPrompt": ""}
 
 
 def get_platform_adapter(kind: str | None = "roblox") -> BasePlatformAdapter:

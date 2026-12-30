@@ -2120,41 +2120,37 @@ class ViewportStreamManager:
             if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
                 break
             t0 = time.perf_counter()
-            hdc = mfc_dc = save_dc = bmp = None
             try:
                 l, t, r, b = win32gui.GetWindowRect(hwnd)
                 w, h = r - l, b - t
                 if w < 100 or h < 100:
                     self._stop_event.wait(0.3)
                     continue
-                hdc = win32gui.GetWindowDC(hwnd)
-                mfc_dc = win32ui.CreateDCFromHandle(hdc)
-                save_dc = mfc_dc.CreateCompatibleDC()
-                bmp = win32ui.CreateBitmap()
-                bmp.CreateCompatibleBitmap(mfc_dc, w, h)
-                save_dc.SelectObject(bmp)
-                ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
-                if ok:
-                    bits = bmp.GetBitmapBits(True)
-                    arr = np.frombuffer(bits, dtype=np.uint8).reshape((h, w, 4))
-                    bgr = np.ascontiguousarray(arr[:, :, :3])
-                    self._ingest_bgr_frame(bgr, t0)
+                # ExitStack unwinds each resource even if an earlier cleanup fails.
+                with contextlib.ExitStack() as cleanup:
+                    hdc = win32gui.GetWindowDC(hwnd)
+                    cleanup.callback(win32gui.ReleaseDC, hwnd, hdc)
+                    mfc_dc = win32ui.CreateDCFromHandle(hdc)
+                    # The window DC is borrowed. Only the compatible DC is owned.
+                    if hasattr(mfc_dc, "Detach"):
+                        cleanup.callback(mfc_dc.Detach)
+                    save_dc = mfc_dc.CreateCompatibleDC()
+                    cleanup.callback(save_dc.DeleteDC)
+                    bmp = win32ui.CreateBitmap()
+                    bmp.CreateCompatibleBitmap(mfc_dc, w, h)
+                    cleanup.callback(win32gui.DeleteObject, bmp.GetHandle())
+                    old_bmp = save_dc.SelectObject(bmp)
+                    cleanup.callback(save_dc.SelectObject, old_bmp)
+                    ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+                    if ok:
+                        bits = bmp.GetBitmapBits(True)
+                        arr = np.frombuffer(bits, dtype=np.uint8).reshape((h, w, 4))
+                        bgr = np.ascontiguousarray(arr[:, :, :3])
+                        self._ingest_bgr_frame(bgr, t0)
             except Exception as exc:
                 with self._lock:
                     self._last_error = f"pw_err: {exc}"
                 break
-            finally:
-                try:
-                    if bmp is not None:
-                        win32gui.DeleteObject(bmp.GetHandle())
-                    if save_dc is not None:
-                        save_dc.DeleteDC()
-                    if mfc_dc is not None:
-                        mfc_dc.DeleteDC()
-                    if hdc is not None:
-                        win32gui.ReleaseDC(hwnd, hdc)
-                except Exception:
-                    pass
 
             with self._lock:
                 interval = 1.0 / max(4, self._effective_fps_locked(time.perf_counter()))

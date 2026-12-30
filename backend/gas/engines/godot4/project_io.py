@@ -20,8 +20,10 @@ _MAX_FILE_BYTES = 8 * 1024 * 1024
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SECTION_HEADER_RE = re.compile(
-    r"^\[(?P<kind>gd_scene|ext_resource|sub_resource|node|connection|editable)(?:\s+(?P<attrs>[^\]]*))?\]\s*$"
+    # Attributes such as groups=["actors", "players"] contain their own brackets.
+    r"^\[(?P<kind>gd_scene|ext_resource|sub_resource|node|connection|editable)(?:\s+(?P<attrs>.*))?\]\s*$"
 )
+_SECTION_START_RE = re.compile(r"^\[(?:gd_scene|ext_resource|sub_resource|node|connection|editable)\b")
 _INI_SECTION_RE = re.compile(r"^\[([^\]]+)\]\s*$")
 _ATTR_RE = re.compile(
     r'(?P<key>[A-Za-z_][A-Za-z0-9_/-]*)\s*=\s*(?P<val>"(?:\\.|[^"\\])*"|[^\s]+)'
@@ -373,28 +375,39 @@ def _split_tscn_sections(text: str) -> tuple[list[str], list[_TscnSection]]:
     return preamble, sections
 
 
-def _value_delimiter_balance(text: str) -> int:
-    """Track net (), [], {} balance outside quoted strings for multiline .tscn properties."""
-    bal = 0
-    in_str = False
+def _scan_delimiters(text: str, pending: list[str]) -> bool:
+    """Carry expected closing delimiters across lines, including quoted strings."""
+    closers = {"(": ")", "[": "]", "{": "}"}
     escaped = False
+    comment = False
     for ch in text:
+        if comment:
+            comment = ch != "\n"
+            continue
         if escaped:
             escaped = False
             continue
-        if in_str:
+        if pending and pending[-1] == '"':
             if ch == "\\":
                 escaped = True
             elif ch == '"':
-                in_str = False
+                pending.pop()
             continue
         if ch == '"':
-            in_str = True
-        elif ch in "([{":
-            bal += 1
+            pending.append(ch)
+        elif ch in ";#":
+            comment = True
+        elif ch in closers:
+            pending.append(closers[ch])
         elif ch in ")]}":
-            bal -= 1
-    return bal
+            if not pending or pending.pop() != ch:
+                return False
+    return True
+
+
+def _complete_value(text: str) -> bool:
+    pending: list[str] = []
+    return bool(text) and _scan_delimiters(text, pending) and not pending
 
 
 def _parse_body_properties(body_lines: list[str]) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
@@ -411,12 +424,13 @@ def _parse_body_properties(body_lines: list[str]) -> tuple[dict[str, str], dict[
             continue
         key = m.group("key")
         val_parts = [m.group("val")]
-        bal = _value_delimiter_balance(m.group("val"))
+        pending: list[str] = []
+        valid = _scan_delimiters(m.group("val"), pending)
         start = i
         i += 1
-        while bal > 0 and i < n:
+        while valid and pending and i < n:
             val_parts.append(body_lines[i])
-            bal += _value_delimiter_balance(body_lines[i])
+            valid = _scan_delimiters(body_lines[i], pending)
             i += 1
         props[key] = "\n".join(val_parts).strip()
         spans[key] = (start, i)
@@ -526,7 +540,21 @@ def read_tscn_scene(project_root: Path, rel_path: str) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         return {"ok": False, "code": "INVALID_SCENE", "error": f"Scene is not valid UTF-8: {exc}"}
 
-    parsed = parse_tscn(text)
+    preamble, sections = _split_tscn_sections(text)
+    parsed = _build_parsed_scene(sections)
+    nodes = parsed["nodes"]
+    if ("\x00" in text or not sections or sections[0].kind != "gd_scene"
+            or any(sec.kind == "gd_scene" for sec in sections[1:])
+            or any(_SECTION_START_RE.match(line) for sec in sections for line in sec.body_lines)
+            or any(not _complete_value(sec.header_line) for sec in sections)
+            or any(line.strip() and not line.lstrip().startswith((";", "#")) for line in preamble)
+            or not nodes or nodes[0]["parent"] is not None or any(not n["name"] for n in nodes)
+            or any(n["parent"] is None for n in nodes[1:])
+            or ("format" in parsed["headerAttrs"] and parsed["format"] is None)):
+        return {"ok": False, "code": "INVALID_SCENE", "error": f"Invalid scene header or node tree: {norm}"}
+    for item in (*nodes, *parsed["subResources"]):
+        if any(not _complete_value(value) for value in item["properties"].values()):
+            return {"ok": False, "code": "INVALID_SCENE", "error": f"Incomplete scene property: {norm}"}
     return {
         "ok": True,
         "path": norm,
@@ -939,14 +967,11 @@ def lint_godot_project_static(project_root: Path) -> dict[str, Any]:
                 )
 
     for rel_scene in info["scenes"]:
-        try:
-            sp = _safe_godot_path(root_res, rel_scene)
-            if sp.stat().st_size > _MAX_FILE_BYTES:
-                continue
-            text = sp.read_text(encoding="utf-8-sig", errors="replace")
-        except (ValueError, OSError):
+        parsed = read_tscn_scene(root_res, rel_scene)
+        if not parsed["ok"]:
+            issues.append({"severity": "error", "code": parsed["code"], "file": rel_scene,
+                           "line": 1, "message": parsed["error"]})
             continue
-        parsed = parse_tscn(text)
         for ext in parsed["extResources"]:
             res_uri = str(ext.get("path") or "").strip()
             if res_uri.startswith("res://"):

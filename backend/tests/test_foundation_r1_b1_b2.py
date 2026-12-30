@@ -81,8 +81,8 @@ class TestSection06SkillFixes(unittest.TestCase):
     def test_catalog_and_search_functions_and_tool_executor(self) -> None:
         cat = list_skills_catalog()
         self.assertTrue(cat["ok"])
-        self.assertEqual(cat["total"], 51)
-        self.assertEqual(len(cat["skills"]), 51)
+        self.assertEqual(cat["total"], 54)
+        self.assertEqual(len(cat["skills"]), 54)
 
         audio_cat = list_skills_catalog(cluster="audio")
         self.assertTrue(audio_cat["ok"])

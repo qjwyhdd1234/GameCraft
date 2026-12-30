@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+from ._io import atomic_write_json, atomic_write_text, file_lock
+from ._luau import escape_luau_literal
+from .adapters.scene_binding import bind_scene_path, load_scene_path
+from .studio_bridge import decode_bridge_payload
+
+
 ENGINE_CAPABILITIES: Dict[str, Dict[str, Dict[str, Any]]] = {
     "roblox": {
         "select_object": {"status": "supported", "note": "Live Studio DataModel selection via GameCraftObjectId."},
@@ -147,22 +153,22 @@ class GodotTscnSceneAdapter:
 
     engine_id = "godot"
 
-    def __init__(self, scene_path: Path) -> None:
-        self.scene_path = Path(scene_path)
-
-    def ensure_fixture(self) -> Path:
-        self.scene_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.scene_path.exists():
-            self.scene_path.write_text(build_three_lamps_godot_tscn(), encoding="utf-8")
-        return self.scene_path
+    def __init__(self, scene_path: Path | None, *, data_dir: Path | None = None) -> None:
+        self.scene_path = Path(scene_path) if scene_path else None
+        self.data_dir = data_dir
 
     def reset_fixture(self) -> Path:
-        self.scene_path.parent.mkdir(parents=True, exist_ok=True)
-        self.scene_path.write_text(build_three_lamps_godot_tscn(), encoding="utf-8")
+        # Explicit fixture creation must never overwrite a bound user scene.
+        if self.data_dir is None:
+            raise ValueError("A separate fixture directory is required")
+        fixture = self.data_dir / "fixtures" / f"{uuid.uuid4().hex}.tscn"
+        atomic_write_text(fixture, build_three_lamps_godot_tscn())
+        self.scene_path = bind_scene_path(self.data_dir, fixture)
         return self.scene_path
 
     def list_objects(self) -> List[Dict[str, Any]]:
-        self.ensure_fixture()
+        if not self.scene_path or not self.scene_path.is_file():
+            return []
         text = self.scene_path.read_text(encoding="utf-8")
         blocks = re.split(r"\n(?=\[node )", text)
         objs: List[Dict[str, Any]] = []
@@ -198,7 +204,8 @@ class GodotTscnSceneAdapter:
         return None
 
     async def set_position(self, object_id: str, new_pos: List[float]) -> Dict[str, Any]:
-        self.ensure_fixture()
+        if not self.scene_path or not self.scene_path.is_file():
+            return {"ok": False, "error": "missing_tscn"}
         text = self.scene_path.read_text(encoding="utf-8")
         blocks = re.split(r"(?=\[node )", text)
         updated = False
@@ -214,9 +221,7 @@ class GodotTscnSceneAdapter:
             break
         if not updated:
             return {"ok": False, "error": f"godot_object_not_found:{object_id}"}
-        tmp = self.scene_path.with_suffix(".tscn.tmp")
-        tmp.write_text("".join(blocks), encoding="utf-8")
-        tmp.replace(self.scene_path)
+        atomic_write_text(self.scene_path, "".join(blocks))
         readback = self.select_object(object_id)
         if not readback:
             return {"ok": False, "error": "godot_readback_missing"}
@@ -235,12 +240,14 @@ class RobloxMoveAdapter:
 
     @staticmethod
     def _parse_bridge_result(raw: Any) -> Dict[str, Any]:
-        if isinstance(raw, dict):
-            if "ok" in raw and "output" not in raw and "stdout" not in raw:
-                return raw
-            text = str(raw.get("output") or raw.get("stdout") or "")
-        else:
-            text = str(raw or "")
+        decoded = decode_bridge_payload(raw)
+        if isinstance(decoded, dict):
+            if decoded.get("ok") is False or decoded.get("isError"):
+                return {**decoded, "ok": False}
+            if not any(key in decoded for key in ("output", "stdout", "result", "return_value")):
+                return decoded
+            decoded = decoded.get("output") or decoded.get("stdout") or decoded.get("result") or decoded.get("return_value")
+        text = str(decoded or "")
         if text.startswith("[Luau Error]"):
             return {"ok": False, "error": text}
         for line in reversed(text.splitlines()):
@@ -274,7 +281,7 @@ class RobloxMoveAdapter:
         return list(parsed.get("objects") or []) if parsed.get("ok") else []
 
     async def set_position(self, object_id: str, new_pos: List[float], expected: List[float] | None = None) -> Dict[str, Any]:
-        oid_j = json.dumps(object_id)
+        oid_j = escape_luau_literal(object_id)
         x, y, z = float(new_pos[0]), float(new_pos[1]), float(new_pos[2])
         guard = f"Vector3.new({expected[0]}, {expected[1]}, {expected[2]})" if expected is not None else "nil"
         luau = f"""
@@ -314,7 +321,9 @@ class MultiEngineCommandRouter:
 
     def __init__(self, data_dir: Path, roblox_bridge: Any = None, godot_scene_path: Optional[Path] = None) -> None:
         self.data_dir = Path(data_dir)
-        self.godot = GodotTscnSceneAdapter(godot_scene_path or (self.data_dir / "godot_demo" / "three_lamps.tscn"))
+        scene = (bind_scene_path(self.data_dir, Path(godot_scene_path))
+                 if godot_scene_path is not None else load_scene_path(self.data_dir))
+        self.godot = GodotTscnSceneAdapter(scene, data_dir=self.data_dir)
         self.roblox = RobloxMoveAdapter(roblox_bridge) if roblox_bridge is not None else None
         self._history_path = self.data_dir / "move_history.json"
 
@@ -327,19 +336,13 @@ class MultiEngineCommandRouter:
         return value
 
     def _save_history(self, key, stack):
-        history = self._load_history()
-        history[key] = stack[-50:]
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._history_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(history, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._history_path)
+        with file_lock(self._history_path):
+            history = self._load_history()
+            history[key] = stack[-50:]
+            atomic_write_json(self._history_path, history)
 
     def reset_godot_fixture(self):
-        path = self.godot.reset_fixture()
-        for key in self._load_history():
-            if key.startswith(f"godot:{path.resolve()}:"):
-                self._save_history(key, [])
-        return path
+        return self.godot.reset_fixture()
 
     def capabilities(self) -> Dict[str, Any]:
         from .adapters.capability_manifest import build_all_engine_manifests
@@ -369,11 +372,11 @@ class MultiEngineCommandRouter:
                     ),
                 },
                 "godot": {
-                    "configured": True,
+                    "configured": self.godot.scene_path is not None,
                     "adapterKind": "local_tscn_file",
                     "liveEngineVerified": False,
-                    "sceneExists": self.godot.scene_path.exists(),
-                    "status": "local_file_ready" if self.godot.scene_path.exists() else "local_file_missing",
+                    "sceneExists": bool(self.godot.scene_path and self.godot.scene_path.is_file()),
+                    "status": "local_file_ready" if bool(self.godot.scene_path and self.godot.scene_path.is_file()) else "local_file_missing",
                     "note": "仅读写本地 .tscn 场景文件，无实时 Godot 编辑器视口连接，不记为实机支持。",
                 },
             },
@@ -422,16 +425,16 @@ class MultiEngineCommandRouter:
                 roblox_status["status"] = "bridge_without_discovery"
                 roblox_status["reason"] = "list_studios_unavailable"
 
-        scene_exists = self.godot.scene_path.exists()
+        scene_exists = bool(self.godot.scene_path and self.godot.scene_path.is_file())
         scene_readable = False
         if scene_exists:
             try:
                 _ = self.godot.scene_path.read_text(encoding="utf-8")
                 scene_readable = True
-            except OSError:
+            except (OSError, UnicodeError):
                 scene_readable = False
         godot_status: Dict[str, Any] = {
-            "configured": True,
+            "configured": self.godot.scene_path is not None,
             "connected": False,
             "adapterKind": "local_tscn_file",
             "liveEngineVerified": False,
@@ -465,7 +468,7 @@ class MultiEngineCommandRouter:
         resolved_target = target_id
         if not resolved_target:
             if eng == "godot":
-                resolved_target = str(self.godot.scene_path.resolve())
+                resolved_target = str(self.godot.scene_path or "")
             elif eng == "roblox" and self.roblox is not None:
                 resolved_target = str(self.roblox.studio_id or id(self.roblox.bridge))
         if not resolved_target:
@@ -539,14 +542,14 @@ class MultiEngineCommandRouter:
         return ("missing", None)
 
     def _scene_version(self, engine_id: str, objs: List[Dict[str, Any]]) -> str:
-        if engine_id == "godot" and self.godot.scene_path.exists():
+        if engine_id == "godot" and bool(self.godot.scene_path and self.godot.scene_path.is_file()):
             raw = self.godot.scene_path.read_bytes()
             return hashlib.sha256(raw).hexdigest()[:16]
         payload = json.dumps(objs, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:16]
 
     async def _resolve_engine_target(self, eng: str, *, writing: bool) -> Tuple[Optional[str], Optional[Dict[str, Any]], Dict[str, Any]]:
-        target_id = str(self.godot.scene_path.resolve())
+        target_id = str(self.godot.scene_path or "")
         if eng == "roblox":
             if not self.roblox:
                 return (None, {"ok": False, "error": "studio_disconnected"}, {})
@@ -570,6 +573,8 @@ class MultiEngineCommandRouter:
             "adapterKind": "local_tscn_file" if eng == "godot" else "live_bridge",
             "liveEngineVerified": bool(eng == "roblox"),
         }
+        if eng == "godot" and (not self.godot.scene_path or not self.godot.scene_path.is_file()):
+            return (None, {"ok": False, "error": "missing_tscn", **adapter_meta}, adapter_meta)
         return (target_id, None, adapter_meta)
 
     async def execute_structured_command(
@@ -800,7 +805,7 @@ class MultiEngineCommandRouter:
                 "message": f"引擎 {eng} 当前不支持 {parsed['capability']}：{cap['explanation']}",
             }
 
-        target_id = str(self.godot.scene_path.resolve())
+        target_id = str(self.godot.scene_path or "")
         if eng == "roblox":
             if not self.roblox:
                 return {"ok": False, "error": "studio_disconnected"}

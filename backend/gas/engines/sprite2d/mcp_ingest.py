@@ -20,7 +20,7 @@ from .atlas import (
 )
 from .postprocess import process_sprite_frames, slice_grid_sheet
 from .qa import audit_png_integrity, audit_sprite_frames
-from .store import Sprite2DAssetStore
+from .store import Sprite2DAssetStore, _file_lock
 from .types import (
     MAX_ATLAS_SIZE,
     MAX_FRAMES,
@@ -315,7 +315,7 @@ def process_external_image_to_sprite(
 
         if export_godot:
             tres_txt = build_godot_spriteframes_tres(
-                sheet_filename="sheet.png",
+                sheet_filename=f"{export_dir_rel}/sheet.png",
                 frame_rects=rects,
                 fps=eff_fps,
                 loop=True,
@@ -338,81 +338,92 @@ def process_external_image_to_sprite(
             "size": list(atlas_wh) if atlas_wh else list(atlas_im.size),
         }
 
-        # 6. Publish to export_dir + immutable snapshot_dir
-        if is_update:
-            existing_rev = max(1, int((store.get_asset(final_asset_id) or {}).get("revision") or 1))
-            next_vid = f"spv_{existing_rev + 1}_{uuid.uuid4().hex[:6]}"
-        else:
-            next_vid = f"spv_1_{uuid.uuid4().hex[:6]}"
+        # Staging may outlive a concurrent edit. Hold the store's re-entrant
+        # cross-process lock from final CAS through publication and ledger commit.
+        with _file_lock(store.path):
+            current = store.get_asset(final_asset_id)
+            if current is not None and current.get("projectId") != pid:
+                raise PermissionError("资产不属于当前工程。")
+            if is_update:
+                if not current or current.get("versionId") != req_exp_vid:
+                    raise ValueError("资产版本冲突，请重新读取后再迭代。")
+            elif current is not None:
+                raise ValueError("资产版本冲突，资产已存在。")
+            # 6. Publish to export_dir + immutable snapshot_dir
+            if is_update:
+                existing_rev = max(1, int(current.get("revision") or 1))
+                next_vid = f"spv_{existing_rev + 1}_{uuid.uuid4().hex[:6]}"
+            else:
+                next_vid = f"spv_1_{uuid.uuid4().hex[:6]}"
 
-        snap_dir = asset_dir / next_vid
-        snap_dir_rel = snap_dir.relative_to(proj_root).as_posix()
+            snap_dir = asset_dir / next_vid
+            snap_dir_rel = snap_dir.relative_to(proj_root).as_posix()
 
-        manifest = _publish_staged_files(
-            project_root=proj_root,
-            tmp_dir=tmp_dir,
-            export_dir=export_dir_abs,
-            snapshot_dir=snap_dir,
-        )
-
-        atlas_rel = f"{export_dir_rel}/sheet.png"
-        output_paths = {
-            "atlasPath": atlas_rel,
-            "animationJsonPath": anim_rel,
-            "framePaths": frame_rels,
-            "pngPaths": frame_rels,
-            "metadataPaths": meta_paths,
-        }
-        spec_meta = {
-            "title": eff_title,
-            "sourcePath": src_rel,
-            "cols": eff_cols,
-            "rows": eff_rows,
-            "removeBackground": bool(remove_background),
-            "bgTolerance": eff_tol,
-            "maxColors": eff_max_colors,
-            "anchor": eff_anchor,
-            "targetSize": list(cell_size),
-            "fps": eff_fps,
-            "frameCount": len(processed),
-        }
-
-        if is_update:
-            upd = store.update_asset_version(
-                final_asset_id,
-                expected_version_id=req_exp_vid,
-                project_id=pid,
-                title=eff_title,
-                spec=spec_meta,
-                export_dir=export_dir_rel,
-                output_paths=output_paths,
-                preview_path=atlas_rel,
-                generated_artifacts=manifest,
-                snapshot_dir=snap_dir_rel,
-                qa_summary=qa_rep,
-                version_id=next_vid,
+            manifest = _publish_staged_files(
+                project_root=proj_root,
+                tmp_dir=tmp_dir,
+                export_dir=export_dir_abs,
+                snapshot_dir=snap_dir,
             )
-            if not upd.get("ok"):
-                raise ValueError(str(upd.get("message") or "更新 2D 资产版本失败。"))
-            final_version_id = str(upd["versionId"])
-            final_revision = int(upd["revision"])
-        else:
-            rec = store.create_asset(
-                project_id=pid,
-                kind="sheet",
-                title=eff_title,
-                spec=spec_meta,
-                export_dir=export_dir_rel,
-                output_paths=output_paths,
-                preview_path=atlas_rel,
-                generated_artifacts=manifest,
-                snapshot_dir=snap_dir_rel,
-                qa_summary=qa_rep,
-                asset_id=final_asset_id,
-                version_id=next_vid,
-            )
-            final_version_id = str(rec["versionId"])
-            final_revision = int(rec["revision"])
+
+            atlas_rel = f"{export_dir_rel}/sheet.png"
+            output_paths = {
+                "atlasPath": atlas_rel,
+                "animationJsonPath": anim_rel,
+                "framePaths": frame_rels,
+                "pngPaths": frame_rels,
+                "metadataPaths": meta_paths,
+            }
+            spec_meta = {
+                "title": eff_title,
+                "sourcePath": src_rel,
+                "cols": eff_cols,
+                "rows": eff_rows,
+                "removeBackground": bool(remove_background),
+                "bgTolerance": eff_tol,
+                "maxColors": eff_max_colors,
+                "anchor": eff_anchor,
+                "targetSize": list(cell_size),
+                "fps": eff_fps,
+                "frameCount": len(processed),
+            }
+
+            if is_update:
+                upd = store.update_asset_version(
+                    final_asset_id,
+                    expected_version_id=req_exp_vid,
+                    project_id=pid,
+                    title=eff_title,
+                    spec=spec_meta,
+                    export_dir=export_dir_rel,
+                    output_paths=output_paths,
+                    preview_path=atlas_rel,
+                    generated_artifacts=manifest,
+                    snapshot_dir=snap_dir_rel,
+                    qa_summary=qa_rep,
+                    version_id=next_vid,
+                )
+                if not upd.get("ok"):
+                    raise ValueError(str(upd.get("message") or "更新 2D 资产版本失败。"))
+                final_version_id = str(upd["versionId"])
+                final_revision = int(upd["revision"])
+            else:
+                rec = store.create_asset(
+                    project_id=pid,
+                    kind="sheet",
+                    title=eff_title,
+                    spec=spec_meta,
+                    export_dir=export_dir_rel,
+                    output_paths=output_paths,
+                    preview_path=atlas_rel,
+                    generated_artifacts=manifest,
+                    snapshot_dir=snap_dir_rel,
+                    qa_summary=qa_rep,
+                    asset_id=final_asset_id,
+                    version_id=next_vid,
+                )
+                final_version_id = str(rec["versionId"])
+                final_revision = int(rec["revision"])
 
         return {
             "ok": True,

@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 import os
+import time
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
 
 from gas.agent.runtime import delivery, loop, tools as rtools
 from gas.agent.runtime.project import invoke as project_invoke
+from gas.engines.web import preview
 from gas.engines.web.preview import (
     WebPreviewManager,
     _normalize_cdp_key,
@@ -228,8 +231,53 @@ class TestWave141LoopCompactionLedgerAndDelivery(unittest.TestCase):
         self.assertEqual(_normalize_cdp_key("ArrowRight"), ("ArrowRight", "ArrowRight", 39))
 
 
+class _VirtualClockCDP(preview._MinimalCDPClient):
+    """Run the original sampling windows on Chromium's virtual clock."""
+
+    def call(self, method, params=None, timeout=10.0):
+        start = len(self.events)
+        response = super().call(method, params, timeout)
+        if method == "Page.navigate":
+            # Reloading the passive control starts with virtual time paused.
+            # Its next sampling window must run before the load event can fire.
+            self._navigation = start
+            if not getattr(self, "_clock_active", False):
+                self._wait_event("Page.loadEventFired", start)
+                self._navigation = None
+        return response
+
+    def _wait_event(self, name, start):
+        deadline = time.monotonic() + 2
+        while not any(e["method"] == name for e in self.events[start:]):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Chromium did not signal {name}: {[e['method'] for e in self.events[start:start+20]]}")
+            super().call("Runtime.evaluate", {"expression": "0"}, timeout=2)
+
+    def drain_events(self, duration=0.25):
+        self._clock_active = True
+        start = len(self.events)
+        reply = self.call("Emulation.setVirtualTimePolicy", {
+            "policy": "pauseIfNetworkFetchesPending", "budget": duration * 1000,
+        })
+        if "error" in reply:
+            raise RuntimeError(str(reply["error"]))
+        self._wait_event("Emulation.virtualTimeBudgetExpired", start)
+        if self._navigation is not None:
+            self._wait_event("Page.loadEventFired", self._navigation)
+            self._navigation = None
+
+
 class TestWave141RealBrowserCausalVerifier(unittest.TestCase):
     """Real headless Chromium verification covering A1, A2, A3, A4 and C1 bridge metadata."""
+
+    def setUp(self):
+        self.enterContext(patch.object(preview, "_MinimalCDPClient", _VirtualClockCDP))
+        if not os.environ.get("GAMECRAFT_BROWSER_BIN"):
+            # Prefer a local headless build over interactive Chrome's startup UI.
+            cache = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or Path.home() / "Library/Caches/ms-playwright")
+            shells = sorted(cache.glob("chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell"))
+            if shells:
+                self.enterContext(patch.dict(os.environ, GAMECRAFT_BROWSER_BIN=str(shells[-1])))
 
     def test_space_key_protocol_and_accounting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

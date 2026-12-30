@@ -34,7 +34,8 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
         self.assertTrue(m_off["ok"])
         self.assertEqual(m_off["engine"], "roblox")
         self.assertFalse(m_off["connected"])
-        self.assertEqual(m_off["availableSkills"], 51)
+        self.assertEqual(m_off["availableSkills"], 54)
+        self.assertEqual(sum(m_off["skillClusters"].values()), 54)
         self.assertEqual(m_off["engineCapabilities"]["vfx_socket_attach"]["status"], "requires_studio_connection")
         self.assertTrue(any(t["name"] == "vfx_workbench_action" for t in m_off["matched"]["tools"]))
 
@@ -83,7 +84,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
             self.assertEqual(r_ok.status_code, 200)
             body = r_ok.json()
             self.assertTrue(body["ok"])
-            self.assertEqual(body["availableSkills"], 51)
+            self.assertEqual(body["availableSkills"], 54)
             self.assertIn("vehicles_mechs", [s["id"] for s in body["matched"]["skills"]])
 
     def test_mcp_gateway_new_ai_native_tools_and_permission_gating(self) -> None:
@@ -141,7 +142,7 @@ class TestPhase2CapabilityDiscoveryAndMcp(unittest.TestCase):
             )
             self.assertFalse(r_cap.json()["result"]["isError"])
             cap_data = json.loads(r_cap.json()["result"]["content"][0]["text"])
-            self.assertEqual(cap_data["availableSkills"], 51)
+            self.assertEqual(cap_data["availableSkills"], 54)
 
             r_sk = client.post(
                 ep,

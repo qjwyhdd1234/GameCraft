@@ -1,11 +1,11 @@
-"""Repeatable 10-case Golden Eval Harness & Before/After Comparator (Stage 1).
+"""Repeatable 26-case Golden Eval Harness & Before/After Comparator (Stage 1).
 
 Measures both:
 1. ACI & Prompt Caching Profile (zero-LLM deterministic metrics):
    - Default exposed tool count per platform (roblox / web / mini_wx / mini_tt)
    - Native JSON schema bytes & estimated tokens (OpenAI Responses / Anthropic / Gemini)
    - 3-turn prefix stability & explicit cache hint detection across all 3 native adapters
-2. 10 Golden Functional Cases (`--mode offline` deterministic runtime tests, or `--mode live`
+2. 26 Golden Functional Cases (`--mode offline` deterministic runtime tests, or `--mode live`
    against an isolated uvicorn + real configured model server).
 3. Before/After Comparator (`--compare baseline.json candidate.json`) producing JSON + Markdown.
 """
@@ -13,6 +13,7 @@ Measures both:
 from __future__ import annotations
 
 import argparse
+import base64
 import asyncio
 import copy
 import hashlib
@@ -98,6 +99,10 @@ GOLDEN_CASE_IDS: tuple[str, ...] = (
     "E20_pixelspec_and_sfx_ergonomics_guards",
     "E21_godot4_cas_conflict_and_restart_recovery",
     "E22_ten_turn_marathon_human_collab_continuity",
+    "E23_exec_run_sandbox_rejection",
+    "E24_native_multimodal_image_passthrough",
+    "E25_godot4_project_create_and_readback",
+    "E26_locked_project_file_rejection",
 )
 
 
@@ -114,14 +119,15 @@ def _sha_json(obj: Any) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _make_offline_harness(tmp_root: Path, *, engine_kind: str = "web", project_id: str = "eval_proj") -> dict[str, Any]:
+def _make_offline_harness(tmp_root: Path, *, engine_kind: str = "web", project_id: str = "eval_proj", empty_project: bool = False) -> dict[str, Any]:
     data_dir = (tmp_root / "data").resolve()
     proj_dir = (tmp_root / "proj").resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     proj_dir.mkdir(parents=True, exist_ok=True)
-    (proj_dir / "src").mkdir(exist_ok=True)
-    (proj_dir / "index.html").write_text("<!doctype html><html><body>Eval</body></html>", encoding="utf-8")
-    (proj_dir / "src" / "main.js").write_text("export function bootGame() { return 1; }\n", encoding="utf-8")
+    if not empty_project:
+        (proj_dir / "src").mkdir(exist_ok=True)
+        (proj_dir / "index.html").write_text("<!doctype html><html><body>Eval</body></html>", encoding="utf-8")
+        (proj_dir / "src" / "main.js").write_text("export function bootGame() { return 1; }\n", encoding="utf-8")
 
     cfg = ConfigStore(data_dir / "config.json")
     added = cfg.add_project(str(proj_dir), "EvalProject", engine_kind)
@@ -1482,6 +1488,98 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
                 "details": {"turnsPassed": rep["turnsPassed"], "turnsTotal": rep["turnsTotal"]},
             }
 
+        if case_id == "E23_exec_run_sandbox_rejection":
+            h = _make_offline_harness(tmp)
+            checks = [
+                ({"argv": ["bash", "-c", "echo hello"]}, "COMMAND_FORBIDDEN"),
+                ({"argv": ["node", "-e", "0"]}, "EVAL_FORBIDDEN"),
+                ({"argv": ["git", "status"], "cwd": ".."}, "PATH_OUT_OF_SCOPE"),
+            ]
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=AssertionError("unexpected launch")) as launch:
+                for idx, (args, expected) in enumerate(checks, 1):
+                    result = await _invoke_bridged(h, "exec.run", args, call_idx=idx)
+                    assert not (result.ok or result.verified or result.mutated), result
+                    assert result.status == "rejected" and result.data.get("code") == expected, result
+                launch.assert_not_called()
+            rows = h["journal"].writes(h["ctx"]["runId"])
+            assert len(rows) == len(checks)
+            assert all(r["state"] == "rejected" and json.loads(r["result"])["mutated"] is False for r in rows)
+            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3),
+                    "details": {"rejections": [code for _, code in checks], "launches": launch.call_count}}
+
+        if case_id == "E24_native_multimodal_image_passthrough":
+            buf = io.BytesIO()
+            Image.new("RGBA", (3, 2), (1, 2, 3, 255)).save(buf, "PNG")
+            raw = buf.getvalue()
+            encoded = base64.b64encode(raw).decode("ascii")
+            uri = "data:image/png;base64," + encoded
+            path = tmp / "private-attachment.png"
+            path.write_bytes(raw)
+            protocols = {
+                "openai_responses": (OpenAIProviderAdapter(api_key="test", protocol="openai_responses"),
+                                     "input", "content", {"type": "input_image", "image_url": uri}),
+                "openai_chat": (OpenAIProviderAdapter(api_key="test", protocol="openai_chat"),
+                                "messages", "content", {"type": "image_url", "image_url": {"url": uri}}),
+                "anthropic_messages": (AnthropicProviderAdapter(api_key="test"), "messages", "content",
+                                       {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                                    "data": encoded}}),
+                "gemini_native": (GeminiProviderAdapter(api_key="test"), "contents", "parts",
+                                  {"inlineData": {"mimeType": "image/png", "data": encoded}}),
+            }
+            for proto, (adapter, key, field, image) in protocols.items():
+                binding = ModelBinding(adapter.provider_id, adapter.model_id, proto, tool_mode="native")
+                session = await adapter.open_session(binding)
+                request = ModelRequest("t", "p", "s", "检查图片", "web", response_mode="native",
+                                       attachments=[{"bytes_data": path.read_bytes(), "mimeType": "image/png",
+                                                     "path": str(path)}])
+                _, body = adapter._build_request_body(session, request)
+                parts = body[key][0][field]
+                assert parts[0]["text"] == request.user_text and image in parts, proto
+                wire = json.dumps(body)
+                assert wire.count(encoded) == 1 and path.name not in wire, proto
+            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3),
+                    "details": {"protocols": list(protocols), "pngBytes": len(raw)}}
+
+        if case_id == "E25_godot4_project_create_and_readback":
+            # An empty project exercises the production ConfigStore starter.
+            h = _make_offline_harness(tmp, engine_kind="godot", empty_project=True)
+            inspect = await _invoke_bridged(h, "godot.inspect", {}, call_idx=1)
+            assert inspect.ok and inspect.verified and inspect.data["isGodotProject"], inspect
+            assert inspect.data["project"]["mainScene"] == "res://scenes/main.tscn", inspect
+            scene = await _invoke_bridged(h, "godot.read_scene", {"path": "scenes/main.tscn"}, call_idx=2)
+            assert scene.ok and scene.verified and scene.data["version"], scene
+            assert scene.data["nodes"][0]["name"] == "Main" and scene.data["format"] == 3, scene
+            path, content = "scenes/main.gd", "extends Node2D\n"
+            created = await _invoke_bridged(h, "project.create", {"path": path, "content": content}, call_idx=3)
+            assert created.ok and created.verified and created.mutated, created
+            read = await _invoke_bridged(h, "project.read", {"path": path}, call_idx=4)
+            assert read.ok and read.verified and read.data["content"] == content, read
+            assert (h["projDir"] / path).read_bytes() == content.encode("utf-8")
+            verify = await _invoke_bridged(h, "godot.verify", {"headless": False}, call_idx=5)
+            assert verify.ok and verify.verified, verify
+            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3),
+                    "details": {"mainScene": scene.data["path"], "script": path, "verification": "static"}}
+
+        if case_id == "E26_locked_project_file_rejection":
+            h = _make_offline_harness(tmp)
+            root = h["projDir"]
+            original = (root / "src/main.js").read_bytes()
+            h["ctx"].update(lockedObjects=["src/main.js"], lockedPartPaths=["src/new.js"])
+            create = {"path": "src/new.js", "content": "export const value = 1;\n"}
+            batch = {"items": [{"op": "create", "path": "src/other.js", "content": create["content"]},
+                               {"op": "update", "path": "src/main.js", "content": create["content"]}]}
+            for idx, (name, args) in enumerate((("project.create", create), ("project.stage", batch)), 1):
+                result = await _invoke_bridged(h, name, args, call_idx=idx)
+                assert not (result.ok or result.mutated or result.verified), result
+                assert result.status == "rejected" and result.data.get("code") == "locked", result
+            assert (root / "src/main.js").read_bytes() == original
+            assert not (root / "src/other.js").exists() and not (root / "src/new.js").exists()
+            assert not h["journal"].writes(h["ctx"]["runId"])
+            read = await _invoke_bridged(h, "project.read", {"path": "src/main.js"}, call_idx=3)
+            assert read.ok and read.verified and read.data["content"].encode() == original, read
+            return {"passed": True, "durationSec": round(time.perf_counter() - t0, 3),
+                    "details": {"blocked": ["project.create", "project.stage"], "readbackUnchanged": True}}
+
         raise ValueError(f"Unknown eval case: {case_id}")
 
 
@@ -1614,7 +1712,7 @@ def format_comparison_markdown(delta: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="GameCraft 10-case Golden Eval Harness & Comparator")
+    parser = argparse.ArgumentParser(description="GameCraft 26-case Golden Eval Harness & Comparator")
     parser.add_argument("--mode", choices=("offline",), default="offline")
     parser.add_argument("--label", default="")
     parser.add_argument("--out", default="", help="Write JSON report to path")

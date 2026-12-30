@@ -982,41 +982,41 @@ class StudioBridge:
         return decoded
 
 
+def decode_bridge_payload(value: Any, *, depth: int = 0) -> Any:
+    """Peel bounded Studio text envelopes without masking an outer failure."""
+    if depth >= 6:
+        return value
+    if isinstance(value, dict):
+        if value.get("ok") is False or value.get("isError") is True:
+            return value
+        for key in ("result", "output", "return_value", "stdout"):
+            inner = value.get(key)
+            if isinstance(inner, str):
+                decoded = decode_bridge_payload(inner, depth=depth + 1)
+                if isinstance(decoded, (dict, list)):
+                    return decoded
+        return value
+    if not isinstance(value, str):
+        return value
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        # A log can contain more than one marker. Prefer the last valid block.
+        for block in reversed(value.split("@@GAS_JSON@@")[1:]):
+            body, end, _ = block.partition("@@END_GAS_JSON@@")
+            if end:
+                try:
+                    return json.loads(body)
+                except ValueError:
+                    continue
+        return value
+    if isinstance(parsed, str) and "@@GAS_JSON@@" not in parsed:
+        return parsed
+    return decode_bridge_payload(parsed, depth=depth + 1)
+
+
 def decode_text_result(result: Any) -> Any:
     """Decode StudioMCP CallToolResult text blocks into JSON or string."""
     texts = [c.text for c in getattr(result, "content", ()) if isinstance(c, TextContent)]
     joined = "\n".join(texts).strip()
-    if not joined:
-        return None
-    try:
-        parsed = json.loads(joined)
-        # StudioMCP execute_luau sometimes wraps return string inside {"output": "..."} or {"result": "..."}
-        if isinstance(parsed, dict):
-            # Preserve explicit outer error envelopes instead of unwrapping an inner {"ok": true}
-            if parsed.get("ok") is False or parsed.get("isError") is True:
-                return parsed
-            for key in ("result", "output", "return_value"):
-                val = parsed.get(key)
-                if isinstance(val, str) and val.strip().startswith(("{", "[")):
-                    try:
-                        return json.loads(val)
-                    except ValueError:
-                        pass
-        return parsed
-    except ValueError:
-        # Handle trailing/leading log lines or multiple JSON markers non-greedily (prefer last valid marker block).
-        if "@@GAS_JSON@@" in joined and "@@END_GAS_JSON@@" in joined:
-            search_end = len(joined)
-            while True:
-                start_tag = joined.rfind("@@GAS_JSON@@", 0, search_end)
-                if start_tag == -1:
-                    break
-                start = start_tag + len("@@GAS_JSON@@")
-                end = joined.find("@@END_GAS_JSON@@", start)
-                if end != -1:
-                    try:
-                        return json.loads(joined[start:end].strip())
-                    except ValueError:
-                        pass
-                search_end = start_tag
-        return joined
+    return decode_bridge_payload(joined) if joined else None

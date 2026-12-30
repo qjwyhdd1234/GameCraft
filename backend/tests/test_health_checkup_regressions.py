@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -11,7 +10,6 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from gas.agent.micro_ops import _build_micro_op_luau, execute_direct_studio_micro_op
 from gas.agent.models import AnthropicAPIAdapter
 from gas.agent.rules import RulesStore
 from gas.config import ConfigStore
@@ -65,33 +63,24 @@ class _FakeAsyncClient:
 
 
 class HealthCheckupRegressionTests(unittest.TestCase):
-    def test_micro_ops_calls_execute_luau_and_escapes_long_brackets(self):
-        spec = {
-            "op": "delete",
-            "targets": ["Workspace.Box[==[Tricky]==].Part"],
-            "label": "删除 1 个目标",
-        }
-        luau = _build_micro_op_luau(spec)
-        # Must NOT collide with [==[ or ]==] inside payload
-        self.assertIn("[===[", luau)
-        self.assertIn("]===]", luau)
+    def test_read_only_studio_rejection_and_long_brackets(self):
+        # The retired direct entrypoint's zero-write assertion now exercises
+        # the live authorization boundary before a Studio script can run.
+        from types import SimpleNamespace
+        from gas.agent.runtime.provider_contracts import ToolCallEnvelope
+        from gas.agent.runtime.tool_bridge import ToolBridge
 
-        bridge = _FakeStudioBridge(
-            json.dumps(
-                {
-                    "ok": True,
-                    "op": "delete",
-                    "results": [{"path": spec["targets"][0], "name": "Part", "ok": True, "action": "deleted"}],
-                    "error": "",
-                }
-            )
-        )
-        # Legacy direct micro-op entrypoint must remain disabled with zero Studio writes
-        with self.assertRaisesRegex(RuntimeError, "旧执行入口已停用"):
-            asyncio.run(execute_direct_studio_micro_op(bridge, spec))  # type: ignore[arg-type]
+        target = "Workspace.Box[==[Tricky]==].Part"
+        bridge = _FakeStudioBridge({})
+        ctx = dict(projectId="p", sessionId="s", scopeEpoch="1", engineKind="roblox",
+                   mode="ask", allowStudio=True, studioId="sid_1")
+        call = ToolCallEnvelope("c", None, "scene.patch", {"changes": [{"id": target}]}, "p", "s", "1")
+        result = asyncio.run(ToolBridge().execute(SimpleNamespace(studio_bridge=bridge), ctx, call))
+        self.assertFalse(result.ok or result.mutated)
+        self.assertEqual(result.status, "rejected")
         self.assertFalse(bridge.called_execute_luau)
 
-        # Current runtime scene bridge also escapes long brackets safely via _luau_long_quote
+        # Check long-bracket escaping at the actual script dispatch boundary.
         from gas.agent.runtime.scene import _execute as scene_execute
 
         captured_scripts: list[str] = []
@@ -102,7 +91,7 @@ class HealthCheckupRegressionTests(unittest.TestCase):
                 return {"ok": True, "request": "mismatch"}
 
         with self.assertRaises(ValueError):
-            asyncio.run(scene_execute(_CapturingBridge(), "sid_1", {"op": "bind", "note": spec["targets"][0]}))
+            asyncio.run(scene_execute(_CapturingBridge(), "sid_1", {"op": "bind", "note": target}))
         self.assertEqual(len(captured_scripts), 1)
         self.assertIn("[===[", captured_scripts[0])
         self.assertIn("]===]", captured_scripts[0])

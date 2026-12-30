@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ._io import atomic_write_json
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -118,12 +120,7 @@ class CreationFlowManager:
         }
 
     def _save(self) -> None:
-        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(self._state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp.replace(self.state_path)
+        atomic_write_json(self.state_path, self._state)
         self._state_sig = self._file_sig()
 
     def mark_instances_status(

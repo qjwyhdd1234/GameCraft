@@ -18,7 +18,7 @@ class TestGoldenEvalHarness(unittest.TestCase):
     def test_offline_golden_cases_all_pass(self) -> None:
         report = run_offline_golden_suite(label="test_baseline")
         expected_total = len(GOLDEN_CASE_IDS)
-        self.assertEqual(expected_total, 22)
+        self.assertEqual(expected_total, 26)
         for must_have in (
             "E15_creative_question_card_dual_mode",
             "E16_stage2_to_4_vertical_closure",
@@ -28,6 +28,10 @@ class TestGoldenEvalHarness(unittest.TestCase):
             "E20_pixelspec_and_sfx_ergonomics_guards",
             "E21_godot4_cas_conflict_and_restart_recovery",
             "E22_ten_turn_marathon_human_collab_continuity",
+            "E23_exec_run_sandbox_rejection",
+            "E24_native_multimodal_image_passthrough",
+            "E25_godot4_project_create_and_readback",
+            "E26_locked_project_file_rejection",
         ):
             self.assertIn(must_have, GOLDEN_CASE_IDS)
         self.assertEqual(report["summary"]["total"], expected_total)

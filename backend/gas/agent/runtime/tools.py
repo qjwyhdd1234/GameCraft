@@ -356,7 +356,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
                         }
                     )
                 continue
-            if ro and name not in READS:
+            if ro and name not in BATCH_READS:
                 if include_unavailable:
                     entries.append(
                         {
