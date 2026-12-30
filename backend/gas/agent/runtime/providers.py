@@ -22,6 +22,41 @@ from .turn_transport import TurnTransport
 CLI_IDLE_SEC = 360
 
 
+async def _request_with_cancel(cancel_event, call, *args, **kwargs):
+    if cancel_event is None:
+        return await call(*args, **kwargs)
+
+    async def dispatch():
+        # A stop may have been queued during checkout or while scheduling this task.
+        if cancel_event.is_set():
+            raise asyncio.CancelledError("cancelled before model request")
+        return await call(*args, **kwargs)
+
+    async def wait_for_cancel():
+        if inspect.iscoroutinefunction(getattr(cancel_event, "wait", None)):
+            await cancel_event.wait()
+        else:
+            # A synchronous Event.wait() would block the entire event loop.
+            while not cancel_event.is_set():
+                await asyncio.sleep(0.05)
+
+    request = asyncio.create_task(dispatch())
+    stop = asyncio.create_task(wait_for_cancel())
+    try:
+        done, _ = await asyncio.wait((request, stop), return_when=asyncio.FIRST_COMPLETED)
+        if stop in done or cancel_event.is_set():
+            if stop in done:
+                stop.result()
+            raise asyncio.CancelledError("cancelled during model request")
+        return request.result()
+    finally:
+        # Keep the workspace and image snapshots alive until the adapter unwinds.
+        for task in (request, stop):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(request, stop, return_exceptions=True)
+
+
 def _supports_kwarg(fn, name: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -590,7 +625,9 @@ class Provider:
                                  else TurnDirectory(prefix="gc-plan-"))
                     previous = transport.last_decision if transport else ""
                     with workspace as folder:
-                        r = await m.run_local_cli_turn(
+                        r = await _request_with_cancel(
+                            cancel_event,
+                            m.run_local_cli_turn,
                             b.provider,
                             system + "\n" + prompt,
                             Path(folder),
@@ -674,7 +711,7 @@ class Provider:
                 # Each HTTP adapter already bounds connection, write and read inactivity.
                 if self._turn:
                     self._turn.stats["sentChars"] += len(system) + len(prompt)
-                res = await self._api(system, prompt, send_images)
+                res = await _request_with_cancel(cancel_event, self._api, system, prompt, send_images)
                 if self._turn:
                     req_measurement["outboundPrefixMatchRatio"] = self.transport_stats.get("outboundPrefixMatchRatio")
                     self._turn.stats["httpClientReuses"] += int(bool(res.get("http_client_reused")))

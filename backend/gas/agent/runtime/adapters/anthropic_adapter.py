@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected
-from ..turn_context import native_body, native_request
-from ..contracts import encode
+from .request_state import PreparedHistory, RequestRejected, build_native_body, record_image_dispatch
+from ..turn_context import native_request
+from ...models import TOOL_ARG_PARSE_ERROR_KEY, parse_tool_arguments_json, resolve_api_effort
 
 from .. import native_tool_schema as schema
 
 import asyncio
 import json
+import re
 import uuid
 from typing import Any, AsyncIterator
 
@@ -45,14 +46,26 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code in (429, 500, 502, 503, 504, 529)
 
 
-def _safe_json_loads(raw: str) -> dict[str, Any]:
-    if not raw or not raw.strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    except Exception:
-        return {}
+def _configure_thinking(body, effort):
+    model = body["model"].lower().rsplit("/", 1)[-1]
+    if not effort or not model.startswith(("claude-opus-", "claude-sonnet-")):
+        return False
+    adaptive = re.match(r"claude-(?:opus|sonnet)-(?:4[-.][6-9]|5)(?:-|$)", model)
+    if adaptive:
+        if effort == "max" and "opus" not in model:
+            return False
+        body["thinking"] = {"type": "adaptive"}
+        body["output_config"] = {"effort": effort}
+        return True
+    # Earlier extended-thinking models require a budget below max_tokens.
+    budget = {"low": 1024, "medium": 2048, "high": 4096}.get(effort)
+    if not budget or body["max_tokens"] <= 1024:
+        return False
+    available = max(1024, body["max_tokens"] - 1024)
+    body["thinking"] = {"type": "enabled", "budget_tokens": min(budget, available)}
+    if model.startswith(("claude-opus-4-5", "claude-opus-4.5")):
+        body["output_config"] = {"effort": effort}
+    return True
 
 
 def _strip_message_cache_control(msg: dict[str, Any]) -> dict[str, Any]:
@@ -298,6 +311,10 @@ class AnthropicProviderAdapter:
             "messages": list(st["messages"]),
             "stream": True,
         }
+        effort = resolve_api_effort(self.provider_id, body["model"], request.effort or session.binding.effort,
+                                    protocol="anthropic")
+        if _configure_thinking(body, effort):
+            request.wire_metrics["effectiveEffort"] = effort
         proj = request.context_projection if isinstance(request.context_projection, dict) else {}
         context = schema.native_context(proj)
         if context:
@@ -307,7 +324,8 @@ class AnthropicProviderAdapter:
             declared = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
             body["tools"] = [*declared[:-1], {**declared[-1], "cache_control": {"type": "ephemeral"}}]
         base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
-        fitted = native_body(body, st, request, "anthropic", breakpoint=_apply_rolling_cache_breakpoint)
+        fitted = build_native_body(self, session.binding, body, st, request, "anthropic",
+                                   breakpoint=_apply_rolling_cache_breakpoint)
         request.wire_metrics["cacheBreakpoints"] = _count_cache_control_blocks(fitted)
         return f"{base}/messages", fitted
 
@@ -375,6 +393,7 @@ class AnthropicProviderAdapter:
                     return
                 try:
                     async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        record_image_dispatch(request)
                         if resp.status_code >= 400:
                             err_bytes = await resp.aread()
                             err_text = err_bytes.decode("utf-8", errors="replace")[:400]
@@ -440,8 +459,11 @@ class AnthropicProviderAdapter:
                                         "id": str(cb.get("id") or f"toolu_{uuid.uuid4().hex[:8]}"),
                                         "name": str(cb.get("name") or ""),
                                         "input_json": "",
-                                        "input": cb.get("input") if isinstance(cb.get("input"), dict) else {},
+                                        "input": cb.get("input", {}),
                                     }
+                                elif btype in ("thinking", "redacted_thinking"):
+                                    # Signed blocks belong to private replay, never to text deltas.
+                                    active_blocks[idx] = dict(cb)
                                 elif btype == "text":
                                     init_txt = str(cb.get("text") or "")
                                     active_blocks[idx] = {"type": "text", "text": init_txt}
@@ -458,10 +480,18 @@ class AnthropicProviderAdapter:
                                         active_blocks[idx]["text"] += txt
                                         emitted_output = True
                                         yield make_text_delta(turn_id=tid, session_id=sid, text=txt, seq=_next_seq())
+                                elif dtype in ("thinking_delta", "signature_delta"):
+                                    block = active_blocks.get(idx)
+                                    field = "signature" if dtype == "signature_delta" else "thinking"
+                                    if block and block["type"] == "thinking" and isinstance(delta.get(field), str):
+                                        block[field] = str(block.get(field) or "") + delta[field]
                                 elif dtype == "input_json_delta":
-                                    part_json = str(delta.get("partial_json") or "")
+                                    part_json = delta.get("partial_json")
                                     if idx in active_blocks and active_blocks[idx]["type"] == "tool_use":
-                                        active_blocks[idx]["input_json"] += part_json
+                                        if isinstance(part_json, str):
+                                            active_blocks[idx]["input_json"] += part_json
+                                        else:
+                                            active_blocks[idx]["invalid_delta"] = True
                             elif etype == "content_block_stop":
                                 idx = int(chunk.get("index") or 0)
                                 blk = active_blocks.pop(idx, None)
@@ -469,12 +499,13 @@ class AnthropicProviderAdapter:
                                     continue
                                 if blk["type"] == "text":
                                     assistant_content.append({"type": "text", "text": blk["text"]})
+                                elif blk["type"] in ("thinking", "redacted_thinking"):
+                                    assistant_content.append(blk)
                                 elif blk["type"] == "tool_use":
-                                    parsed_args = (
-                                        _safe_json_loads(blk["input_json"])
-                                        if blk["input_json"].strip()
-                                        else dict(blk["input"])
-                                    )
+                                    if blk.get("invalid_delta") or not isinstance(blk["input"], dict):
+                                        parsed_args = {TOOL_ARG_PARSE_ERROR_KEY: "Expected tool_use.input object and JSON deltas"}
+                                    else:
+                                        parsed_args = parse_tool_arguments_json(blk["input_json"] or blk["input"])
                                     assistant_content.append(
                                         {
                                             "type": "tool_use",
@@ -506,7 +537,8 @@ class AnthropicProviderAdapter:
                                 return
 
                         if active_blocks or not any(
-                            b["type"] == "tool_use" or b["text"].strip() for b in assistant_content
+                            b["type"] == "tool_use" or (b["type"] == "text" and b["text"].strip())
+                            for b in assistant_content
                         ):
                             raise RequestRejected("Anthropic 返回空流或未闭合的内容块，保留上一份历史。")
                         st["messages"].append({"role": "assistant", "content": assistant_content})
@@ -525,7 +557,8 @@ class AnthropicProviderAdapter:
                         session.touch()
                         return
                 except httpx.TimeoutException as exc:
-                    if attempt < self._max_retries and not emitted_output:
+                    if (isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                            and attempt < self._max_retries and not emitted_output):
                         attempt += 1
                         await asyncio.sleep(self._backoff_base * (2 ** (attempt - 1)))
                         continue

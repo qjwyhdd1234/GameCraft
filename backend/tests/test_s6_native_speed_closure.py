@@ -68,7 +68,10 @@ class Stage6(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"], result.get("error"))
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
-        parts = sent[1]["contents"][-3]["parts"]
+        self.assertEqual(sent[1]["contents"][-2]["role"], "model")
+        self.assertEqual(sent[1]["contents"][-1]["role"], "user")
+        self.assertIn("functionResponse", sent[1]["contents"][-1]["parts"][0])
+        parts = sent[1]["contents"][-2]["parts"]
         self.assertEqual([p.get("thoughtSignature") for p in parts], ["sig1","sig2","sig3","sig4"])
         self.assertNotIn("PRIVATE", str(events))
         self.assertNotIn("sig1", str(events))

@@ -11,9 +11,11 @@ import secrets
 import sys
 import threading
 import tempfile
+import time
 from typing import Any
 import urllib.parse
 import uuid
+import weakref
 
 from .data_paths import configured_data_dir, desktop_data_dir as _desktop_data_dir
 
@@ -508,75 +510,145 @@ def _init_godot_starter_skeleton(root: Path, project_name: str) -> None:
     )
 
 
+_PATH_LOCKS: weakref.WeakValueDictionary[Path, threading.RLock] = weakref.WeakValueDictionary()
+_PATH_LOCK_GUARD = threading.Lock()
+
+
+def _path_lock(path: Path) -> threading.RLock:
+    """Share a process-local lock across store instances while the path is in use."""
+    key = path.resolve()
+    with _PATH_LOCK_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with _path_lock(target):
+        tmp = tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".tmp", delete=False)
+        try:
+            with tmp:
+                if os.name == "posix":
+                    os.fchmod(tmp.fileno(), 0o600)
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            for attempt in range(5):
+                try:
+                    os.replace(tmp.name, target)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.01 * (2 ** attempt))
+        except BaseException:
+            try:
+                Path(tmp.name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        # Persist the rename where directory fsync is supported.
+        if os.name == "posix":
+            try:
+                directory = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            except OSError:
+                pass
+
+
+def _parse_config_object(text: str | bytes) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(text.decode("utf-8-sig") if isinstance(text, bytes) else text)
+    except (ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _read_config_object(path: Path) -> dict[str, Any] | None:
+    """Caller holds the path lock. Only a missing or backed-up file can be reset."""
+    try:
+        raw = _parse_config_object(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        raise
+    except UnicodeDecodeError:
+        raw = None
+    if raw is not None:
+        return raw
+
+    # Recheck the exact bytes being backed up in case another process repaired
+    # the file between reads. Never replace the original if backup fails.
+    payload = path.read_bytes()
+    recovered = _parse_config_object(payload)
+    if recovered is not None:
+        return recovered
+    stamp = time.time_ns()
+    backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+    while backup.exists():
+        stamp += 1
+        backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+    _atomic_write_bytes(backup, payload)
+    return None
+
+
 class ConfigStore:
     """Thread-safe JSON configuration file store."""
 
     def __init__(self, path: Path | None = None):
         self.path = path or CONFIG_PATH
         self.map_director_path = self.path.parent / "map_director.json"
-        self._lock = threading.RLock()
+        self._lock = _path_lock(self.path)
+        self._map_lock = _path_lock(self.map_director_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
     def _atomic_write_json(self, target: Path, payload: dict[str, Any]) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:6]}.tmp")
-        try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(target)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        _atomic_write_bytes(target, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
     def load(self) -> dict[str, Any]:
         with self._lock:
-            if not self.path.is_file():
-                defaults = default_config()
-                self.save(defaults)
-                return defaults
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-                if not isinstance(raw, dict):
-                    return default_config()
-                return _deep_merge(default_config(raw), raw)
-            except (OSError, ValueError):
-                return default_config()
+            raw = _read_config_object(self.path)
+            if raw is None:
+                return self._save_locked({}, None)
+            return _deep_merge(default_config(raw), raw)
 
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            existing: dict[str, Any] | None = None
-            if self.path.is_file():
-                try:
-                    raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-                    if isinstance(raw, dict):
-                        existing = raw
-                except (OSError, ValueError):
-                    existing = None
-            incoming = _preserve_masked_secrets(existing, data) if existing is not None else data
-            merged = _deep_merge(default_config(incoming), incoming)
-            if self.path.resolve() == (_desktop_data_dir() / "config.json").resolve():
-                # Keep existing historical entries readable, but never activate test fixtures.
-                old = existing or {}
-                active = merged.get("activeProjectId")
-                previous = {(p.get("id"), p.get("root")) for p in old.get("projects") or []}
-                temp_root = Path(tempfile.gettempdir()).resolve()
-                for entry in merged.get("projects") or []:
-                    key = entry.get("id"), entry.get("root")
-                    if key in previous and (key[0] != active or active == old.get("activeProjectId")):
-                        continue
-                    if key[1] and Path(key[1]).expanduser().resolve().is_relative_to(temp_root):
-                        raise ValueError("请把临时工程移到固定目录后再打开。测试请指定 GAMECRAFT_DATA_DIR。")
-            self._atomic_write_json(self.path, merged)
-            return merged
+            return self._save_locked(data, _read_config_object(self.path))
+
+    def _save_locked(self, data: dict[str, Any], existing: dict[str, Any] | None) -> dict[str, Any]:
+        incoming = _preserve_masked_secrets(existing, data) if existing is not None else data
+        merged = _deep_merge(default_config(incoming), incoming)
+        if self.path.resolve() == (_desktop_data_dir() / "config.json").resolve():
+            # Keep existing historical entries readable, but never activate test fixtures.
+            old = existing or {}
+            active = merged.get("activeProjectId")
+            previous = {(p.get("id"), p.get("root")) for p in old.get("projects") or []}
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            for entry in merged.get("projects") or []:
+                key = entry.get("id"), entry.get("root")
+                if key in previous and (key[0] != active or active == old.get("activeProjectId")):
+                    continue
+                if key[1] and Path(key[1]).expanduser().resolve().is_relative_to(temp_root):
+                    raise ValueError("请把临时工程移到固定目录后再打开。测试请指定 GAMECRAFT_DATA_DIR。")
+        self._atomic_write_json(self.path, merged)
+        return merged
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            cur = self.load()
+            existing = _read_config_object(self.path)
+            cur = _deep_merge(default_config(existing), existing or {})
             preserved_patch = _preserve_masked_secrets(cur, patch)
-            return self.save(_deep_merge(cur, preserved_patch))
+            return self._save_locked(_deep_merge(cur, preserved_patch), existing)
 
     def get_project(self, project_id: str | None = None) -> dict[str, str] | None:
         cfg = self.load()
@@ -758,8 +830,8 @@ class ConfigStore:
             self.save(cur)
         return {"ok": True, "projectId": pid, "enabled": new_enabled, "mode": new_mode}
 
-    def get_map_director(self, project_id: str) -> dict[str, Any]:
-        """Load per-project reference concept art, palette, and locked Studio camera bookmarks."""
+    @staticmethod
+    def _map_director_entry(data: Any, project_id: str) -> dict[str, Any]:
         default = {
             "referenceImagePath": "",
             "referenceTitle": "",
@@ -767,30 +839,23 @@ class ConfigStore:
             "referenceCamera": None,
             "cameraBookmarks": [],
         }
-        with self._lock:
-            if not self.map_director_path.is_file():
-                return default
+        entry = data.get(project_id) if isinstance(data, dict) else None
+        return {**default, **entry} if isinstance(entry, dict) else default
+
+    def get_map_director(self, project_id: str) -> dict[str, Any]:
+        """Load per-project reference concept art, palette, and locked Studio camera bookmarks."""
+        with self._map_lock:
             try:
                 raw = json.loads(self.map_director_path.read_text(encoding="utf-8-sig"))
-                entry = raw.get(project_id) if isinstance(raw, dict) else None
-                if isinstance(entry, dict):
-                    return {**default, **entry}
-            except (OSError, ValueError):
-                pass
-            return default
+            except (OSError, ValueError, RecursionError):
+                raw = {}
+            return self._map_director_entry(raw, project_id)
 
     def update_map_director(self, project_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         """Atomically update per-project map director state."""
-        with self._lock:
-            all_data: dict[str, Any] = {}
-            if self.map_director_path.is_file():
-                try:
-                    loaded = json.loads(self.map_director_path.read_text(encoding="utf-8-sig"))
-                    if isinstance(loaded, dict):
-                        all_data = loaded
-                except (OSError, ValueError):
-                    pass
-            cur = self.get_map_director(project_id)
+        with self._map_lock:
+            all_data = _read_config_object(self.map_director_path) or {}
+            cur = self._map_director_entry(all_data, project_id)
             cur.update(patch)
             all_data[project_id] = cur
             self._atomic_write_json(self.map_director_path, all_data)

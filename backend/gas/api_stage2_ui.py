@@ -544,10 +544,10 @@ def create_stage2_ui_router(
         project_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        pid, root = _resolve_project(project_id)
+        pid, root = await asyncio.to_thread(_resolve_project, project_id)
         store = ProgressLedgerStore(root, pid)
         try:
-            return store.read(status_filter=status or "")
+            return await asyncio.to_thread(store.read, status_filter=status or "")
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
@@ -555,10 +555,11 @@ def create_stage2_ui_router(
 
     @router.post("/api/stage2/progress/plan")
     async def stage2_progress_plan(req: ProgressPlanReq) -> dict[str, Any]:
-        pid, root = _resolve_project(req.project_id)
+        pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
         store = ProgressLedgerStore(root, pid)
         try:
-            return store.plan_features(
+            return await asyncio.to_thread(
+                store.plan_features,
                 goal=req.goal,
                 features=req.features,
                 base_version=req.baseVersion,
@@ -571,10 +572,11 @@ def create_stage2_ui_router(
 
     @router.post("/api/stage2/progress/update")
     async def stage2_progress_update(req: ProgressUpdateReq) -> dict[str, Any]:
-        pid, root = _resolve_project(req.project_id)
+        pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
         store = ProgressLedgerStore(root, pid)
         try:
-            return store.update_feature(
+            return await asyncio.to_thread(
+                store.update_feature,
                 feature_id=req.featureId,
                 status=req.status,
                 base_version=req.baseVersion,
@@ -593,9 +595,12 @@ def create_stage2_ui_router(
 
     @router.get("/api/stage2/assets")
     async def stage2_assets_list(project_id: str | None = Query(default=None)) -> dict[str, Any]:
-        pid, root = _resolve_project(project_id)
+        pid, root = await asyncio.to_thread(_resolve_project, project_id)
         dd = _data_dir()
 
+        return await asyncio.to_thread(_list_assets, pid, root, dd)
+
+    def _list_assets(pid: str, root: Path, dd: Path) -> dict[str, Any]:
         raw_sprites = Sprite2DAssetStore(dd).list_assets(project_id=pid)
         sprites: list[dict[str, Any]] = []
         for item in raw_sprites:
@@ -682,7 +687,7 @@ def create_stage2_ui_router(
         path: str = Query(...),
         bars: int = Query(default=DEFAULT_WAVEFORM_BARS),
     ) -> dict[str, Any]:
-        _pid, root = _resolve_project(project_id)
+        _pid, root = await asyncio.to_thread(_resolve_project, project_id)
         target, rel_posix = _resolve_safe_project_file(root, path)
         if target.suffix.lower() != ".wav":
             raise HTTPException(status_code=400, detail="Only .wav files are supported for waveform extraction.")
@@ -702,8 +707,8 @@ def create_stage2_ui_router(
 
     @router.get("/api/stage2/mcp-servers")
     async def stage2_mcp_list(project_id: str | None = Query(default=None)) -> dict[str, Any]:
-        pid, root = _resolve_project(project_id)
-        cfgs = load_mcp_server_configs(data_dir=_data_dir(), project_root=root)
+        pid, root = await asyncio.to_thread(_resolve_project, project_id)
+        cfgs = await asyncio.to_thread(load_mcp_server_configs, data_dir=_data_dir(), project_root=root)
         servers = [_build_ui_server_summary(cfgs[k]) for k in sorted(cfgs.keys())]
         return {
             "ok": True,
@@ -718,13 +723,18 @@ def create_stage2_ui_router(
             raise HTTPException(status_code=400, detail=f"Invalid serverId: {sid!r}")
 
         if req.scope == "project":
-            pid, root = _resolve_project(req.project_id)
+            pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
         else:
             try:
-                pid, root = _resolve_project(req.project_id)
+                pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
             except HTTPException:
                 pid, root = "", None
 
+        parsed = await asyncio.to_thread(_upsert_config, req, root, sid)
+        await _evict_mcp_cache(sid, scope=req.scope, project_id=pid)
+        return {"ok": True, "server": _build_ui_server_summary(parsed)}
+
+    def _upsert_config(req: McpServerUpsertReq, root: Path | None, sid: str) -> McpServerConfig:
         cfg_path = _mcp_config_path(req.scope, root)
         with _path_lock(cfg_path):
             doc = _read_mcp_config_doc(cfg_path)
@@ -783,11 +793,7 @@ def create_stage2_ui_router(
             servers[sid] = entry
             _atomic_write_json(cfg_path, doc)
 
-        await _evict_mcp_cache(sid, scope=req.scope, project_id=pid)
-        return {
-            "ok": True,
-            "server": _build_ui_server_summary(parsed),
-        }
+        return parsed
 
     @router.delete("/api/stage2/mcp-servers/{server_id}")
     async def stage2_mcp_delete(
@@ -803,24 +809,14 @@ def create_stage2_ui_router(
             raise HTTPException(status_code=400, detail="scope must be 'project' or 'global'.")
 
         if sc == "project":
-            pid, root = _resolve_project(project_id)
+            pid, root = await asyncio.to_thread(_resolve_project, project_id)
         else:
             try:
-                pid, root = _resolve_project(project_id)
+                pid, root = await asyncio.to_thread(_resolve_project, project_id)
             except HTTPException:
                 pid, root = "", None
 
-        cfg_path = _mcp_config_path(sc, root)
-        removed = False
-        with _path_lock(cfg_path):
-            if cfg_path.is_file():
-                doc = _read_mcp_config_doc(cfg_path)
-                servers = doc.setdefault("mcpServers", {})
-                if sid in servers:
-                    servers.pop(sid, None)
-                    _atomic_write_json(cfg_path, doc)
-                    removed = True
-
+        removed = await asyncio.to_thread(_delete_config, sc, root, sid)
         if not removed:
             return JSONResponse(
                 status_code=404,
@@ -835,14 +831,27 @@ def create_stage2_ui_router(
             "scope": sc,
         }
 
+    def _delete_config(sc: str, root: Path | None, sid: str) -> bool:
+        cfg_path = _mcp_config_path(sc, root)
+        removed = False
+        with _path_lock(cfg_path):
+            if cfg_path.is_file():
+                doc = _read_mcp_config_doc(cfg_path)
+                servers = doc.setdefault("mcpServers", {})
+                if sid in servers:
+                    servers.pop(sid, None)
+                    _atomic_write_json(cfg_path, doc)
+                    removed = True
+        return removed
+
     @router.post("/api/stage2/mcp-servers/{server_id}/tools")
     async def stage2_mcp_probe_tools(server_id: str, req: McpProbeToolsReq) -> dict[str, Any]:
         sid = str(server_id or "").strip()
         if not _SERVER_ID_RE.match(sid):
             raise HTTPException(status_code=400, detail=f"Invalid serverId: {sid!r}")
 
-        pid, root = _resolve_project(req.project_id)
-        cfgs = load_mcp_server_configs(data_dir=_data_dir(), project_root=root)
+        pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
+        cfgs = await asyncio.to_thread(load_mcp_server_configs, data_dir=_data_dir(), project_root=root)
         cfg = cfgs.get(sid)
         if cfg is None:
             return {"ok": False, "serverId": sid, "code": "NOT_FOUND", "error": f"MCP server '{sid}' not found."}
@@ -879,7 +888,7 @@ def create_stage2_ui_router(
 
     @router.post("/api/stage2/sprite/process-external")
     async def stage2_sprite_process_external(req: SpriteProcessExternalReq) -> dict[str, Any]:
-        pid, root = _resolve_project(req.project_id)
+        pid, root = await asyncio.to_thread(_resolve_project, req.project_id)
         root_str = str(root)
         try:
             return await asyncio.to_thread(

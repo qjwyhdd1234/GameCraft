@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import math
 import re
 import sqlite3
-import threading
 import time
 import urllib.parse
 import uuid
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..agent.runtime.g0_contracts import ScopeRef, make_error
+from ..config import _path_lock
 from .index import _is_within_root, _sha256_prefix, normalize_project_root
 
 SCHEMA_VERSION = 2
@@ -281,7 +281,7 @@ class ProjectMemoryStore:
     def __init__(self, db_path: str | Path, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
         self.read_only = bool(read_only)
-        self._lock = threading.RLock()
+        self._lock = _path_lock(self.db_path)
         self._has_side_tables = False
         self._has_roots_table = False
         self._fts_available = False
@@ -307,20 +307,20 @@ class ProjectMemoryStore:
             return None
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, write: bool = False, initialize: bool = False) -> Iterator[sqlite3.Connection]:
         if self.read_only:
-            conn = sqlite3.connect(_sqlite_ro_uri(self.db_path), uri=True, check_same_thread=False)
+            if write or initialize:
+                raise sqlite3.OperationalError("Memory store is read-only")
+            conn = sqlite3.connect(_sqlite_ro_uri(self.db_path), uri=True, timeout=15.0)
         else:
-            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        try:
-            if self.read_only:
-                yield conn
-            else:
-                with conn:
-                    yield conn
-        finally:
-            conn.close()
+            conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        with closing(conn), conn:
+            conn.row_factory = sqlite3.Row
+            if initialize:
+                conn.execute("PRAGMA journal_mode=WAL")
+            # Keep reads on one snapshot. Reserve the writer before CAS or replay checks.
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
 
     def _table_exists(self, conn: sqlite3.Connection, name: str) -> bool:
         row = conn.execute(
@@ -344,13 +344,13 @@ class ProjectMemoryStore:
         backup_path = self.db_path.parent / f"{self.db_path.name}.bak.pre_v{SCHEMA_VERSION}"
         if backup_path.exists():
             return str(backup_path)
-        src = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        dst = sqlite3.connect(str(backup_path), check_same_thread=False)
+        tmp = backup_path.with_name(f"{backup_path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            src.backup(dst)
+            with closing(sqlite3.connect(self.db_path)) as src, closing(sqlite3.connect(tmp)) as dst:
+                src.backup(dst)
+            tmp.replace(backup_path)
         finally:
-            dst.close()
-            src.close()
+            tmp.unlink(missing_ok=True)
         return str(backup_path)
 
     def _init_db(self) -> None:
@@ -379,7 +379,7 @@ class ProjectMemoryStore:
                         self.migration_degraded = True
                         raise
 
-            with self._connect() as conn:
+            with self._connect(write=True, initialize=True) as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS project_memories (
@@ -497,6 +497,18 @@ class ProjectMemoryStore:
                     ON memory_roots (project_id, normalized_project_root)
                     """
                 )
+                # Additive side table; legacy databases remain readable without migration.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS memory_forgotten_titles (
+                        project_id TEXT NOT NULL,
+                        memory_id TEXT NOT NULL,
+                        title_length INTEGER NOT NULL,
+                        title_digest BLOB NOT NULL,
+                        PRIMARY KEY (project_id, memory_id)
+                    )
+                    """
+                )
                 # Backfill missing generation rows for legacy projects
                 conn.execute(
                     """
@@ -519,6 +531,8 @@ class ProjectMemoryStore:
                     )
                     self._fts_available = True
                 except sqlite3.Error:
+                    if not conn.in_transaction:
+                        raise
                     self._fts_available = False
 
                 integrity = conn.execute("PRAGMA integrity_check").fetchone()
@@ -605,18 +619,19 @@ class ProjectMemoryStore:
                 (memory_id, project_id, title, content, " ".join(tags_list)),
             )
         except sqlite3.Error:
-            pass
+            # Some I/O failures roll the whole transaction back automatically.
+            if not conn.in_transaction:
+                raise
 
     def _fts_delete(self, conn: sqlite3.Connection, *, project_id: str, memory_id: str) -> None:
-        if not self._fts_available:
+        if not self._fts_available and not self._table_exists(conn, "project_memories_fts"):
             return
-        try:
-            conn.execute(
-                "DELETE FROM project_memories_fts WHERE project_id = ? AND memory_id = ?",
-                (project_id, memory_id),
-            )
-        except sqlite3.Error:
-            pass
+        # Once an index exists, deletion is part of the forget transaction.
+        # A failed delete must roll back the event, revision and title scrub too.
+        conn.execute(
+            "DELETE FROM project_memories_fts WHERE project_id = ? AND memory_id = ?",
+            (project_id, memory_id),
+        )
 
     def _fetch_dependencies_map(
         self,
@@ -850,14 +865,46 @@ class ProjectMemoryStore:
             )
         return "SELECT pm.* FROM project_memories pm"
 
-    def _check_idempotent_event(self, conn: sqlite3.Connection, pid: str, request_id: str) -> sqlite3.Row | None:
-        rid = str(request_id or "").strip()
-        if not rid or not self._has_side_tables:
+    def _replay_event(
+        self, conn: sqlite3.Connection, pid: str, request_id: str, *,
+        stage: str, norm_root: str, memory_id: str,
+    ) -> dict[str, Any] | None:
+        if not request_id:
             return None
-        return conn.execute(
-            "SELECT event_id, memory_id, from_rev, to_rev, event_kind, time FROM memory_events WHERE project_id = ? AND event_id = ?",
-            (pid, rid),
+        event = conn.execute(
+            """SELECT e.memory_id, e.to_rev, e.event_kind, r.normalized_project_root, g.memory_epoch
+               FROM memory_events e
+               LEFT JOIN memory_roots r ON r.project_id=e.project_id AND r.memory_id=e.memory_id
+               LEFT JOIN memory_generation g ON g.project_id=e.project_id
+               WHERE e.project_id=? AND e.event_id=?""",
+            (pid, request_id),
         ).fetchone()
+        if event is None:
+            return None
+        # A project id alone is not unique across workspace roots. Never disclose an
+        # earlier receipt (or report a successful forget) on a request-id collision.
+        root = event["normalized_project_root"]
+        if norm_root and root and root != norm_root:
+            err = make_error("SCOPE_CHANGED", stage, "Request belongs to a different project root.",
+                             scope_ref=ScopeRef(projectId=pid))
+            err["httpStatus"] = 403
+            return err
+        kinds = {"memory.remember": ("create", "update"), "memory.update": ("update",), "memory.forget": ("forget",)}
+        if (memory_id and event["memory_id"] != memory_id) or event["event_kind"] not in kinds[stage]:
+            err = make_error("STAGING_CONFLICT", stage, "Request ID already used for a different memory operation.",
+                             scope_ref=ScopeRef(projectId=pid))
+            err["httpStatus"] = 409
+            return err
+        result = {
+            "ok": True, "projectId": pid, "memoryId": str(event["memory_id"]),
+            "rev": int(event["to_rev"]), "memoryEpoch": int(event["memory_epoch"] or 0),
+            "idempotentReplay": True, "httpStatus": 200,
+        }
+        if stage == "memory.forget":
+            result["forgotten"] = True
+        if stage == "memory.remember":
+            result["normalizedProjectRoot"] = norm_root
+        return result
 
     def remember(
         self,
@@ -882,6 +929,7 @@ class ProjectMemoryStore:
         supersedes: str = "",
         state: str = "active",
         project_root: str | Path | None = None,
+        _conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         if self.read_only:
             err = make_error("CAPABILITY_DENIED", "memory.remember", "Memory store is opened read-only.")
@@ -954,20 +1002,13 @@ class ProjectMemoryStore:
         confirmed_at = now if resolved_auth == "confirmed" else None
         last_validated_at = now if (source_revision and resolved_auth == "verified_fact") else None
 
-        with self._lock, self._connect() as conn:
-            idem = self._check_idempotent_event(conn, pid, req_id)
-            if idem is not None:
-                gen = conn.execute("SELECT memory_epoch FROM memory_generation WHERE project_id = ?", (pid,)).fetchone()
-                return {
-                    "ok": True,
-                    "memoryId": str(idem["memory_id"]),
-                    "projectId": pid,
-                    "normalizedProjectRoot": norm_root,
-                    "rev": int(idem["to_rev"]),
-                    "memoryEpoch": int(gen["memory_epoch"]) if gen else 0,
-                    "idempotentReplay": True,
-                    "httpStatus": 200,
-                }
+        # update_memory supplies the transaction that read the unmodified fields.
+        with self._lock, (nullcontext(_conn) if _conn is not None else self._connect(write=True)) as conn:
+            if _conn is None:
+                replay = self._replay_event(conn, pid, req_id, stage="memory.remember",
+                                            norm_root=norm_root, memory_id=str(memory_id or "").strip())
+                if replay is not None:
+                    return replay
 
             existing = conn.execute(
                 "SELECT project_id, forgotten FROM project_memories WHERE memory_id = ?",
@@ -1555,23 +1596,13 @@ class ProjectMemoryStore:
         req_id = str(request_id or "").strip()
         event_id = req_id or f"ev_{uuid.uuid4().hex[:12]}"
 
-        with self._lock, self._connect() as conn:
-            idem = self._check_idempotent_event(conn, pid, req_id)
-            if idem is not None:
-                gen = conn.execute("SELECT memory_epoch FROM memory_generation WHERE project_id = ?", (pid,)).fetchone()
-                return {
-                    "ok": True,
-                    "projectId": pid,
-                    "memoryId": str(idem["memory_id"]),
-                    "forgotten": True,
-                    "rev": int(idem["to_rev"]),
-                    "memoryEpoch": int(gen["memory_epoch"]) if gen else 0,
-                    "idempotentReplay": True,
-                    "httpStatus": 200,
-                }
+        with self._lock, self._connect(write=True) as conn:
+            replay = self._replay_event(conn, pid, req_id, stage="memory.forget", norm_root=norm_root, memory_id=mid)
+            if replay is not None:
+                return replay
 
             row = conn.execute(
-                "SELECT project_id, forgotten FROM project_memories WHERE memory_id = ?",
+                "SELECT project_id, forgotten, title FROM project_memories WHERE memory_id = ?",
                 (mid,),
             ).fetchone()
             if row is None:
@@ -1617,6 +1648,15 @@ class ProjectMemoryStore:
             cur_rev_num = int(meta_row["rev"]) if meta_row is not None else 1
             next_rev_num = cur_rev_num + (0 if int(row["forgotten"]) == 1 else 1)
 
+            # Session summaries live in a different DB. Save a non-plaintext match
+            # key in this transaction before scrubbing, including on a legacy row.
+            title = _sanitize_memory_text(str(row["title"] or "").strip())
+            if title and title != "[forgotten]":
+                conn.execute(
+                    """INSERT OR IGNORE INTO memory_forgotten_titles
+                       (project_id, memory_id, title_length, title_digest) VALUES (?, ?, ?, ?)""",
+                    (pid, mid, len(title), hashlib.sha256(title.encode("utf-8")).digest()),
+                )
             # Scrub recallable plaintext content, tags, and evidence upon logical forget.
             conn.execute(
                 """
@@ -1718,19 +1758,10 @@ class ProjectMemoryStore:
 
         req_id = str(request_id or "").strip()
         norm_root = normalize_project_root(project_root)
-        with self._lock, self._connect() as conn:
-            idem = self._check_idempotent_event(conn, pid, req_id)
-            if idem is not None:
-                gen = conn.execute("SELECT memory_epoch FROM memory_generation WHERE project_id = ?", (pid,)).fetchone()
-                return {
-                    "ok": True,
-                    "projectId": pid,
-                    "memoryId": str(idem["memory_id"]),
-                    "rev": int(idem["to_rev"]),
-                    "memoryEpoch": int(gen["memory_epoch"]) if gen else 0,
-                    "idempotentReplay": True,
-                    "httpStatus": 200,
-                }
+        with self._lock, self._connect(write=True) as conn:
+            replay = self._replay_event(conn, pid, req_id, stage="memory.update", norm_root=norm_root, memory_id=mid)
+            if replay is not None:
+                return replay
             row = conn.execute(
                 self._select_prefix() + " WHERE pm.memory_id = ?",
                 (mid,),
@@ -1775,37 +1806,38 @@ class ProjectMemoryStore:
                 sanitize=False,
             )
 
-        if cur["forgotten"]:
-            e = make_error(
-                "STAGING_CONFLICT",
-                "memory.update",
-                f"Memory {mid} has been forgotten and cannot be modified.",
-                scope_ref=ScopeRef(projectId=pid),
-                safe_details={"reason": "memory_forgotten", "memoryId": mid},
-            )
-            e["httpStatus"] = 409
-            return e
+            if cur["forgotten"]:
+                e = make_error(
+                    "STAGING_CONFLICT",
+                    "memory.update",
+                    f"Memory {mid} has been forgotten and cannot be modified.",
+                    scope_ref=ScopeRef(projectId=pid),
+                    safe_details={"reason": "memory_forgotten", "memoryId": mid},
+                )
+                e["httpStatus"] = 409
+                return e
 
-        return self.remember(
-            project_id=pid,
-            memory_id=mid,
-            category=str(patch.get("category", cur["category"])),
-            title=str(patch.get("title", cur["title"])),
-            content=str(patch.get("content", cur["content"])),
-            engine_kind=cur["engineKind"],
-            source_revision=str(patch.get("sourceRevision", cur["sourceRevision"])),
-            tags=patch["tags"] if isinstance(patch.get("tags"), list) else cur["tags"],
-            evidence_refs=patch["evidenceRefs"] if isinstance(patch.get("evidenceRefs"), list) else cur["evidenceRefs"],
-            expected_revision=expected_revision,
-            request_id=req_id,
-            authority=str(patch["authority"]) if "authority" in patch and patch["authority"] is not None else cur["authority"],
-            authority_source=authority_source,
-            visibility=str(patch.get("visibility", cur["visibility"])),
-            subject_ref=str(patch.get("subjectRef", cur["subjectRef"])),
-            dependencies=patch["dependencies"] if "dependencies" in patch else None,
-            state=str(patch.get("state", cur["storedState"])),
-            project_root=norm_root or None,
-        )
+            return self.remember(
+                _conn=conn,
+                project_id=pid,
+                memory_id=mid,
+                category=str(patch.get("category", cur["category"])),
+                title=str(patch.get("title", cur["title"])),
+                content=str(patch.get("content", cur["content"])),
+                engine_kind=cur["engineKind"],
+                source_revision=str(patch.get("sourceRevision", cur["sourceRevision"])),
+                tags=patch["tags"] if isinstance(patch.get("tags"), list) else cur["tags"],
+                evidence_refs=patch["evidenceRefs"] if isinstance(patch.get("evidenceRefs"), list) else cur["evidenceRefs"],
+                expected_revision=expected_revision,
+                request_id=req_id,
+                authority=str(patch["authority"]) if "authority" in patch and patch["authority"] is not None else cur["authority"],
+                authority_source=authority_source,
+                visibility=str(patch.get("visibility", cur["visibility"])),
+                subject_ref=str(patch.get("subjectRef", cur["subjectRef"])),
+                dependencies=patch["dependencies"] if "dependencies" in patch else None,
+                state=str(patch.get("state", cur["storedState"])),
+                project_root=norm_root or None,
+            )
 
 
 def summarize_project_continuity(
@@ -2499,6 +2531,7 @@ def list_project_memories(
         }
     res = ro_store.query(
         project_id=project_id,
+        project_root=project_root,
         category=category,
         search=search,
         current_revision=current_revision,
@@ -2548,6 +2581,7 @@ def update_project_memory(
         w_store = ProjectMemoryStore(w_store.db_path)
     return w_store.update_memory(
         project_id=project_id,
+        project_root=project_root,
         memory_id=memory_id,
         patch=patch,
         expected_revision=expected_revision,
@@ -2582,14 +2616,16 @@ def forget_project_memory(
         return e
     if w_store.read_only:
         w_store = ProjectMemoryStore(w_store.db_path)
-    return w_store.forget(project_id=project_id, memory_id=memory_id, request_id=request_id)
+    return w_store.forget(
+        project_id=project_id, project_root=project_root, memory_id=memory_id, request_id=request_id,
+    )
 
 
 def strip_forgotten_from_summary(
     summary_md: str | None,
     forgotten_rows: list[dict[str, Any]],
 ) -> tuple[str | None, int]:
-    """Remove any summary lines referencing forgotten memory IDs or un-scrubbed titles.
+    """Remove summary lines referencing forgotten IDs, legacy titles or title digests.
 
     Preserves unrelated summary lines intact and collapses excess consecutive blank lines.
     """
@@ -2599,6 +2635,7 @@ def strip_forgotten_from_summary(
         return summary_md, 0
 
     needles: list[str] = []
+    digests: dict[int, set[bytes]] = {}
     for row in forgotten_rows:
         if not isinstance(row, dict):
             continue
@@ -2608,14 +2645,34 @@ def strip_forgotten_from_summary(
         title = str(row.get("title") or "").strip()
         if title and title != "[forgotten]" and len(title) >= 3:
             needles.append(title)
-    if not needles:
+        length = row.get("title_length")
+        digest = row.get("title_digest")
+        if isinstance(length, int) and 0 < length <= len(summary_md) and isinstance(digest, bytes):
+            digests.setdefault(length, set()).add(digest)
+    if not needles and not digests:
         return summary_md, 0
+
+    def references_forgotten_title(line: str) -> bool:
+        # Group by length so each window is hashed once.
+        for size, candidates in digests.items():
+            for start in range(len(line) - size + 1):
+                end = start + size
+                window = line[start:end]
+                if size < 3 and window.isascii():
+                    # A short identifier like "a" must stand alone. CJK titles
+                    # can occur inside continuous text without word separators.
+                    adjacent = line[max(0, start - 1):start] + line[end:end + 1]
+                    if any(c.isascii() and (c.isalnum() or c == "_") for c in adjacent):
+                        continue
+                if hashlib.sha256(window.encode("utf-8")).digest() in candidates:
+                    return True
+        return False
 
     kept: list[str] = []
     excluded = 0
     prev_blank = False
     for line in summary_md.splitlines():
-        if any(needle in line for needle in needles):
+        if any(needle in line for needle in needles) or references_forgotten_title(line):
             excluded += 1
             continue
         is_blank = not line.strip()
@@ -2633,17 +2690,27 @@ def _read_forgotten_rows_readonly(
     ro_store: ProjectMemoryStore,
     project_id: str,
     *,
-    limit: int = 200,
+    project_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     pid = str(project_id or "").strip()
     if not pid:
         return []
+    norm_root = normalize_project_root(project_root)
     with ro_store._lock, ro_store._connect() as conn:
-        rows = conn.execute(
-            "SELECT memory_id, title FROM project_memories WHERE project_id = ? AND forgotten = 1 ORDER BY updated_at DESC LIMIT ?",
-            (pid, max(1, min(500, int(limit)))),
-        ).fetchall()
-    return [{"memoryId": str(r["memory_id"]), "title": str(r["title"] or "")} for r in rows]
+        fields = "pm.memory_id, pm.title"
+        joins = ""
+        where = "pm.project_id = ? AND pm.forgotten = 1"
+        params = [pid]
+        if ro_store._table_exists(conn, "memory_forgotten_titles"):
+            fields += ", ft.title_length, ft.title_digest"
+            joins += " LEFT JOIN memory_forgotten_titles ft USING (project_id, memory_id)"
+        if norm_root and ro_store._has_roots_table:
+            joins += " LEFT JOIN memory_roots mr USING (project_id, memory_id)"
+            where += " AND COALESCE(mr.normalized_project_root, '') IN ('', ?)"
+            params.append(norm_root)
+        # A recency limit would allow older forgotten decisions to reappear.
+        rows = conn.execute(f"SELECT {fields} FROM project_memories pm{joins} WHERE {where}", params)
+        return [dict(row) for row in rows]
 
 
 def build_auto_memory_projection(
@@ -2734,9 +2801,11 @@ def build_auto_memory_projection(
             "excludedForgottenCount": 0,
         }
 
+    sanitized_summary, excluded_count = session_summary, 0
     try:
-        forgotten_rows = _read_forgotten_rows_readonly(ro_store, pid)
-        sanitized_summary, excluded_count = strip_forgotten_from_summary(session_summary, forgotten_rows)
+        if session_summary:
+            forgotten_rows = _read_forgotten_rows_readonly(ro_store, pid, project_root=proj_root_raw)
+            sanitized_summary, excluded_count = strip_forgotten_from_summary(session_summary, forgotten_rows)
 
         if mode == "on_demand":
             return {
@@ -2776,8 +2845,8 @@ def build_auto_memory_projection(
             "enabled": True,
             "mode": mode,
             "fragment": None,
-            "sanitizedSummary": session_summary,
-            "excludedForgottenCount": 0,
+            "sanitizedSummary": sanitized_summary,
+            "excludedForgottenCount": excluded_count,
             "degraded": True,
             "degradedReason": "memory_db_corrupt",
         }

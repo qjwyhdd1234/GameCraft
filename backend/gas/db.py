@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
-from .config import DB_PATH
+from .config import DB_PATH, _path_lock
 
 
 def _now_iso() -> str:
@@ -23,21 +23,33 @@ class StudioDB:
     def __init__(self, path: Path | None = None):
         self.path = path or DB_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_lock = _path_lock(self.path)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self.path), timeout=15.0)
-        con.row_factory = sqlite3.Row
-        con.execute("PRAGMA busy_timeout=15000")
-        con.execute("PRAGMA synchronous=NORMAL")
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA busy_timeout=15000")
+            con.execute("PRAGMA synchronous=NORMAL")
+        except BaseException:
+            con.close()
+            raise
         return con
 
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, closing(self._connect()) as con, con:
+            con.execute("BEGIN IMMEDIATE")
+            yield con
+
     def _init_schema(self) -> None:
-        with closing(self._connect()) as con:
+        with self._write_lock, closing(self._connect()) as con, con:
             con.execute("PRAGMA journal_mode=WAL")
-            con.execute("PRAGMA synchronous=NORMAL")
+            # executescript commits an existing transaction, so begin inside it.
             con.executescript(
                 """
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
@@ -151,19 +163,17 @@ class StudioDB:
             for col_name, col_def in _model_session_cols:
                 if col_name not in scols:
                     con.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
-            con.commit()
 
     # -- Sessions --
     def create_session(self, project_id: str, title: str = "新对话", provider: str = "cli_agy") -> dict[str, Any]:
         sid = str(uuid.uuid4())
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 "INSERT INTO sessions (id, project_id, title, provider, created_at, updated_at) VALUES (?,?,?,?,?,?)",
                 (sid, project_id, title, provider, now, now),
             )
-            con.commit()
-        return self.get_session(sid)  # type: ignore[return-value]
+            return dict(con.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone())
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as con:
@@ -205,39 +215,37 @@ class StudioDB:
             fields.append("gemini_web_url = ?")
             values.append(gemini_web_url.strip()[:512])
         values.append(session_id)
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", values)
-            con.commit()
-        return self.get_session(session_id)
+            row = con.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return dict(row) if row else None
 
     def delete_session(self, session_id: str) -> None:
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM session_memory WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM run_journal WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
             con.execute("UPDATE snapshots SET session_id = '' WHERE session_id = ?", (session_id,))
             con.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-            con.commit()
 
     def get_model_session_meta(self, session_id: str) -> dict[str, Any] | None:
         """Read persistent model session binding metadata for one GameCraft session."""
         with closing(self._connect()) as con:
-            row = con.execute(
-                """
-                SELECT id, project_id, provider_id, model_id, protocol, effort,
-                       binding_fingerprint, capability_revision, native_session_id,
-                       cli_conversation_id, last_resumed_at, session_status,
-                       invalidated_reason, updated_at
-                FROM sessions WHERE id = ?
-                """,
-                (session_id,),
-            ).fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        d["session_id"] = d.pop("id")
-        return d
+            return self._model_session_meta(con, session_id)
+
+    def _model_session_meta(self, con: sqlite3.Connection, session_id: str) -> dict[str, Any] | None:
+        row = con.execute(
+            """
+            SELECT id AS session_id, project_id, provider_id, model_id, protocol, effort,
+                   binding_fingerprint, capability_revision, native_session_id,
+                   cli_conversation_id, last_resumed_at, session_status,
+                   invalidated_reason, updated_at
+            FROM sessions WHERE id = ?
+            """,
+            (session_id,),
+        ).fetchone()
+        return dict(row) if row else None
 
     def update_model_session_meta(self, session_id: str, **fields: Any) -> dict[str, Any] | None:
         """Update persistent model session metadata columns without touching legacy fields unless requested."""
@@ -276,10 +284,9 @@ class StudioDB:
         set_clauses.append("updated_at = ?")
         values.append(_now_iso())
         values.append(session_id)
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(f"UPDATE sessions SET {', '.join(set_clauses)} WHERE id = ?", values)
-            con.commit()
-        return self.get_model_session_meta(session_id)
+            return self._model_session_meta(con, session_id)
 
     def invalidate_model_session(
         self,
@@ -313,7 +320,7 @@ class StudioDB:
     ) -> dict[str, Any]:
         mid = str(uuid.uuid4())
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO messages
                    (id, session_id, role, content, tool_events_json, snapshot_id, pick_ids_json, meta_json, created_at)
@@ -331,16 +338,19 @@ class StudioDB:
                 ),
             )
             con.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
-            con.commit()
-        return self.get_message(mid)  # type: ignore[return-value]
+            row = con.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
+            return self._hydrate_message(row)
 
     def _safe_json(self, raw: Any, default: Any) -> Any:
         if not raw:
             return default
         try:
-            return json.loads(raw)
-        except (TypeError, ValueError):
+            value = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
             return default
+        # Containers of the wrong type (e.g. null instead of {}) also break callers.
+        expected = list if default is None else type(default)  # box is an optional list
+        return value if isinstance(value, expected) else default
 
     def _hydrate_message(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -389,7 +399,7 @@ class StudioDB:
     ) -> dict[str, Any]:
         sid = snapshot_id or f"snap_{uuid.uuid4().hex[:12]}"
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO snapshots
                    (id, project_id, session_id, source, title, image_path, meta_json, regions_json, parent_snapshot_id, created_at)
@@ -407,13 +417,13 @@ class StudioDB:
                     now,
                 ),
             )
-            con.commit()
-        return self.get_snapshot(sid)  # type: ignore[return-value]
+            row = con.execute("SELECT * FROM snapshots WHERE id = ?", (sid,)).fetchone()
+            return self._hydrate_snapshot(row)
 
     def _hydrate_snapshot(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["meta"] = json.loads(d.pop("meta_json") or "{}")
-        d["regions"] = json.loads(d.pop("regions_json") or "[]")
+        d["meta"] = self._safe_json(d.pop("meta_json"), {})
+        d["regions"] = self._safe_json(d.pop("regions_json"), [])
         return d
 
     def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
@@ -422,13 +432,13 @@ class StudioDB:
         return self._hydrate_snapshot(row) if row else None
 
     def update_snapshot_regions(self, snapshot_id: str, regions: list[dict[str, Any]]) -> dict[str, Any] | None:
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 "UPDATE snapshots SET regions_json = ? WHERE id = ?",
                 (json.dumps(regions, ensure_ascii=False), snapshot_id),
             )
-            con.commit()
-        return self.get_snapshot(snapshot_id)
+            row = con.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
+            return self._hydrate_snapshot(row) if row else None
 
     def list_snapshots(self, project_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         with closing(self._connect()) as con:
@@ -442,11 +452,9 @@ class StudioDB:
         return [self._hydrate_snapshot(r) for r in rows]
 
     def delete_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
-        with closing(self._connect()) as con:
-            con.execute("BEGIN IMMEDIATE")
+        with self._write() as con:
             srow = con.execute("SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)).fetchone()
             if not srow:
-                con.rollback()
                 return None
             snap = self._hydrate_snapshot(srow)
             prows = con.execute(
@@ -459,7 +467,6 @@ class StudioDB:
             con.execute("UPDATE messages SET snapshot_id = '' WHERE snapshot_id = ?", (snapshot_id,))
             con.execute("UPDATE checkpoints SET snapshot_id = '' WHERE snapshot_id = ?", (snapshot_id,))
             con.execute("DELETE FROM snapshots WHERE id = ?", (snapshot_id,))
-            con.commit()
         return {"snapshot": snap, "picks": picks}
 
     # -- Spatial Picks --
@@ -478,7 +485,7 @@ class StudioDB:
     ) -> dict[str, Any]:
         pid = f"pick_{uuid.uuid4().hex[:10]}"
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO spatial_picks
                    (id, snapshot_id, project_id, kind, u, v, box_json, annotated_path, crop_path, anchor_json, created_at)
@@ -497,14 +504,13 @@ class StudioDB:
                     now,
                 ),
             )
-            con.commit()
-        return self.get_pick(pid)  # type: ignore[return-value]
+            row = con.execute("SELECT * FROM spatial_picks WHERE id = ?", (pid,)).fetchone()
+            return self._hydrate_pick(row)
 
     def _hydrate_pick(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        raw_box = d.pop("box_json")
-        d["box"] = json.loads(raw_box) if raw_box else None
-        d["anchor"] = json.loads(d.pop("anchor_json") or "{}")
+        d["box"] = self._safe_json(d.pop("box_json"), None)
+        d["anchor"] = self._safe_json(d.pop("anchor_json"), {})
         return d
 
     def get_pick(self, pick_id: str) -> dict[str, Any] | None:
@@ -521,7 +527,7 @@ class StudioDB:
         crop_path: str,
         anchor: dict[str, Any],
     ) -> dict[str, Any] | None:
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """UPDATE spatial_picks
                    SET box_json = ?, annotated_path = ?, crop_path = ?, anchor_json = ?
@@ -534,8 +540,8 @@ class StudioDB:
                     pick_id,
                 ),
             )
-            con.commit()
-        return self.get_pick(pick_id)
+            row = con.execute("SELECT * FROM spatial_picks WHERE id = ?", (pick_id,)).fetchone()
+            return self._hydrate_pick(row) if row else None
 
     def list_picks(self, snapshot_id: str) -> list[dict[str, Any]]:
         with closing(self._connect()) as con:
@@ -563,7 +569,7 @@ class StudioDB:
     ) -> dict[str, Any]:
         cid = checkpoint_id or f"cp_{uuid.uuid4().hex[:10]}"
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO checkpoints
                    (id, project_id, session_id, label, stage_index, git_head, git_stash_ref,
@@ -584,13 +590,13 @@ class StudioDB:
                     now,
                 ),
             )
-            con.commit()
-        return self.get_checkpoint(cid)  # type: ignore[return-value]
+            row = con.execute("SELECT * FROM checkpoints WHERE id = ?", (cid,)).fetchone()
+            return self._hydrate_checkpoint(row)
 
     def _hydrate_checkpoint(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["studio_saved"] = bool(d.get("studio_saved"))
-        d["meta"] = json.loads(d.pop("meta_json") or "{}")
+        d["meta"] = self._safe_json(d.pop("meta_json"), {})
         return d
 
     def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any] | None:
@@ -618,10 +624,11 @@ class StudioDB:
     def get_session_memory(self, session_id: str) -> dict[str, Any] | None:
         with closing(self._connect()) as con:
             row = con.execute("SELECT * FROM session_memory WHERE session_id = ?", (session_id,)).fetchone()
-        if not row:
-            return None
+        return self._hydrate_session_memory(row) if row else None
+
+    def _hydrate_session_memory(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["facts"] = json.loads(d.pop("facts_json") or "{}")
+        d["facts"] = self._safe_json(d.pop("facts_json"), {})
         return d
 
     def upsert_session_memory(
@@ -634,7 +641,7 @@ class StudioDB:
         compacted_count: int,
     ) -> dict[str, Any]:
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO session_memory (session_id, project_id, summary_md, facts_json, compacted_count, updated_at)
                    VALUES (?,?,?,?,?,?)
@@ -652,8 +659,8 @@ class StudioDB:
                     now,
                 ),
             )
-            con.commit()
-        return self.get_session_memory(session_id)  # type: ignore[return-value]
+            row = con.execute("SELECT * FROM session_memory WHERE session_id = ?", (session_id,)).fetchone()
+            return self._hydrate_session_memory(row)
 
     # -- Run Journal --
     def add_journal_entry(
@@ -671,7 +678,7 @@ class StudioDB:
     ) -> dict[str, Any]:
         jid = f"jr_{uuid.uuid4().hex[:10]}"
         now = _now_iso()
-        with closing(self._connect()) as con:
+        with self._write() as con:
             con.execute(
                 """INSERT INTO run_journal
                    (id, session_id, project_id, speed, stage_title, status, summary, gate_json, critic_json, checkpoint_id, created_at)
@@ -690,26 +697,13 @@ class StudioDB:
                     now,
                 ),
             )
-            con.commit()
             row = con.execute("SELECT * FROM run_journal WHERE id = ?", (jid,)).fetchone()
-        return self._hydrate_journal(row) if row else {
-            "id": jid,
-            "session_id": session_id,
-            "project_id": project_id,
-            "speed": speed,
-            "stage_title": stage_title[:120],
-            "status": status,
-            "summary": summary[:1200],
-            "gate": gate or {},
-            "critic": critic or {},
-            "checkpoint_id": checkpoint_id or "",
-            "created_at": now,
-        }
+            return self._hydrate_journal(row)
 
     def _hydrate_journal(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["gate"] = json.loads(d.pop("gate_json") or "{}")
-        d["critic"] = json.loads(d.pop("critic_json") or "{}")
+        d["gate"] = self._safe_json(d.pop("gate_json"), {})
+        d["critic"] = self._safe_json(d.pop("critic_json"), {})
         return d
 
     def list_journal(self, *, session_id: str | None = None, project_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:

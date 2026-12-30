@@ -1,13 +1,17 @@
 """Prepare native requests privately and install history only on an accepted response."""
 from __future__ import annotations
 
+import base64
 from copy import copy
+from dataclasses import replace
 import json
 from typing import Any
 
 from ...runtime_policy import AgentRuntimePolicy, _group_atomic_blocks, _is_tool_result_msg, validate_tool_call_pairs
 from ..context_budget import estimate_tokens_conservative
 from ..contracts import encode
+from ..provider_capabilities import ProviderDiscoveryRequest, discover_provider_capabilities
+from ..turn_context import native_body
 
 
 _MICRO_COMPACT_HINT = "已折叠旧只读内容，如需细节请按行号/偏移重读"
@@ -25,6 +29,7 @@ _MICRO_COMPACT_ADDRESS_KEYS = (
     "versionId",
 )
 _TOOL_RESULT_MICRO_COMPACT_THRESHOLD = 24000
+_ESTIMATED_TOKENS_PER_IMAGE = 2048
 
 
 def _compact_tool_payload(payload: dict[str, Any], orig_chars: int, min_chars: int) -> tuple[dict[str, Any] | None, int]:
@@ -218,6 +223,136 @@ class RequestRejected(ValueError):
     pass
 
 
+def _image_parts(adapter, binding, request, protocol):
+    """Use only the host-supplied bytes. Paths and evidence metadata stay local."""
+    if not request.attachments:
+        return []
+    from ..providers import _NON_VISION_MARKERS
+
+    provider = getattr(binding, "provider_id", None) or adapter.provider_id
+    model = binding.model_id or adapter.model_id
+    caps = discover_provider_capabilities(ProviderDiscoveryRequest(
+        provider, model, adapter.protocol, adapter._engine_cfg, adapter._channel_cfg, adapter._api_capabilities,
+    ))
+    metrics = request.wire_metrics
+    metrics.update(imageSubmitted=False, imageBytes=0, visualStatus="image_unavailable")
+    if not caps.vision_input or any(m in model.lower() or m in provider.lower() for m in _NON_VISION_MARKERS):
+        return []
+
+    parts = []
+    size = 0
+    for item in request.attachments:
+        if not isinstance(item, dict):
+            return []
+        data = item.get("bytes_data")
+        mime = str(item.get("mimeType") or "").lower()
+        if not isinstance(data, (bytes, bytearray)) or not data or mime not in (
+            "image/png", "image/jpeg", "image/webp", "image/gif"
+        ):
+            return []
+        size += len(data)
+        encoded = base64.b64encode(data).decode("ascii")
+        if protocol == "gemini":
+            parts.append({"inlineData": {"mimeType": mime, "data": encoded}})
+        elif protocol == "anthropic":
+            parts.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}})
+        elif protocol == "responses":
+            parts.append({"type": "input_image", "image_url": f"data:{mime};base64,{encoded}"})
+        else:
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}})
+    metrics.update(visualStatus="prepared", preparedImageBytes=size)
+    return parts
+
+
+def record_image_dispatch(request):
+    """An HTTP response confirms dispatch. Building a body or waiting for a pool slot does not."""
+    metrics = request.wire_metrics
+    if metrics.get("visualStatus") == "prepared":
+        metrics.update(imageSubmitted=True, imageBytes=metrics["preparedImageBytes"], visualStatus="submitted")
+
+
+def _user_parts(message, protocol):
+    if protocol == "gemini":
+        return message["parts"]
+    content = message["content"]
+    if isinstance(content, list):
+        return content
+    return [{"type": "input_text" if protocol == "responses" else "text", "text": content}]
+
+
+def _join_users(messages, protocol):
+    """Merge adjacent user content without editing any retained message or signed model block."""
+    field = "parts" if protocol == "gemini" else "content"
+    joined = []
+    for message in messages:
+        if message.get("role") == "user" and joined and joined[-1].get("role") == "user":
+            parts = _user_parts(joined[-1], protocol) + _user_parts(message, protocol)
+            joined[-1] = {"role": "user", field: parts}
+        else:
+            joined.append(message)
+    return joined
+
+
+def build_native_body(adapter, binding, body, state, request, protocol, *, breakpoint=None):
+    """Fit logical history first, then assemble the exact provider wire before prefix accounting."""
+    images = _image_parts(adapter, binding, request, protocol)
+    key = {"gemini": "contents", "responses": "input"}.get(protocol, "messages")
+    strict = protocol in ("anthropic", "gemini")
+    if not images and not strict:
+        return native_body(body, state, request, protocol)
+    metrics = request.wire_metrics
+    # Base64 is transport data. Reserve a visual estimate separately from text tokens.
+    image_tokens = len(images) * _ESTIMATED_TOKENS_PER_IMAGE
+    limit = request.input_limit_tokens
+    if images and limit is not None:
+        request = replace(request, input_limit_tokens=max(0, limit - image_tokens))
+    tail = None
+
+    def finalize(fitted, history_len):
+        nonlocal tail
+        if breakpoint:
+            breakpoint(fitted, history_len)
+        messages = list(fitted[key])
+        if metrics.get("tailChars"):
+            tail = messages.pop()
+        if images:
+            field = "parts" if protocol == "gemini" else "content"
+            if request.user_text:
+                last = messages.pop()
+                images_with_text = _user_parts(last, protocol) + images
+            else:
+                images_with_text = images
+            messages.append({"role": "user", field: images_with_text})
+        if tail:
+            messages.append(tail)
+        fitted[key] = _join_users(messages, protocol) if strict else messages
+
+    # The rolling cache marker must land on the stable result/text before the
+    # transient image and host tail join it. Preserve separate blocks until then.
+    if strict:
+        state["_deferUserJoin"] = True
+    elif protocol == "responses":
+        # The server owns Responses history, so the callback has no local prefix.
+        state["input"] = []
+    try:
+        fitted = native_body(body, state, request, protocol, breakpoint=finalize)
+    finally:
+        state.pop("_deferUserJoin", None)
+        if protocol == "responses":
+            state.pop("input", None)
+    if images:
+        metrics.update(inputLimit=limit, imageTokens=image_tokens,
+                       estimatedTokens=metrics["estimatedTokens"] + image_tokens)
+    if strict:
+        # native_body appends the last wire item for replay. Stage only its host
+        # delta until an assistant response arrives, never the image or duplicate results.
+        if tail and state[key] and state[key][-1] is fitted[key][-1]:
+            state[key].pop()
+            state["_pendingHostTail"] = (key, tail)
+        state[key] = _join_users(state[key], protocol)
+    return fitted
+
+
 class PreparedHistory:
     """Adapters only append new messages. Existing entries stay immutable."""
 
@@ -235,6 +370,13 @@ class PreparedHistory:
                 or current[:len(self.pending)] != self.pending):
             raise RequestRejected("会话已变化，不能提交过期的模型响应。")
         self.state[self.pending_key] = current[len(self.pending):]
+        replay = self.state.pop("_pendingHostTail", None)
+        if replay:
+            key, tail = replay
+            messages = self.state[key]
+            if messages and messages[-1].get("role") in ("assistant", "model"):
+                protocol = "gemini" if key == "contents" else "anthropic"
+                messages[-2:-1] = _join_users([*messages[-2:-1], tail], protocol)
         self.state.pop("_prefix_size", None)
         self.state["_generation"] = self.generation + 1
         self.live.update(self.state)
@@ -376,4 +518,7 @@ def fit_body(body: dict[str, Any], state: dict, request, protocol: str) -> dict:
     )
     if limit is not None and estimate + prior > limit:
         raise RequestRejected(f"上下文预算不足，受保护内容约 {estimate + prior} Token，可用 {limit}。")
+    if protocol in ("anthropic", "gemini") and not state.get("_deferUserJoin"):
+        body[key] = _join_users(body[key], protocol)
+        request.wire_metrics["requestBytes"] = len(encode(body).encode())
     return body

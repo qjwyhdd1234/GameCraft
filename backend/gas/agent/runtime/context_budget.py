@@ -29,14 +29,16 @@ from ..runtime_policy import AgentRuntimePolicy
 OPT_CONTEXT_BUDGET_ENV = "GAMECRAFT_OPT_CONTEXT_BUDGET"
 
 # A single order for the budget estimator and the bytes sent to the provider.
+# Pressure-dependent fields follow the append-only part of the result window.
+# Trimming them must not invalidate the catalog, user input or earlier receipts.
 PREFIX_FIELDS = (
     "tools", "toolDomains", "project", "engineKind", "mode", "readOnly", "origin",
-    "previewOnly", "role", "feature", "preferences", "user", "history", "files",
-    "memory", "memoryFragment", "capabilityAdvice", "capabilitySelection",
+    "previewOnly", "role", "feature", "preferences", "user", "capabilitySelection",
     "capabilitySelectionPrompt", "resumeContext", "priorAssetVersions", "priorVerifiedWrites",
 )
 _PAYLOAD_ORDER = PREFIX_FIELDS + (
-    "results", "loadedDomains", "loadedTools", "loadedToolSchemas", "progressSummary",
+    "results", "history", "files", "memory", "memoryFragment", "capabilityAdvice",
+    "loadedDomains", "loadedTools", "loadedToolSchemas", "progressSummary",
     "editor", "studio", "studioMode", "selections", "selectionCount", "focused",
     "localHighlight", "highlightVersion", "task", "pendingPlan", "approvalContext",
     "steering", "userCorrections", "pendingUserCorrection", "staleResults", "ledger",
@@ -1637,6 +1639,60 @@ def _history_text_key(msg: dict[str, Any]) -> str | None:
     return None
 
 
+_MEMORY_ENTRY_FIELDS = frozenset({
+    "id", "memoryId", "source", "scope", "version", "revision", "sourceRevision",
+    "category", "title", "excerpt", "authority", "sourcePath", "state",
+    "freshness", "canTreatAsFact", "invalidationReason",
+})
+
+
+def _compact_memory_fragment(fragment: dict[str, Any], excess: int) -> None:
+    """Trim the private payload copy in projection priority order, never the stale refs."""
+    entries = fragment["entries"]
+    # Work in the small fragment rather than rescanning a potentially million-token
+    # request per entry. Allow one token for rounding the two estimates separately.
+    target = estimate_tokens_conservative(_json_compact(fragment)) - excess - 1
+    kept = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        slim = {k: v for k, v in entry.items() if k in _MEMORY_ENTRY_FIELDS}
+        for key, limit in (("title", 80), ("excerpt", 120)):
+            if isinstance(slim.get(key), str):
+                slim[key] = preserve_history_turn_bounds(slim[key], limit)
+        kept.append(slim)
+
+    fragment.update(entries=kept, trimmedForBudget=True, truncated=True)
+    omitted = fragment.get("omitted")
+    if not isinstance(omitted, int):
+        omitted = 0
+    while True:
+        if len(kept) < len(entries):
+            fragment["omitted"] = omitted + len(entries) - len(kept)
+        if "encodedSize" in fragment or "estimatedTokens" in fragment:
+            # The memory store's size fields include their own decimal digits.
+            from ...memory.store import estimate_tokens
+
+            for _ in range(3):
+                encoded = _json_compact(fragment)
+                if "encodedSize" in fragment:
+                    fragment["encodedSize"] = len(encoded)
+                if "estimatedTokens" in fragment:
+                    fragment["estimatedTokens"] = estimate_tokens(encoded)
+        if not kept or estimate_tokens_conservative(_json_compact(fragment)) <= target:
+            break
+        # Keep a usable reference to the highest-priority memory if only its
+        # provenance fits. An abbreviated entry is not an omitted entry.
+        if len(kept) == 1 and (kept[0].get("memoryId") or kept[0].get("id")):
+            if "excerpt" in kept[0]:
+                del kept[0]["excerpt"]
+                continue
+            if "title" in kept[0]:
+                del kept[0]["title"]
+                continue
+        kept.pop()
+
+
 def enforce_context_budget(
     payload: dict[str, Any],
     *,
@@ -1654,9 +1710,8 @@ def enforce_context_budget(
 ) -> dict[str, Any]:
     """Enforce 3-tier priority context budget without ever silently dropping Tier-1 items.
 
-    When ``window_tokens`` or ``remaining_tokens`` are omitted (``None``), falls back
-    to ``AgentRuntimePolicy`` conservative soft defaults so ``allowanceTokens`` and
-    ``remainingTokens`` are never silently ``None``.
+    A resolved model window is available in full unless the caller supplies a
+    smaller remaining limit. Only unbound estimates use the policy soft budget.
 
     Priority order:
     - Tier 1 (MUST_KEEP): user verbatim, steering/corrections, active task, pendingPlan,
@@ -1698,6 +1753,9 @@ def enforce_context_budget(
     if remaining_tokens is not None:
         eff_remaining = max(0, int(remaining_tokens))
         remaining_source = "caller_explicit"
+    elif window_tokens is not None or model_name or provider:
+        eff_remaining = eff_window
+        remaining_source = "model_window"
     else:
         eff_remaining = max(0, int(getattr(pol, "turn_soft_token_budget", eff_window)))
         remaining_source = "policy_default"
@@ -1817,13 +1875,9 @@ def enforce_context_budget(
                 dropped_hist += 1
                 est = _compute_payload_est_tokens(system_text, work)
             if est > allowance and len(hist) == 1:
-                hist.pop(0)
+                work.pop("history", None)
                 dropped_hist += 1
                 est = _compute_payload_est_tokens(system_text, work)
-            if hist:
-                work["history"] = hist
-            else:
-                work.pop("history", None)
             if trimmed_hist or dropped_hist:
                 actions.append({
                     "tier": 3,
@@ -1834,7 +1888,7 @@ def enforce_context_budget(
                     "estAfter": est,
                 })
 
-        # Step 4 (Tier 3): Compact memory / memoryFragment (preserve source/freshness/version markers).
+        # Step 4 (Tier 3): Compact the session summary.
         if est > allowance and "memory" in work and work["memory"]:
             mem = work["memory"]
             if isinstance(mem, str) and len(mem) > 240:
@@ -1851,19 +1905,7 @@ def enforce_context_budget(
                 if removed:
                     actions.append({"tier": 3, "action": "compact_memory_list", "droppedCount": removed, "estAfter": est})
 
-        if est > allowance and isinstance(work.get("memoryFragment"), dict) and work["memoryFragment"]:
-            frag = work["memoryFragment"]
-            slim_frag = {
-                k: frag[k]
-                for k in ("source", "scope", "version", "sourceRevision", "freshness", "canTreatAsFact", "invalidationReason")
-                if k in frag
-            }
-            if slim_frag != frag:
-                work["memoryFragment"] = {**slim_frag, "trimmedForBudget": True}
-                est = _compute_payload_est_tokens(system_text, work)
-                actions.append({"tier": 3, "action": "compact_memory_fragment", "estAfter": est})
-
-        # Step 5 (Tier 3): Trim optional capabilityAdvice / verbose files list.
+        # Step 5 (Tier 3): Trim optional advice and files before evicting project memories.
         if est > allowance and "capabilityAdvice" in work:
             work.pop("capabilityAdvice", None)
             est = _compute_payload_est_tokens(system_text, work)
@@ -1874,6 +1916,14 @@ def enforce_context_budget(
             work["files"] = work["files"][:8]
             est = _compute_payload_est_tokens(system_text, work)
             actions.append({"tier": 3, "action": "trim_files_list", "droppedCount": orig_len - 8, "estAfter": est})
+
+        fragment = work.get("memoryFragment")
+        entries = fragment.get("entries") if isinstance(fragment, dict) else None
+        if est > allowance and isinstance(entries, list) and entries:
+            _compact_memory_fragment(fragment, est - allowance)
+            est = _compute_payload_est_tokens(system_text, work)
+            actions.append({"tier": 3, "action": "compact_memory_fragment",
+                            "droppedCount": len(entries) - len(fragment["entries"]), "estAfter": est})
 
         # Step 6 (Tier 2): Compact verbose non-critical fields in ledger / preview while keeping versions/failures/conflicts.
         if est > allowance and isinstance(work.get("ledger"), dict):

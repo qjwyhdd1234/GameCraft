@@ -180,15 +180,18 @@ class TestAnthropicRollingCache(unittest.TestCase):
         self.assertEqual(req.wire_metrics["cacheBreakpoints"], 3)
         # Old breakpoint in message 0 must be stripped.
         self.assertNotIn("cache_control", body["messages"][0]["content"][0])
-        # Ephemeral tail at -1 must NOT carry cache_control.
-        self.assertIsInstance(body["messages"][-1]["content"], str)
-        # Last stable history message at -2 had str content, safely wrapped as list block.
-        bp_msg = body["messages"][-2]
-        self.assertIsInstance(bp_msg["content"], list)
+        # Adjacent user turn and ephemeral host tail merge into one user message.
+        # The rolling breakpoint stays on the stable user text, never on the ephemeral tail.
+        self.assertEqual(body["messages"][-2]["role"], "assistant")
+        merged_user = body["messages"][-1]
+        self.assertEqual(merged_user["role"], "user")
+        self.assertIsInstance(merged_user["content"], list)
         self.assertEqual(
-            bp_msg["content"],
-            [{"type": "text", "text": "follow up", "cache_control": {"type": "ephemeral"}}],
+            merged_user["content"][0],
+            {"type": "text", "text": "follow up", "cache_control": {"type": "ephemeral"}},
         )
+        self.assertIn("Host state", merged_user["content"][-1]["text"])
+        self.assertNotIn("cache_control", merged_user["content"][-1])
 
     def test_rolling_breakpoint_marks_last_tool_result_block(self):
         ad, session, state = _make_adapter("anthropic")
@@ -203,8 +206,13 @@ class TestAnthropicRollingCache(unittest.TestCase):
         _, body = ad._build_request_body(session, req)
         self.assertEqual(state, snapshot)
         self.assertEqual(_count_cc(body), 3)
-        self.assertEqual(body["messages"][-2]["content"][-1]["cache_control"], {"type": "ephemeral"})
-        self.assertNotIn("cache_control", json.dumps(body["messages"][-1]))
+        self.assertEqual(body["messages"][-2]["role"], "assistant")
+        merged_user = body["messages"][-1]
+        self.assertEqual(merged_user["role"], "user")
+        self.assertEqual(merged_user["content"][0]["type"], "tool_result")
+        self.assertEqual(merged_user["content"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertIn("Host state", merged_user["content"][-1]["text"])
+        self.assertNotIn("cache_control", merged_user["content"][-1])
 
     def test_skips_thinking_block_when_placing_rolling_breakpoint(self):
         ad, session, state = _make_adapter("anthropic")
@@ -385,7 +393,7 @@ class TestMicroCompaction(unittest.TestCase):
         _, body = ad._build_request_body(session, req)
         self.assertEqual(req.wire_metrics["microCompactedResults"], 2)
         self.assertEqual(req.wire_metrics["droppedItems"], 0)
-        self.assertTrue(validate_tool_call_pairs(body["messages"][:-1], protocol="anthropic")[0])
+        self.assertTrue(validate_tool_call_pairs(body["messages"], protocol="anthropic")[0])
 
 
 class TestProviderCachePassthroughAndTruncation(unittest.IsolatedAsyncioTestCase):

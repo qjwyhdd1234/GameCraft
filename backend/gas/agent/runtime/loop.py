@@ -639,6 +639,32 @@ def _history_stamp(rows):
                     (m.get("meta") or {}).get("runtimeRefs")) for m in rows])
 
 
+def _budget_step_payload(base, payload, policy, binding, *, latest_batch_size):
+    resolver = getattr(policy, "resolve_model_window_tokens", None)
+    window_tokens = (resolver(binding.model, binding.provider) if resolver
+                     else getattr(policy, "model_window_tokens", None))
+    # This is a complete request, including any replayed results. Cumulative
+    # provider usage belongs to check_turn_budget, not to this request's window.
+    result = context_budget.enforce_context_budget(
+        payload,
+        window_tokens=window_tokens,
+        remaining_tokens=window_tokens,
+        system_text=SYSTEM,
+        latest_batch_size=max(1, latest_batch_size),
+        model_name=binding.model,
+        provider=binding.provider,
+        policy=policy,
+        enabled=True,
+    )
+    if binding.provider == "cli_agy" and result["budget"]["compactionActions"]:
+        # These fields are fixed for a resident planner. Carry only the shortened
+        # projection forward on this turn's base, leaving the memory source intact.
+        for key in ("memory", "memoryFragment"):
+            if key in result["payload"] and result["payload"][key] != payload.get(key):
+                base[key] = result["payload"][key]
+    return result
+
+
 def _sync_studio_catalog(window, ctx, previous):
     """A mode transition changes the tool boundary, unlike late discovery."""
     if not ctx.get("studioId"):
@@ -1013,7 +1039,8 @@ async def _run_bound(agent, req, ctx, client):
         ):
             base["memoryFragment"] = {
                 k: mem_fragment[k]
-                for k in ("state", "entries", "refs", "memoryEpoch", "dependencyVersions", "omitted", "encodedSize", "estimatedTokens")
+                for k in ("state", "entries", "refs", "memoryEpoch", "dependencyVersions",
+                          "omitted", "truncated", "encodedSize", "estimatedTokens")
                 if k in mem_fragment
             }
         # P1-04: Read-only capability profile context (neutral when samples insufficient; never alters authz/registry).
@@ -1442,19 +1469,8 @@ async def _run_bound(agent, req, ctx, client):
             compact_payload["results"] = wire_rows
             delivered_count = min(len(wire_rows), max(3, latest_batch_size))
             if ctx_budget_enabled:
-                if hasattr(policy, "resolve_model_window_tokens"):
-                    cb_window = policy.resolve_model_window_tokens(binding.model, binding.provider)
-                else:
-                    cb_window = getattr(policy, "model_window_tokens", None)
-                cb_res = context_budget.enforce_context_budget(
-                    compact_payload,
-                    window_tokens=cb_window,
-                    system_text=SYSTEM,
-                    latest_batch_size=max(1, latest_batch_size) if latest_batch_size > 0 else 1,
-                    model_name=binding.model,
-                    provider=binding.provider,
-                    policy=policy,
-                    enabled=True,
+                cb_res = _budget_step_payload(
+                    base, compact_payload, policy, binding, latest_batch_size=latest_batch_size,
                 )
                 compact_payload = cb_res["payload"]
                 cb_budget = cb_res["budget"]

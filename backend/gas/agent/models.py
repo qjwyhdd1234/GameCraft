@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import time
 import uuid
@@ -2230,11 +2229,51 @@ _CODEX_TOOL_ITEM_TYPES = frozenset({
 })
 
 
+_CODEX_TEXT_DELTAS = ("item.delta", "response.output_text.delta")
+
+
+def _codex_delta_reason(ev: dict[str, Any]) -> str:
+    """Accept only an output-text envelope. Never classify the prose itself."""
+    item = ev.get("item", {})
+    if not isinstance(item, dict):
+        return "unrecognized"
+    for payload in (ev, item):
+        if any(k in payload for k in ("command", "tool", "tool_name", "tool_calls", "tool_info", "function_call")):
+            return "tool"
+    for kind in (ev.get("item_type", "agent_message"), item.get("type", "agent_message")):
+        if not isinstance(kind, str):
+            return "unrecognized"
+        if kind in _CODEX_TOOL_ITEM_TYPES:
+            return "tool"
+        if kind not in ("agent_message", "output_text"):
+            return "unrecognized"
+    if not isinstance(ev.get("delta"), str) or ev.get("event", ev["type"]) != ev["type"]:
+        return "unrecognized"
+    if any(key not in ("id", "type", "text", "status") or not isinstance(value, str)
+           for key, value in item.items()):
+        return "unrecognized"
+    for key, value in ev.items():
+        if key in ("item", "type", "delta", "event"):
+            continue
+        if key in ("id", "thread_id", "turn_id", "item_id", "request_id", "response_id", "item_type", "model", "obfuscation"):
+            if isinstance(value, str):
+                continue
+        elif key in ("sequence_number", "output_index", "content_index"):
+            if type(value) is int and value >= 0:
+                continue
+        elif key == "logprobs" and value in (None, []):
+            continue
+        return "unrecognized"
+    return ""
+
+
 def _codex_guard_reason(ev: dict[str, Any]) -> str:
     """Distinguish confirmed Codex tool attempts from unrecognized protocol events."""
     if any(ev.get(k) for k in ("tool_name", "tool_info", "tool_calls")):
         return "tool"
     event = ev.get("type")
+    if event in _CODEX_TEXT_DELTAS:
+        return _codex_delta_reason(ev)
     if event in ("item.started", "item.updated", "item.completed", "message"):
         item = ev.get("item")
         if not isinstance(item, dict):
@@ -2502,6 +2541,20 @@ async def _execute_cli(
     return await invoke(project_root)
 
 
+async def _drain_cli_stderr(stream, chunks: list[bytearray], on_activity=None) -> None:
+    """Drain for the life of the process without retaining the request or its callbacks."""
+    if stream is None:
+        return
+    while chunk := await stream.read(65536):
+        if on_activity is not None:
+            on_activity()
+        if not chunks:
+            chunks.append(bytearray())
+        room = 256 * 1024 - len(chunks[0])
+        if room:
+            chunks[0].extend(chunk[:room])
+
+
 async def _stream_cli_process(
     provider: str, prompt: str, project_root: Path, engine_cfg: dict[str, Any],
     model: str, effort: str, mode: str, attached_images: list[Path] | None,
@@ -2629,6 +2682,8 @@ async def _stream_cli_process(
     if live:
         live.process = proc
         if not reused:
+            from ..engines.workspace_exec.runner import WindowsProcessJob
+            live.process_job = WindowsProcessJob(proc)
             live.stats["plannerStarts"] = live.stats.get("plannerStarts", 0) + 1
     paused = False
     attempt.update(cli_process_started=not reused, process_reused=reused, outer_cli_calls=1, process_spawn_sec=spawn_elapsed,
@@ -2647,24 +2702,7 @@ async def _stream_cli_process(
                 if not live:
                     proc.stdin.close()
 
-    def _terminate_proc_tree() -> None:
-        if proc.returncode is not None:
-            return
-        try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    timeout=5,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            else:
-                os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    from .runtime.turn_transport import terminate_process_tree
 
     t0 = time.perf_counter()
     attempt["_stream_started_at"] = t0
@@ -2695,6 +2733,7 @@ async def _stream_cli_process(
     invalid_output = False
     seen_tools: dict[int, float] = {}
     codex_tool_starts: dict[str, float] = {}
+    codex_text_deltas: list[str] = []
     denied_actions: list[dict[str, Any]] = []
     last_tool_error = ""
     result_error = ""
@@ -2990,13 +3029,20 @@ async def _stream_cli_process(
                             ttft_sec = round(now_ev - t0, 3)
                         if editor_only:
                             final_response = txt.strip()
+                        # Codex usually repeats the deltas in the completed item.
+                        # The complete item stays authoritative for the decision.
+                        prefix = "".join(codex_text_deltas)
+                        codex_text_deltas.clear()
                         streamed_chunks.append(txt)
-                        await _emit({"type": "token", "delta": txt})
-                elif etype in ("item.delta", "response.output_text.delta") and isinstance(ev.get("delta"), str) and ev.get("delta"):
+                        if txt.startswith(prefix) and len(txt) > len(prefix):
+                            await _emit({"type": "token", "delta": txt[len(prefix):]})
+                elif etype in _CODEX_TEXT_DELTAS and not _codex_delta_reason(ev) and ev["delta"]:
                     if ttft_sec is None:
                         ttft_sec = round(now_ev - t0, 3)
                         if editor_only:
                             await _emit({"type": "status", "code": "receiving"})
+                    codex_text_deltas.append(ev["delta"])
+                    await _emit({"type": "token", "delta": ev["delta"]})
                 elif etype == "item.started" and itype in ("command_execution", "mcp_tool_call", "file_change"):
                     tname = str(item.get("tool") or itype)[:48]
                     detail = str(item.get("command") or item.get("path") or "")[:96]
@@ -3040,6 +3086,11 @@ async def _stream_cli_process(
                         raise RuntimeError("Codex 无法连接 GameCraft 本地 Studio 服务，已停止，未确认实机写入。请先核对当前场景。")
                 elif etype == "turn.completed":
                     completed = True
+                    if codex_text_deltas:
+                        streamed_chunks.extend(codex_text_deltas)
+                        if editor_only and not final_response:
+                            final_response = "".join(codex_text_deltas).strip()
+                        codex_text_deltas.clear()
                     if final_response:
                         terminal_at = now_ev
                     if isinstance(ev.get("usage"), dict):
@@ -3158,19 +3209,14 @@ async def _stream_cli_process(
                     elif isinstance(ev.get("usage"), dict):
                         usage_info = ev["usage"]
 
-    stderr_chunks: list[bytes] = []
+    # Only a resident AGY process outlives a request. Reset its bounded
+    # diagnostic buffer, never its single pipe reader, on checkout.
+    stderr_chunks: list[bytearray] = live.stderr_chunks if live else []
+    stderr_chunks.clear()
 
-    async def _read_stderr() -> None:
+    def _note_stderr_activity():
         nonlocal last_activity_ts
-        if not proc.stderr:
-            return
-        while True:
-            chunk = await proc.stderr.read(65536)
-            if not chunk:
-                break
-            last_activity_ts = time.perf_counter()
-            if sum(len(c) for c in stderr_chunks) < 256 * 1024:
-                stderr_chunks.append(chunk)
+        last_activity_ts = time.perf_counter()
 
     eff_req = max(15, int(timeout or 360))
     idle_timeout = min(eff_req, 300) if eff_req < 180 else max(300, min(eff_req, 480))
@@ -3185,8 +3231,12 @@ async def _stream_cli_process(
     async def _run_with_activity_watchdog() -> None:
         nonlocal timeout_reason, last_activity_ts, last_brain_mtime
         t_out = asyncio.create_task(_read_stdout())
-        t_err = asyncio.create_task(_read_stderr())
-        tasks = {t_out, t_err, asyncio.create_task(_send_prompt()), asyncio.create_task(proc.wait())}
+        tasks = {t_out, asyncio.create_task(_send_prompt()), asyncio.create_task(proc.wait())}
+        if live:
+            if live.stderr_task is None:
+                live.stderr_task = asyncio.create_task(_drain_cli_stderr(proc.stderr, stderr_chunks))
+        else:
+            tasks.add(asyncio.create_task(_drain_cli_stderr(proc.stderr, stderr_chunks, _note_stderr_activity)))
         try:
             pending = tasks.copy()
             while pending:
@@ -3268,14 +3318,14 @@ async def _stream_cli_process(
         else:
             rc = await proc.wait()
     except asyncio.CancelledError:
-        await asyncio.to_thread(_terminate_proc_tree)
+        await asyncio.to_thread(terminate_process_tree, proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
             pass
         raise
     except asyncio.TimeoutError:
-        await asyncio.to_thread(_terminate_proc_tree)
+        await asyncio.to_thread(terminate_process_tree, proc)
         try:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except Exception:
@@ -3303,7 +3353,7 @@ async def _stream_cli_process(
         }
     finally:
         if not attempt.get("planner_paused") and proc.returncode is None:
-            await asyncio.to_thread(_terminate_proc_tree)
+            await asyncio.to_thread(terminate_process_tree, proc)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:

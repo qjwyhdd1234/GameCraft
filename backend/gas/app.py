@@ -8,6 +8,8 @@ import html
 import ipaddress
 import socket
 from contextlib import asynccontextmanager
+from functools import wraps
+import logging
 import json
 from pathlib import Path
 import plistlib
@@ -178,6 +180,7 @@ from .engines.spatial_studio import (
 from .engines.studio_bridge import StudioBridge
 from .engines.entity_inspector import EntityInspector
 from .api_stage2_ui import create_stage2_ui_router
+from .engines.mcp_client.manager import McpClientManager
 from .api_stage3_pipelines import create_stage3_pipelines_router
 from .api_stage4_onboarding import create_stage4_onboarding_router
 from .engines.visual_parser import (
@@ -603,6 +606,18 @@ class DesktopShotReq(BaseModel):
     project_id: str | None = None
 
 
+_MAX_UPLOAD_IMAGE_BYTES = 30 * 1024 * 1024
+
+
+def _disk_endpoint(fn):
+    """Run a synchronous route as one unit, preserving its FastAPI signature."""
+    @wraps(fn)
+    async def offloaded(*args, **kwargs):
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    return offloaded
+
+
 class UploadImageReq(BaseModel):
     project_id: str | None = None
     data_url: str
@@ -705,15 +720,15 @@ def create_app(
         msg = dict(payload)
         if isinstance(msg.get("snapshot"), dict):
             msg["snapshot"] = _decorate_snapshot(msg["snapshot"])
-        dead: list[WebSocket] = []
-        for ws in list(event_subscribers):
+        async def send_one(ws: WebSocket) -> None:
             try:
-                await ws.send_json(msg)
+                await asyncio.wait_for(ws.send_json(msg), timeout=2.0)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            event_subscribers.discard(ws)
+                event_subscribers.discard(ws)
 
+        await asyncio.gather(*(send_one(ws) for ws in tuple(event_subscribers)))
+
+    ui_mcp_manager = McpClientManager()
     mcp_gateway = GameCraftMcpGateway(
         db=store_db,
         config_store=cfg_store,
@@ -776,24 +791,44 @@ def create_app(
         try:
             wd = getattr(_app.state, "evolution_watchdog", None)
             if wd is not None:
-                wd.check_and_recover_on_startup()
+                await asyncio.to_thread(wd.check_and_recover_on_startup)
                 if not getattr(_app.state, "degraded_mode", False):
-                    wd.mark_boot_healthy()
+                    await asyncio.to_thread(wd.mark_boot_healthy)
         except Exception:
             pass
-        yield
-        from .agent.runtime.adapters.http_pool import get_http_pool
-        await planner_pool.shutdown()
-        await get_http_pool().aclose_all()
-        if bg_tunnel_task and not bg_tunnel_task.done():
-            bg_tunnel_task.cancel()
         try:
-            loaded_exit = cfg_store.load()
+            yield
+        finally:
+            await _shutdown(bg_tunnel_task)
+
+    async def _shutdown(bg_tunnel_task: asyncio.Task[Any] | None) -> None:
+        from .agent.runtime.adapters.http_pool import get_http_pool
+
+        if bg_tunnel_task:
+            bg_tunnel_task.cancel()
+            await asyncio.gather(bg_tunnel_task, return_exceptions=True)
+        # Stop producers before draining their connections. A failed voice or
+        # MCP close must not skip the remaining shutdown hooks.
+        async def close_resource(close):
+            try:
+                await close()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Shutdown failed for %s (%s)", getattr(close, "__name__", "resource"), type(exc).__name__)
+
+        await close_resource(voice_realtime.shutdown)
+        keep_tunnel = True
+        try:
+            loaded_exit = await asyncio.to_thread(cfg_store.load)
             gw_exit = (loaded_exit.get("mcpGateway") or {}) if isinstance(loaded_exit, dict) else {}
             keep_tunnel = bool(gw_exit.get("keepTunnelAlive", True))
-            await mcp_gateway.stop(keep_tunnel=keep_tunnel)
-        except Exception:
+        except (OSError, ValueError):
             pass
+        await close_resource(lambda: mcp_gateway.stop(keep_tunnel=keep_tunnel))
+        runtime_mcp = getattr(orchestrator, "_mcp_client_manager", None)
+        closers = [ui_mcp_manager.close_all, planner_pool.shutdown, get_http_pool().aclose_all]
+        if runtime_mcp is not None and runtime_mcp is not ui_mcp_manager:
+            closers.append(runtime_mcp.close_all)
+        await asyncio.gather(*(close_resource(close) for close in closers))
         try:
             from .engines.gemini_dock import shutdown_gemini_embed
 
@@ -1005,7 +1040,7 @@ def create_app(
 
     def _require_project(project_id: str | None) -> dict[str, str]:
         proj = cfg_store.get_project(project_id)
-        if proj is None:
+        if not proj or not proj.get("id") or not proj.get("root"):
             raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
         return proj
 
@@ -1904,7 +1939,7 @@ def create_app(
     ):
         from .agent.tools import build_capability_manifest
 
-        proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
+        proj = _require_project(project_id) if project_id else cfg_store.get_project(None)
         eng_kind = str((proj or {}).get("kind") or "roblox")
         studio_connected = False
         studio_count = 0
@@ -1949,7 +1984,7 @@ def create_app(
         from .agent.runtime.tools import runtime_capabilities_snapshot
 
         cfg = cfg_store.load()
-        proj = cfg_store.get_project(project_id) if project_id else cfg_store.get_project(None)
+        proj = _require_project(project_id) if project_id else cfg_store.get_project(None)
         engine_kind = normalize_engine_kind(
             (proj or {}).get("engineKind")
             or (proj or {}).get("engine_kind")
@@ -2525,7 +2560,7 @@ def create_app(
 
     @app.get("/api/diff")
     async def get_workspace_diff(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         return await asyncio.to_thread(inspect_workspace_git_diff, Path(proj["root"]))
 
     @app.get("/api/desktop-ui/apps")
@@ -2546,7 +2581,7 @@ def create_app(
 
     @app.post("/api/desktop-ui/screenshot")
     async def desktop_ui_screenshot(req: DesktopShotReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         out_p = _safe_project_path(Path(proj["root"]), req.out_path) if req.out_path.strip() else None
         res = await desktop_uia.screenshot(req.app, out_path=out_p, project_id=proj["id"])
         if res.get("ok") and res.get("path") and Path(res["path"]).is_file():
@@ -4178,7 +4213,7 @@ def create_app(
         snap = store_db.get_snapshot(req.snapshot_id)
         if not snap:
             raise HTTPException(status_code=404, detail="Snapshot not found")
-        proj = cfg_store.get_project(req.project_id or snap["project_id"])
+        proj = _require_project(req.project_id or snap["project_id"])
         root = Path(proj["root"])
         cfg = cfg_store.load()
         eng = cfg["engine"]
@@ -4271,7 +4306,7 @@ def create_app(
 
     @app.post("/api/snapshots/capture-studio")
     async def capture_studio(req: CaptureStudioReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         restore_cam = None
         preset = req.camera_preset or "current"
         if preset == "reference_match":
@@ -4396,11 +4431,12 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/snapshots/open-asset")
-    async def open_asset_snapshot(req: OpenAssetSnapshotReq):
+    @_disk_endpoint
+    def open_asset_snapshot(req: OpenAssetSnapshotReq):
         """Open any project image as an interactive snapshot (reusing cached regions + smart classification)."""
         import shutil, uuid
 
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         root = Path(proj["root"])
         src = _safe_project_path(root, req.rel_path)
         if not src.is_file():
@@ -4447,7 +4483,7 @@ def create_app(
     # -- Map Director (Reference Concept Art, Locked Camera Bookmarks, Compare Sheet & Scene Audit) --
     @app.get("/api/map-director")
     async def get_map_director(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         data = cfg_store.get_map_director(proj["id"])
         ref_rel = data.get("referenceImagePath") or ""
         data["referenceUrl"] = f"/api/workspace/raw?path={ref_rel}&project_id={proj['id']}" if ref_rel else ""
@@ -4455,7 +4491,7 @@ def create_app(
 
     @app.post("/api/map-director/reference")
     async def set_map_reference(req: MapReferenceReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         root = Path(proj["root"])
         target = _safe_project_path(root, req.rel_path)
         if not target.is_file():
@@ -4480,7 +4516,7 @@ def create_app(
         from datetime import datetime, timezone
         import uuid
 
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         cam_data: dict[str, Any] | None = None
         if req.snapshot_id:
             snap = store_db.get_snapshot(req.snapshot_id)
@@ -4512,10 +4548,11 @@ def create_app(
         return {"ok": True, "director": updated}
 
     @app.post("/api/map-director/compare-sheet")
-    async def create_compare_sheet(req: CompareSheetReq):
+    @_disk_endpoint
+    def create_compare_sheet(req: CompareSheetReq):
         import uuid
 
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         director = cfg_store.get_map_director(proj["id"])
         ref_rel = director.get("referenceImagePath") or ""
         if not ref_rel:
@@ -4551,7 +4588,7 @@ def create_app(
     @app.post("/api/studio/isolate-render")
     async def studio_isolate_render(req: IsolateRenderReq):
         """Non-destructively isolate and multi-angle render a selected model in Roblox Studio for canvas inspection."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         target_path = req.target_path.strip()
         query = req.query.strip()
         source_snap_id = req.source_snapshot_id.strip()
@@ -4616,7 +4653,7 @@ def create_app(
     @app.post("/api/studio/capture-motion")
     async def studio_capture_motion(req: MotionCaptureReq):
         """Capture dynamic multi-frame model/action sequence -> animated WebP + labeled contact sheet PNG."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         try:
             res = await capture_studio_motion_preview(
                 bridge,
@@ -4663,7 +4700,7 @@ def create_app(
     @app.post("/api/studio/verify-gameplay")
     async def studio_verify_gameplay(req: GameplayVerifyReq):
         """Boot Roblox Studio Playtest, execute optional gameplay probes, capture frames & check console errors."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         try:
             res = await verify_studio_gameplay(
                 bridge,
@@ -4715,7 +4752,7 @@ def create_app(
     @app.post("/api/qa/check-scripts")
     async def qa_check_scripts(req: QaCheckScriptsReq):
         """Run offline static script checks for the active project platform (Roblox Luau first)."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         adapter = get_platform_adapter(proj.get("kind"))
         try:
             return await adapter.check_scripts(
@@ -4731,7 +4768,7 @@ def create_app(
     @app.post("/api/qa/install-script-tools")
     async def qa_install_script_tools(req: QaInstallToolsReq):
         """Download missing offline script checkers (selene / luau-lsp / stylua) via configured proxy."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         adapter = get_platform_adapter(proj.get("kind"))
         try:
             return await adapter.install_script_tools(tools=req.tools)
@@ -4741,7 +4778,7 @@ def create_app(
     @app.post("/api/qa/check-model")
     async def qa_check_model(req: QaCheckModelReq):
         """Validate one .glb/.gltf model or batch-scan project 3D models against platform budgets."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         adapter = get_platform_adapter(proj.get("kind"))
         try:
             return await adapter.check_model(
@@ -4758,7 +4795,7 @@ def create_app(
     @app.post("/api/qa/check-security")
     async def qa_check_security(req: QaCheckSecurityReq):
         """Run anti-cheat Remote security audit (static + live Studio Playtest fuzzer)."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         adapter = get_platform_adapter(proj.get("kind"))
         try:
             return await adapter.check_security(
@@ -4775,7 +4812,7 @@ def create_app(
     @app.post("/api/qa/check-ui")
     async def qa_check_ui(req: QaCheckUiReq):
         """Run multi-screen (Desktop / iPhone Landscape / Portrait / iPad) responsive UI audit."""
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         adapter = get_platform_adapter(proj.get("kind"))
         try:
             res = await adapter.check_ui(
@@ -4918,19 +4955,28 @@ def create_app(
         return {"ok": True, "silhouette": sil, "pick": updated_pick}
 
     @app.post("/api/snapshots/upload-image")
-    async def upload_pasted_image(req: UploadImageReq):
+    @_disk_endpoint
+    def upload_pasted_image(req: UploadImageReq):
         import base64, uuid
 
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         data_url = req.data_url or ""
-        if "," not in data_url:
+        # Bound both the encoded allocation and the decoded bytes (padding).
+        separator = data_url.find(",", 0, 256)
+        if separator < 0 or not data_url[:separator].lower().endswith(";base64"):
             raise HTTPException(status_code=400, detail="Invalid image data URL")
+        if len(data_url) - separator - 1 > 4 * ((_MAX_UPLOAD_IMAGE_BYTES + 2) // 3):
+            raise HTTPException(status_code=413, detail="Image exceeds upload limit")
         header, b64 = data_url.split(",", 1)
         ext = ".jpg" if "jpeg" in header or "jpg" in header else ".webp" if "webp" in header else ".png"
         try:
-            raw_bytes = base64.b64decode(b64)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}")
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 image") from exc
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty image")
+        if len(raw_bytes) > _MAX_UPLOAD_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Image exceeds upload limit")
 
         snap_dir = SNAPSHOTS_DIR / proj["id"]
         snap_dir.mkdir(parents=True, exist_ok=True)
@@ -4961,8 +5007,9 @@ def create_app(
         return {"ok": True, "snapshot": _decorate_snapshot(snap), "pick": _decorate_pick(pick)}
 
     @app.post("/api/snapshots/import-image")
-    async def import_project_image(req: ImportSnapshotReq):
-        proj = cfg_store.get_project(req.project_id)
+    @_disk_endpoint
+    def import_project_image(req: ImportSnapshotReq):
+        proj = _require_project(req.project_id)
         root = Path(proj["root"])
         src = _safe_project_path(root, req.rel_path)
         if not src.is_file():
@@ -5102,8 +5149,9 @@ def create_app(
 
     # -- 3D Model Discovery & Interactive Three.js Pick --
     @app.get("/api/models")
-    async def list_models(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+    @_disk_endpoint
+    def list_models(project_id: str | None = None):
+        proj = _require_project(project_id)
         root = Path(proj["root"])
         models: list[dict[str, Any]] = []
         for folder_name in ("assets", "docs/design"):
@@ -5127,8 +5175,9 @@ def create_app(
         return {"project": proj, "models": models}
 
     @app.get("/api/models/inspect")
-    async def inspect_model(path: str = Query(...), project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+    @_disk_endpoint
+    def inspect_model(path: str = Query(...), project_id: str | None = None):
+        proj = _require_project(project_id)
         target = _safe_project_path(Path(proj["root"]), path)
         try:
             return {"ok": True, **inspect_glb_hierarchy(target)}
@@ -5136,8 +5185,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/models/pick")
-    async def pick_model_3d(req: Model3DPickReq):
-        proj = cfg_store.get_project(req.project_id)
+    @_disk_endpoint
+    def pick_model_3d(req: Model3DPickReq):
+        proj = _require_project(req.project_id)
         try:
             res = save_threejs_model_pick(
                 proj["id"],
@@ -5179,8 +5229,9 @@ def create_app(
 
     # -- Workspace Files & Builds --
     @app.get("/api/workspace/files")
-    async def workspace_files(path: str = ".", project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+    @_disk_endpoint
+    def workspace_files(path: str = ".", project_id: str | None = None):
+        proj = _require_project(project_id)
         root = Path(proj["root"])
         target = _safe_project_path(root, path)
         if not target.is_dir():
@@ -5218,7 +5269,8 @@ def create_app(
     }
 
     @app.get("/api/workspace/raw")
-    async def workspace_raw(path: str = Query(...), project_id: str | None = None):
+    @_disk_endpoint
+    def workspace_raw(path: str = Query(...), project_id: str | None = None):
         proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), path)
@@ -5263,7 +5315,8 @@ def create_app(
         }
 
     @app.get("/api/workspace/search")
-    async def workspace_search(q: str = "", project_id: str | None = None, limit: int = Query(default=40, ge=1, le=120)):
+    @_disk_endpoint
+    def workspace_search(q: str = "", project_id: str | None = None, limit: int = Query(default=40, ge=1, le=120)):
         proj = _require_project(project_id)
         root = Path(proj["root"])
         root_resolved = root.resolve()
@@ -5312,7 +5365,8 @@ def create_app(
         return {"items": results}
 
     @app.get("/api/workspace/site/{project_id}/{rel_path:path}")
-    async def workspace_site_file(project_id: str, rel_path: str):
+    @_disk_endpoint
+    def workspace_site_file(project_id: str, rel_path: str):
         proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), rel_path)
@@ -5400,9 +5454,7 @@ def create_app(
 
     @app.get("/api/genex/state")
     def genex_state(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
-        if not proj:
-            raise HTTPException(status_code=404, detail="工程不存在")
+        proj = _require_project(project_id)
         root = Path(proj["root"])
 
         design_exts = {".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".glb", ".gltf", ".svg", ".md"}
@@ -5519,7 +5571,7 @@ def create_app(
 
     @app.patch("/api/genex/board")
     async def genex_board_patch(req: GenexBoardPatchReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         root = Path(proj["root"])
         board_path = _safe_project_path(root, "docs/design/.genex-board.json")
 
@@ -5597,7 +5649,7 @@ def create_app(
 
     @app.patch("/api/genex/builds/step")
     async def genex_build_step(req: GenexBuildStepReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         try:
             res = update_build_step(Path(proj["root"]), step_id=req.step_id, status=req.status)
             return {"ok": True, "builds": res["builds"]}
@@ -5605,8 +5657,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/builds")
-    async def workspace_builds(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+    @_disk_endpoint
+    def workspace_builds(project_id: str | None = None):
+        proj = _require_project(project_id)
         root = Path(proj["root"])
         raw = load_builds(root)
         steps: list[dict[str, Any]] = list(raw.get("steps") or [])
@@ -5658,7 +5711,7 @@ def create_app(
 
     @app.post("/api/builds/plan")
     async def builds_plan_upsert(req: BuildPlanReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         try:
             return upsert_feature_plan(
                 Path(proj["root"]),
@@ -5672,7 +5725,7 @@ def create_app(
 
     @app.post("/api/builds/step")
     async def builds_step_upsert(req: BuildStepUpsertReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         try:
             return update_build_step(
                 Path(proj["root"]),
@@ -5688,12 +5741,12 @@ def create_app(
 
     @app.delete("/api/builds/step/{step_id}")
     async def builds_step_delete(step_id: str, project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         return delete_build_step(Path(proj["root"]), step_id)
 
     @app.get("/api/builds/next")
     async def builds_next(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         root = Path(proj["root"])
         data = load_builds(root)
         nxt = get_next_resumable_step(root)
@@ -5727,7 +5780,7 @@ def create_app(
 
     @app.post("/api/studio/evidence")
     async def api_studio_evidence(req: EvidencePacketReq):
-        proj = cfg_store.get_project(req.project_id)
+        proj = _require_project(req.project_id)
         root = Path(proj["root"])
         actual_img: Path | None = None
         if req.snapshot_id:
@@ -5777,7 +5830,7 @@ def create_app(
 
     @app.get("/api/tuning/overview")
     async def api_tuning_overview(project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         root = Path(proj["root"])
         configs = await asyncio.to_thread(scan_project_configs, root)
         snaps = store_db.list_snapshots(proj["id"], limit=40)
@@ -5798,7 +5851,7 @@ def create_app(
 
     @app.post("/api/tuning/config/apply")
     async def api_tuning_config_apply(payload: dict[str, Any]):
-        proj = cfg_store.get_project(payload.get("project_id"))
+        proj = _require_project(payload.get("project_id"))
         root = Path(proj["root"])
         rel_path = str(payload.get("file") or "").strip()
         key = str(payload.get("key") or "").strip()
@@ -5936,7 +5989,7 @@ def create_app(
 
     @app.get("/api/tuning/evolutions")
     async def api_tuning_evolutions(project_id: str | None = None, limit: int = 12):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         evos = await asyncio.to_thread(list_evolutions, proj["id"], max(1, min(30, limit)))
         return {"ok": True, "projectId": proj["id"], "evolutions": evos}
 
@@ -6066,7 +6119,8 @@ def create_app(
         return await voice_realtime.synthesize_tts_preview(text, voice=voice, max_chars=max_chars)
 
     @app.post("/api/system/open-mic-settings")
-    async def api_system_open_mic_settings():
+    @_disk_endpoint
+    def api_system_open_mic_settings():
         try:
             if sys.platform == "win32":
                 os.startfile("ms-settings:privacy-microphone")
@@ -6144,7 +6198,8 @@ def create_app(
     @app.get("/api/voice-live/transcript")
     async def api_voice_live_transcript(limit: int = 80):
         from .engines.voice_realtime import VOICE_TRANSCRIPT_LOG_PATH
-        return {"ok": True, "path": str(VOICE_TRANSCRIPT_LOG_PATH), "entries": voice_realtime.get_recent_transcript_log(limit=limit)}
+        entries = await voice_realtime.get_recent_transcript_log_async(limit=limit)
+        return {"ok": True, "path": str(VOICE_TRANSCRIPT_LOG_PATH), "entries": entries}
 
     @app.post("/api/voice-live/config")
     async def api_voice_live_config(payload: dict[str, Any]):
@@ -6215,7 +6270,7 @@ def create_app(
         except Exception:
             return []
 
-    inspector = EntityInspector(bridge, lambda: (cfg_store.get_project(None)["id"], mcp_gateway._active_session_id), viewport_stream)
+    inspector = EntityInspector(bridge, lambda: (_require_project(None)["id"], mcp_gateway._active_session_id), viewport_stream)
 
     @app.post("/api/workbench/entities")
     async def inspect_entities(payload: dict[str, Any]):
@@ -7904,7 +7959,7 @@ def create_app(
         from .agent.runtime.evidence import _image_dimensions
 
         body = payload or {}
-        proj = cfg_store.get_project(body.get("projectId") or body.get("project_id"))
+        proj = _require_project(body.get("projectId") or body.get("project_id"))
         pid = str(proj["id"])
         req_fid = body.get("frameId")
         req_gen = body.get("generation")
@@ -7960,7 +8015,7 @@ def create_app(
             meta["frameId"] = bound_frame["frameId"]
             meta["generation"] = bound_frame["generation"]
         try:
-            tmp_path.write_bytes(bytes(jpg_bytes))
+            await asyncio.to_thread(tmp_path.write_bytes, bytes(jpg_bytes))
             os.replace(tmp_path, out_path)
             snap = store_db.create_snapshot(
                 project_id=pid,
@@ -8110,7 +8165,7 @@ def create_app(
         )
         if explicit_img:
             # Resolve relative project paths cleanly AND restrict to active project or SNAPSHOTS_DIR
-            proj = cfg_store.get_project(pid or None)
+            proj = _require_project(pid or None)
             proj_root = Path(proj["root"]).resolve()
             cand_p = Path(explicit_img)
             if not cand_p.is_absolute():
@@ -8246,17 +8301,18 @@ def create_app(
     @app.post("/api/gemini-web/ingest-latest-download")
     async def api_gemini_web_ingest_latest_download(payload: dict[str, Any] | None = None):
         body = payload or {}
-        dl_dir = Path.home() / "Downloads"
-        if not dl_dir.is_dir():
-            raise HTTPException(status_code=404, detail="Downloads directory not found")
-        imgs = [
-            fp
-            for fp in dl_dir.iterdir()
-            if fp.is_file() and fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") and fp.stat().st_size >= 2048
-        ]
-        if not imgs:
-            raise HTTPException(status_code=404, detail="下载目录里未找到图片文件")
-        newest = max(imgs, key=lambda p: p.stat().st_mtime)
+        def latest_download() -> Path:
+            dl_dir = Path.home() / "Downloads"
+            if not dl_dir.is_dir():
+                raise HTTPException(status_code=404, detail="Downloads directory not found")
+            images = (p for p in dl_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                      and p.is_file() and p.stat().st_size >= 2048)
+            newest = max(images, key=lambda p: p.stat().st_mtime, default=None)
+            if newest is None:
+                raise HTTPException(status_code=404, detail="下载目录里未找到图片文件")
+            return newest
+
+        newest = await asyncio.to_thread(latest_download)
         try:
             res = await ingest_gemini_web_image(
                 store_db,
@@ -8386,9 +8442,7 @@ def create_app(
 
     def _resolve_web_project(project_id: str | None, *, require_web_engine: bool = False) -> tuple[Any, Path]:
         explicit_pid = str(project_id or "").strip()
-        proj = cfg_store.get_project(explicit_pid or None)
-        if proj is None:
-            raise HTTPException(status_code=404, detail=f"Project not found: {explicit_pid}")
+        proj = _require_project(explicit_pid or None)
         if require_web_engine:
             ek = str(
                 _pget(proj, "engineKind")
@@ -8555,21 +8609,21 @@ def create_app(
         artifact_dig = ""
         if artifact_id:
             try:
-                serve_dir = resolve_artifact_dir(root, artifact_id, project_id=pid)
+                serve_dir = await asyncio.to_thread(resolve_artifact_dir, root, artifact_id, project_id=pid)
             except ArtifactError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         build_seq, control_epoch = mgr.begin_start_intent(project_id=pid)
         if artifact_id:
-            intact, mf, err_msg = _verify_web_artifact(serve_dir)
+            intact, mf, err_msg = await asyncio.to_thread(_verify_web_artifact, serve_dir)
             if not intact:
                 raise HTTPException(status_code=400, detail=f"Invalid build artifact: {err_msg}")
             source_rev = str(mf.get("sourceRevision") or "")
             artifact_dig = str(mf.get("artifactDigest") or "")
         else:
-            existing = [] if auto_build else _recent_web_builds(root, pid)
+            existing = [] if auto_build else await asyncio.to_thread(_recent_web_builds, root, pid)
             if existing:
                 serve_dir = existing[0]
-                intact, mf, err_msg = _verify_web_artifact(serve_dir)
+                intact, mf, err_msg = await asyncio.to_thread(_verify_web_artifact, serve_dir)
                 if intact:
                     artifact_id = serve_dir.name
                     source_rev = str(mf.get("sourceRevision") or "")
@@ -8681,7 +8735,8 @@ def create_app(
         return response
 
     @app.post("/api/web/export/open-dir")
-    async def api_web_export_open_dir(body: dict[str, Any] = Body(default={})):
+    @_disk_endpoint
+    def api_web_export_open_dir(body: dict[str, Any] = Body(default={})):
         proj, root = _resolve_web_project(body.get("projectId"))
         pid = _pget(proj, "id")
         safe_exports_dir = _safe_exports_dir(root)
@@ -8719,6 +8774,7 @@ def create_app(
         create_stage2_ui_router(
             cfg_store,
             data_dir=Path(cfg_store.path).resolve().parent,
+            mcp_manager=ui_mcp_manager,
             mcp_manager_getter=lambda: getattr(orchestrator, "_mcp_client_manager", None),
         )
     )
@@ -8763,7 +8819,7 @@ def create_app(
             if not idx_path.is_file():
                 raise HTTPException(status_code=404, detail="index.html not found")
             tok = get_local_auth_token()
-            html_text = idx_path.read_text(encoding="utf-8")
+            html_text = await asyncio.to_thread(idx_path.read_text, encoding="utf-8")
             meta_tag = f'<meta name="gc-auth-token" content="{html.escape(tok, quote=True)}">'
             if "<head>" in html_text:
                 html_text = html_text.replace("<head>", f"<head>\n    {meta_tag}", 1)

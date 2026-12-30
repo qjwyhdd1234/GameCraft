@@ -128,12 +128,18 @@ class RuntimeDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(wire[-1]["role"], "user")
                 self.assertIn("Host state", json.dumps(wire[-1]))
                 if proto == "gemini":
-                    item = body["contents"][-2]["parts"][0]["functionResponse"]
+                    self.assertEqual(wire[-2]["role"], "model")
+                    self.assertEqual(wire[-2]["parts"][0]["functionCall"]["id"], "gc_call1")
+                    item = wire[-1]["parts"][0]["functionResponse"]
                     self.assertEqual(item["id"], "gc_call1")
                     self.assertEqual(item["name"], name)
-                    self.assertIn("opaque", json.dumps(body["contents"][-3]))
+                    self.assertEqual(wire[-2]["parts"][0]["thoughtSignature"], "opaque")
                 elif proto == "anthropic":
-                    item = body["messages"][-2]["content"][0]
+                    self.assertEqual(wire[-2]["role"], "assistant")
+                    self.assertEqual(wire[-2]["content"][0]["type"], "tool_use")
+                    self.assertEqual(wire[-2]["content"][0]["id"], "gc_call1")
+                    item = wire[-1]["content"][0]
+                    self.assertEqual(item["type"], "tool_result")
                     self.assertEqual(item["tool_use_id"], "gc_call1")
                 else:
                     item = body["input"][-2]

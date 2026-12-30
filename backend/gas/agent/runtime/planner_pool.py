@@ -6,6 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import os
+import threading
 import time
 
 from .contracts import digest
@@ -60,20 +61,33 @@ class Idle:
     history: str
 
 
-# Process objects belong to their event loop. All lease mutations happen before
-# the first await, so another turn cannot check out the same stream.
+# Loops can run on different threads. Detach leases under the lock, then do
+# process cleanup and any asynchronous work outside it.
+_lock = threading.Lock()
 _idle = OrderedDict()
 _active = {}
 
 
 def _pop(slot):
     entry = _idle.pop(slot)
-    entry.timer.cancel()
+    if not slot[0].is_closed():
+        entry.timer.cancel()
     return entry.transport
 
 
+def _reap_closed_loops():
+    with _lock:
+        stale = [_pop(slot) for slot in list(_idle) if slot[0].is_closed()]
+        stale.extend(_active.pop(slot) for slot in list(_active) if slot[0].is_closed())
+    for transport in stale:
+        transport.close_stale()
+    return stale
+
+
 async def _close_all(items):
-    if items:
+    if len(items) == 1:
+        await items[0].close()
+    elif items:
         await asyncio.gather(*(t.close() for t in items))
 
 
@@ -94,46 +108,55 @@ def _still_valid(transport):
 async def _check_idle(slot, transport):
     # No global app polling. Check only parked leases and never act on one
     # that has since been checked out by another turn.
-    entry = _idle.get(slot)
-    if not entry or entry.transport is not transport:
+    if slot[0] is not asyncio.get_running_loop():
         return
+    with _lock:
+        entry = _idle.get(slot)
+        if not entry or entry.transport is not transport:
+            return
     keep = time.monotonic() < entry.expires and await asyncio.to_thread(_still_valid, transport)
-    if _idle.get(slot) is entry:
+    with _lock:
+        if _idle.get(slot) is not entry:
+            return
         remaining = entry.expires - time.monotonic()
         if keep and remaining > 0:
             entry.timer = _schedule(slot, transport, remaining)
-        else:
-            await _pop(slot).close()
+            return
+        retired = _pop(slot)
+    await retired.close()
 
 
 async def acquire(current, key):
     loop = asyncio.get_running_loop()
     slot = (loop, *current.scope)
+    _reap_closed_loops()
     old = None
     discard = []
-    for other, item in list(_idle.items()):
-        if other[0] is not loop:
-            continue
-        if (not enabled() or item.expires <= time.monotonic()
-                or item.key.credentials != key.credentials
-                or (key.owner and key.owner == item.key.owner)
-                or item.key.project_id == key.project_id or item.key.session_id == key.session_id):
-            candidate = _pop(other)
-            if (enabled() and item.key == key and item.expires > time.monotonic()
-                    and item.history == current.pool_options["history"]
-                    and candidate.process is not None and candidate.process.returncode is None):
-                old = item
-            else:
-                discard.append(candidate)
-    if slot in _active:
-        # Concurrent turns have divergent histories. Neither may publish a snapshot.
-        _active[slot].pool_key = None
-        if old:
-            discard.append(old.transport)
-            old = None
-    elif enabled():
-        _active[slot] = current
-        current.pool_key = key
+    with _lock:
+        now, pooling = time.monotonic(), enabled()
+        for other, item in list(_idle.items()):
+            if other[0] is not loop:
+                continue
+            if (not pooling or item.expires <= now
+                    or item.key.credentials != key.credentials
+                    or (key.owner and key.owner == item.key.owner)
+                    or item.key.project_id == key.project_id or item.key.session_id == key.session_id):
+                candidate = _pop(other)
+                if (pooling and item.key == key and item.expires > now
+                        and item.history == current.pool_options["history"]
+                        and candidate.process is not None and candidate.process.returncode is None):
+                    old = item
+                else:
+                    discard.append(candidate)
+        if slot in _active:
+            # Concurrent turns have divergent histories. Neither may publish a snapshot.
+            _active[slot].pool_key = None
+            if old:
+                discard.append(old.transport)
+                old = None
+        elif pooling:
+            _active[slot] = current
+            current.pool_key = key
     try:
         await _close_all(discard)
         if (old and await asyncio.to_thread(_still_valid, old.transport)
@@ -147,40 +170,53 @@ async def acquire(current, key):
 async def release(current, success):
     loop = asyncio.get_running_loop()
     slot = (loop, *current.scope)
-    if _active.get(slot) is current:
-        del _active[slot]
-    key = current.pool_key
-    if not (success and enabled() and key and current.terminal
-            and current.process is not None and current.process.returncode is None):
-        await current.close()
+    if current in _reap_closed_loops():
         return
-    # A parked process needs neither the last result bodies nor the last user instruction.
-    current.forget_turn()
-    timer = _schedule(slot, current, WARM_IDLE_TTL_SEC)
-    _idle[slot] = Idle(key, current, time.monotonic() + WARM_IDLE_TTL_SEC,
-                       timer, current.pool_options["history"])
-    while len(_idle) > MAX_WARM_PLANNERS:
-        await _pop(next(iter(_idle))).close()
+    discard = []
+    with _lock:
+        if _active.get(slot) is current:
+            del _active[slot]
+        elif (any(other is current for other in _active.values())
+              or any(item.transport is current for item in _idle.values())):
+            return  # Foreign or already parked lease.
+        key = current.pool_key
+        if (success and enabled() and key and current.terminal
+                and current.process is not None and current.process.returncode is None):
+            # Retain neither the last result bodies nor the last user instruction.
+            current.forget_turn()
+            timer = _schedule(slot, current, WARM_IDLE_TTL_SEC)
+            _idle[slot] = Idle(key, current, time.monotonic() + WARM_IDLE_TTL_SEC,
+                               timer, current.pool_options["history"])
+            local = [s for s in _idle if s[0] is loop]
+            for expired in local[:max(0, len(local) - MAX_WARM_PLANNERS)]:
+                discard.append(_pop(expired))
+        else:
+            discard.append(current)
+    await _close_all(discard)
 
 
-async def invalidate(*, session_id=None, project_id=None):
+def _discard_matching(session_id=None, project_id=None, *, shutdown=False):
     loop = asyncio.get_running_loop()
+    _reap_closed_loops()
 
     def matches(slot):
         return (slot[0] is loop and (session_id is None or slot[2] == session_id)
                 and (project_id is None or slot[1] == project_id))
 
-    discard = [_pop(slot) for slot in list(_idle) if matches(slot)]
-    for slot, active in list(_active.items()):
-        if matches(slot):
-            active.pool_key = None
-            discard.append(active)
-    await _close_all(discard)
+    with _lock:
+        discard = [_pop(slot) for slot in list(_idle) if matches(slot)]
+        for slot, active in list(_active.items()):
+            if matches(slot):
+                active.pool_key = None
+                discard.append(active)
+                if shutdown:
+                    del _active[slot]
+    return discard
+
+
+async def invalidate(*, session_id=None, project_id=None):
+    await _close_all(_discard_matching(session_id, project_id))
 
 
 async def shutdown():
-    await invalidate()
-    loop = asyncio.get_running_loop()
-    for slot in list(_active):
-        if slot[0] is loop:
-            del _active[slot]
+    await _close_all(_discard_matching(shutdown=True))
