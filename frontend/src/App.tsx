@@ -5858,6 +5858,7 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen((s) => !s)}
         onToggleMaximize={() => setMaximizeWorkbench((m) => !m)}
         onOpenSettings={() => setShowSettings(true)}
+        onOpenDrawer={(drawer) => setDrawerTab(drawer)}
         onRefreshStudio={() => {
           refreshStudio();
           showToast("正在重新探测 Roblox Studio…");

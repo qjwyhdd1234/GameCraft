@@ -43,6 +43,7 @@ interface Props {
   onToggleSidebar: () => void;
   onToggleMaximize: () => void;
   onOpenSettings: () => void;
+  onOpenDrawer?: (drawer: "workflow" | "memory" | "diff") => void;
   onRefreshStudio: () => void;
   onSetMode: (m: AgentMode) => void;
   onOpenFile: (path: string) => void;
@@ -65,6 +66,7 @@ export const CommandPalette: React.FC<Props> = ({
   onToggleSidebar,
   onToggleMaximize,
   onOpenSettings,
+  onOpenDrawer,
   onRefreshStudio,
   onSetMode,
   onOpenFile,
@@ -226,6 +228,34 @@ export const CommandPalette: React.FC<Props> = ({
         icon: <RefreshCw size={14} />,
         run: onRefreshStudio,
       },
+      ...(onOpenDrawer
+        ? [
+            {
+              id: "cmd_drawer_workflow",
+              section: "命令" as const,
+              label: "打开：进度账本 · 环境健康体检 · Godot 检视",
+              sub: "查看特性 checklist、8 域诊断导出、小游戏 4MB 预算与 Godot 4 状态",
+              icon: <ListChecks size={14} color="var(--green)" />,
+              run: () => onOpenDrawer("workflow"),
+            },
+            {
+              id: "cmd_drawer_memory",
+              section: "命令" as const,
+              label: "打开：长期项目记忆与经验面板",
+              sub: "查看、编辑或遗忘跨会话工程记忆",
+              icon: <Sparkles size={14} color="var(--purple)" />,
+              run: () => onOpenDrawer("memory"),
+            },
+            {
+              id: "cmd_drawer_diff",
+              section: "命令" as const,
+              label: "打开：代码变更差异审查 (Diff)",
+              sub: "核对本轮文件增删改记录",
+              icon: <Code2 size={14} color="var(--cyan)" />,
+              run: () => onOpenDrawer("diff"),
+            },
+          ]
+        : []),
       {
         id: "cmd_settings",
         section: "命令",

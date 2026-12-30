@@ -172,6 +172,11 @@ button.gc-turn-activity:focus-visible {
   flex-shrink: 0;
 }
 
+.ag-tl-pulse-dot.is-reconnecting {
+  background: var(--ag-warn-ink);
+  box-shadow: 0 0 0 3px var(--ag-warn-bg);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .ag-tl-pulse-dot {
     animation: ag-tl-pulse 1.8s ease-in-out infinite;
@@ -848,6 +853,29 @@ button.ag-tl-target-chip:hover {
   max-height: 190px;
   overflow-y: auto;
   user-select: text;
+}
+
+.ag-tl-stream-box {
+  margin-top: 6px;
+  border-radius: 7px;
+  border: 1px solid var(--ag-soft-border);
+  background: var(--ag-soft-surface);
+  overflow: hidden;
+}
+
+.ag-tl-stream-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--ag-soft-border);
+}
+
+.ag-tl-stream-pre {
+  max-height: 140px;
+  padding: 6px 9px;
 }
 
 /* ==========================================================================

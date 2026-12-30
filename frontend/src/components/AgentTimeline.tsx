@@ -1,5 +1,5 @@
 import "./AgentOutput.css";
-import React, { useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Copy, SquareTerminal } from "lucide-react";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { sanitizeModelStreamDelta } from "../runtimeChat";
@@ -28,7 +28,7 @@ type AnyToolItem = ToolEventItem | LiveToolItem;
 
 const INTERNAL_WEB_ID_RE = /\b(?:web[._]|user_preview\b)/i;
 const FILE_TARGET_RE =
-  /(?:[\\/]|^[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|luau|lua|py|css|scss|html?|jsonc?|md|toml|ya?ml|rbxlx?|glb|gltf|png|jpe?g|webp|svg|obj|stl|3mf|step)(?:#L\d+(?:-L?\d+)?)?$)/i;
+  /(?:[\\/]|^[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|luau|lua|py|css|scss|html?|jsonc?|md|toml|ya?ml|rbxlx?|glb|gltf|png|jpe?g|webp|svg|obj|stl|3mf|step|tscn|tres|gd|godot|wav|ogg|mp3)(?:#L\d+(?:-L?\d+)?)?$)/i;
 
 const WEB_ACTION_LABELS: Record<string, { label: string; kind: SemanticKind }> = {
   inspect: { label: "检查游戏工程", kind: "read" },
@@ -142,6 +142,40 @@ function describeSemanticTool(rawTool: string): SemanticMeta {
     "project.create": ["edit", "创建文件"],
     "project.patch": ["edit", "编辑文件"],
     "project.replace_file": ["edit", "更新文件"],
+    "project.stage": ["edit", "暂存多文件修改"],
+    "project.commit_stage": ["edit", "原子提交多文件改动"],
+    "sprite.capabilities": ["read", "检查 2D 精灵能力"],
+    "sprite.render_spec": ["build", "生成 2D 像素精灵"],
+    "sprite.process_sheet": ["build", "切分对齐精灵图集"],
+    "sprite.build_map_assets": ["build", "生成 2D 地图素材"],
+    "sprite.process_external": ["build", "导入处理外部 2D 图"],
+    "sprite.qa": ["verify", "2D 精灵质检"],
+    "sfx.capabilities": ["read", "检查音效合成能力"],
+    "sfx.generate": ["build", "合成程序化音效"],
+    "sfx.qa": ["verify", "音效响度与波形质检"],
+    "godot.inspect": ["read", "检查 Godot 4 工程"],
+    "godot.read_scene": ["read", "读取 Godot 场景"],
+    "godot.patch_scene": ["edit", "修改 Godot 场景"],
+    "godot.verify": ["verify", "验证 Godot 工程"],
+    "progress.read": ["read", "读取进度账本"],
+    "progress.plan": ["edit", "规划特性进度账本"],
+    "progress.update": ["edit", "更新特性进度"],
+    "mcp.servers": ["read", "查看外部 MCP 服务"],
+    "mcp.list_tools": ["read", "发现 MCP 工具"],
+    "mcp.call": ["run", "调用外部 MCP 工具"],
+    "mcp.read_resource": ["read", "读取 MCP 资源"],
+    "mini.inspect": ["read", "检查小游戏工程"],
+    "mini.audit": ["verify", "小游戏 4MB 预算体检"],
+    "mini.build": ["build", "构建小游戏包"],
+    "mini.export": ["build", "导出小游戏包"],
+    "exec.run": ["run", "沙箱执行命令"],
+    "tools.describe": ["read", "按需加载工具契约"],
+    "tools__load": ["read", "按需加载工具契约"],
+    "operation.history": ["read", "查看操作历史"],
+    "operation.undo": ["edit", "安全撤销改动"],
+    "operation.recover": ["edit", "恢复历史快照"],
+    "skills.search": ["read", "检索领域经验"],
+    "skills.read": ["read", "读取领域经验"],
     "effect.create": ["build", "制作特效"],
     "effect.patch_layer": ["edit", "调整特效图层"],
     "effect.preview": ["verify", "预览特效"],
@@ -529,6 +563,53 @@ function SemanticStepRail({
   );
 }
 
+function LiveExecStreamPreview({ text }: { text: string }) {
+  const preRef = useRef<HTMLPreElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const el = preRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [text]);
+
+  const handleCopy = () => {
+    try {
+      navigator.clipboard?.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // ignore clipboard denial in headless tests
+    }
+  };
+
+  return (
+    <div className="ag-tl-stream-box">
+      <div className="ag-tl-stream-head">
+        <span>实时输出</span>
+        <button
+          type="button"
+          className="ag-tl-raw-btn"
+          data-testid="exec-output-copy"
+          onClick={handleCopy}
+          title="复制命令输出"
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre
+        ref={preRef}
+        className="ag-tl-raw-pre ag-tl-stream-pre"
+        data-testid="exec-output-preview"
+      >
+        {text}
+      </pre>
+    </div>
+  );
+}
+
 export function AgentTurnActivity({
   label,
   state,
@@ -600,15 +681,7 @@ export function AgentTurnActivity({
               </small>
             </div>
             {summary && <p className="ag-tl-live-summary">{summary}</p>}
-            {a.streamOutput && (
-              <pre
-                className="ag-tl-raw-pre"
-                data-testid="exec-output-preview"
-                style={{ marginTop: 4, maxHeight: 140, overflowY: "auto" }}
-              >
-                {a.streamOutput}
-              </pre>
-            )}
+            {a.streamOutput && <LiveExecStreamPreview text={a.streamOutput} />}
           </li>
         );
       }
@@ -642,7 +715,10 @@ export function AgentTurnActivity({
             <SquareTerminal size={13} />
           </span>
         ) : (
-          <span className="ag-tl-pulse-dot" aria-hidden="true" />
+          <span
+            className={`ag-tl-pulse-dot${state?.connectionState === "reconnecting" ? " is-reconnecting" : ""}`}
+            aria-hidden="true"
+          />
         )}
         <span className="ag-tl-activity-label">
           {label || "本轮步骤"}
@@ -777,11 +853,32 @@ export function AgentTurnHistory({
 }): React.ReactElement | null {
   const notes = message.meta?.modelCommentary;
   const events = message.tool_events ?? [];
-  const seconds = (message.meta?.metrics ?? message.meta?.workflow?.metrics)?.durationSec;
+  const metricsObj = (message.meta?.metrics ?? message.meta?.workflow?.metrics) as
+    | (Record<string, any> & { durationSec?: number; ttftSec?: number; firstUserVisibleSec?: number; cacheHitPct?: number; modelRequests?: number })
+    | undefined;
+  const seconds = metricsObj?.durationSec;
   const duration =
     typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
       ? fmtDuration(seconds)
       : "";
+  const durationTip = useMemo(() => {
+    if (!metricsObj) return undefined;
+    const parts: string[] = [];
+    const fuv =
+      typeof metricsObj.firstUserVisibleSec === "number" && Number.isFinite(metricsObj.firstUserVisibleSec)
+        ? metricsObj.firstUserVisibleSec
+        : typeof metricsObj.ttftSec === "number" && Number.isFinite(metricsObj.ttftSec)
+        ? metricsObj.ttftSec
+        : null;
+    if (fuv != null) parts.push(`首字 ${fmtDuration(fuv)}`);
+    if (typeof metricsObj.cacheHitPct === "number" && Number.isFinite(metricsObj.cacheHitPct)) {
+      parts.push(`缓存命中 ${metricsObj.cacheHitPct}%`);
+    }
+    if (typeof metricsObj.modelRequests === "number" && metricsObj.modelRequests > 0) {
+      parts.push(`模型往返 ${metricsObj.modelRequests} 次`);
+    }
+    return parts.length ? parts.join(" · ") : undefined;
+  }, [metricsObj]);
 
   const summaryInfo = useMemo(() => {
     const diff = summarizeToolDiffStats(events);
@@ -838,7 +935,11 @@ export function AgentTurnHistory({
           <span className="ag-tl-summary-sub">（{summaryInfo.breakdown}）</span>
         )}
         <DiffBadge stats={summaryInfo.diff} />
-        {duration && <span className="ag-tl-summary-dur">· {duration}</span>}
+        {duration && (
+          <span className="ag-tl-summary-dur" title={durationTip}>
+            · {duration}
+          </span>
+        )}
         <span className="ag-tl-chevron" aria-hidden="true">
           <ChevronRight size={13} />
         </span>

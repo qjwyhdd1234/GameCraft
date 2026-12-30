@@ -623,11 +623,27 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
           {metrics.compaction?.foregroundMs != null && " · 前台等待 " + metrics.compaction.foregroundMs + " ms"}
         </span>
       )}
-      {metrics.durationSec != null && (
-        <span className="ag-tel-item mono" title={metrics.ttftSec != null ? "首字延迟 " + fmtDuration(metrics.ttftSec) : undefined}>
-          {fmtDuration(metrics.durationSec)}
-        </span>
-      )}
+      {metrics.durationSec != null && (() => {
+        const rawMetrics = metrics as Record<string, any>;
+        const fuvSec =
+          typeof rawMetrics.firstUserVisibleSec === "number" && Number.isFinite(rawMetrics.firstUserVisibleSec)
+            ? rawMetrics.firstUserVisibleSec
+            : typeof rawMetrics.turnTelemetry?.firstUserVisibleMs === "number" && Number.isFinite(rawMetrics.turnTelemetry.firstUserVisibleMs)
+            ? rawMetrics.turnTelemetry.firstUserVisibleMs / 1000
+            : metrics.ttftSec;
+        const tipParts: string[] = [];
+        if (typeof fuvSec === "number" && Number.isFinite(fuvSec)) {
+          tipParts.push(`首字可见 ${fmtDuration(fuvSec)}`);
+        }
+        if (typeof rawMetrics.modelRequests === "number" && rawMetrics.modelRequests > 0) {
+          tipParts.push(`模型往返 ${rawMetrics.modelRequests} 次`);
+        }
+        return (
+          <span className="ag-tel-item mono" title={tipParts.length ? tipParts.join(" · ") : undefined}>
+            {fmtDuration(metrics.durationSec)}
+          </span>
+        );
+      })()}
 
       {!costStr && metrics.costStatus === "rate_unknown" && <span>未配置费率</span>}
       {costStr && (

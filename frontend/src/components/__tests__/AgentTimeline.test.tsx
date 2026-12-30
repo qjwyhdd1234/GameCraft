@@ -272,4 +272,64 @@ describe("AgentTurnHistory", () => {
     );
     expect(container.querySelector(".gc-turn-history > summary")?.textContent).toContain("2 步，1 步未通过");
   });
+
+  it("maps Stage 2-5 tools cleanly, supports Godot/audio file links, exec stream copy, reconnecting dot, and duration tooltip", () => {
+    const onClickFileLink = vi.fn();
+    const liveState = {
+      ...createInitialModelTurnLiveState(),
+      connectionState: "reconnecting" as const,
+    };
+    const actions: LiveToolItem[] = [
+      { id: "s1", tool: "sprite.render_spec", status: "ok", target: "assets/knight.png" },
+      { id: "s2", tool: "sfx.generate", status: "ok", target: "assets/jump.wav" },
+      { id: "s3", tool: "godot.patch_scene", status: "ok", target: "scenes/main.tscn" },
+      { id: "s4", tool: "exec.run", status: "running", streamOutput: "line 1\nline 2\n" },
+    ];
+    const { container } = render(
+      <AgentTurnActivity
+        label="正在思考"
+        state={liveState}
+        actions={actions}
+        model="gemini-3.8-flash"
+        onClickFileLink={onClickFileLink}
+      />
+    );
+    expect(container.querySelector(".ag-tl-pulse-dot.is-reconnecting")).toBeTruthy();
+    const btn = screen.getByTestId("turn-activity");
+    expect(btn.textContent).toContain("重连中");
+    fireEvent.click(btn);
+    const panel = screen.getByTestId("activity-steps");
+    expect(panel.textContent).toContain("生成 2D 像素精灵");
+    expect(panel.textContent).toContain("合成程序化音效");
+    expect(panel.textContent).toContain("修改 Godot 场景");
+    expect(panel.textContent).toContain("沙箱执行命令");
+    expect(screen.getByTestId("exec-output-preview").textContent).toContain("line 2");
+    expect(screen.getByTestId("exec-output-copy")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "main.tscn" }));
+    expect(onClickFileLink).toHaveBeenCalledWith("scenes/main.tscn");
+    fireEvent.click(screen.getByRole("button", { name: "jump.wav" }));
+    expect(onClickFileLink).toHaveBeenCalledWith("assets/jump.wav");
+
+    cleanup();
+    const hist = render(
+      <AgentTurnHistory
+        message={msg({
+          tool_events: [{ tool: "progress.plan", ok: true }, { tool: "operation.undo", ok: true }],
+          meta: {
+            metrics: {
+              durationSec: 42.3,
+              firstUserVisibleSec: 3.2,
+              cacheHitPct: 68,
+              modelRequests: 4,
+            } as any,
+          },
+        })}
+      />
+    );
+    const dur = hist.container.querySelector(".ag-tl-summary-dur");
+    expect(dur?.getAttribute("title")).toContain("首字 3.2s");
+    expect(dur?.getAttribute("title")).toContain("缓存命中 68%");
+    expect(dur?.getAttribute("title")).toContain("模型往返 4 次");
+  });
 });

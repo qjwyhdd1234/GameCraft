@@ -96,12 +96,12 @@ interface Props {
 
 const PROVIDER_PRESETS: Array<Omit<CustomProvider, "id" | "enabled">> = [
   { name: "DeepSeek", protocol: "openai", baseUrl: "https://api.deepseek.com/v1", apiKey: "", models: ["deepseek-chat", "deepseek-reasoner"] },
-  { name: "OpenRouter", protocol: "openai", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", models: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"] },
+  { name: "OpenRouter", protocol: "openai", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", models: ["anthropic/claude-sonnet-4", "google/gemini-3.8-flash", "openai/gpt-4.1"] },
   { name: "Anthropic Claude", protocol: "anthropic", baseUrl: "https://api.anthropic.com", apiKey: "", models: ["claude-sonnet-4-5", "claude-opus-4-1"] },
   { name: "通义千问 Qwen", protocol: "openai", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: "", models: ["qwen-max", "qwen-vl-max", "qwen3-coder-plus"] },
   { name: "SiliconFlow", protocol: "openai", baseUrl: "https://api.siliconflow.cn/v1", apiKey: "", models: ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1"] },
   { name: "Ollama 本地", protocol: "openai", baseUrl: "http://127.0.0.1:11434/v1", apiKey: "ollama", models: ["qwen2.5-coder:14b", "llama3.2-vision"] },
-  { name: "CC-Switch 桥接", protocol: "openai", baseUrl: "http://127.0.0.1:4000/v1", apiKey: "local-bridge", models: ["claude-sonnet-4-5", "gpt-5", "gemini-2.5-pro"] },
+  { name: "CC-Switch 桥接", protocol: "openai", baseUrl: "http://127.0.0.1:4000/v1", apiKey: "local-bridge", models: ["claude-sonnet-4-5", "gpt-5", "gemini-3.8-flash"] },
   { name: "自定义端点", protocol: "openai", baseUrl: "", apiKey: "", models: [] },
 ];
 
@@ -192,7 +192,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [probeFeedback, setProbeFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
 
   const [geminiKeysText, setGeminiKeysText] = useState("");
-  const [geminiModel, setGeminiModel] = useState(config.engine.geminiModel || "gemini-2.5-pro");
+  const [geminiModel, setGeminiModel] = useState(config.engine.geminiModel || "gemini-3.8-flash");
   const [openaiBaseUrl, setOpenaiBaseUrl] = useState(config.engine.openaiBaseUrl || "https://api.openai.com/v1");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
   const [openaiModel, setOpenaiModel] = useState(config.engine.openaiModel || "gpt-4.1");
@@ -1166,6 +1166,19 @@ export const SettingsModal: React.FC<Props> = ({
                       <div className="field">
                         <label>默认模型名</label>
                         <input className="input mono" value={geminiModel} onChange={(e) => setGeminiModel(e.target.value)} />
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                          {["gemini-3.8-flash", "gemini-3.8-pro"].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              className="btn sm ghost"
+                              style={{ fontSize: 11, padding: "2px 8px" }}
+                              onClick={() => setGeminiModel(preset)}
+                            >
+                              {preset}{preset === "gemini-3.8-flash" ? "（推荐）" : ""}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   )}
