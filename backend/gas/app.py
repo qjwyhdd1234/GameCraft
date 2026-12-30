@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
+import ipaddress
+import socket
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -16,7 +19,7 @@ import sys
 import threading
 import time
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import uuid
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -74,6 +77,7 @@ from .config import (
     ConfigStore,
     bundle_root,
     get_local_auth_token,
+    dev_origins_enabled,
     is_allowed_local_origin,
     validate_http_token_from_scope,
     validate_ws_connection,
@@ -831,13 +835,16 @@ def create_app(
         "http://127.0.0.1:47890",
         "http://localhost:47890",
         "http://[::1]:47890",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-        "http://127.0.0.1:5174",
-        "http://localhost:5174",
-        "http://127.0.0.1:5178",
-        "http://localhost:5178",
     ]
+    if dev_origins_enabled():
+        _cors_origins.extend([
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:5174",
+            "http://localhost:5174",
+            "http://127.0.0.1:5178",
+            "http://localhost:5178",
+        ])
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_cors_origins,
@@ -910,56 +917,23 @@ def create_app(
     app.add_middleware(_CancelableOpASGIMiddleware)
 
     def _parse_host_header(raw_host: str) -> str:
-        raw = str(raw_host or "").strip()
-        if not raw:
+        raw = str(raw_host or "").strip().lower()
+        match = re.fullmatch(r"(\[::1\]|[a-z0-9.]+)(?::([0-9]{1,5}))?", raw)
+        if not match or (match[2] and not 1 <= int(match[2]) <= 65535):
             return ""
-        if raw.startswith("["):
-            end = raw.find("]")
-            if end == -1:
-                return ""
-            return raw[1:end].lower()
-        return raw.split(":", 1)[0].strip().lower()
+        return match[1].strip("[]")
 
-    def _is_allowed_host(host: str, scope: dict[str, Any]) -> bool:
-        if host in ("127.0.0.1", "localhost", "::1"):
-            return True
-        client = scope.get("client") or ("", None)
-        client_host = str(client[0] or "")
-        if host == "testserver" and client_host == "testclient":
-            return True
-        server = scope.get("server") or ("", None)
-        if host == "test" and tuple(client) == ("127.0.0.1", 123) and tuple(server) == ("test", None):
-            return True
-        return False
-
-    def _is_protected_http_path(path: str, method: str) -> bool:
-        if method.upper() == "OPTIONS":
+    def _is_local_peer(address: str) -> bool:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
             return False
-        if path == "/api/config" or path.startswith("/api/config/"):
-            return True
-        if path == "/api/mcp-gateway" or path.startswith("/api/mcp-gateway/"):
-            return True
-        if path == "/api/studio/execute-luau":
-            return True
-        if path == "/api/agent/recover":
-            return True
-        if path == "/api/control/command":
-            return True
-        if path == "/api/evolution" or path.startswith("/api/evolution/"):
-            return True
-        if path == "/api/updater" or path.startswith("/api/updater/"):
-            return True
-        if path.startswith("/api/checkpoints/") and path.endswith("/restore"):
-            return True
-        if path == "/api/capabilities" or path.startswith("/api/capabilities/"):
-            return True
-        if path == "/api/workbench/world-state" or path.startswith("/api/workbench/world-state"):
-            return True
-        if path == "/api/map-editor/spatial/probe":
-            return True
-        if path.startswith("/api/playable/") and path.endswith("/recover"):
-            return True
-        return False
+        return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+    def _public_http_path(path: str, method: str) -> bool:
+        return method in ("GET", "HEAD") and (
+            path in ("/api/health", "/", "/icon.png") or path.startswith("/assets/")
+        )
 
     class _LocalSecurityASGIMiddleware:
         """Pure ASGI security boundary enforcing loopback Host, strict local Origin, and auth tokens."""
@@ -977,34 +951,47 @@ def create_app(
                 k.decode("latin-1", errors="ignore").lower(): v.decode("latin-1", errors="ignore").strip()
                 for k, v in (scope.get("headers") or ())
             }
+            raw_headers = [key.lower() for key, _ in scope.get("headers", ())]
             host = _parse_host_header(headers.get("host", ""))
+            if raw_headers.count(b"host") != 1 or raw_headers.count(b"origin") > 1:
+                host = ""
             client = scope.get("client") or ("", None)
             client_host = str(client[0] or "")
             server = scope.get("server") or ("", None)
             server_port = server[1] if isinstance(server[1], int) and server[1] > 0 else None
 
+            # The existing Starlette and HTTPX in-process transports have no
+            # TCP listener. A caller cannot select the ASGI server via Host.
+            in_process = (
+                (client_host == "testclient" and host == server[0] == "testserver")
+                or (host == "test" and tuple(server) == ("test", None) and tuple(client) == ("127.0.0.1", 123))
+            )
+            local = in_process or (host in ("127.0.0.1", "localhost", "::1") and _is_local_peer(client_host))
             if stype == "http":
-                if not _is_allowed_host(host, scope):
+                if not local:
                     resp = JSONResponse(status_code=403, content={"detail": "Forbidden Host"})
                     await resp(scope, receive, send)
                     return
                 method = str(scope.get("method") or "GET").upper()
                 path = str(scope.get("path") or "")
                 origin = headers.get("origin")
-                if method == "OPTIONS" and origin is not None and not is_allowed_local_origin(origin, server_port=server_port):
+                if (origin is not None and not is_allowed_local_origin(origin, server_port=server_port)) or (
+                    origin is None and headers.get("sec-fetch-site") == "cross-site"
+                ):
                     resp = JSONResponse(status_code=403, content={"detail": "Forbidden Origin"})
                     await resp(scope, receive, send)
                     return
-                if client_host != "testclient" and _is_protected_http_path(path, method):
-                    if not validate_http_token_from_scope(scope):
-                        resp = JSONResponse(status_code=403, content={"detail": "Missing or invalid local auth token"})
-                        await resp(scope, receive, send)
-                        return
+                preflight = method == "OPTIONS" and origin and headers.get("access-control-request-method")
+                if (not in_process and not preflight and not _public_http_path(path, method)
+                        and not validate_http_token_from_scope(scope)):
+                    resp = JSONResponse(status_code=403, content={"detail": "Missing or invalid local auth token"})
+                    await resp(scope, receive, send)
+                    return
                 await self.inner_app(scope, receive, send)
                 return
 
             # WebSocket boundary check before any route handler calls accept()
-            if not _is_allowed_host(host, scope):
+            if not local:
                 await send({"type": "websocket.close", "code": 1008, "reason": "Forbidden Host"})
                 return
             ws_probe = WebSocket(scope, receive, send)
@@ -1396,7 +1383,7 @@ def create_app(
         summary = await ctl.list_selector_groups(preferred_group=str(net.get("clashGroup") or ""))
         return {
             "ok": True,
-            **st,
+            **cfg_store.mask_for_ui(st),
             "controllerConnected": bool(summary.get("connected")),
             "activeGroup": summary.get("activeGroup") or "",
             "activeNode": summary.get("activeNode") or "",
@@ -1480,7 +1467,10 @@ def create_app(
     async def patch_config(patch: dict[str, Any]):
         prev_cfg = cfg_store.load()
         prev_active_pid = str(prev_cfg.get("activeProjectId") or "").strip()
-        updated = cfg_store.update(patch)
+        try:
+            updated = cfg_store.update(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid configuration or stale secret placeholder") from exc
         new_active_pid = str(updated.get("activeProjectId") or "").strip()
         if prev_active_pid and prev_active_pid != new_active_pid:
             try:
@@ -2231,13 +2221,48 @@ def create_app(
 
         return {"groups": groups}
 
+    async def _probe_provider(request: Request, protocol: str, base_url: str, api_key: str):
+        # Vendor defaults are supplied by the provider. Explicit endpoints may
+        # target a local model server, never this API, the gateway or a LAN host.
+        if base_url:
+            try:
+                endpoint = urlsplit(base_url)
+                host = endpoint.hostname
+                port = endpoint.port
+                if (endpoint.scheme not in ("http", "https") or not host or endpoint.username is not None
+                        or endpoint.query or endpoint.fragment or "\\" in base_url or "%" in host
+                        or any(ord(c) <= 32 for c in base_url)):
+                    raise ValueError
+                try:
+                    addresses = [ipaddress.ip_address(host)]
+                except ValueError:
+                    infos = await asyncio.wait_for(
+                        asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM), 4
+                    )
+                    addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+                if not addresses:
+                    raise ValueError
+            except (ValueError, OSError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid provider endpoint") from exc
+            gateway_port = (cfg_store.load().get("mcpGateway") or {}).get("port")
+            protected = {47890, 47891, request.url.port, (request.scope.get("server") or (None, None))[1]}
+            for address in addresses:
+                address = getattr(address, "ipv4_mapped", None) or address
+                if address.is_loopback:
+                    if (host in ("localhost", "127.0.0.1", "::1") and port
+                            and port not in protected and str(port) != str(gateway_port)):
+                        continue
+                elif address.is_global and not address.is_multicast:
+                    continue
+                raise HTTPException(status_code=403, detail="Forbidden provider endpoint")
+        result = await probe_remote_provider(protocol=protocol, base_url=base_url, api_key=api_key)
+        if result.get("error") and api_key.strip():
+            result["error"] = str(result["error"]).replace(api_key.strip(), "[redacted]")
+        return result
+
     @app.post("/api/providers/probe")
-    async def providers_probe(req: ProviderProbeReq):
-        return await probe_remote_provider(
-            protocol=req.protocol,
-            base_url=req.base_url,
-            api_key=req.api_key,
-        )
+    async def providers_probe(req: ProviderProbeReq, request: Request):
+        return await _probe_provider(request, req.protocol, req.base_url, req.api_key)
 
     @app.get("/api/cc-switch/status")
     async def cc_switch_status():
@@ -2256,17 +2281,13 @@ def create_app(
         }
 
     @app.post("/api/cc-switch/probe")
-    async def cc_switch_probe(req: CcSwitchProbeReq):
+    async def cc_switch_probe(req: CcSwitchProbeReq, request: Request):
         cfg = cfg_store.load()
         eng = cfg.get("engine") or {}
         ccp = resolve_cc_switch_provider(req.cc_id, str(eng.get("ccSwitchDbPath") or ""))
         if not ccp:
             return {"ok": False, "latencyMs": 0, "error": "未找到该 CC Switch 通道", "models": []}
-        return await probe_remote_provider(
-            protocol=ccp["protocol"],
-            base_url=ccp["baseUrl"],
-            api_key=ccp["apiKey"],
-        )
+        return await _probe_provider(request, ccp["protocol"], ccp["baseUrl"], ccp["apiKey"])
 
     @app.post("/api/cc-switch/import")
     async def cc_switch_import():
@@ -5184,9 +5205,21 @@ def create_app(
             )
         return {"project": proj, "cwd": target.relative_to(root).as_posix() if target != root else ".", "items": items}
 
+    # Project files are untrusted even when served by the local UI origin.
+    workspace_headers = {
+        "Content-Security-Policy": (
+            "sandbox; default-src 'none'; img-src 'self' data: blob:; "
+            "style-src 'self' 'unsafe-inline'; media-src 'self' blob:; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        ),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
     @app.get("/api/workspace/raw")
     async def workspace_raw(path: str = Query(...), project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), path)
         except PermissionError as exc:
@@ -5199,11 +5232,11 @@ def create_app(
             ".ogg": "audio/ogg",
         }
         media_type = _audio_mimes.get(target.suffix.lower())
-        return FileResponse(str(target), media_type=media_type, headers={"Cache-Control": "no-store"})
+        return FileResponse(str(target), media_type=media_type, headers=workspace_headers)
 
     @app.get("/api/workspace/read")
     async def workspace_read(path: str = Query(...), project_id: str | None = None):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), path)
         except PermissionError as exc:
@@ -5280,21 +5313,21 @@ def create_app(
 
     @app.get("/api/workspace/site/{project_id}/{rel_path:path}")
     async def workspace_site_file(project_id: str, rel_path: str):
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), rel_path)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(str(target), headers={"Cache-Control": "no-store"})
+        return FileResponse(str(target), headers=workspace_headers)
 
     @app.get("/api/workspace/thumb")
     async def workspace_thumb(path: str = Query(...), project_id: str | None = None, w: int = Query(default=420, ge=80, le=960)):
         import hashlib
         from PIL import Image as PilImage
 
-        proj = cfg_store.get_project(project_id)
+        proj = _require_project(project_id)
         try:
             target = _safe_project_path(Path(proj["root"]), path)
         except PermissionError as exc:
@@ -5310,9 +5343,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="Image not found")
         ext = target.suffix.lower()
         if ext == ".svg":
-            return FileResponse(str(target), headers={"Cache-Control": "public, max-age=86400"})
+            return FileResponse(str(target), headers=workspace_headers)
         if ext == ".gif":
-            return FileResponse(str(target), media_type="image/gif", headers={"Cache-Control": "public, max-age=86400"})
+            return FileResponse(str(target), media_type="image/gif", headers=workspace_headers)
         if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
             raise HTTPException(status_code=400, detail="Not an image")
 
@@ -5335,10 +5368,10 @@ def create_app(
             try:
                 status_t = await asyncio.to_thread(_make_thumb)
                 if status_t == "animated":
-                    return FileResponse(str(target), media_type=f"image/{ext.lstrip('.')}", headers={"Cache-Control": "public, max-age=86400"})
+                    return FileResponse(str(target), media_type=f"image/{ext.lstrip('.')}", headers=workspace_headers)
             except Exception:
-                return FileResponse(str(target), headers={"Cache-Control": "public, max-age=3600"})
-        return FileResponse(str(cached), media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
+                return FileResponse(str(target), headers=workspace_headers)
+        return FileResponse(str(cached), media_type="image/webp", headers=workspace_headers)
 
     # -- Genex / Gemini-Bridge 1:1 Design (250) + Assets (480) + Board Sync --
     def _attach_3d_previews(items: list[dict[str, Any]], image_paths: set[str], root_prefix: str) -> list[dict[str, Any]]:
@@ -8242,13 +8275,23 @@ def create_app(
 
     @app.post("/api/gemini-web/ingest-image")
     async def api_gemini_web_ingest_image(payload: dict[str, Any]):
+        proj = _require_project(str(payload.get("projectId") or "") or None)
+        session_id = str(payload.get("sessionId") or "")
+        if session_id and (store_db.get_session(session_id) or {}).get("project_id") != proj["id"]:
+            raise HTTPException(status_code=403, detail="Session outside project")
+        root = Path(proj["root"])
+        src = str(payload.get("srcPath") or "")
+        if src:
+            src = str(_safe_project_path(root, src))
+        _safe_project_path(root, "docs/design/gemini_web_refs")
+        _safe_project_path(SNAPSHOTS_DIR, proj["id"])
         try:
             res = await ingest_gemini_web_image(
                 store_db,
                 cfg_store,
-                project_id=str(payload.get("projectId") or ""),
-                session_id=str(payload.get("sessionId") or ""),
-                src_path=str(payload.get("srcPath") or ""),
+                project_id=proj["id"],
+                session_id=session_id,
+                src_path=src,
                 data_b64=str(payload.get("dataBase64") or ""),
                 filename=str(payload.get("filename") or ""),
                 note=str(payload.get("note") or ""),
@@ -8721,7 +8764,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="index.html not found")
             tok = get_local_auth_token()
             html_text = idx_path.read_text(encoding="utf-8")
-            meta_tag = f'<meta name="gc-auth-token" content="{tok}">'
+            meta_tag = f'<meta name="gc-auth-token" content="{html.escape(tok, quote=True)}">'
             if "<head>" in html_text:
                 html_text = html_text.replace("<head>", f"<head>\n    {meta_tag}", 1)
             elif re.search(r"<head\b[^>]*>", html_text, flags=re.IGNORECASE):
@@ -8732,7 +8775,7 @@ def create_app(
                 value=tok,
                 path="/",
                 samesite="strict",
-                httponly=False,
+                httponly=True,
             )
             return resp
 

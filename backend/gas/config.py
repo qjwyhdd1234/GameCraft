@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import copy
 import hmac
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import sys
@@ -58,8 +58,19 @@ def get_local_auth_token() -> str:
         return _LOCAL_AUTH_TOKEN
 
 
+def dev_origins_enabled() -> bool:
+    """Only a development checkout may opt into credentialed Vite origins."""
+    if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+        return False
+    setting = os.environ.get("GAMECRAFT_DEV")
+    if setting is not None:
+        return setting.strip().lower() in ("1", "true", "yes")
+    root = Path(__file__).resolve().parents[2]
+    return (root / ".git").exists() and (root / "frontend" / "vite.config.ts").is_file()
+
+
 def is_allowed_local_origin(origin: str, server_port: int | None = None) -> bool:
-    """Allow only exact local server origin (default port 47890) and Vite dev ports."""
+    """Allow the local server and the configured development origins."""
     raw = str(origin or "").strip()
     if not raw or raw.lower() == "null":
         return False
@@ -69,7 +80,7 @@ def is_allowed_local_origin(origin: str, server_port: int | None = None) -> bool
         return False
     if parsed.scheme != "http":
         return False
-    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+    if "@" in parsed.netloc or parsed.path or parsed.query or parsed.fragment or raw != parsed.geturl():
         return False
     host = (parsed.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
@@ -78,12 +89,13 @@ def is_allowed_local_origin(origin: str, server_port: int | None = None) -> bool
         port = parsed.port
     except ValueError:
         return False
-    if port is None:
+    authority = f"[{host}]" if host == "::1" else host
+    if port is None or parsed.netloc.lower() != f"{authority}:{port}":
         return False
     allowed_server_port = int(server_port) if server_port and int(server_port) > 0 else 47890
     if port == allowed_server_port:
         return True
-    if port in _VITE_DEV_PORTS and host in ("127.0.0.1", "localhost"):
+    if port in _VITE_DEV_PORTS and host in ("127.0.0.1", "localhost") and dev_origins_enabled():
         return True
     return False
 
@@ -103,7 +115,7 @@ def _extract_cookie_token(cookie_header: str, name: str = "gc_token") -> str:
 def _constant_time_token_ok(candidate: str) -> bool:
     if not candidate:
         return False
-    return hmac.compare_digest(candidate, get_local_auth_token())
+    return hmac.compare_digest(candidate.encode("utf-8"), get_local_auth_token().encode("utf-8"))
 
 
 def validate_http_token_from_scope(scope: Any) -> bool:
@@ -113,8 +125,8 @@ def validate_http_token_from_scope(scope: Any) -> bool:
         for k, v in (scope.get("headers") or ())
     }
     tok = headers.get("x-gamecraft-token", "")
-    if tok and _constant_time_token_ok(tok):
-        return True
+    if tok:
+        return _constant_time_token_ok(tok)
     cookie_tok = _extract_cookie_token(headers.get("cookie", ""))
     if cookie_tok and _constant_time_token_ok(cookie_tok):
         return True
@@ -163,8 +175,6 @@ def _mask_secret(value: Any) -> str:
     raw = value.strip()
     if not raw:
         return ""
-    if "****" in raw:
-        return raw
     for prefix in ("sk-", "pk-", "AIza", "ghp_", "gho_", "xox"):
         if raw.startswith(prefix) and len(raw) > len(prefix) + 4:
             return f"{prefix}****{raw[-4:]}"
@@ -175,75 +185,93 @@ def _mask_secret(value: Any) -> str:
     return "****"
 
 
+_SECRET_NAMES = ("apikey", "token", "secret", "password", "passphrase", "authorization", "privatekey")
+_PROXY_NAMES = {"proxy", "httpproxy", "httpsproxy", "socksproxy", "activeproxy", "effectiveproxy"}
+
+
+def _secret_field(name: str) -> bool:
+    return name.endswith(_SECRET_NAMES) or name in ("authorizationheader", "bearer")
+
+
+def _url_has_credentials(value: str) -> bool:
+    try:
+        url = urllib.parse.urlsplit(value)
+        return "@" in value or bool(url.query or url.fragment)
+    except ValueError:
+        return True
+
+
+def _key_masks(keys: list) -> list[str]:
+    # Preserve the established display format unless two different keys
+    # share a suffix. Distinguish those using a process-local opaque tag.
+    by_mask: dict[str, set[str]] = {}
+    for key in keys:
+        if isinstance(key, str):
+            by_mask.setdefault(_mask_secret(key), set()).add(key)
+
+    def mask(key):
+        masked = _mask_secret(key)
+        if len(by_mask.get(masked, ())) > 1:
+            tag = hmac.digest(get_local_auth_token().encode(), key.encode(), "sha256").hex()[:16]
+            return f"{masked}#{tag}"
+        return masked
+
+    return [mask(key) for key in keys]
+
+
+def _transform_secrets(value, previous=None, *, restore=False, field=""):
+    name = re.sub("[^a-z0-9]", "", field.lower())
+    if name.endswith("apikeys") and isinstance(value, list):
+        if not restore:
+            return _key_masks(value)
+        keys = previous if isinstance(previous, list) else []
+        by_mask = dict(zip(_key_masks(keys), keys))
+        result = []
+        for item in value:
+            if _is_masked_secret(item):
+                if item not in by_mask:
+                    raise ValueError("密钥列表已变化，请刷新后再保存。")
+                item = by_mask[item]
+            result.append(item)
+        return result
+    if isinstance(value, dict):
+        prev = previous if isinstance(previous, dict) else {}
+        return {k: _transform_secrets(v, prev.get(k), restore=restore, field=k)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        prior = previous if isinstance(previous, list) else []
+        by_id = {v["id"]: v for v in prior if isinstance(v, dict) and isinstance(v.get("id"), str)}
+
+        def before(i, item):
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                return by_id.get(item["id"])
+            if name != "customproviders" and i < len(prior):
+                return prior[i]
+            return None
+
+        return [_transform_secrets(item, before(i, item), restore=restore, field=field)
+                for i, item in enumerate(value)]
+    if not isinstance(value, str):
+        return value
+    if _secret_field(name) or name in _PROXY_NAMES or name.endswith("url"):
+        if restore and _is_masked_secret(value):
+            if not isinstance(previous, str) or _transform_secrets(previous, field=field) != value:
+                raise ValueError("密钥占位符已失效，请刷新后再保存。")
+            return previous
+        if not restore:
+            if _secret_field(name):
+                return _mask_secret(value)
+            if _url_has_credentials(value):
+                return "****"
+    return value
+
+
 def _mask_config_secrets(cfg: dict[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(cfg)
-    eng = out.get("engine")
-    if isinstance(eng, dict):
-        if "openaiApiKey" in eng:
-            eng["openaiApiKey"] = _mask_secret(eng.get("openaiApiKey"))
-        gkeys = eng.get("geminiApiKeys")
-        if isinstance(gkeys, list):
-            eng["geminiApiKeys"] = [_mask_secret(k) if isinstance(k, str) else k for k in gkeys]
-        cprovs = eng.get("customProviders")
-        if isinstance(cprovs, list):
-            for p in cprovs:
-                if isinstance(p, dict) and "apiKey" in p:
-                    p["apiKey"] = _mask_secret(p.get("apiKey"))
-    upd = out.get("updater")
-    if isinstance(upd, dict) and "token" in upd:
-        upd["token"] = _mask_secret(upd.get("token"))
-    net = out.get("network")
-    if isinstance(net, dict) and "clashSecret" in net:
-        net["clashSecret"] = _mask_secret(net.get("clashSecret"))
-    mcp = out.get("mcpGateway")
-    if isinstance(mcp, dict) and "namedTunnelToken" in mcp:
-        mcp["namedTunnelToken"] = _mask_secret(mcp.get("namedTunnelToken"))
-    return out
+    return _transform_secrets(cfg)
 
 
 def _preserve_masked_secrets(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-    out = copy.deepcopy(incoming)
-    ex_eng = existing.get("engine") if isinstance(existing.get("engine"), dict) else {}
-    in_eng = out.get("engine")
-    if isinstance(in_eng, dict):
-        if _is_masked_secret(in_eng.get("openaiApiKey")):
-            in_eng["openaiApiKey"] = ex_eng.get("openaiApiKey", "")
-        in_gkeys = in_eng.get("geminiApiKeys")
-        ex_gkeys = ex_eng.get("geminiApiKeys") if isinstance(ex_eng.get("geminiApiKeys"), list) else []
-        if isinstance(in_gkeys, list):
-            restored: list[Any] = []
-            for idx, item in enumerate(in_gkeys):
-                if _is_masked_secret(item):
-                    if idx < len(ex_gkeys) and isinstance(ex_gkeys[idx], str) and ex_gkeys[idx]:
-                        restored.append(ex_gkeys[idx])
-                else:
-                    restored.append(item)
-            in_eng["geminiApiKeys"] = restored
-        in_cprovs = in_eng.get("customProviders")
-        ex_cprovs = ex_eng.get("customProviders") if isinstance(ex_eng.get("customProviders"), list) else []
-        if isinstance(in_cprovs, list):
-            ex_by_id = {
-                str(p.get("id")): p for p in ex_cprovs if isinstance(p, dict) and p.get("id")
-            }
-            for idx, p in enumerate(in_cprovs):
-                if isinstance(p, dict) and _is_masked_secret(p.get("apiKey")):
-                    prev = ex_by_id.get(str(p.get("id") or ""))
-                    if prev is None and idx < len(ex_cprovs) and isinstance(ex_cprovs[idx], dict):
-                        prev = ex_cprovs[idx]
-                    p["apiKey"] = str((prev or {}).get("apiKey") or "")
-    ex_upd = existing.get("updater") if isinstance(existing.get("updater"), dict) else {}
-    in_upd = out.get("updater")
-    if isinstance(in_upd, dict) and _is_masked_secret(in_upd.get("token")):
-        in_upd["token"] = ex_upd.get("token", "")
-    ex_net = existing.get("network") if isinstance(existing.get("network"), dict) else {}
-    in_net = out.get("network")
-    if isinstance(in_net, dict) and _is_masked_secret(in_net.get("clashSecret")):
-        in_net["clashSecret"] = ex_net.get("clashSecret", "")
-    ex_mcp = existing.get("mcpGateway") if isinstance(existing.get("mcpGateway"), dict) else {}
-    in_mcp = out.get("mcpGateway")
-    if isinstance(in_mcp, dict) and _is_masked_secret(in_mcp.get("namedTunnelToken")):
-        in_mcp["namedTunnelToken"] = ex_mcp.get("namedTunnelToken", "")
-    return out
+    return _transform_secrets(incoming, existing, restore=True)
 
 
 def bundle_root() -> Path:

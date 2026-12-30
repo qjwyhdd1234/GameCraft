@@ -52,6 +52,11 @@ def discover_server_token() -> str:
     return ""
 
 
+class _NoLocalRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _http_json(
     base_url: str,
     method: str,
@@ -60,7 +65,15 @@ def _http_json(
     *,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    url = f"{base_url}{path}"
+    try:
+        target = urllib.parse.urlsplit(base_url)
+        if (target.scheme not in ("http", "https") or target.hostname not in ("localhost","127.0.0.1","::1")
+                or target.username is not None or target.port == 0 or target.query or target.fragment
+                or target.path not in ("", "/") or not path.startswith("/")):
+            raise ValueError
+    except ValueError:
+        return {"ok": False, "error": "GameCraft CLI 仅允许连接本机服务。"}
+    url = f"{base_url.rstrip('/')}{path}"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json"}
     tok = discover_server_token()
@@ -70,7 +83,8 @@ def _http_json(
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoLocalRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {"ok": True}
     except urllib.error.HTTPError as exc:
