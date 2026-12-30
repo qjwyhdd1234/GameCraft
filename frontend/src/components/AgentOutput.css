@@ -456,7 +456,7 @@ button[aria-expanded="true"] > .ag-tl-chevron {
 .gc-turn-history > summary:hover,
 .gc-turn-history.ag-tl-history > summary:hover {
   color: var(--ink);
-  background: var(--ag-soft-surface-hover);
+  background: transparent;
 }
 
 .gc-turn-history > summary:focus-visible,
@@ -1275,20 +1275,23 @@ button.ag-tl-target-chip:hover {
 .pt-usage-trigger {
   display: inline-flex;
   align-items: center;
-  padding: 2px 6px 2px 2px;
-  border-radius: 6px;
+  padding: 2px 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   font-size: 11px;
   font-weight: 480;
   color: var(--ink-3);
   cursor: default;
   user-select: none;
-  opacity: 0.56;
-  transition: opacity 150ms var(--ease-apple), color 140ms ease, background 140ms ease;
+  opacity: 0.62;
+  transition: opacity 150ms var(--ease-apple), color 140ms ease;
 }
 
 .pt-usage-trigger:focus-visible {
   outline: 1.5px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+  border-radius: 4px;
   opacity: 1;
 }
 
@@ -1297,10 +1300,11 @@ button.ag-tl-target-chip:hover {
 .pt-usage-hover-wrap.is-open .pt-usage-trigger {
   opacity: 1;
   color: var(--ink-2);
+  background: transparent;
+  box-shadow: none;
 }
 
 .pt-usage-hover-wrap.is-open .pt-usage-trigger {
-  background: var(--ag-soft-surface-hover);
   color: var(--ink);
 }
 
@@ -1485,14 +1489,7 @@ button.ag-tl-target-chip:hover {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 2px 4px;
-  margin-inline: -4px;
-  border-radius: 5px;
-  transition: background 120ms ease;
-}
-
-.pt-stats-row:hover {
-  background: var(--ag-soft-surface-hover);
+  padding: 1.5px 0;
 }
 
 .pt-stats-k {
