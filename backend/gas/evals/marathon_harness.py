@@ -567,9 +567,9 @@ async def run_ten_turn_marathon_async(tmp_root: Path | None = None) -> dict[str,
                 if str(proj_web) in txt or str(proj_godot) in txt or str(data_dir) in txt:
                     leaks.append(f"host_path:{name}")
         assert file_count > 0 and not leaks, f"T10 diagnostics redaction leaked: {leaks}"
-        # Confirm recent_assets helper on Project A still honors completed-turn scoping
+        # Confirm recent_turn_references helper on Project B stays isolated from Project A handles
         binding_web = contracts.digest(rt["cfg"].get_project(pid_web))
-        recent_gd = turn_ledger.recent_assets(rt["journal"], ctx9, contracts.digest(rt["cfg"].get_project(pid_gd)))
+        recent_gd, _writes_gd = turn_ledger.recent_turn_references(rt["journal"], ctx9, contracts.digest(rt["cfg"].get_project(pid_gd)))
         assert all(a.get("assetId") != sprite_asset_id for a in recent_gd), "T10 Project B leaked Project A asset handle!"
         # Confirm Project A's human edits remain intact after Project B operations
         assert human_marker in js_path.read_text(encoding="utf-8")

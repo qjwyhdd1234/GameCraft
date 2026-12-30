@@ -115,10 +115,13 @@ def normalize_gemini_request(agent, req):
     if selected and selected not in aliases:
         return req
     if not selected or not model:
-        engine = agent.config_store.load()["engine"]
+        cfg_store = getattr(agent, "config_store", None)
+        engine = ((cfg_store.load() if cfg_store and hasattr(cfg_store, "load") else None) or {}).get("engine") or {}
         selected = selected or engine.get("provider")
         if not selected:
-            selected = (agent.db.get_session(req["session_id"]) or {}).get("provider")
+            get_session = getattr(getattr(agent, "db", None), "get_session", None)
+            if callable(get_session) and req.get("session_id"):
+                selected = (get_session(req["session_id"]) or {}).get("provider")
         if selected not in aliases:
             return req
         if not model and engine.get("provider") in aliases:

@@ -1254,9 +1254,10 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
             assert res_sp.ok and res_sp.verified, res_sp.summary
             binding = contracts.digest(h["cfg"].get_project(ctx["projectId"]))
             journal.finish(ctx["runId"], "completed", {"status": "completed", "reply": "done"})
-            assets = turn_ledger.recent_assets(journal, ctx, binding)
+            assets, recent_writes = turn_ledger.recent_turn_references(journal, ctx, binding)
             assert any(a.get("assetId") == res_sp.data["assetId"] and a.get("versionId") == res_sp.data["versionId"] for a in assets), assets
-            assert turn_ledger.recent_assets(journal, ctx, "wrong_binding_hash") == []
+            assert any(w.get("tool") == "sprite.render_spec" for w in recent_writes), recent_writes
+            assert turn_ledger.recent_turn_references(journal, ctx, "wrong_binding_hash") == ([], [])
             return {
                 "passed": True,
                 "durationSec": round(time.perf_counter() - t0, 3),
