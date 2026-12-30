@@ -15,6 +15,7 @@ from functools import wraps
 import hashlib
 import os
 import json
+import math
 import mimetypes
 from pathlib import Path
 import re
@@ -430,6 +431,58 @@ def _poll_error(cache: OpenCloudAssetCache, op_id: str, result: dict[str, Any]) 
     return {**result, "operationId": op_id, "pending": True}
 
 
+def _asset_placement(parent_path: str, position: list[float] | None) -> tuple[list[str], list[float] | None]:
+    """Accept a dotted DataModel path, never a Luau expression."""
+    if not isinstance(parent_path, str):
+        raise ValueError("无效的 Roblox parent_path。")
+    parts = (parent_path or "Workspace").split(".")
+    if parts[0] == "game":
+        parts.pop(0)
+    if not parts or any(not part.strip() or not re.fullmatch(r"[\w ()'-]+", part) for part in parts):
+        raise ValueError("parent_path 必须是以点分隔的 Roblox 实例路径。")
+    if position is None:
+        return parts, None
+    if not isinstance(position, (list, tuple)) or len(position) != 3:
+        raise ValueError("position 必须包含三个有限坐标。")
+    try:
+        coords = [float(value) for value in position]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("position 必须包含三个有限坐标。") from exc
+    if not all(math.isfinite(value) for value in coords):
+        raise ValueError("position 必须包含三个有限坐标。")
+    return parts, coords
+
+
+def _asset_move_luau(parts: list[str], name: str, coords: list[float]) -> str:
+    payload = json.dumps({"path": parts, "name": name, "position": coords}, ensure_ascii=False, allow_nan=False)
+    eq = "====="
+    while f"]{eq}]" in payload:
+        eq += "="
+    return f"""
+local args = game:GetService("HttpService"):JSONDecode([{eq}[{payload}]{eq}])
+local function resolvePath(parts)
+  local cur = game
+  for i, segment in ipairs(parts) do
+    if i == 1 and string.lower(segment) == "workspace" then
+      cur = game:GetService("Workspace")
+    else
+      cur = cur:FindFirstChild(segment)
+    end
+    if not cur then return nil end
+  end
+  return cur
+end
+local p = resolvePath(args.path)
+local inst = p and p:FindFirstChild(args.name)
+if inst and inst:IsA("PVInstance") then
+  local pos = args.position
+  inst:PivotTo(CFrame.new(pos[1], pos[2], pos[3]))
+  return "MOVED"
+end
+return "NOT_FOUND"
+"""
+
+
 async def upload_and_insert_asset(
     studio_bridge: StudioBridge,
     file_path: Path,
@@ -449,6 +502,11 @@ async def upload_and_insert_asset(
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Upload a local 3D model / image / audio file via Open Cloud and optionally insert into Studio."""
+    if insert_into_scene:
+        try:
+            _asset_placement(parent_path, position)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     abs_path = file_path.resolve()
     if not abs_path.is_file():
         return {"ok": False, "error": f"本地资产文件不存在: {abs_path}"}
@@ -659,6 +717,8 @@ async def insert_roblox_asset(
     if not aid.isdigit():
         return {"ok": False, "error": f"无效的 Roblox assetId: {asset_id!r}"}
     try:
+        parts, coords = _asset_placement(parent_path, position)
+        luau = _asset_move_luau(parts, asset_name, coords) if coords is not None and asset_name else ""
         data = await studio_bridge.insert_asset(
             asset_id=aid,
             asset_name=asset_name,
@@ -672,18 +732,7 @@ async def insert_roblox_asset(
     if data is None or _parse_open_cloud_error(data) or (isinstance(data, dict) and (data.get("ok") is False or data.get("inserted") is False)):
         return {"ok": False, "error": _parse_open_cloud_error(data) or "未收到插入成功确认"}
     moved = False
-    if position and len(position) == 3 and asset_name:
-        px, py, pz = float(position[0]), float(position[1]), float(position[2])
-        target_parent = parent_path.strip() or "game.Workspace"
-        luau = (
-            f"local p = {target_parent}\n"
-            f"local inst = p and p:FindFirstChild({json.dumps(asset_name)})\n"
-            f"if inst and inst:IsA('PVInstance') then\n"
-            f"  inst:PivotTo(CFrame.new({px}, {py}, {pz}))\n"
-            f"  return 'MOVED'\n"
-            f"end\n"
-            f"return 'NOT_FOUND'"
-        )
+    if luau:
         try:
             mv = await studio_bridge.execute_luau(luau, studio_id=studio_id, timeout=15.0)
             moved = "MOVED" in str(mv)

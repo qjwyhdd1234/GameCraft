@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
 from typing import Any
 
 SCHEMAS: dict[str, str] = {
@@ -109,7 +110,7 @@ def _strip_tokens(value: Any) -> Any:
     return value
 
 
-def _build_project_op_ctx(agent: Any, sid: str, pid: str, ctx: dict[str, Any]) -> dict[str, Any] | None:
+def _build_project_op_ctx(agent: Any, sid: str, pid: str, ctx: dict[str, Any]) -> ChainMap[str, Any] | None:
     from pathlib import Path
     from .contracts import digest
 
@@ -138,7 +139,9 @@ def _build_project_op_ctx(agent: Any, sid: str, pid: str, ctx: dict[str, Any]) -
             and getattr(agent, "get_active_session", lambda: None)() in (None, "", sid)
         )
 
-    out = dict(ctx)
+    # Pin the project binding, but keep the caller's permissions live while
+    # waiting for the write lock and through the final commit boundary.
+    out = ChainMap({}, ctx)
     out["projectId"] = pid
     out["sessionId"] = sid
     out["root"] = root_path
@@ -337,14 +340,12 @@ async def _invoke_recover(agent: Any, args: dict[str, Any], ctx: dict[str, Any],
         return out
 
     # mode == "apply"
-    if authz.is_read_only(ctx):
+    if authz.is_read_only(ctx) or ctx.get("readOnly") is True:
         return _reject("当前为只读模式，禁止应用局部恢复。", code="read_only")
     if not plan_id:
         return _reject("mode='apply' 必须提供 preview 签发的 recoveryPlanId。", code="missing_recovery_plan_id")
-    if not op_ctx.get("runId"):
-        op_ctx["runId"] = uid("run")
-    if not op_ctx.get("callId"):
-        op_ctx["callId"] = uid("recover")
+    op_ctx["runId"] = op_ctx.get("runId") or uid("run")
+    op_ctx["callId"] = op_ctx.get("callId") or uid("recover")
 
     def _check_subsequent(path: str, source_op_id: str) -> dict | None:
         lookup_id = source_op_id or op_id

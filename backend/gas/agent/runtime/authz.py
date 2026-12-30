@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -273,6 +274,8 @@ def _locked_keys(ctx: dict[str, Any]) -> set[str]:
     locked: set[str] = set()
     for field in ("lockedObjects", "lockedPartPaths"):
         values = ctx.get(field) or ()
+        if isinstance(values, str):
+            values = (values,)
         if isinstance(values, (list, tuple, set, frozenset)):
             for item in values:
                 text = str(item or "").strip()
@@ -280,6 +283,17 @@ def _locked_keys(ctx: dict[str, Any]) -> set[str]:
                     locked.add(text.lower())
                     locked.add(normalize_rel_path(text).lower())
     return locked
+
+
+def locked_project_path(ctx: dict[str, Any], paths: Iterable[str]) -> str | None:
+    """Match each resolved member separately, even when a filename contains a comma."""
+    locked = _locked_keys(ctx)
+    if locked:
+        for path in paths:
+            target = normalize_rel_path(path)
+            if target.lower() in locked:
+                return target
+    return None
 
 
 def _is_path_within_root(raw_path: Any, root: Any) -> bool:
@@ -522,6 +536,19 @@ def authorize_operation(
                 target=target,
                 effect=effect,
             )
+        # Only new stage items are available on the wire. Appends, commits and
+        # recovery also check their private records at the file write boundary.
+        if tool == "project.stage" and locked:
+            items = args.get("items") if isinstance(args, dict) else None
+            if not isinstance(items, list) or not items or any(
+                not isinstance(it, dict) or not isinstance(it.get("path"), str) or not it["path"].strip()
+                for it in items
+            ):
+                return _verdict(False, reason="无法核对暂存文件路径。", code="invalid_arguments", effect=effect)
+            blocked = locked_project_path(ctx, (it["path"] for it in items))
+            if blocked:
+                return _verdict(False, reason=f"目标已锁定，禁止修改：{blocked}",
+                                code="locked", target=blocked, effect=effect)
         if tool in ("project.create", "project.patch", "project.replace_file") and isinstance(args, dict) and "path" in args:
             if not _is_path_within_root(args.get("path"), ctx.get("root")):
                 return _verdict(

@@ -43,6 +43,7 @@ _TEMPORAL_KEYS: frozenset[str] = frozenset(
 
 
 from urllib.parse import parse_qs, unquote, urlsplit
+from ..workspace_exec.runner import WindowsProcessJob
 from .verification import (
     DEFAULT_LEASE_MANAGER,
     WebVerificationLease,
@@ -1298,7 +1299,41 @@ class _ProjectWebState:
     last_client_ack_seq: int = 0
     release_ai_pending: bool = False
     external_window_proc: subprocess.Popen | None = None
+    external_window_job: WindowsProcessJob | None = None
     external_window_profile: str = ""
+
+
+def _browser_process_group_options() -> dict[str, Any]:
+    # The tree terminator must never signal GameCraft's own process group.
+    if sys.platform == "win32":
+        return {"creationflags": (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )}
+    return {"start_new_session": True}
+
+
+def _cleanup_isolated_window(st: _ProjectWebState) -> bool:
+    """Release resources in order. Retain failed steps for the next stop/reopen."""
+    try:
+        if st.external_window_job is not None:
+            # A launcher can exit before its renderers. Keep the job until
+            # stop, then wait on the original process or use the group fallback.
+            st.external_window_job.close()
+            st.external_window_job = None
+        if st.external_window_proc is not None:
+            stopped, _ = _terminate_process_tree(st.external_window_proc)
+            if not stopped:
+                return False
+            st.external_window_proc = None
+        if st.external_window_profile:
+            removed, _ = cleanup_profile_dir(st.external_window_profile)
+            if not removed:
+                return False
+            st.external_window_profile = ""
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 _BRIDGE_CLIENT_STALE_SECONDS = 5.0
@@ -1862,10 +1897,7 @@ class WebPreviewManager:
         if proc is None:
             return False
         if proc.poll() is not None:
-            st.external_window_proc = None
-            if st.external_window_profile:
-                shutil.rmtree(st.external_window_profile, ignore_errors=True)
-                st.external_window_profile = ""
+            _cleanup_isolated_window(st)
             return False
         return True
 
@@ -3059,6 +3091,8 @@ class WebPreviewManager:
                     "buildSeq": st.build_seq,
                     "controlEpoch": st.control_epoch,
                 }
+            if not _cleanup_isolated_window(st):
+                return {"ok": False, "code": "PROBE_FAILED", "error": "Previous isolated window cleanup failed."}
             self._stop_server_only(pid)
             self._release_ai_inputs_locked(st, reason="preview_restart")
             self._fail_pending_acks_locked(st, "STALE_FRAME", "Preview restarted.")
@@ -3158,23 +3192,8 @@ class WebPreviewManager:
             st = self._states.get(pid)
             if st is None:
                 return False
-            closed = False
-            proc = st.external_window_proc
-            st.external_window_proc = None
-            if proc is not None:
-                closed = True
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            if st.external_window_profile:
-                shutil.rmtree(st.external_window_profile, ignore_errors=True)
-                st.external_window_profile = ""
-            return closed
+            had_window = st.external_window_proc is not None
+            return _cleanup_isolated_window(st) and had_window
 
     def open_isolated_window(self, *, project_id: str) -> dict[str, Any]:
         pid = str(project_id or "").strip()
@@ -3193,9 +3212,12 @@ class WebPreviewManager:
                     "code": "MISSING_DEPENDENCY",
                     "error": "No local Chrome/Edge browser found for isolated window preview.",
                 }
-            self.close_isolated_window(project_id=pid)
-            tmp_profile = tempfile.mkdtemp(prefix=f"gc_web_win_{pid[:8]}_")
+            st = self._state(pid)
+            if not _cleanup_isolated_window(st):
+                return {"ok": False, "code": "PROBE_FAILED", "error": "Previous isolated window cleanup failed."}
             try:
+                tmp_profile = tempfile.mkdtemp(prefix="gc_web_win_")
+                st.external_window_profile = tmp_profile
                 proc = subprocess.Popen(
                     [
                         browser_bin,
@@ -3203,18 +3225,19 @@ class WebPreviewManager:
                         f"--user-data-dir={tmp_profile}",
                         "--no-first-run",
                         "--no-default-browser-check",
+                        "--disable-background-mode",
                         "--no-proxy-server",
                         "--window-size=1024,720",
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    **_browser_process_group_options(),
                 )
             except Exception as exc:
-                shutil.rmtree(tmp_profile, ignore_errors=True)
+                _cleanup_isolated_window(st)
                 return {"ok": False, "code": "PROBE_FAILED", "error": f"Failed to launch isolated window: {exc}"}
-            st = self._state(pid)
             st.external_window_proc = proc
-            st.external_window_profile = tmp_profile
+            st.external_window_job = WindowsProcessJob(proc)
             return {
                 "ok": True,
                 "projectId": pid,
@@ -3250,6 +3273,7 @@ class WebPreviewManager:
                 "running": False,
                 "stopped": bool(stopped_srv),
                 "closedExternalWindow": bool(closed_win),
+                "externalWindowCleanupPending": bool(st.external_window_proc is not None or st.external_window_profile),
                 "lifecycleGen": self._generations.get(pid, 0),
                 "previewGeneration": self._generations.get(pid, 0),
                 "inputOwner": st.input_owner,
@@ -3956,14 +3980,8 @@ def verify_web_preview(
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": stderr_file,
+            **_browser_process_group_options(),
         }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(
             [

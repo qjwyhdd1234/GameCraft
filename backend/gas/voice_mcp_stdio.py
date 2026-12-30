@@ -120,11 +120,11 @@ def _forward_to_http(url: str, payload: dict[str, Any], client_name: str = "") -
             raw = resp.read().decode("utf-8", errors="replace").strip()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        exc.close()
         return {
             "jsonrpc": "2.0",
             "id": payload.get("id"),
-            "error": {"code": -32000, "message": f"GameCraft Voice MCP HTTP {exc.code}: {err_body}"},
+            "error": {"code": -32000, "message": f"GameCraft Voice MCP HTTP {exc.code}"},
         }
     except Exception as exc:
         # Friendly offline response so voice agents speak naturally instead of crashing
@@ -137,7 +137,7 @@ def _forward_to_http(url: str, payload: dict[str, Any], client_name: str = "") -
                 "ok": False,
                 "mode": "sync",
                 "spokenSummary": "GameCraft 主程序还没打开，请先启动 GameCraft 再继续语音协作。",
-                "error": str(exc),
+                "error": type(exc).__name__,
             }
             return {
                 "jsonrpc": "2.0",
@@ -150,7 +150,7 @@ def _forward_to_http(url: str, payload: dict[str, Any], client_name: str = "") -
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "error": {"code": -32001, "message": f"无法连接 GameCraft Voice MCP ({url}): {exc}"},
+            "error": {"code": -32001, "message": f"无法连接 GameCraft Voice MCP ({type(exc).__name__})"},
         }
 
 

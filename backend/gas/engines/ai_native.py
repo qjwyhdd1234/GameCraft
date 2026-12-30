@@ -495,10 +495,29 @@ async def export_scene_spatial_graph(
 # ---------------------------------------------------------------------------
 # 2. Declarative Batch Scene Patch Compiler (Atomic, Auto-Ground, Poisson)
 # ---------------------------------------------------------------------------
+def _validate_scatter_clear_targets(patch: dict[str, Any]) -> None:
+    """Reject ambiguous destructive targets before dispatch, including in a mixed patch."""
+    ops = patch.get("ops")
+    if not isinstance(ops, (list, tuple)):
+        return
+    for index, op in enumerate(ops, 1):
+        if not isinstance(op, dict) or op.get("op") not in ("scatter_clusters", "scatter_poisson"):
+            continue
+        if op.get("clearFolder") is not True or "parentFolder" not in op:
+            continue  # The compiler supplies a dedicated nested folder when omitted.
+        path = op["parentFolder"]
+        parts = path.split(".") if isinstance(path, str) else []
+        if parts and parts[0] == "game":
+            parts.pop(0)
+        if len(parts) < 2 or any(not p or p.strip() != p or p.lower() == "game" for p in parts):
+            raise ValueError(f"ops[{index}].parentFolder must identify a folder below a service to clear it.")
+
+
 def compile_scene_patch_luau(patch: dict[str, Any]) -> str:
     """Compile a declarative JSON Scene Patch into a single atomic ChangeHistoryService Luau script."""
     if not isinstance(patch, dict):
         raise ValueError("patch must be a JSON object")
+    _validate_scatter_clear_targets(patch)
     patch_json = json.dumps(patch, ensure_ascii=False)
     # Safely embed JSON as a Lua long-bracket string with unique level
     eq = "====="
@@ -702,13 +721,25 @@ local function hitsOccupied(x, z, pad, boxes)
   return false
 end
 
-local function ensureFolder(pathStr)
-  if type(pathStr) ~= "string" or pathStr == "" then return Workspace end
-  local existing = resolvePath(pathStr)
-  if existing then return existing end
+local function ensureFolder(pathStr, forClear)
+  if type(pathStr) ~= "string" or pathStr == "" then
+    if forClear then error("Expected a nested parentFolder") end
+    return Workspace
+  end
   local cur = Workspace
+  if forClear then
+    -- Never fall back to a similarly named Workspace path for a missing service.
+    local root, rest = string.match(string.gsub(pathStr, "^game%.", ""), "^([^.]+)%.(.+)$")
+    if not root then error("Expected a nested parentFolder") end
+    cur = string.lower(root) == "workspace" and Workspace or resolvePath(root)
+    if not cur or cur == game then error("Unknown parentFolder root") end
+    pathStr = rest
+  else
+    local existing = resolvePath(pathStr)
+    if existing then return existing end
+  end
   for seg in string.gmatch(pathStr, "[^%.]+") do
-    if seg ~= "game" and seg ~= "Workspace" then
+    if forClear or (seg ~= "game" and seg ~= "Workspace") then
       local nxt = cur:FindFirstChild(seg)
       if not nxt then
         nxt = Instance.new("Folder")
@@ -719,6 +750,14 @@ local function ensureFolder(pathStr)
     end
   end
   return cur
+end
+
+local function clearScatterFolder(folder)
+  if not folder or folder == game or folder == Workspace or folder.Parent == game
+      or not folder:IsA("Folder") or not folder:IsDescendantOf(game) then
+    error("Refusing to clear a service or non-folder parentFolder")
+  end
+  folder:ClearAllChildren()
 end
 
 local okAll, errAll = pcall(function()
@@ -850,8 +889,8 @@ local okAll, errAll = pcall(function()
       if not heroTpl then
         table.insert(stats.errors, "op[" .. idx .. "] heroTemplatePath not found for scatter_clusters")
       else
-        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftEcoClusters")
-        if op.clearFolder == true then parentF:ClearAllChildren() end
+        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftEcoClusters", op.clearFolder == true)
+        if op.clearFolder == true then clearScatterFolder(parentF) end
         local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
         local corridors = op.roadCorridors or patch.roadCorridors
         local ctr = type(op.center) == "table" and op.center or {{0, 0}}
@@ -937,8 +976,8 @@ local okAll, errAll = pcall(function()
       if #tplList == 0 then
         table.insert(stats.errors, "op[" .. idx .. "] no valid templates for scatter_poisson")
       else
-        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftBiomeScatter")
-        if op.clearFolder == true then parentF:ClearAllChildren() end
+        local parentF = ensureFolder(op.parentFolder or "Workspace.GameCraftBiomeScatter", op.clearFolder == true)
+        if op.clearFolder == true then clearScatterFolder(parentF) end
         local boxes = (op.avoidExisting ~= false) and collectOccupiedBoxes(parentF) or {{}}
         local ctr = type(op.center) == "table" and op.center or {{0, 0}}
         local cx = tonumber(ctr[1]) or 0

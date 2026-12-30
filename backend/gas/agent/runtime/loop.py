@@ -639,6 +639,18 @@ def _history_stamp(rows):
                     (m.get("meta") or {}).get("runtimeRefs")) for m in rows])
 
 
+def _sync_studio_catalog(window, ctx, previous):
+    """A mode transition changes the tool boundary, unlike late discovery."""
+    if not ctx.get("studioId"):
+        return None
+    current = (ctx["studioId"], ctx.get("studioMode"), ctx.get("studioEditBound"),
+               bool(ctx.get("playtestCrossTurn")))
+    if previous is not None and current != previous:
+        # Rebuild from the live registry, keeping archived receipts intact.
+        window.catalog = None
+    return current
+
+
 async def _run_bound(agent, req, ctx, client):
     sid, pid = ctx["sessionId"], ctx["projectId"]
     binding = client.binding
@@ -1271,6 +1283,7 @@ async def _run_bound(agent, req, ctx, client):
         previous_scope = None
         outcome_hint_sent = False
         window = turn_context.ResultWindow()
+        studio_catalog_scope = None
         for step in loop_steps:
             if (results and results[-1].get("ok") is False and hasattr(client, "discard_planner")):
                 await client.discard_planner()
@@ -1355,6 +1368,7 @@ async def _run_bound(agent, req, ctx, client):
             if (step == 1 and ctx.get("_compaction")) or (events and events[-1].get("tool") in (
                     "progress.plan", "progress.update", "operation.undo")):
                 await asyncio.to_thread(turn_context.refresh_progress, ctx, base)
+            studio_catalog_scope = _sync_studio_catalog(window, ctx, studio_catalog_scope)
             registry = tools.registry(ctx)
             loaded = tools.project_discovery(agent, ctx, registry, base, events)
             ctx_budget_enabled = context_budget.is_context_budget_enabled()

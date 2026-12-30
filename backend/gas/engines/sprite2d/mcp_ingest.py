@@ -31,6 +31,8 @@ from .types import (
 )
 
 _WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]")
+# Apply Windows device-name restrictions on every platform.
+_ASSET_ID = re.compile(r"(?!(?:con|prn|aux|nul|com\d|lpt\d)\Z)[a-z0-9_-]{1,128}", re.ASCII | re.IGNORECASE)
 _ALLOWED_ANCHORS = frozenset({"bottom_center", "center", "none"})
 _MAX_GRID_DIM = 32
 
@@ -97,6 +99,16 @@ def _resize_frames_nearest(
     return resized, (tw, th)
 
 
+def _check_output_path(root: Path, path: Path) -> None:
+    """Generated sprite paths must stay in their exact subtree, even through existing links."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PermissionError("无法确认精灵输出路径的工程归属。") from exc
+    if resolved != path or not resolved.is_relative_to(root) or resolved == root:
+        raise PermissionError("精灵输出路径被重定向或越界。")
+
+
 def _publish_staged_files(
     *,
     project_root: Path,
@@ -108,7 +120,15 @@ def _publish_staged_files(
     root_res = project_root.resolve()
     staged_files = [p for p in sorted(tmp_dir.rglob("*"), key=lambda x: x.as_posix()) if p.is_file()]
 
-    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    _check_output_path(root_res, snapshot_dir)
+    _check_output_path(root_res, export_dir)
+    for sf in staged_files:
+        dest = export_dir / sf.relative_to(tmp_dir)
+        _check_output_path(root_res, dest)
+        if dest.is_dir():
+            raise PermissionError("精灵导出文件位置已被目录占用。")
+
+    snapshot_dir.mkdir(parents=True, exist_ok=False)
     export_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: list[dict[str, Any]] = []
@@ -159,7 +179,13 @@ def process_external_image_to_sprite(
     if not pid:
         raise ValueError("缺少工程标识 project_id。")
 
+    req_aid = "" if asset_id is None else asset_id
+    if not isinstance(req_aid, str) or (req_aid and not _ASSET_ID.fullmatch(req_aid)):
+        raise ValueError("asset_id 必须为安全的单段标识，仅允许字母、数字、下划线和连字符。")
     proj_root = Path(project_root).resolve()
+    final_asset_id = req_aid or f"sp2d_{uuid.uuid4().hex[:10]}"
+    asset_dir = proj_root / ".gamecraft" / "assets" / "sprite2d" / final_asset_id
+    _check_output_path(proj_root, asset_dir)
     src_path, src_rel = _resolve_contained_rel_path(proj_root, source_rel_path, field="sourcePath")
     if not src_path.is_file():
         raise FileNotFoundError(f"未找到源图像文件：{src_rel}")
@@ -190,7 +216,6 @@ def process_external_image_to_sprite(
     export_dir_abs, export_dir_rel = _resolve_contained_rel_path(proj_root, raw_export_dir, field="exportDir")
 
     store = Sprite2DAssetStore(Path(data_dir))
-    req_aid = str(asset_id or "").strip()
     req_exp_vid = str(expected_version_id or "").strip()
     is_update = False
     if req_aid:
@@ -236,8 +261,9 @@ def process_external_image_to_sprite(
     atlas_im, rects = pack_uniform_atlas(processed, padding=0)
     tmp_root = proj_root / ".gamecraft" / ".tmp"
     tmp_dir = tmp_root / f"mcp_sprite_{job_id}"
+    _check_output_path(proj_root, tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=False)
     try:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
         frames_dir = tmp_dir / "frames"
         frames_dir.mkdir(parents=True, exist_ok=True)
 
@@ -313,14 +339,13 @@ def process_external_image_to_sprite(
         }
 
         # 6. Publish to export_dir + immutable snapshot_dir
-        final_asset_id = req_aid or f"sp2d_{uuid.uuid4().hex[:10]}"
         if is_update:
             existing_rev = max(1, int((store.get_asset(final_asset_id) or {}).get("revision") or 1))
             next_vid = f"spv_{existing_rev + 1}_{uuid.uuid4().hex[:6]}"
         else:
             next_vid = f"spv_1_{uuid.uuid4().hex[:6]}"
 
-        snap_dir = proj_root / ".gamecraft" / "assets" / "sprite2d" / final_asset_id / next_vid
+        snap_dir = asset_dir / next_vid
         snap_dir_rel = snap_dir.relative_to(proj_root).as_posix()
 
         manifest = _publish_staged_files(

@@ -4,46 +4,42 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Any
 import uuid
 
+from .workspace_exec.runner import WindowsProcessJob, resolve_host_tool, scrub_secret_env
 
-def find_sculta_command() -> tuple[list[str], str]:
-    """Locate Sculta CLI first (sculta-3d.cmd/sculta.cmd), falling back cleanly to Forma CLI."""
-    for env_key, kind in (("SCULTA_EXE", "sculta"), ("FORMA_EXE", "forma")):
-        env_bin = os.environ.get(env_key)
-        if env_bin and os.path.isfile(env_bin):
-            return [env_bin], kind
 
+def find_sculta_command(*, project_root: Path | None = None) -> tuple[list[str], str]:
+    """Locate a native CLI or its npm entrypoint, preserving legacy Forma fallback."""
+    kinds = {"sculta": ("sculta-3d", "sculta"), "forma": ("forma-3d", "forma")}
+    for kind, names in kinds.items():
+        value = os.environ.get(f"{kind.upper()}_EXE")
+        if value:
+            # An explicit but unsafe override must not silently select a different installation.
+            override = Path(value)
+            name = override.stem.lower()
+            return resolve_host_tool(
+                name, project_root=project_root, override=override, packages=names if name in names else (),
+            ), kind
+
+    appdata = os.environ.get("APPDATA")
     if os.name == "nt":
-        appdata = os.environ.get("APPDATA", "")
-        if appdata:
-            for cand_name in ("sculta-3d.cmd", "sculta.cmd", "sculta-3d.exe", "sculta.exe"):
-                cand = Path(appdata) / "npm" / cand_name
-                if cand.is_file():
-                    return [str(cand)], "sculta"
-            for cand_name in ("forma-3d.cmd", "forma.cmd", "forma-3d.exe", "forma.exe"):
-                cand = Path(appdata) / "npm" / cand_name
-                if cand.is_file():
-                    return [str(cand)], "forma"
-
-    for name, kind in (("sculta-3d", "sculta"), ("sculta", "sculta"), ("forma-3d", "forma"), ("forma", "forma")):
-        hit = shutil.which(name)
-        if hit:
-            return [hit], kind
-
-    if os.name != "nt":
+        extra_dirs = (Path(appdata) / "npm",) if appdata else ()
+    else:
         home = Path.home()
-        for base in (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".npm-global" / "bin", home / ".local" / "bin"):
-            for name, kind in (("sculta-3d", "sculta"), ("sculta", "sculta"), ("forma-3d", "forma"), ("forma", "forma")):
-                cand = base / name
-                if cand.is_file():
-                    return [str(cand)], kind
-
-    raise FileNotFoundError("Sculta CLI (sculta-3d) not found. Install with `npm install -g sculta-3d`.")
+        extra_dirs = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), home / ".npm-global/bin", home / ".local/bin")
+    for kind, names in kinds.items():
+        for name in names:
+            try:
+                return resolve_host_tool(name, project_root=project_root, packages=names, extra_dirs=extra_dirs), kind
+            except FileNotFoundError:
+                continue
+    raise FileNotFoundError("Sculta CLI (sculta-3d) not found. Install with npm install -g sculta-3d.")
 
 
 def find_forma_command() -> list[str]:
@@ -74,14 +70,17 @@ def run_sculta_eval(
     if not code and not script_path:
         raise ValueError("Either code or script_path is required.")
 
-    base_cmd, engine_name = find_sculta_command()
+    root_res = project_root.resolve()
+    base_cmd, engine_name = find_sculta_command(project_root=root_res)
+    program = Path(base_cmd[0])
+    if not program.is_absolute() or program.suffix.lower() in {".bat", ".cmd", ".ps1"}:
+        raise PermissionError("Sculta requires a directly executable host program.")
     cmd = [*base_cmd, "eval"]
     if scene:
         cmd.append("--scene")
     cmd.append("--strict" if strict else "--no-strict")
 
     temp_file: Path | None = None
-    root_res = project_root.resolve()
 
     def _safe_under_root(rel: str) -> Path:
         cand = (root_res / rel).resolve()
@@ -110,9 +109,7 @@ def run_sculta_eval(
         if render_png:
             resolved_png = _safe_under_root(render_png)
         else:
-            cap_dir = root_res / "docs" / "proof" / engine_name
-            cap_dir.mkdir(parents=True, exist_ok=True)
-            resolved_png = cap_dir / f"{engine_name}_{uuid.uuid4().hex[:8]}.png"
+            resolved_png = _safe_under_root(f"docs/proof/{engine_name}/{engine_name}_{uuid.uuid4().hex[:8]}.png")
         resolved_png.parent.mkdir(parents=True, exist_ok=True)
         cmd.extend(["--render", str(resolved_png), "--view", view, "--size", str(int(size))])
 
@@ -125,20 +122,21 @@ def run_sculta_eval(
         cmd.append(script_arg)
 
         from .op_registry import (
-    terminate_process_tree,
             OperationCancelledError,
             is_current_op_cancelled,
             raise_if_cancelled,
             register_subprocess,
+            terminate_process_tree,
             unregister_subprocess,
         )
-        import threading
-        import time
 
         raise_if_cancelled()
         proc = subprocess.Popen(
             cmd,
             cwd=str(root_res),
+            shell=False,
+            env=scrub_secret_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -146,7 +144,7 @@ def run_sculta_eval(
             errors="replace",
             **_subproc_kwargs(),
         )
-        register_subprocess(proc)
+        job = WindowsProcessJob(proc)
         out_chunks: list[str] = []
         err_chunks: list[str] = []
 
@@ -164,28 +162,36 @@ def run_sculta_eval(
 
         t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
         t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
-        t_out.start()
-        t_err.start()
         timed_out = False
         try:
+            register_subprocess(proc)
+            t_out.start()
+            t_err.start()
             deadline = time.monotonic() + max(5, int(timeout))
             while proc.poll() is None:
                 if is_current_op_cancelled():
-                    terminate_process_tree(proc, timeout=2.0)
                     raise OperationCancelledError("Sculta 建模任务已手动停止")
                 if time.monotonic() >= deadline:
-                    terminate_process_tree(proc, timeout=2.0)
                     err_chunks.append(f"\nTimeoutExpired: {engine_name} timed out after {timeout}s")
                     timed_out = True
                     break
                 time.sleep(0.08)
-            t_out.join(timeout=2.5)
-            t_err.join(timeout=2.5)
+            raise_if_cancelled()
         finally:
-            unregister_subprocess(proc)
-            for st in (proc.stdout, proc.stderr):
+            stopped = job.close()
+            if proc.poll() is None:
+                if not stopped:
+                    terminate_process_tree(proc, timeout=2.0)
                 try:
-                    if st is not None:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            unregister_subprocess(proc)
+            for reader, st in ((t_out, proc.stdout), (t_err, proc.stderr)):
+                if reader.ident is not None:
+                    reader.join(timeout=2.5)
+                try:
+                    if st is not None and not reader.is_alive():
                         st.close()
                 except Exception:
                     pass

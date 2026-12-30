@@ -640,6 +640,62 @@ def initialize_web_project(
     return info
 
 
+# Apply Windows device-name restrictions on every platform.
+_ARTIFACT_ID = re.compile(r"(?!(?:con|prn|aux|nul|com\d|lpt\d)\Z)[a-z0-9_-]{1,128}", re.ASCII | re.IGNORECASE)
+
+
+class ArtifactError(ValueError):
+    """A rejected build reference, with a code usable by preview/export callers."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _project_path(root: Path, *parts: str) -> Path:
+    """Require the exact project-relative location, including for not-yet-created paths."""
+    candidate = root.joinpath(*parts)
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("Cannot resolve Web project path.") from exc
+    if resolved != candidate or not resolved.is_relative_to(root):
+        raise ValueError("Web project path is redirected or outside the project.")
+    return resolved
+
+
+def _read_build_manifest(snap_dir: Path) -> dict[str, Any]:
+    try:
+        manifest_path = _project_path(snap_dir, ".build_manifest.json")
+        if not manifest_path.is_file():
+            raise ValueError("Build manifest is missing.")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ArtifactError("STALE_REVISION", "Build manifest is missing or invalid.") from exc
+    if not isinstance(manifest, dict) or manifest.get("artifactId") != snap_dir.name:
+        raise ArtifactError("STALE_REVISION", "Build manifest does not match the artifact ID.")
+    return manifest
+
+
+def resolve_artifact_dir(project_root: str | Path, artifact_id: str, *, project_id: str = "") -> Path:
+    """Resolve an existing, project-owned snapshot. Verify file integrity separately before use."""
+    if not isinstance(artifact_id, str) or not _ARTIFACT_ID.fullmatch(artifact_id):
+        raise ArtifactError("INVALID_ARGUMENT", "Invalid Web artifactId.")
+    try:
+        root = Path(project_root).resolve()
+        builds = _project_path(root, ".gamecraft", "builds")
+        snap_dir = _project_path(builds, artifact_id)
+        exists = snap_dir.is_dir()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ArtifactError("SCOPE_CHANGED", "Build path is outside the expected location.") from exc
+    if not exists:
+        raise ArtifactError("TARGET_UNAVAILABLE", f"Build artifact {artifact_id} not found.")
+    manifest = _read_build_manifest(snap_dir)
+    if manifest.get("projectId") != (project_id or root.name):
+        raise ArtifactError("SCOPE_CHANGED", "Build artifact does not belong to this project.")
+    return snap_dir
+
+
 def build_web_project(
     project_root: str | Path,
     *,
@@ -707,9 +763,17 @@ def build_web_project(
         }
 
     artifact_id = f"web_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-    snapshot_dir = root / ".gamecraft" / "builds" / artifact_id
-    staging_dir = root / ".gamecraft" / "builds" / f".staging_{artifact_id}"
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        builds = _project_path(root, ".gamecraft", "builds")
+        snapshot_dir = _project_path(builds, artifact_id)
+        staging_dir = _project_path(builds, f".staging_{artifact_id}")
+        staging_dir.mkdir(parents=True, exist_ok=False)
+    except (ValueError, OSError):
+        return {
+            "ok": False, "code": "BUILD_FAILED", "stage": "web.build",
+            "error": "Cannot create a private build directory inside this project.",
+            "buildPassed": False, "buildRequestId": breq_id, "projectId": pid,
+        }
 
     digest_hash = hashlib.sha256()
     copied_files: list[str] = []
@@ -793,24 +857,42 @@ def build_web_project(
 
 def verify_artifact_integrity(snap_dir: Path) -> tuple[bool, dict[str, Any], str]:
     """Re-verify every file in a build snapshot against `.build_manifest.json`."""
-    manifest_path = snap_dir / ".build_manifest.json"
-    if not manifest_path.is_file():
-        return False, {}, "Build manifest is missing."
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return False, {}, f"Corrupted build manifest: {exc}"
+        if ".." in snap_dir.parts or not _ARTIFACT_ID.fullmatch(snap_dir.name):
+            return False, {}, "Invalid build snapshot path."
+        snap_dir = snap_dir.absolute()
+        manifest = _read_build_manifest(snap_dir)
+        return _verify_snapshot_files(snap_dir, manifest)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return False, {}, f"Cannot verify build snapshot: {exc}"
+
+
+def _verify_snapshot_files(snap_dir: Path, manifest: dict[str, Any]) -> tuple[bool, dict[str, Any], str]:
     expected_hashes = manifest.get("fileHashes")
     if not isinstance(expected_hashes, dict) or not expected_hashes:
         return False, manifest, "Build manifest lacks per-file integrity hashes."
 
-    actual_files = {
-        p.relative_to(snap_dir).as_posix()
-        for p in snap_dir.rglob("*")
-        if p.is_file() and p.name != ".build_manifest.json"
-    }
+    # Check directories before descending, including Windows junctions. Never trust a
+    # separate manifest "files" list to select unverified paths for the ZIP.
+    actual_files: set[str] = set()
+    pending = [snap_dir]
+    while pending:
+        for child in pending.pop().iterdir():
+            if child.is_symlink() or child.resolve() != child:
+                return False, manifest, "Build snapshot contains a redirected path."
+            if child.is_dir():
+                pending.append(child)
+            elif child.is_file() and child != snap_dir / ".build_manifest.json":
+                actual_files.add(child.relative_to(snap_dir).as_posix())
     expected_files = set(expected_hashes.keys())
-    if actual_files != expected_files:
+    listed = manifest.get("files")
+    if (
+        actual_files != expected_files
+        or not isinstance(listed, list)
+        or not all(isinstance(name, str) for name in listed)
+        or len(listed) != len(expected_files)
+        or set(listed) != expected_files
+    ):
         return False, manifest, "Build snapshot file set differs from manifest."
 
     digest_hash = hashlib.sha256()
@@ -955,56 +1037,46 @@ def export_web_project(
     """Export a clean static runtime ZIP from a verified immutable snapshot (or fresh build)."""
     root = Path(project_root).resolve()
     pid = str(project_id or root.name)
-    builds_root = root / ".gamecraft" / "builds"
 
-    if artifact_id:
-        snap_dir = builds_root / artifact_id
-        if not snap_dir.is_dir():
-            return {
-                "ok": False,
-                "code": "TARGET_UNAVAILABLE",
-                "stage": "web.export",
-                "error": f"Build artifact {artifact_id} not found.",
-                "projectId": pid,
-            }
-        intact, manifest, err_msg = verify_artifact_integrity(snap_dir)
-        if not intact:
-            return {
-                "ok": False,
-                "code": "STALE_REVISION",
-                "stage": "web.export",
-                "error": f"Build snapshot {artifact_id} failed integrity check: {err_msg}",
-                "projectId": pid,
-                "artifactId": artifact_id,
-            }
-    else:
+    def rejected(code: str, message: str) -> dict[str, Any]:
+        return {
+            "ok": False, "code": code, "stage": "web.export", "error": message,
+            "projectId": pid, "artifactId": artifact_id,
+        }
+
+    if not pid or re.search(r"[/\\:\x00]", pid) or pid in {".", ".."}:
+        return rejected("INVALID_ARGUMENT", "Invalid project ID for Web export.")
+    if artifact_id in ("", None):
         built = build_web_project(root, project_id=pid)
         if not built.get("ok"):
             return built
         artifact_id = str(built["artifactId"])
-        snap_dir = Path(built["snapshotDir"])
-        intact, manifest, err_msg = verify_artifact_integrity(snap_dir)
-        if not intact:
-            return {
-                "ok": False,
-                "code": "STALE_REVISION",
-                "stage": "web.export",
-                "error": f"Fresh build snapshot failed integrity check: {err_msg}",
-                "projectId": pid,
-                "artifactId": artifact_id,
-            }
+    try:
+        snap_dir = resolve_artifact_dir(root, artifact_id, project_id=pid)
+    except ArtifactError as exc:
+        return rejected(exc.code, str(exc))
+    intact, manifest, err_msg = verify_artifact_integrity(snap_dir)
+    if not intact:
+        return rejected("STALE_REVISION", f"Build snapshot {artifact_id} failed integrity check: {err_msg}")
+    if manifest.get("projectId") != pid:
+        return rejected("SCOPE_CHANGED", "Build artifact does not belong to this project.")
 
-    exports_dir = root / "exports"
-    exports_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = Path(output_zip).resolve() if output_zip else (exports_dir / f"{pid}-{artifact_id}.zip")
-    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if output_zip:
+            zip_path = Path(output_zip).resolve()
+        else:
+            exports_dir = _project_path(root, "exports")
+            zip_path = exports_dir / f"{pid}-{artifact_id}.zip"
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError, RuntimeError):
+        return rejected("EXPORT_PUBLISH_FAILED", "Cannot create the Web export directory.")
 
     # Publish verified default exports without replacing an existing user file.
     tmp_zip = zip_path.parent / f".{zip_path.name}.{uuid.uuid4().hex[:8]}.tmp"
     exported_files: list[str] = []
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for rel in sorted(manifest.get("files") or []):
+            for rel in sorted(manifest["fileHashes"]):
                 p = snap_dir / rel
                 if not p.is_file():
                     continue

@@ -5,6 +5,7 @@ import asyncio, time, uuid
 from typing import Any
 from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 
+from gas.engines.evolution_runner import EXECUTOR_PRIORITY
 from gas.engines.evolution_watchdog import EvolutionWatchdog, IntentSpec, classify_change_risk
 from gas.engines.local_fleet import LocalFleetManager
 from gas.engines.voice_navigation import VOICE_MUTATING_WORKBENCH_ACTIONS
@@ -117,6 +118,14 @@ class ControlPlaneHub:
             "fleet": self.fleet.discover(force=scan_fleet),
             "recentCommands": self.command_history[-15:],
         }
+
+
+def _executor_id(payload: dict[str, Any]) -> str:
+    # Only an omitted or empty string ID means "use the default".
+    executor_id = payload.get("executorId", "")
+    if not isinstance(executor_id, str):
+        raise HTTPException(status_code=400, detail="executorId must be a string")
+    return executor_id
 
 
 def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
@@ -239,10 +248,17 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
 
     @app.post("/api/fleet/authorize")
     async def api_fleet_authorize(payload: dict[str, Any]):
+        if "authorized" in payload and not isinstance(payload["authorized"], bool):
+            raise HTTPException(status_code=400, detail="authorized must be a boolean")
+        allowed = payload.get("allowedExecutors")
+        if "allowedExecutors" in payload and (
+            not isinstance(allowed, list) or any(eid not in EXECUTOR_PRIORITY for eid in allowed)
+        ):
+            raise HTTPException(status_code=400, detail="allowedExecutors must list supported executor IDs")
         return hub.fleet.update_authorization(
             authorized=payload.get("authorized"),
             policy=payload.get("policy"),
-            allowed_executors=payload.get("allowedExecutors") if isinstance(payload.get("allowedExecutors"), list) else None,
+            allowed_executors=allowed,
         )
 
 
@@ -260,7 +276,7 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
             request=str(payload.get("request") or ""),
             touched_files=payload.get("touchedFiles") if isinstance(payload.get("touchedFiles"), list) else [],
             title=str(payload.get("title") or ""),
-            executor_id=str(payload.get("executorId") or ""),
+            executor_id=_executor_id(payload),
             source=str(payload.get("source") or "voice"),
             auto_execute_if_allowed=bool(payload.get("autoExecuteIfAllowed", True)),
         )
@@ -273,7 +289,7 @@ def register_control_plane_routes(app: FastAPI, hub: ControlPlaneHub) -> None:
         body = payload or {}
         return await runner.confirm(
             proposal_id=proposal_id,
-            executor_id=str(body.get("executorId") or ""),
+            executor_id=_executor_id(body),
             wait=bool(body.get("wait", False)),
         )
 
