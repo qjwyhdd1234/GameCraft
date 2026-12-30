@@ -64,6 +64,7 @@ const CockpitAccountPopover = lazy(() => import("./components/CockpitAccountPopo
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
 import { DynamicIsland } from "./components/DynamicIsland";
+import type { JarvisMorphState } from "./components/JarvisMiniMorphOrb";
 const FileExplorerPane = lazy(() => import("./components/FileExplorerPane").then((m) => ({ default: m.FileExplorerPane })));
 import { GameCraftMark } from "./components/GameCraftMark";
 const GeminiWebPane = lazy(() => import("./components/GeminiWebPane").then((m) => ({ default: m.GeminiWebPane })));
@@ -4499,6 +4500,21 @@ export default function App() {
             workingCount={workingCount}
             needsYouCount={needsYouCount}
             workersTotal={workers.length}
+            liveActivityState={(() => {
+              if (modelRuntimeState?.connectionState === "reconnecting") return "reconnecting" as JarvisMorphState;
+              const runningTool = [...liveTools].reverse().find((t) => t.status === "running")?.tool?.toLowerCase() || "";
+              if (runningTool) {
+                if (/verify|qa|audit|capture|observe|preview|critic/.test(runningTool)) return "verifying" as JarvisMorphState;
+                if (/sprite|sfx|model|effect|mesh|build|export|render/.test(runningTool)) return "building" as JarvisMorphState;
+                if (/patch|edit|write|replace|create|undo|recover|plan|update/.test(runningTool)) return "editing" as JarvisMorphState;
+                if (/exec|run|luau|mcp\.call/.test(runningTool)) return "running" as JarvisMorphState;
+                if (/read|list|search|inspect|history|status|describe|load/.test(runningTool)) return "reading" as JarvisMorphState;
+              }
+              if (sending) return "thinking" as JarvisMorphState;
+              if (workingCount > 0) return "building" as JarvisMorphState;
+              if (needsYouCount > 0) return "attention" as JarvisMorphState;
+              return "idle" as JarvisMorphState;
+            })()}
             onStopAll={handleStopAllOps}
             studioConnected={platformMeta.isRoblox ? studioStatus.connected : false}
             studioLabel={platformMeta.isRoblox ? studioStatus.label : platformMeta.label}
@@ -5247,13 +5263,11 @@ export default function App() {
                     })
                     .catch((e) => showToast(`Playtest 检验失败：${e?.message || String(e)}`));
                 } else if (action === "toggle_auto") {
-                  const next: WorkflowSpeed = workflowSpeed === "auto" ? "fast" : workflowSpeed === "fast" ? "continuous" : "auto";
+                  const next: WorkflowSpeed = workflowSpeed === "fast" ? "auto" : "fast";
                   setWorkflowSpeed(next);
                   showToast(
                     next === "auto"
                       ? "已切为「自动」智能分流模式"
-                      : next === "continuous"
-                      ? "已切为「持续」多阶段运作模式"
                       : "已切为「快速」模式，保留当前模型和推理强度"
                   );
                 } else if (action === "compact") {

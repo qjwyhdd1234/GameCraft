@@ -53,7 +53,7 @@ import type {
   CockpitAccountsResponse,
 } from "../types";
 import type { NativeVoiceController } from "../hooks/useNativeVoice";
-import { GameCraftMark } from "./GameCraftMark";
+import { JarvisMiniMorphOrb, type JarvisMorphState } from "./JarvisMiniMorphOrb";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 export interface DynamicIslandProps {
@@ -65,6 +65,7 @@ export interface DynamicIslandProps {
   workingCount: number;
   needsYouCount: number;
   workersTotal: number;
+  liveActivityState?: JarvisMorphState;
   onStopAll: () => void;
   // Connections
   studioConnected: boolean;
@@ -171,6 +172,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
   workingCount,
   needsYouCount,
   workersTotal,
+  liveActivityState,
   onStopAll,
   studioConnected,
   studioLabel,
@@ -263,6 +265,23 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     (voiceStatus?.pendingHumanActions?.length || 0);
   const hasUpdate = Boolean(updaterState?.checkResult?.hasUpdate);
   const isDisplaced = pos.x !== 0 || pos.y !== 0;
+
+  // Brief celebratory "done" geometric bloom when transitioning from busy -> idle
+  const [recentDone, setRecentDone] = useState(false);
+  const prevBusyRef = useRef(isBusy);
+  useEffect(() => {
+    let timer: number | null = null;
+    if (prevBusyRef.current && !isBusy && attentionCount === 0) {
+      setRecentDone(true);
+      timer = window.setTimeout(() => setRecentDone(false), 1600);
+    } else if (isBusy) {
+      setRecentDone(false);
+    }
+    prevBusyRef.current = isBusy;
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [isBusy, attentionCount]);
 
   // Clamp (x, y) strictly inside current window viewport with integer coordinates
   const clampPos = useCallback(
@@ -652,6 +671,29 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
         } as React.CSSProperties)
       : undefined;
 
+  // Resolve dynamic geometric morph state for the J.A.R.V.I.S. holographic island core
+  const jarvisMorphState: JarvisMorphState = (() => {
+    if (liveActivityState === "reconnecting") return "reconnecting";
+    if (attentionCount > 0 && !isBusy) return "attention";
+    if (builtinSpeaking || aiStreaming) return "speaking";
+    if (siriAwake || nativeVoice?.vadSpeaking) return "listening";
+    if (isUpdating) return "building";
+    if (liveActivityState && liveActivityState !== "idle") return liveActivityState;
+    if (isBusy) return workingCount > 0 ? "building" : "thinking";
+    if (recentDone) return "done";
+    return "idle";
+  })();
+  const jarvisEnergy =
+    builtinSpeaking || aiStreaming
+      ? 0.78
+      : nativeVoice?.vadSpeaking
+      ? 0.62
+      : siriAwake
+      ? 0.42
+      : isBusy
+      ? 0.36
+      : 0;
+
   // The top bar creates a stacking context below blurred settings and workbench overlays.
   const showCaption = !open && (captionVisible || siriAwake || capsuleBusy) && Boolean(capsuleText || siriAwake);
   return createPortal(
@@ -701,21 +743,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
               }
             >
               <div className="di-bar-hit">
-                {!open && showCaption && (siriAwake || builtinSpeaking || aiStreaming || nativeVoice?.vadSpeaking) ? (
-                  <span className="di-siri-wave" aria-hidden="true"><i /><i /><i /><i /><i /></span>
-                ) : isBusy ? (
-                  <span className="di-wave" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                ) : (
-                  <span className="di-mark-wrap">
-                    <GameCraftMark size={15} />
-                    <span className={`di-mark-led ${studioConnected ? "ok" : mcpReady ? "cyan" : ""}`} />
-                  </span>
-                )}
+                <JarvisMiniMorphOrb
+                  state={jarvisMorphState}
+                  energy={jarvisEnergy}
+                  connected={studioConnected || mcpReady}
+                  size={20}
+                />
 
                 <span className="di-bar-title">
                   {!open && (voiceExternal || voicePendingApproval || voicePendingHuman || voiceActiveJobs > 0) && (
@@ -1266,7 +1299,13 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
                           <img src={previewSnapshot.imageUrl} alt={previewSnapshot.title || "Studio 实机"} />
                         ) : (
                           <div className="di-thumb-empty">
-                            <GameCraftMark size={20} />
+                            <JarvisMiniMorphOrb
+                              state={jarvisMorphState}
+                              energy={jarvisEnergy}
+                              connected={studioConnected || mcpReady}
+                              size={24}
+                              testId="jarvis-thumb-orb"
+                            />
                             <span>暂无实机画面</span>
                           </div>
                         )}

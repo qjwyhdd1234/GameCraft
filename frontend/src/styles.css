@@ -2003,9 +2003,9 @@ body,
   z-index: 0;
   background: transparent;
   border: 1px solid var(--glass-border);
-  border-radius: 20px;
-  padding: 12px 14px 9px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), var(--glass-highlight);
+  border-radius: 17px;
+  padding: 9px 12px 7px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), var(--glass-highlight);
   transition: border-color 180ms var(--ease-apple), box-shadow 200ms var(--ease-apple);
 }
 .composer-shell::before {
@@ -2107,8 +2107,8 @@ body,
 
 .composer-input {
   width: 100%;
-  min-height: 40px;
-  max-height: 168px;
+  min-height: 32px;
+  max-height: 156px;
   resize: none;
   border: none;
   outline: none;
@@ -2116,22 +2116,63 @@ body,
   color: var(--ink);
   font-family: inherit;
   font-size: 13.5px;
-  line-height: 1.58;
+  line-height: 1.52;
 }
 .composer-input::placeholder {
   color: var(--ink-3);
 }
 
 .composer-bar {
-  margin-top: 8px;
-  padding-top: 2px;
+  margin-top: 5px;
+  padding-top: 0;
   border-top: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  row-gap: 6px;
+  row-gap: 4px;
   column-gap: 6px;
+  min-width: 0;
+}
+
+.composer-folder-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  max-width: 168px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font: 11.5px/1 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.composer-folder-pill:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink);
+}
+:root[data-theme="light"] .composer-folder-pill:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--ink);
+}
+.composer-folder-pill:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.composer-folder-pill.is-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 540;
+}
+.composer-folder-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
 }
 .composer-bar-left,
@@ -2320,6 +2361,23 @@ body,
   color: #fff;
 }
 .composer-send-btn.stop:hover { opacity: .86; }
+.composer-send-btn.resume {
+  width: auto;
+  height: 28px;
+  padding: 0 11px 0 9px;
+  gap: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
+  box-shadow: 0 2px 10px rgba(79, 134, 255, 0.34);
+}
+.composer-send-btn.resume:hover {
+  filter: brightness(1.07);
+  transform: scale(1.025);
+}
 .composer-resume-dot {
   display: inline-flex;
   align-items: center;
@@ -10462,9 +10520,18 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
     0 2px 6px rgba(15, 23, 42, 0.06);
   color: #0b1220;
 }
+.di-jarvis-orb-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-left: -2px;
+}
+
 /* Crisp hover lift without scale() so text & SVG icons stay 100% Retina-sharp */
 .di-shell:not(.is-open):hover {
-  width: 216px;
+  width: 218px;
   border-color: rgba(255, 255, 255, 0.42);
 }
 :root[data-theme="light"] .di-shell:not(.is-open):hover {
@@ -11501,12 +11568,6 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   .tb-session-crumb {
     display: none;
   }
-  .di-shell:not(.is-open) {
-    width: 172px;
-  }
-  .di-shell.is-busy:not(.is-open) {
-    width: 230px;
-  }
 }
 @media (max-width: 720px) {
   .topbar .slash-sep,
@@ -11519,12 +11580,6 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
     text-overflow: ellipsis;
     white-space: nowrap;
     padding: 0 5px;
-  }
-  .di-shell:not(.is-open) {
-    width: 142px;
-  }
-  .di-shell.is-busy:not(.is-open) {
-    width: 184px;
   }
   .di-satellite {
     padding: 0 7px;
@@ -13273,16 +13328,10 @@ a:focus {
   max-width: 100%;
 }
 
-/* Keep Topbar Left / Dynamic Island / Right safely separated on narrower windows */
+/* Keep Topbar Left / Dynamic Island / Right safely separated without shrinking Dynamic Island */
 @media (max-width: 1180px) {
   .topbar-left .tb-session-crumb {
     max-width: 96px;
-  }
-  .di-shell:not(.is-open) {
-    width: 132px;
-  }
-  .di-shell.is-busy:not(.is-open) {
-    width: 168px;
   }
   .spatial-toolbar,
   .board-toolbar {
@@ -13298,12 +13347,6 @@ a:focus {
   .topbar-left,
   .topbar-right {
     gap: 4px;
-  }
-  .di-shell:not(.is-open) {
-    width: 118px;
-  }
-  .di-shell.is-busy:not(.is-open) {
-    width: 148px;
   }
   .composer-area {
     padding-left: 10px;
@@ -13323,9 +13366,6 @@ a:focus {
 }
 
 @media (max-width: 820px) {
-  .di-anchor .di-shell:not(.is-open) {
-    display: none;
-  }
   .tb-chat-tools-clip {
     overflow: hidden;
   }

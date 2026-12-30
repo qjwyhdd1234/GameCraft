@@ -490,7 +490,7 @@
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.07);
 }
 
-/* Full-height 30px capsule fill tucked smoothly behind the 32px white thumb */
+/* Full-height 30px capsule fill with continuous optical aurora gradient */
 .gc-codex-picker-track-fill {
   position: absolute;
   left: 0;
@@ -499,29 +499,18 @@
   height: 100%;
   border-radius: 999px;
   overflow: hidden;
-  background: linear-gradient(90deg, #2794ff 0%, #3aa3ff 100%);
-  transition: width 140ms cubic-bezier(0.22, 1, 0.36, 1),
+  background: var(--gc-slider-grad, linear-gradient(90deg, #38bdf8 0%, #2794ff 56%, #6366f1 100%));
+  transition: width 210ms cubic-bezier(0.22, 1.18, 0.36, 1),
     opacity 160ms ease;
+  will-change: width;
+}
+
+.gc-codex-picker-slider-wrap.is-dragging .gc-codex-picker-track-fill {
+  transition: opacity 160ms ease;
 }
 
 .gc-codex-picker-track-fill.empty {
   opacity: 0;
-}
-
-.gc-codex-picker-popover[data-intensity="calm"] .gc-codex-picker-track-fill {
-  background: linear-gradient(90deg, #2794ff 0%, #3aa3ff 100%);
-}
-
-.gc-codex-picker-popover[data-intensity="warm"] .gc-codex-picker-track-fill {
-  background: linear-gradient(90deg, #248fff 0%, #3b9eff 65%, #55a9ff 100%);
-}
-
-.gc-codex-picker-popover[data-intensity="intense"] .gc-codex-picker-track-fill {
-  background: linear-gradient(90deg, #2890ff 0%, #5c7cfa 55%, #8b5cf6 100%);
-}
-
-.gc-codex-picker-popover[data-intensity="ultra"] .gc-codex-picker-track-fill {
-  background: linear-gradient(90deg, #2892ff 0%, #5579f8 42%, #864ef0 76%, #a04ae8 100%);
 }
 
 /* CHROMA right -> left soft aurora sheen band inside filled capsule */
@@ -595,7 +584,7 @@
   opacity: 0.16;
 }
 
-/* 32px × 32px pure white circular thumb with crisp 3D depth shadow */
+/* 32px × 32px pure white circular thumb with crisp 3D depth & continuous intensity glow */
 .gc-codex-picker-thumb {
   position: absolute;
   top: 50%;
@@ -606,39 +595,40 @@
   background: #ffffff;
   transform: translate(-50%, -50%);
   box-shadow:
-    0 2px 8px rgba(0, 0, 0, 0.36),
-    0 1px 2px rgba(0, 0, 0, 0.22),
+    0 2px 9px rgba(0, 0, 0, 0.34),
+    0 0 14px rgba(var(--gc-glow-rgb, 56, 189, 248), var(--gc-glow-alpha, 0.22)),
     inset 0 -1px 2px rgba(15, 23, 42, 0.08);
   pointer-events: none;
-  transition: left 140ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 130ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 200ms ease;
+  transition: left 210ms cubic-bezier(0.22, 1.18, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1.16, 0.36, 1),
+    box-shadow 180ms ease;
+  will-change: left, transform;
+}
+
+.gc-codex-picker-slider-wrap.is-dragging .gc-codex-picker-thumb {
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 120ms ease;
+  transform: translate(-50%, -50%) scale(1.085);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.38),
+    0 0 20px rgba(var(--gc-glow-rgb, 99, 102, 241), 0.56),
+    inset 0 -1px 2px rgba(15, 23, 42, 0.08);
 }
 
 :root[data-theme="light"] .gc-codex-picker-thumb {
   box-shadow:
-    0 2px 8px rgba(15, 23, 42, 0.22),
+    0 2px 8px rgba(15, 23, 42, 0.2),
+    0 0 12px rgba(var(--gc-glow-rgb, 39, 148, 255), calc(var(--gc-glow-alpha, 0.2) * 0.8)),
     0 0 0 0.5px rgba(15, 23, 42, 0.08),
     inset 0 -1px 2px rgba(15, 23, 42, 0.06);
 }
 
-.gc-codex-picker-popover[data-intensity="ultra"] .gc-codex-picker-thumb {
-  box-shadow:
-    0 2px 10px rgba(0, 0, 0, 0.34),
-    0 0 14px rgba(199, 109, 255, 0.42),
-    inset 0 -1px 2px rgba(15, 23, 42, 0.08);
+.gc-codex-picker-slider-wrap:hover .gc-codex-picker-thumb {
+  transform: translate(-50%, -50%) scale(1.05);
 }
 
-:root[data-theme="light"] .gc-codex-picker-popover[data-intensity="ultra"] .gc-codex-picker-thumb {
-  box-shadow:
-    0 2px 9px rgba(15, 23, 42, 0.18),
-    0 0 12px rgba(147, 51, 234, 0.28),
-    0 0 0 0.5px rgba(147, 51, 234, 0.14);
-}
-
-.gc-codex-picker-slider-wrap:hover .gc-codex-picker-thumb,
-.gc-codex-picker-slider-wrap:active .gc-codex-picker-thumb {
-  transform: translate(-50%, -50%) scale(1.045);
+.gc-codex-picker-slider-wrap.is-dragging .gc-codex-picker-range {
+  cursor: grabbing;
 }
 
 .gc-codex-picker-slider-wrap:has(.gc-codex-picker-range:focus-visible) .gc-codex-picker-thumb {
@@ -678,7 +668,8 @@
   height: 100%;
   margin: 0;
   opacity: 0;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
 }
 
 /* 30px × 30px symmetrical infinity max-effort button */

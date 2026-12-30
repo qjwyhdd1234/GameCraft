@@ -101,7 +101,52 @@ const SLIDER_FILL_UNDERLAP_PX = 14;
 const NOTICE_DURATION_MS = 1900;
 const EDGE_DELAY_MS = 200;
 const BURST_DURATION_MS = 850;
-const PARTICLE_POOL_SIZE = 36;
+const PARTICLE_POOL_SIZE = 52;
+
+type RGB = [number, number, number];
+
+// Continuous optical aurora stops: icy sky -> cobalt blue -> indigo -> violet -> orchid neon
+const EFFORT_COLOR_STOPS: Array<{ t: number; rgb: RGB }> = [
+  { t: 0.0, rgb: [56, 189, 248] },
+  { t: 0.28, rgb: [39, 148, 255] },
+  { t: 0.56, rgb: [99, 102, 241] },
+  { t: 0.8, rgb: [155, 82, 245] },
+  { t: 1.0, rgb: [217, 70, 239] },
+];
+
+function sampleEffortRgb(tRaw: number): RGB {
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
+  for (let i = 0; i < EFFORT_COLOR_STOPS.length - 1; i++) {
+    const a = EFFORT_COLOR_STOPS[i];
+    const b = EFFORT_COLOR_STOPS[i + 1];
+    if (t <= b.t) {
+      const local = (t - a.t) / Math.max(1e-5, b.t - a.t);
+      const ease = local * local * (3 - 2 * local); // smoothstep for velvety hue blend
+      return [
+        a.rgb[0] + (b.rgb[0] - a.rgb[0]) * ease,
+        a.rgb[1] + (b.rgb[1] - a.rgb[1]) * ease,
+        a.rgb[2] + (b.rgb[2] - a.rgb[2]) * ease,
+      ];
+    }
+  }
+  return [...EFFORT_COLOR_STOPS[EFFORT_COLOR_STOPS.length - 1].rgb];
+}
+
+function rgbCss(rgb: RGB, alpha?: number): string {
+  const r = Math.round(rgb[0]);
+  const g = Math.round(rgb[1]);
+  const b = Math.round(rgb[2]);
+  if (alpha == null) return `rgb(${r}, ${g}, ${b})`;
+  return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+}
+
+function buildContinuousFillGradient(ratio: number): string {
+  const t = Math.max(0, Math.min(1, ratio));
+  const c0 = sampleEffortRgb(t * 0.25);
+  const c1 = sampleEffortRgb(t * 0.68);
+  const c2 = sampleEffortRgb(t);
+  return `linear-gradient(90deg, ${rgbCss(c0)} 0%, ${rgbCss(c1)} 56%, ${rgbCss(c2)} 100%)`;
+}
 
 const EFFORT_LABELS: Partial<Record<EffortLevel, string>> = {
   none: "关闭",
@@ -222,75 +267,51 @@ function createTrackParticles(): TrackParticle[] {
   return particles;
 }
 
-function particleColorStops(
+function particleColorStopsContinuous(
   tint: TrackParticle["tint"],
-  intensity: IntensityLevel,
+  energy: number,
+  xFrac: number,
   alpha: number
 ): [string, string, string] {
   const aCore = Math.min(1, alpha);
-  const aMid = Math.min(1, alpha * 0.52);
-  if (intensity === "warm") {
-    if (tint === "blue") {
-      return [
-        `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
-        `rgba(186, 224, 255, ${aMid.toFixed(3)})`,
-        "rgba(96, 165, 250, 0)",
-      ];
-    }
-    return [
-      `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
-      `rgba(224, 242, 254, ${aMid.toFixed(3)})`,
-      "rgba(255, 255, 255, 0)",
-    ];
-  }
-
-  // intense / ultra mix crisp white stars with soft lavender/orchid dust
-  if (tint === "orchid") {
-    return [
-      `rgba(255, 245, 255, ${aCore.toFixed(3)})`,
-      `rgba(232, 121, 249, ${(aMid * 0.95).toFixed(3)})`,
-      "rgba(192, 132, 252, 0)",
-    ];
-  }
-  if (tint === "lavender") {
-    return [
-      `rgba(250, 245, 255, ${aCore.toFixed(3)})`,
-      `rgba(216, 180, 254, ${aMid.toFixed(3)})`,
-      "rgba(168, 85, 247, 0)",
-    ];
-  }
-  if (tint === "blue") {
-    return [
-      `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
-      `rgba(191, 219, 254, ${aMid.toFixed(3)})`,
-      "rgba(129, 140, 248, 0)",
-    ];
-  }
-  return [
-    `rgba(255, 255, 255, ${aCore.toFixed(3)})`,
-    `rgba(243, 232, 255, ${aMid.toFixed(3)})`,
-    "rgba(255, 255, 255, 0)",
+  const aMid = Math.min(1, alpha * (0.56 + energy * 0.28));
+  const sampleT = Math.max(0, Math.min(1, energy * (0.35 + 0.65 * xFrac) + (tint === "orchid" ? 0.14 : tint === "lavender" ? 0.08 : tint === "blue" ? -0.1 : 0)));
+  const hue = sampleEffortRgb(sampleT);
+  const core: RGB = [
+    Math.min(255, hue[0] * 0.2 + 255 * 0.8),
+    Math.min(255, hue[1] * 0.2 + 255 * 0.8),
+    Math.min(255, hue[2] * 0.2 + 255 * 0.8),
   ];
+  const mid: RGB = [
+    Math.min(255, hue[0] * 0.72 + 255 * 0.28),
+    Math.min(255, hue[1] * 0.72 + 255 * 0.28),
+    Math.min(255, hue[2] * 0.72 + 255 * 0.28),
+  ];
+  return [rgbCss(core, aCore), rgbCss(mid, aMid), rgbCss(hue, 0)];
 }
 
 function CapsuleParticleCanvas({
   intensity,
   ratio,
   hideFill,
+  dragging,
 }: {
   intensity: IntensityLevel;
   ratio: number;
   hideFill: boolean;
+  dragging: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const intensityRef = useRef(intensity);
   const ratioRef = useRef(ratio);
   const hideFillRef = useRef(hideFill);
+  const draggingRef = useRef(dragging);
   const particlesRef = useRef<TrackParticle[] | null>(null);
 
   intensityRef.current = intensity;
   ratioRef.current = ratio;
   hideFillRef.current = hideFill;
+  draggingRef.current = dragging;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -339,7 +360,8 @@ function CapsuleParticleCanvas({
     let rafId = 0;
     let lastTs = 0;
     let elapsed = 0;
-    let smoothOpacity = intensityRef.current === "calm" || intensityRef.current === "none" ? 0 : 1;
+    let smoothOpacity = hideFillRef.current || intensityRef.current === "none" ? 0 : 1;
+    let smoothRatio = Math.max(0, Math.min(1, ratioRef.current));
 
     const renderFrame = (ts: number) => {
       const dt = lastTs ? Math.min(0.05, (ts - lastTs) / 1000) : 1 / 60;
@@ -353,37 +375,35 @@ function CapsuleParticleCanvas({
       if (width > 0 && height > 0) {
         ctx!.clearRect(0, 0, width, height);
 
-        const curIntensity = intensityRef.current;
-        const isCalm = curIntensity === "calm" || curIntensity === "none" || hideFillRef.current;
-        const targetOpacity = isCalm ? 0 : 1;
+        const targetRatio = Math.max(0, Math.min(1, ratioRef.current));
+        const followRate = draggingRef.current ? 28 : 11;
+        smoothRatio += (targetRatio - smoothRatio) * Math.min(1, dt * followRate);
+
+        const isOff = hideFillRef.current || intensityRef.current === "none";
+        const targetOpacity = isOff ? 0 : 0.62 + smoothRatio * 0.38;
         smoothOpacity += (targetOpacity - smoothOpacity) * Math.min(1, dt * 8);
 
-        const clampedRatio = Math.max(0, Math.min(1, ratioRef.current));
         const fillRightPx = hideFillRef.current
           ? 0
           : Math.max(
               0,
               Math.min(
                 width,
-                SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * clampedRatio + SLIDER_FILL_UNDERLAP_PX
+                SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * smoothRatio + SLIDER_FILL_UNDERLAP_PX
               )
             );
-        // Rightmost visible edge before the white thumb covers the capsule
         const spawnMaxX = Math.max(
           8,
-          Math.min(fillRightPx - 2, SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * clampedRatio - 2)
+          Math.min(fillRightPx - 2, SLIDER_THUMB_HALF + (width - SLIDER_THUMB_PX) * smoothRatio - 2)
         );
 
-        const activeCount =
-          curIntensity === "ultra"
-            ? 28
-            : curIntensity === "intense"
-            ? 24
-            : curIntensity === "warm"
-            ? 14
-            : 0;
-        const speedMult =
-          curIntensity === "ultra" ? 1.32 : curIntensity === "intense" ? 1.22 : 1.0;
+        // Continuous physical scaling driven smoothly by thinking intensity (0..1)
+        const energy = smoothRatio;
+        const activeCount = Math.min(PARTICLE_POOL_SIZE, Math.max(10, Math.round(10 + energy * 38)));
+        const speedMult = (0.38 + Math.pow(energy, 1.35) * 2.95) * (draggingRef.current ? 1.18 : 1.0);
+        const ampMult = 0.42 + energy * 1.55;
+        const freqMult = 0.65 + energy * 1.75;
+        const streakStrength = Math.max(0, (energy - 0.32) / 0.68);
 
         if (smoothOpacity > 0.015 && fillRightPx > 4) {
           ctx!.save();
@@ -402,37 +422,64 @@ function CapsuleParticleCanvas({
           ctx!.closePath();
           ctx!.clip();
 
+          // Soft luminous energy pocket right behind the sliding thumb
+          const pocketR = Math.max(14, height * (0.65 + energy * 0.55));
+          const pocketHue = sampleEffortRgb(Math.min(1, energy + 0.06));
+          const pocketGrad = ctx!.createRadialGradient(spawnMaxX + 2, height / 2, 0, spawnMaxX + 2, height / 2, pocketR);
+          pocketGrad.addColorStop(0, rgbCss([255, 255, 255], (0.14 + energy * 0.24) * smoothOpacity));
+          pocketGrad.addColorStop(0.5, rgbCss(pocketHue, (0.12 + energy * 0.22) * smoothOpacity));
+          pocketGrad.addColorStop(1, rgbCss(pocketHue, 0));
+          ctx!.fillStyle = pocketGrad;
+          ctx!.fillRect(Math.max(0, spawnMaxX - pocketR), 0, pocketR * 2, height);
+
           // Render farthest depth first for natural parallax
           for (let depth = 0; depth <= 3; depth++) {
             for (let i = 0; i < particles.length; i++) {
               const p = particles[i];
               if (p.depth !== depth) continue;
-              if (i >= activeCount && targetOpacity > 0) continue;
+              if (i >= activeCount) continue;
 
               if (p.x < 0) {
                 p.x = 6 + p.xNorm * Math.max(12, spawnMaxX - 6);
               }
 
               p.x -= p.speed * speedMult * dt;
-              if (p.x < -p.radius * 3 || p.x > fillRightPx + 4) {
-                // Respawn cleanly just behind the white thumb so stardust flows leftward out of it
+              if (p.x < -p.radius * 4 || p.x > fillRightPx + 6) {
                 p.x = Math.max(6, spawnMaxX - Math.random() * 14);
-                p.yNorm = 0.18 + Math.random() * 0.64;
+                p.yNorm = 0.16 + Math.random() * 0.68;
               }
 
-              const y = p.yNorm * height + Math.sin(elapsed * p.bobFreq + p.phase) * p.bobAmp;
-              // Softly fade near the left capsule edge and right thumb edge
-              const leftFade = Math.max(0, Math.min(1, p.x / 18));
-              const rightFade = Math.max(0, Math.min(1, (spawnMaxX + 4 - p.x) / 14));
-              const twinkle = 0.72 + 0.28 * Math.sin(elapsed * p.twinkleFreq + p.twinklePhase);
+              const y =
+                p.yNorm * height +
+                Math.sin(elapsed * p.bobFreq * freqMult + p.phase) * p.bobAmp * ampMult;
+              const leftFade = Math.max(0, Math.min(1, p.x / 16));
+              const rightFade = Math.max(0, Math.min(1, (spawnMaxX + 4 - p.x) / 12));
+              const twinkle = 0.68 + 0.32 * Math.sin(elapsed * p.twinkleFreq * (0.8 + energy * 0.9) + p.twinklePhase);
               const alpha = p.baseAlpha * smoothOpacity * leftFade * rightFade * twinkle;
               if (alpha <= 0.02) continue;
 
-              const glowRadius = p.radius * 2.35;
-              const [cCore, cMid, cOuter] = particleColorStops(p.tint, curIntensity, alpha);
+              const xFrac = spawnMaxX > 0 ? Math.max(0, Math.min(1, p.x / spawnMaxX)) : 0.5;
+              const [cCore, cMid, cOuter] = particleColorStopsContinuous(p.tint, energy, xFrac, alpha);
+
+              // High-intensity motion streak tail for foreground/mid particles
+              if (streakStrength > 0.04 && depth >= 1) {
+                const tailLen = p.radius * (3.2 + streakStrength * 9.5) * (0.7 + depth * 0.25);
+                const tailGrad = ctx!.createLinearGradient(p.x, y, p.x + tailLen, y);
+                tailGrad.addColorStop(0, cMid);
+                tailGrad.addColorStop(1, cOuter);
+                ctx!.strokeStyle = tailGrad;
+                ctx!.lineWidth = Math.max(0.8, p.radius * 0.95);
+                ctx!.lineCap = "round";
+                ctx!.beginPath();
+                ctx!.moveTo(p.x, y);
+                ctx!.lineTo(p.x + tailLen, y);
+                ctx!.stroke();
+              }
+
+              const glowRadius = p.radius * (2.15 + energy * 0.65);
               const grad = ctx!.createRadialGradient(p.x, y, 0, p.x, y, glowRadius);
               grad.addColorStop(0, cCore);
-              grad.addColorStop(0.38, cMid);
+              grad.addColorStop(0.4, cMid);
               grad.addColorStop(1, cOuter);
 
               ctx!.fillStyle = grad;
@@ -633,6 +680,7 @@ export function CodexModelReasoningPicker({
 }: Props) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const sliderWrapRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastStandardEffortRef = useRef<EffortLevel | null>(null);
   const prevOpenRef = useRef(false);
@@ -647,6 +695,8 @@ export function CodexModelReasoningPicker({
   const [query, setQuery] = useState("");
   const [activeVendorTab, setActiveVendorTab] = useState<VendorId | "all">("all");
   const [pendingEffort, setPendingEffort] = useState<EffortLevel | null>(null);
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
+  const dragPointerIdRef = useRef<number | null>(null);
   const [showNotice, setShowNotice] = useState(false);
   const [edgeActive, setEdgeActive] = useState(false);
   const [burst, setBurst] = useState<{ id: number; ratio: number } | null>(null);
@@ -665,9 +715,11 @@ export function CodexModelReasoningPicker({
   const maxOption = hasEffort ? effortOptions[effortOptions.length - 1] : undefined;
   const isMaxEffort = hasEffort && currentIndex === effortOptions.length - 1;
   const sliderRatio = !hasEffort || effortOptions.length <= 1 ? 0.5 : currentIndex / (effortOptions.length - 1);
+  const visualRatio = dragRatio !== null ? dragRatio : sliderRatio;
+  const isDraggingSlider = dragRatio !== null;
   const intensity = resolveIntensity(effectiveEffort, hasEffort);
   const isUltra = isUltraEffort(effectiveEffort, hasEffort);
-  const hideFill = hasEffort && currentIndex === 0 && effectiveEffort === "none";
+  const hideFill = hasEffort && currentIndex === 0 && effectiveEffort === "none" && !isDraggingSlider;
   const currentEffortText = effortLabel(currentOption, effectiveEffort);
 
   useEffect(() => {
@@ -747,11 +799,15 @@ export function CodexModelReasoningPicker({
   }, [open, hasEffort, isUltra, sliderRatio, clearFxTimers]);
 
   const fxStyle = useMemo<CSSProperties>(() => {
-    const ratioRounded = Number(sliderRatio.toFixed(4));
+    const ratioRounded = Number(visualRatio.toFixed(4));
+    const accentRgb = sampleEffortRgb(visualRatio);
     return {
       ["--gc-ratio" as string]: String(ratioRounded),
+      ["--gc-slider-grad" as string]: buildContinuousFillGradient(visualRatio),
+      ["--gc-glow-rgb" as string]: `${Math.round(accentRgb[0])}, ${Math.round(accentRgb[1])}, ${Math.round(accentRgb[2])}`,
+      ["--gc-glow-alpha" as string]: (0.14 + visualRatio * 0.34).toFixed(3),
     };
-  }, [sliderRatio]);
+  }, [visualRatio]);
 
   const active = useMemo(
     () => resolveActiveModel(groups, provider, model, hasEffort),
@@ -862,6 +918,61 @@ export function CodexModelReasoningPicker({
       setPendingEffort(next);
       onChangeEffort(next);
     }
+  };
+
+  const ratioFromClientX = (clientX: number): number => {
+    const wrap = sliderWrapRef.current;
+    if (!wrap) return sliderRatio;
+    const rect = wrap.getBoundingClientRect();
+    const usable = Math.max(1, rect.width - SLIDER_THUMB_PX);
+    return Math.max(0, Math.min(1, (clientX - rect.left - SLIDER_THUMB_HALF) / usable));
+  };
+
+  const commitRatioEffort = (ratio: number) => {
+    if (!hasEffort) return;
+    const maxIdx = Math.max(0, effortOptions.length - 1);
+    const idx = Math.max(0, Math.min(maxIdx, Math.round(ratio * maxIdx)));
+    const nextOpt = effortOptions[idx];
+    if (nextOpt && nextOpt.value !== effectiveEffort) {
+      chooseEffort(nextOpt.value);
+    }
+  };
+
+  const handleSliderPointerDown = (e: React.PointerEvent<HTMLInputElement>) => {
+    if (!hasEffort || (e.pointerType === "mouse" && e.button !== 0)) return;
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // jsdom does not implement pointer capture
+    }
+    dragPointerIdRef.current = e.pointerId;
+    const r = ratioFromClientX(e.clientX);
+    setDragRatio(r);
+    commitRatioEffort(r);
+  };
+
+  const handleSliderPointerMove = (e: React.PointerEvent<HTMLInputElement>) => {
+    if (dragPointerIdRef.current !== e.pointerId) return;
+    const r = ratioFromClientX(e.clientX);
+    setDragRatio(r);
+    commitRatioEffort(r);
+  };
+
+  const handleSliderPointerEnd = (e: React.PointerEvent<HTMLInputElement>) => {
+    if (dragPointerIdRef.current !== e.pointerId) return;
+    const r = ratioFromClientX(e.clientX);
+    commitRatioEffort(r);
+    dragPointerIdRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    setDragRatio(null);
   };
 
   const handleInfinityClick = () => {
@@ -993,23 +1104,29 @@ export function CodexModelReasoningPicker({
                     </div>
 
                     <div className="gc-codex-picker-slider-row">
-                      <div className="gc-codex-picker-slider-wrap">
+                      <div
+                        ref={sliderWrapRef}
+                        className={`gc-codex-picker-slider-wrap ${isDraggingSlider ? "is-dragging" : ""}`}
+                      >
                         <div className="gc-codex-picker-track" aria-hidden="true">
                           <span
                             className={`gc-codex-picker-track-fill ${hideFill ? "empty" : ""}`}
-                            style={{ width: hideFill ? "0px" : sliderFillWidthCalc(sliderRatio) }}
+                            style={{ width: hideFill ? "0px" : sliderFillWidthCalc(visualRatio) }}
                           />
                           <CapsuleParticleCanvas
                             intensity={intensity}
-                            ratio={sliderRatio}
+                            ratio={visualRatio}
                             hideFill={hideFill}
+                            dragging={isDraggingSlider}
                           />
                           {effortOptions.map((option, index) => {
                             const dotRatio =
                               effortOptions.length <= 1
                                 ? 0.5
                                 : index / (effortOptions.length - 1);
-                            const isFilled = index <= currentIndex && !hideFill;
+                            const isFilled = isDraggingSlider
+                              ? dotRatio <= visualRatio + 0.02
+                              : index <= currentIndex && !hideFill;
                             return (
                               <i
                                 key={option.value}
@@ -1023,7 +1140,7 @@ export function CodexModelReasoningPicker({
                         <span
                           className="gc-codex-picker-thumb"
                           aria-hidden="true"
-                          style={{ left: sliderCenterCalc(sliderRatio) }}
+                          style={{ left: sliderCenterCalc(visualRatio) }}
                         />
 
                         {burst && (
@@ -1061,6 +1178,10 @@ export function CodexModelReasoningPicker({
                           value={currentIndex}
                           aria-label="推理强度"
                           aria-valuetext={currentEffortText}
+                          onPointerDown={handleSliderPointerDown}
+                          onPointerMove={handleSliderPointerMove}
+                          onPointerUp={handleSliderPointerEnd}
+                          onPointerCancel={handleSliderPointerEnd}
                           onChange={(event) => {
                             const nextOption = effortOptions[Number(event.target.value)];
                             chooseEffort(nextOption?.value || effort);

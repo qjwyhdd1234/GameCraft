@@ -213,7 +213,7 @@ const SLASH_COMMANDS: Array<{
   icon: React.ReactNode;
 }> = [
   { cmd: "/build", label: "/build", desc: "打开功能构建面板（或输入 /build 需求 自动拆解并逐项构建验收）", action: "builds", icon: <Wand2 size={13} color="var(--accent)" /> },
-  { cmd: "/auto", label: "/auto", desc: "循环切换运作模式：自动（智能判定）/ 快速 / 持续", action: "toggle_auto", icon: <Zap size={13} color="var(--amber)" /> },
+  { cmd: "/auto", label: "/auto", desc: "切换运作模式：自动（智能判定）/ 快速", action: "toggle_auto", icon: <Zap size={13} color="var(--amber)" /> },
   { cmd: "/compact", label: "/compact", desc: "整理早期对话供后续参考，保留原始消息", action: "compact", icon: <Sparkles size={13} color="var(--accent)" /> },
   { cmd: "/checkpoint", label: "/checkpoint", desc: "立即创建安全存档点（Git + 场景快照，随时可回滚）", action: "checkpoint", icon: <Archive size={13} color="var(--green)" /> },
   { cmd: "/journal", label: "/journal", desc: "打开运行记忆、安全存档点与门禁验收日志", action: "journal", icon: <History size={13} color="var(--cyan)" /> },
@@ -518,6 +518,16 @@ function extractChangedFiles(events?: ToolEventItem[]): string[] {
     "gamecraft_edit_file",
     "gamecraft_live_tune_patch",
     "studio_sync_script",
+    "project.create",
+    "project.patch",
+    "project.replace_file",
+    "project.commit_stage",
+    "godot.patch_scene",
+    "sprite.render_spec",
+    "sprite.process_sheet",
+    "sprite.process_external",
+    "sprite.build_map_assets",
+    "sfx.generate",
   ]);
   const seen = new Set<string>();
   const out: string[] = [];
@@ -554,112 +564,270 @@ function modelSummary(metrics: TurnMetrics) {
   ].filter(Boolean).join(" · ");
 }
 
+function shortModelBadge(metrics: TurnMetrics): string {
+  const raw = (metrics.reportedModel && metrics.reportedModel !== "unknown" ? metrics.reportedModel : "") ||
+    metrics.requestedModel ||
+    metrics.model ||
+    (metrics.provider ? providerShortLabel(metrics.provider) : "模型");
+  return raw.replace(/^models\//i, "").trim();
+}
+
+function resolveFirstVisibleSec(metrics: TurnMetrics): number | null {
+  const raw = metrics as Record<string, any>;
+  if (typeof raw.firstUserVisibleSec === "number" && Number.isFinite(raw.firstUserVisibleSec)) {
+    return raw.firstUserVisibleSec;
+  }
+  if (typeof raw.turnTelemetry?.firstUserVisibleMs === "number" && Number.isFinite(raw.turnTelemetry.firstUserVisibleMs)) {
+    return raw.turnTelemetry.firstUserVisibleMs / 1000;
+  }
+  if (typeof metrics.ttftSec === "number" && Number.isFinite(metrics.ttftSec)) {
+    return metrics.ttftSec;
+  }
+  return null;
+}
+
+function resolveTurnTps(metrics: TurnMetrics): number | null {
+  const outTok = typeof metrics.outputTokens === "number" && Number.isFinite(metrics.outputTokens) ? metrics.outputTokens : 0;
+  const dur = typeof metrics.durationSec === "number" && Number.isFinite(metrics.durationSec) ? metrics.durationSec : 0;
+  if (outTok <= 0 || dur <= 0.1) return null;
+  const fuv = resolveFirstVisibleSec(metrics);
+  const streamDur = fuv != null && dur - fuv > 0.2 ? dur - fuv : dur;
+  return Number((outTok / streamDur).toFixed(1));
+}
+
+function MessageTelemetrySummary({ metrics }: { metrics: TurnMetrics }) {
+  const shortModel = shortModelBadge(metrics);
+  const costStr = fmtUsd(metrics.costUsd);
+  const tps = resolveTurnTps(metrics);
+  const fuvSec = resolveFirstVisibleSec(metrics);
+  const cachePct =
+    metrics.cacheHitPct != null && metrics.cacheReadStatus !== "partial"
+      ? Number(metrics.cacheHitPct)
+      : null;
+
+  return (
+    <span className="pt-usage-summary" data-testid="pt-usage-summary">
+      <span className="pt-usage-model" title={modelSummary(metrics)}>
+        {shortModel}
+      </span>
+      {metrics.totalTokens != null && (
+        <span className="pt-usage-metric mono">{fmtTokens(metrics.totalTokens)}</span>
+      )}
+      {cachePct != null && (
+        <span className="pt-usage-metric pt-usage-cache mono" title="输入上下文缓存命中率">
+          缓存 {cachePct}%
+        </span>
+      )}
+      {tps != null && (
+        <span className="pt-usage-metric pt-usage-speed mono" title="估算生成吞吐速度">
+          {tps} tok/s
+        </span>
+      )}
+      {metrics.durationSec != null && (
+        <span
+          className="pt-usage-metric mono"
+          title={fuvSec != null ? `首字延迟 ${fmtDuration(fuvSec)}` : undefined}
+        >
+          {fmtDuration(metrics.durationSec)}
+        </span>
+      )}
+      {costStr && (
+        <span className="pt-usage-metric mono">{metrics.costUsd === 0 ? "$0" : costStr}</span>
+      )}
+      <ChevronRight size={11} className="pt-usage-chevron" aria-hidden="true" />
+    </span>
+  );
+}
+
 function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
   const attempts = Array.isArray(metrics.attempts) ? metrics.attempts.length : metrics.attempts;
+  const rawMetrics = metrics as Record<string, any>;
   const isAgy = metrics.provider === "cli_agy";
   const primaryUsage = metrics.usageByPurpose?.primary;
   const summaryUsage = metrics.usageByPurpose?.compaction;
   const summaryLabel = metrics.compaction?.background ? "后台摘要" : "摘要";
-  const totalLabel = metrics.totalTokensBasis === "partial" ? "已知部分 "
-    : metrics.totalTokensBasis === "mixed" ? "混合口径 "
-    : metrics.totalTokensBasis === "inconsistent" ? "待核对 "
-    : metrics.reportedTotalTokens != null || (isAgy && !metrics.totalTokensBasis) ? "通道报告 " : "总计 ";
-  const hasTokens = metrics.totalTokens != null || metrics.inputTokens != null || metrics.outputTokens != null;
   const costStr = fmtUsd(metrics.costUsd);
   const savedStr = metrics.cacheSavedUsd && metrics.cacheSavedUsd > 0.00005 ? fmtUsd(metrics.cacheSavedUsd) : "";
-  const laneLabel =
-    metrics.lane === "micro_direct"
-      ? "直达"
-      : metrics.lane === "micro_fast"
-      ? "快轨"
-      : metrics.lane === "continuous"
-      ? "持续"
-      : "";
+  const fuvSec = resolveFirstVisibleSec(metrics);
+  const tps = resolveTurnTps(metrics);
+
+  const cacheRead = typeof metrics.cacheReadTokens === "number" && metrics.cacheReadTokens > 0 ? metrics.cacheReadTokens : 0;
+  const freshIn =
+    typeof metrics.uncachedInputTokens === "number" && metrics.uncachedInputTokens >= 0
+      ? metrics.uncachedInputTokens
+      : typeof metrics.inputTokens === "number" && metrics.inputTokens >= 0
+      ? Math.max(0, metrics.inputTokens - (isAgy ? 0 : cacheRead))
+      : 0;
+  const stepTotalIn = cacheRead + freshIn;
+  const cachePctNum =
+    metrics.cacheReadStatus === "partial"
+      ? null
+      : metrics.cacheHitPct != null
+      ? Math.min(100, Math.max(0, Number(metrics.cacheHitPct)))
+      : stepTotalIn > 0
+      ? Math.min(100, Math.max(0, Number(((cacheRead / stepTotalIn) * 100).toFixed(1))))
+      : null;
+  const freshPctNum = cachePctNum != null ? Math.max(0, Number((100 - cachePctNum).toFixed(1))) : null;
+  const hasDualTotals =
+    metrics.processedTokens != null &&
+    metrics.reportedTotalTokens != null &&
+    metrics.processedTokens !== metrics.reportedTotalTokens;
 
   const rateTip = metrics.pricingRate
     ? `估算依据 ${metrics.pricingRate.model} 本地参考费率：输入 $${metrics.pricingRate.input}/1M · 缓存 $${metrics.pricingRate.cache}/1M · 输出 $${metrics.pricingRate.output}/1M（仅供估算，实际扣费以服务商账单为准）`
     : "按模型估算折合 API 额度（订阅制以实际配额为准）";
 
+  const reqCount =
+    typeof rawMetrics.modelRequests === "number" && rawMetrics.modelRequests > 0
+      ? rawMetrics.modelRequests
+      : attempts;
+
   return (
-    <div className="ag-telemetry">
-      <span className="ag-tel-chip" title={metrics.provider} style={{ whiteSpace: "normal", height: "auto", overflowWrap: "anywhere" }}>
-        {modelSummary(metrics)}
-      </span>
-      {attempts != null && <span>尝试 {attempts} 次</span>}
-      {metrics.validResponses != null && <span>有效响应 {metrics.validResponses} 次</span>}
-      {metrics.transportStats && <>
-        <span title="GameCraft 各步发送的系统和任务文本长度，不含图片、CLI 额外上下文与内部重试。服务端报告的 Token 包含其上下文。">
-          请求正文 {metrics.transportStats.sentChars.toLocaleString()} 字符
+    <div className="ag-telemetry pt-stats-card" data-testid="pt-stats-card">
+      <div className="pt-stats-head">
+        <span className="pt-stats-model" title={modelSummary(metrics)}>
+          {shortModelBadge(metrics)}
         </span>
-        {metrics.transportStats.processReuses > 0 && <span>模型进程复用 {metrics.transportStats.processReuses} 次</span>}
-        {metrics.transportStats.reusedChars > 0 && <span>少发 {metrics.transportStats.reusedChars.toLocaleString()} 字符</span>}
-        {metrics.transportStats.httpClientReuses > 0 && <span>HTTP 客户端复用 {metrics.transportStats.httpClientReuses} 次</span>}
-        {metrics.transportStats.loginReuses > 0 && <span>复用登录检查 {metrics.transportStats.loginReuses} 次</span>}
-      </>}
-      {metrics.outerCliCalls != null && <span>CLI 调用 {metrics.outerCliCalls} 次</span>}
-      {metrics.cacheReadStatus === "partial" && <span>缓存数据不全</span>}
-      {metrics.cacheHitPct != null && metrics.cacheReadStatus !== "partial" && (
-        <span className="ag-tel-item mono" title={savedStr ? "节省 ≈ " + savedStr : undefined}>
-          输入缓存 {metrics.cacheHitPct}%
+        <span className="pt-stats-provider">
+          {metrics.provider ? providerShortLabel(metrics.provider) : "默认通道"}
+          {metrics.effectiveEffort || metrics.effort ? ` · ${metrics.effectiveEffort || metrics.effort}` : ""}
         </span>
-      )}
-      {hasTokens && (
-        <span className="ag-tel-item mono" title={isAgy ? "通道报告取自 CLI 用量。缓存读取单列，推理已含在输出中。各次请求的输入会累计，不能直接换算成费用。" : undefined}>
-          {metrics.totalTokens != null && totalLabel + fmtTokens(metrics.totalTokens)}
-          {metrics.processedTokens != null && metrics.processedTokens !== metrics.totalTokens && " · 累计处理 " + fmtTokens(metrics.processedTokens)}
-          {isAgy && metrics.uncachedInputTokens != null
-            ? " · 未缓存输入 " + fmtTokens(metrics.uncachedInputTokens)
-            : metrics.inputTokens != null && " · 输入 " + fmtTokens(metrics.inputTokens)}
-          {metrics.cacheReadTokens != null && metrics.cacheReadTokens > 0 && " · 缓存读取 " + fmtTokens(metrics.cacheReadTokens)}
-          {metrics.cacheWriteTokens != null && metrics.cacheWriteTokens > 0 && " · 缓存写入 " + fmtTokens(metrics.cacheWriteTokens)}
-          {metrics.outputTokens != null && " · 输出 " + fmtTokens(metrics.outputTokens)}
-          {(metrics.thinkingTokens ?? 0) > 0 && (isAgy ? "（含推理 " : "（推理 ") + fmtTokens(metrics.thinkingTokens) + "）"}
-        </span>
-      )}
-      {summaryUsage && (
-        <span className="ag-tel-item mono" title="分项已包含在上方统计中。摘要提前结束时，服务商可能不返回完整用量。">
-          {primaryUsage?.totalTokens != null ? "主请求 " + fmtTokens(primaryUsage.totalTokens) : "主请求用量未知"}
-          {" · " + summaryLabel + (summaryUsage.totalTokens != null ? " " + fmtTokens(summaryUsage.totalTokens) : "用量未知")}
-          {metrics.compaction?.foregroundMs != null && " · 前台等待 " + metrics.compaction.foregroundMs + " ms"}
-        </span>
-      )}
-      {metrics.durationSec != null && (() => {
-        const rawMetrics = metrics as Record<string, any>;
-        const fuvSec =
-          typeof rawMetrics.firstUserVisibleSec === "number" && Number.isFinite(rawMetrics.firstUserVisibleSec)
-            ? rawMetrics.firstUserVisibleSec
-            : typeof rawMetrics.turnTelemetry?.firstUserVisibleMs === "number" && Number.isFinite(rawMetrics.turnTelemetry.firstUserVisibleMs)
-            ? rawMetrics.turnTelemetry.firstUserVisibleMs / 1000
-            : metrics.ttftSec;
-        const tipParts: string[] = [];
-        if (typeof fuvSec === "number" && Number.isFinite(fuvSec)) {
-          tipParts.push(`首字可见 ${fmtDuration(fuvSec)}`);
-        }
-        if (typeof rawMetrics.modelRequests === "number" && rawMetrics.modelRequests > 0) {
-          tipParts.push(`模型往返 ${rawMetrics.modelRequests} 次`);
-        }
-        return (
-          <span className="ag-tel-item mono" title={tipParts.length ? tipParts.join(" · ") : undefined}>
-            {fmtDuration(metrics.durationSec)}
-          </span>
-        );
-      })()}
+      </div>
 
-      {!costStr && metrics.costStatus === "rate_unknown" && <span>未配置费率</span>}
-      {costStr && (
-        <span className="ag-tel-item mono" title={rateTip}>
-          {metrics.costUsd === 0 ? "$0" : costStr}
-        </span>
+      {stepTotalIn > 0 && cachePctNum != null && (
+        <div className="pt-cache-section">
+          <div
+            className="pt-step-cache-bar"
+            role="img"
+            aria-label={`输入缓存复用 ${cachePctNum}%，新增 ${freshPctNum}%`}
+          >
+            {cachePctNum > 0 && (
+              <span
+                className="pt-step-cache-seg is-cached"
+                style={{ width: `${cachePctNum}%` }}
+              />
+            )}
+            {freshPctNum != null && freshPctNum > 0 && (
+              <span
+                className="pt-step-cache-seg is-fresh"
+                style={{ width: `${freshPctNum}%` }}
+              />
+            )}
+          </div>
+          <div className="pt-stats-row">
+            <span className="pt-stats-k"><i className="pt-dot is-cached" />缓存复用上下文 · 缓存读取 </span>
+            <span className="pt-stats-v mono">
+              {fmtTokens(cacheRead)}
+              <small>{cachePctNum}%</small>
+            </span>
+          </div>
+          <div className="pt-stats-row">
+            <span className="pt-stats-k"><i className="pt-dot is-fresh" />本轮新增 · 未缓存输入 </span>
+            <span className="pt-stats-v mono">
+              {fmtTokens(freshIn)}
+              {freshPctNum != null && <small>{freshPctNum}%</small>}
+            </span>
+          </div>
+        </div>
       )}
 
-      {laneLabel && (
-        <span className="ag-tel-item">{laneLabel}</span>
-      )}
+      <div className="pt-stats-grid">
+        {metrics.cacheReadStatus === "partial" && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">缓存状态</span>
+            <span className="pt-stats-v">缓存数据不全</span>
+          </div>
+        )}
+        {hasDualTotals ? (
+          <>
+            <div className="pt-stats-row">
+              <span className="pt-stats-k">累计处理 </span>
+              <span className="pt-stats-v mono">{fmtTokens(metrics.processedTokens)}</span>
+            </div>
+            <div className="pt-stats-row">
+              <span className="pt-stats-k">通道报告 </span>
+              <span className="pt-stats-v mono">{fmtTokens(metrics.reportedTotalTokens)}</span>
+            </div>
+          </>
+        ) : (
+          metrics.totalTokens != null && (
+            <div className="pt-stats-row">
+              <span className="pt-stats-k">累计 Token </span>
+              <span className="pt-stats-v mono">{fmtTokens(metrics.totalTokens)}</span>
+            </div>
+          )
+        )}
+        {metrics.outputTokens != null && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">输出 Token</span>
+            <span className="pt-stats-v mono">
+              {fmtTokens(metrics.outputTokens)}
+              {(metrics.thinkingTokens ?? 0) > 0 && (
+                <small>含推理 {fmtTokens(metrics.thinkingTokens)}</small>
+              )}
+            </span>
+          </div>
+        )}
+        {tps != null && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">平均速度</span>
+            <span className="pt-stats-v is-speed mono">{tps} tok/s</span>
+          </div>
+        )}
+        {fuvSec != null && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">首字延迟</span>
+            <span className="pt-stats-v mono">{fmtDuration(fuvSec)}</span>
+          </div>
+        )}
+        {metrics.durationSec != null && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">本轮耗时</span>
+            <span className="pt-stats-v mono">
+              {fmtDuration(metrics.durationSec)}
+              {reqCount != null && <small>{reqCount} 次请求</small>}
+            </span>
+          </div>
+        )}
+        {costStr && (
+          <div className="pt-stats-row" title={rateTip}>
+            <span className="pt-stats-k">API 参考费用</span>
+            <span className="pt-stats-v mono">
+              {metrics.costUsd === 0 ? "$0" : costStr}
+              {savedStr && <small className="is-saved">省 ≈ {savedStr}</small>}
+            </span>
+          </div>
+        )}
+        {!costStr && metrics.costStatus === "rate_unknown" && (
+          <div className="pt-stats-row">
+            <span className="pt-stats-k">API 参考费用</span>
+            <span className="pt-stats-v">未配置费率</span>
+          </div>
+        )}
+      </div>
 
-      {rulesApplied && rulesApplied.length > 0 && (
-        <span className="ag-tel-item" title={`已生效规矩：${rulesApplied.join(" / ")}`}>
-          规矩×{rulesApplied.length}
-        </span>
+      {(metrics.transportStats || summaryUsage || (rulesApplied && rulesApplied.length > 0)) && (
+        <div className="pt-stats-foot">
+          {metrics.transportStats && (
+            <span>
+              正文 {metrics.transportStats.sentChars.toLocaleString()} 字
+              {metrics.transportStats.reusedChars > 0 ? ` · 少发 ${metrics.transportStats.reusedChars.toLocaleString()} 字` : ""}
+              {metrics.transportStats.processReuses > 0 ? ` · 复用进程×${metrics.transportStats.processReuses}` : ""}
+              {metrics.transportStats.httpClientReuses > 0 ? ` · HTTP复用×${metrics.transportStats.httpClientReuses}` : ""}
+            </span>
+          )}
+          {summaryUsage && (
+            <span>
+              {primaryUsage?.totalTokens != null ? `主请求 ${fmtTokens(primaryUsage.totalTokens)}` : "主请求"} ·{" "}
+              {summaryUsage.totalTokens != null
+                ? `${summaryLabel} ${fmtTokens(summaryUsage.totalTokens)}`
+                : `${summaryLabel}用量未知`}
+            </span>
+          )}
+          {rulesApplied && rulesApplied.length > 0 && (
+            <span title={`已生效规矩：${rulesApplied.join(" / ")}`}>规矩×{rulesApplied.length}</span>
+          )}
+        </div>
       )}
     </div>
   );
@@ -885,12 +1053,13 @@ export const ChatPane: React.FC<Props> = ({
     continuous: null,
   });
 
+  const effectiveSpeed: "auto" | "fast" = speed === "fast" ? "fast" : "auto";
   useEffect(() => {
-    const btn = speedBtnRefs.current[speed];
+    const btn = speedBtnRefs.current[effectiveSpeed];
     if (btn) {
       setSpeedGlider({ left: btn.offsetLeft - 2, width: btn.offsetWidth });
     }
-  }, [speed, showAdvancedBar, mode]);
+  }, [effectiveSpeed, showAdvancedBar, mode]);
 
 
   const feedRef = useRef<HTMLDivElement | null>(null);
@@ -2570,6 +2739,12 @@ export const ChatPane: React.FC<Props> = ({
             >
               <AgentTurnHistory message={m} sync={isPureMcpSync} onClickFileLink={handleFileLinkClick} />
 
+              {!isPureMcpSync && m.content.trim().length > 0 && (
+                <div className="ag-model-reply" data-testid="assistant-model-reply">
+                  <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
+                </div>
+              )}
+
               {m.meta?.deliverable && (() => {
                 const d = m.meta.deliverable!;
                 const isInvalid = d.status === "invalid_model" || d.status === "failed";
@@ -2702,12 +2877,6 @@ export const ChatPane: React.FC<Props> = ({
                   </div>
                 );
               })()}
-
-              {!isPureMcpSync && m.content.trim().length > 0 && (
-                <div className="ag-model-reply" data-testid="assistant-model-reply">
-                  <MarkdownRenderer text={m.content} onClickFileLink={handleFileLinkClick} />
-                </div>
-              )}
 
               {m.meta?.workflow?.suggestedEngine && !sending && (
                 <div className="gc-engine-suggestion">
@@ -2858,7 +3027,9 @@ export const ChatPane: React.FC<Props> = ({
                 <div className="ag-msg-footer-left">
                   {m.meta?.metrics || m.meta?.workflow?.metrics ? (
                     <details className="gc-inline-actions gc-usage">
-                      <summary>模型与用量</summary>
+                      <summary>
+                        <MessageTelemetrySummary metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} />
+                      </summary>
                       <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
                     </details>
                   ) : (
@@ -2949,16 +3120,7 @@ export const ChatPane: React.FC<Props> = ({
           )
         )}
 
-        {canResume && (
-          <div className="msg-block assistant">
-            <button type="button" className="btn btn-sm"
-              disabled={!!input.trim() || attachedPicks.length > 0 || mentionedFiles.length > 0}
-              title="使用当前模型核对进度，仅继续未完成的部分"
-              onClick={() => onSend("请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。")}>
-              继续上次任务
-            </button>
-          </div>
-        )}
+        {/* Resume button is integrated directly into the composer send button */}
 
         {sending && (hasNarration || hasStreamText || !!activity || liveTools.length > 0) && (() => {
           const isAnswerDraftOnly = Boolean(
@@ -3238,21 +3400,6 @@ export const ChatPane: React.FC<Props> = ({
           </div>
         )}
 
-        {platformLabel && (
-          <div className="gc-engine-bar">
-            <button type="button" title="管理与切换工程" disabled={sending} onClick={onManageProjects}>
-              <FolderOpen size={12} />{platformLabel}<ChevronDown size={11} />
-            </button>
-            {activeSession && assetCount > 0 && onOpenAssets && (
-              <button type="button" title="查看当前工程的素材" onClick={onOpenAssets}>
-                <ImagePlus size={12} />画布素材 · {assetCount}
-              </button>
-            )}
-            {!activeSession && onChooseEngine && (
-              <button type="button" onClick={() => onChooseEngine()}>选择游戏引擎</button>
-            )}
-          </div>
-        )}
         <div
           className={`composer-shell ${showChatDropOverlay ? "drag-over" : ""} ${sending ? "is-thinking" : ""}`}
         >
@@ -3363,7 +3510,7 @@ export const ChatPane: React.FC<Props> = ({
                     <button
                       ref={(el) => { speedBtnRefs.current.auto = el; }}
                       type="button"
-                      className={speed === "auto" ? "active" : ""}
+                      className={effectiveSpeed === "auto" ? "active" : ""}
                       onClick={() => onChangeSpeed("auto")}
                     >
                       自动
@@ -3371,18 +3518,10 @@ export const ChatPane: React.FC<Props> = ({
                     <button
                       ref={(el) => { speedBtnRefs.current.fast = el; }}
                       type="button"
-                      className={speed === "fast" ? "active" : ""}
+                      className={effectiveSpeed === "fast" ? "active" : ""}
                       onClick={() => onChangeSpeed("fast")}
                     >
                       快速
-                    </button>
-                    <button
-                      ref={(el) => { speedBtnRefs.current.continuous = el; }}
-                      type="button"
-                      className={speed === "continuous" ? "active" : ""}
-                      onClick={() => onChangeSpeed("continuous")}
-                    >
-                      持续
                     </button>
                   </div>
                 )}
@@ -3427,6 +3566,39 @@ export const ChatPane: React.FC<Props> = ({
                 onManageProviders={onManageProviders}
                 onSwitchToGeminiWeb={onSwitchToGeminiWeb}
               />
+              {platformLabel && (
+                <button
+                  type="button"
+                  className="composer-folder-pill"
+                  title="管理与切换工程目录"
+                  disabled={sending}
+                  onClick={onManageProjects}
+                >
+                  <FolderOpen size={11.5} />
+                  <span className="composer-folder-label">{platformLabel}</span>
+                  <ChevronDown size={10} />
+                </button>
+              )}
+              {activeSession && assetCount > 0 && onOpenAssets && (
+                <button
+                  type="button"
+                  className="composer-folder-pill is-subtle"
+                  title={`查看当前工程画布素材（${assetCount} 项）`}
+                  onClick={onOpenAssets}
+                >
+                  <ImagePlus size={11.5} />
+                  <span>{assetCount}</span>
+                </button>
+              )}
+              {!activeSession && onChooseEngine && (
+                <button
+                  type="button"
+                  className="composer-folder-pill is-accent"
+                  onClick={() => onChooseEngine()}
+                >
+                  选择游戏引擎
+                </button>
+              )}
               {canCaptureStudio && <button
                 type="button"
                 className={`btn btn-ghost btn-icon sm composer-snap-btn ${activeSnapshot ? "has-snap" : ""}`}
@@ -3457,14 +3629,14 @@ export const ChatPane: React.FC<Props> = ({
               <button
                 type="button"
                 className={`btn btn-ghost btn-sm composer-adv-toggle ${showAdvancedBar ? "active-subtle" : ""}`}
-                title="展开/收起高级控制（模式 / 自动·快速·持续 / 推理强度 / @ /）"
+                title="展开/收起高级控制（模式 / 自动·快速 / @ /）"
                 onClick={() => setShowAdvancedBar((v) => !v)}
               >
                 <SlidersHorizontal size={11} />
                 <span className="composer-adv-lbl">高级</span>
-                {!showAdvancedBar && (mode !== "agent" || speed !== "auto") && (
+                {!showAdvancedBar && (mode !== "agent" || effectiveSpeed !== "auto") && (
                   <span className="wf-tag auto" style={{ padding: "0 4px", fontSize: 9.5 }}>
-                    {mode !== "agent" ? modeLabel : speed === "continuous" ? "持续" : "快速"}
+                    {mode !== "agent" ? modeLabel : "快速"}
                   </span>
                 )}
               </button>
@@ -3514,6 +3686,22 @@ export const ChatPane: React.FC<Props> = ({
                     <Square size={11} fill="currentColor" />
                   </button>
                 </>
+              ) : canResume && !input.trim() && attachedPicks.length === 0 && mentionedFiles.length === 0 ? (
+                <button
+                  type="button"
+                  className="composer-send-btn resume"
+                  data-testid="composer-resume-btn"
+                  title="使用当前模型核对进度，仅继续未完成的部分"
+                  aria-label="继续上次任务"
+                  onClick={() =>
+                    onSend(
+                      "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。"
+                    )
+                  }
+                >
+                  <Play size={11} fill="currentColor" />
+                  <span>继续上次任务</span>
+                </button>
               ) : (
                 <button
                   type="button"
