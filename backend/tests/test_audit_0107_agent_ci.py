@@ -547,6 +547,17 @@ class TestP121CIWorkflows(unittest.TestCase):
         self.assertEqual(len(win_test_steps), 1)
         self.assertEqual(win_test_steps[0].get("shell"), "pwsh")
 
+        # W1-G2: Windows live 3D viewport capture dependencies must be declared and bundled in release builds,
+        # and dead hidden imports must not linger.
+        pyproject_raw = (REPO_ROOT / "backend" / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("pywin32", pyproject_raw)
+        self.assertIn("windows-capture", pyproject_raw)
+        win_job_text = json.dumps(jobs["build-windows-x64"], ensure_ascii=False)
+        self.assertIn("windows_capture", win_job_text)
+        self.assertIn("win32gui", win_job_text)
+        self.assertIn("win32ui", win_job_text)
+        self.assertNotIn("gas.engines.procedural_tree", win_job_text)
+
         mac_raw = mac_path.read_text(encoding="utf-8")
         mac_data = yaml.safe_load(mac_raw)
         self.assertNotEqual(mac_data["jobs"]["build-macos-arm64"].get("runs-on"), "macos-15")

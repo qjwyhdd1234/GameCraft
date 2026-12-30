@@ -236,6 +236,159 @@ class TestGitCodeUpdater(unittest.TestCase):
         self.assertEqual(py_ver, "0.10.15")
         self.assertTrue(Version("0.10.14") < Version(py_ver) < Version("0.10.16"))
 
+    def test_select_platform_asset_rejects_metadata_and_intel_arm_mismatch(self) -> None:
+        metadata_only = [
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/a/b/SHA256SUMS.txt", "size": 256},
+            {"name": "build-manifest.json", "browser_download_url": "https://github.com/a/b/build-manifest.json", "size": 1024},
+        ]
+        self.assertIsNone(select_platform_asset(metadata_only, "win32", machine="AMD64"))
+        self.assertIsNone(select_platform_asset(metadata_only, "darwin", machine="arm64"))
+        self.assertIsNone(select_platform_asset(metadata_only, "linux", machine="x86_64"))
+
+        arm_only = [
+            {"name": "GameCraft-0.10.15-macOS-arm64.dmg", "browser_download_url": "https://github.com/a/b/arm64.dmg", "size": 200},
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/a/b/SHA256SUMS.txt", "size": 256},
+        ]
+        self.assertIsNone(select_platform_asset(arm_only, "darwin", machine="x86_64"))
+        picked_arm = select_platform_asset(arm_only, "darwin", machine="arm64")
+        assert picked_arm is not None
+        self.assertEqual(picked_arm["name"], "GameCraft-0.10.15-macOS-arm64.dmg")
+
+    def test_sha256_verification_and_win_rollback_script(self) -> None:
+        import hashlib
+        import io
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        from gas.engines.updater import (
+            UpdateManager,
+            build_win_update_script,
+            parse_build_manifest_sha256,
+            parse_sha256sums,
+        )
+
+        # Build a valid >1KB zip payload
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("GameCraft/GameCraft.exe", b"MZ" + b"0" * 2048)
+        good_bytes = buf.getvalue()
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_sha = "0" * 64
+
+        self.assertEqual(
+            parse_sha256sums(f"{good_sha}  GameCraft-win64.zip\n", "GameCraft-win64.zip"),
+            good_sha,
+        )
+        self.assertEqual(
+            parse_build_manifest_sha256(
+                {"artifacts": [{"name": "GameCraft-win64.zip", "sha256": good_sha}]},
+                "GameCraft-win64.zip",
+            ),
+            good_sha,
+        )
+
+        class _FakeStreamResp:
+            def __init__(self, data: bytes):
+                self.status_code = 200
+                self.headers = {"Content-Length": str(len(data))}
+                self._data = data
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, chunk_size=131072):
+                yield self._data
+
+        class _FakeTextResp:
+            def __init__(self, text: str):
+                self.status_code = 200
+                self.headers = {}
+                self.text = text
+
+        class _FakeDlClient:
+            def __init__(self, zip_bytes: bytes, sums_text: str):
+                self._zip = zip_bytes
+                self._sums = sums_text
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, **kwargs):
+                return _FakeStreamResp(self._zip)
+
+            async def get(self, url, **kwargs):
+                return _FakeTextResp(self._sums)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            upd_dir = Path(tmp) / "updates"
+            check_base = {
+                "ok": True,
+                "hasUpdate": True,
+                "latestVersion": "0.10.16",
+                "repoUrl": "https://github.com/qjwyhdd1234/GameCraft",
+                "assetName": "GameCraft-0.10.16-win64.zip",
+                "assetSize": len(good_bytes),
+                "downloadUrl": "https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.16/GameCraft-0.10.16-win64.zip",
+                "checksumUrl": "https://github.com/qjwyhdd1234/GameCraft/releases/download/v0.10.16/SHA256SUMS.txt",
+                "manifestUrl": "",
+                "expectedSha256": "",
+                "applyMode": "windows_zip",
+            }
+            with mock.patch("gas.engines.updater.UPDATES_DIR", upd_dir):
+                # 1. Missing checksum fails closed
+                mgr_missing = UpdateManager()
+                with mock.patch("gas.engines.updater.create_async_http_client", return_value=_FakeDlClient(good_bytes, "")):
+                    asyncio.run(mgr_missing._run_apply_pipeline({**check_base, "checksumUrl": ""}, {}))
+                st_missing = mgr_missing.get_state()
+                self.assertEqual(st_missing["status"], "error")
+                self.assertFalse(st_missing["canRestart"])
+                self.assertIn("SHA-256", st_missing["error"])
+
+                # 2. Mismatched checksum fails closed
+                mgr_bad = UpdateManager()
+                with mock.patch(
+                    "gas.engines.updater.create_async_http_client",
+                    return_value=_FakeDlClient(good_bytes, f"{bad_sha}  GameCraft-0.10.16-win64.zip\n"),
+                ):
+                    asyncio.run(mgr_bad._run_apply_pipeline(check_base, {}))
+                st_bad = mgr_bad.get_state()
+                self.assertEqual(st_bad["status"], "error")
+                self.assertFalse(st_bad["canRestart"])
+                self.assertIn("校验失败", st_bad["error"])
+
+                # 3. Matching SHA256SUMS succeeds and marks verifiedSha256
+                mgr_ok = UpdateManager()
+                with mock.patch(
+                    "gas.engines.updater.create_async_http_client",
+                    return_value=_FakeDlClient(good_bytes, f"{good_sha}  GameCraft-0.10.16-win64.zip\n"),
+                ):
+                    asyncio.run(mgr_ok._run_apply_pipeline(check_base, {}))
+                st_ok = mgr_ok.get_state()
+                self.assertEqual(st_ok["status"], "ready_to_restart")
+                self.assertTrue(st_ok["canRestart"])
+                self.assertEqual(st_ok["verifiedSha256"], good_sha)
+
+        # 4. Windows rollback batch script checks backup, errorlevel 8, and rollback restore
+        script = build_win_update_script(
+            pid=12345,
+            src_root=Path(r"C:\tmp\staged\GameCraft"),
+            install_dir=Path(r"C:\App\GameCraft"),
+            next_exe_path=Path(r"C:\App\GameCraft\GameCraft.exe"),
+            orig_exe_path=Path(r"C:\App\GameCraft\GameCraft.exe"),
+            backup_dir=Path(r"C:\tmp\rollback_backup_12345"),
+        )
+        self.assertIn("enabledelayedexpansion", script)
+        self.assertIn("if errorlevel 8 goto backupfail", script)
+        self.assertIn("if errorlevel 8 goto rollback", script)
+        self.assertIn(":rollback", script)
+        self.assertIn(r'robocopy "C:\tmp\rollback_backup_12345" "C:\App\GameCraft"', script)
+
 
 if __name__ == "__main__":
     unittest.main()

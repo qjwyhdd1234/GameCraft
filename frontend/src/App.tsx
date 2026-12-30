@@ -64,6 +64,7 @@ const CockpitAccountPopover = lazy(() => import("./components/CockpitAccountPopo
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
 import { DynamicIsland } from "./components/DynamicIsland";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { JarvisMorphState } from "./components/JarvisMiniMorphOrb";
 const FileExplorerPane = lazy(() => import("./components/FileExplorerPane").then((m) => ({ default: m.FileExplorerPane })));
 import { GameCraftMark } from "./components/GameCraftMark";
@@ -4237,8 +4238,13 @@ export default function App() {
       .catch((e) => showToast(`Playtest 检验失败：${e?.message || String(e)}`));
   };
 
+  const lazyPaneFallback = (
+    <div style={{ flex: 1, padding: 20, display: "grid", alignContent: "center", justifyItems: "center", color: "var(--ink-2)", fontSize: 12.5 }}>
+      正在加载面板…
+    </div>
+  );
+
   return (
-    <Suspense fallback={null}>
     <div className={`app-shell ${isMacUnifiedWin ? "mac-unified-shell" : ""}`}>
       {/* Minimal Quiet Integrated Title Bar */}
       <header
@@ -4648,84 +4654,104 @@ export default function App() {
           />
 
           {/* Center-Anchored Island Sub-Popovers (Proxy / MCP / Workers / Quota) */}
-          <ProxyNodePopover
-            proxyStatus={proxyStatus}
-            placement="island"
-            hideTrigger
-            open={showProxyPopover}
-            onToggle={() => {
-              setShowProxyPopover((v) => !v);
-              setShowMcpPopover(false);
-              setShowCockpitPopover(false);
-              setShowFleetPopover(false);
-              setShowUsagePopover(false);
-              setShowAdvancedStatus(false);
-              setShowBrandMenu(false);
-            }}
-            onClose={() => setShowProxyPopover(false)}
-            onRefreshStatus={refreshProxyStatus}
-            onSaveNetwork={handleSaveNetwork}
-            onOpenSettings={() => openSettingsTab("general")}
-            onToast={showToast}
-          />
+          {showProxyPopover && (
+            <ErrorBoundary scope="modal" label="代理面板" onReset={() => setShowProxyPopover(false)}>
+              <Suspense fallback={null}>
+                <ProxyNodePopover
+                  proxyStatus={proxyStatus}
+                  placement="island"
+                  hideTrigger
+                  open={showProxyPopover}
+                  onToggle={() => {
+                    setShowProxyPopover((v) => !v);
+                    setShowMcpPopover(false);
+                    setShowCockpitPopover(false);
+                    setShowFleetPopover(false);
+                    setShowUsagePopover(false);
+                    setShowAdvancedStatus(false);
+                    setShowBrandMenu(false);
+                  }}
+                  onClose={() => setShowProxyPopover(false)}
+                  onRefreshStatus={refreshProxyStatus}
+                  onSaveNetwork={handleSaveNetwork}
+                  onOpenSettings={() => openSettingsTab("general")}
+                  onToast={showToast}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
 
-          <McpGatewayPopover
-            projectId={activeProjectId}
-            status={mcpGatewayStatus}
-            voiceStatus={voiceStatus}
-            initialTab={mcpPopoverTab}
-            placement="island"
-            hideTrigger
-            open={showMcpPopover}
-            onToggle={() => {
-              setShowMcpPopover((v) => !v);
-              setShowProxyPopover(false);
-              setShowCockpitPopover(false);
-              setShowFleetPopover(false);
-              setShowUsagePopover(false);
-              setShowAdvancedStatus(false);
-              setShowBrandMenu(false);
-            }}
-            onClose={() => setShowMcpPopover(false)}
-            onStatusChange={setMcpGatewayStatus}
-            onVoiceStatusChange={(next) => {
-              setVoiceStatus((prev) => ({
-                ...(prev || {}),
-                ...next,
-                adapterKit: next.adapterKit || prev?.adapterKit,
-              }));
-              if (next.activeProposal !== undefined) {
-                setActiveVoiceProposal(next.activeProposal || null);
-              }
-            }}
-            onToast={showToast}
-          />
+          {showMcpPopover && (
+            <ErrorBoundary scope="modal" label="MCP 网关面板" onReset={() => setShowMcpPopover(false)}>
+              <Suspense fallback={null}>
+                <McpGatewayPopover
+                  projectId={activeProjectId}
+                  status={mcpGatewayStatus}
+                  voiceStatus={voiceStatus}
+                  initialTab={mcpPopoverTab}
+                  placement="island"
+                  hideTrigger
+                  open={showMcpPopover}
+                  onToggle={() => {
+                    setShowMcpPopover((v) => !v);
+                    setShowProxyPopover(false);
+                    setShowCockpitPopover(false);
+                    setShowFleetPopover(false);
+                    setShowUsagePopover(false);
+                    setShowAdvancedStatus(false);
+                    setShowBrandMenu(false);
+                  }}
+                  onClose={() => setShowMcpPopover(false)}
+                  onStatusChange={setMcpGatewayStatus}
+                  onVoiceStatusChange={(next) => {
+                    setVoiceStatus((prev) => ({
+                      ...(prev || {}),
+                      ...next,
+                      adapterKit: next.adapterKit || prev?.adapterKit,
+                    }));
+                    if (next.activeProposal !== undefined) {
+                      setActiveVoiceProposal(next.activeProposal || null);
+                    }
+                  }}
+                  onToast={showToast}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
 
-          <CockpitAccountPopover
-            status={cockpitAccounts}
-            placement="island"
-            hideTrigger
-            open={showCockpitPopover}
-            onToggle={() => {
-              setShowCockpitPopover((v) => !v);
-              setShowProxyPopover(false);
-              setShowMcpPopover(false);
-              setShowFleetPopover(false);
-              setShowUsagePopover(false);
-              setShowAdvancedStatus(false);
-              setShowBrandMenu(false);
-            }}
-            onClose={() => setShowCockpitPopover(false)}
-            onStatusChange={setCockpitAccounts}
-            onAfterSwitch={() => {
-              refreshUsage(true);
-              refreshCatalog(true);
-            }}
-            onToast={showToast}
-          />
+          {showCockpitPopover && (
+            <ErrorBoundary scope="modal" label="账号切换面板" onReset={() => setShowCockpitPopover(false)}>
+              <Suspense fallback={null}>
+                <CockpitAccountPopover
+                  status={cockpitAccounts}
+                  placement="island"
+                  hideTrigger
+                  open={showCockpitPopover}
+                  onToggle={() => {
+                    setShowCockpitPopover((v) => !v);
+                    setShowProxyPopover(false);
+                    setShowMcpPopover(false);
+                    setShowFleetPopover(false);
+                    setShowUsagePopover(false);
+                    setShowAdvancedStatus(false);
+                    setShowBrandMenu(false);
+                  }}
+                  onClose={() => setShowCockpitPopover(false)}
+                  onStatusChange={setCockpitAccounts}
+                  onAfterSwitch={() => {
+                    refreshUsage(true);
+                    refreshCatalog(true);
+                  }}
+                  onToast={showToast}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
 
           {showFleetPopover && (
-            <WorkerFleetPopover
+            <ErrorBoundary scope="modal" label="并发任务面板" onReset={() => setShowFleetPopover(false)}>
+              <Suspense fallback={null}>
+                <WorkerFleetPopover
               projectId={activeProjectId}
               workers={workers}
               needsYouCount={needsYouCount}
@@ -4755,6 +4781,8 @@ export default function App() {
               }}
               onToast={showToast}
             />
+              </Suspense>
+            </ErrorBoundary>
           )}
 
           {showUsagePopover && (
@@ -5045,6 +5073,7 @@ export default function App() {
 
         <div className={creatorTab ? `ide-workspace-split has-creator ${modelChat && !creatorSplitLive ? "has-model-chat" : ""} ${STAGE_TABS.includes(creatorTab) && !creatorSplitLive ? "has-creator-stage" : ""}` : "ide-workspace-split"} ref={splitWrapRef}>
         {creatorTab && (
+          <ErrorBoundary scope="pane" label="创作工作台" resetKey={`${activeProjectId}:${creatorTab}`} onReset={() => setCreatorTab(null)}>
           <Suspense fallback={<aside className="gc-creator">正在打开创作工作台…</aside>}>
             <CreatorWorkbenchPane studioEnabled={platformMeta.isRoblox} leaveGuardRef={editorLeaveGuard} key={JSON.stringify([activeProjectId, activeSession?.id])}
               project={activeProjectId} session={activeSession?.id} pick={creatorPick} tab={creatorTab} onTabChange={setCreatorTab}
@@ -5081,10 +5110,13 @@ export default function App() {
               onLive={() => { navigateWorkbench("spatial"); setCreatorLive(true); void refreshStudio(true); }}
               onClose={() => { if (sendingRef.current) userLeftWorkbenchRef.current = true; setCreatorTab(null); setCreatorSplitLive(false); setModelChat(false); setDraftRequest(null); }} />
           </Suspense>
+          </ErrorBoundary>
         )}
         {!maximizeWorkbench && (
           <>
             {leftViewMode === "gemini_web" ? (
+              <ErrorBoundary scope="pane" label="Gemini 网页协作" resetKey={activeProjectId}>
+              <Suspense fallback={lazyPaneFallback}>
               <GeminiWebPane
                 widthPercent={wbPhase === "collapsed" ? 100 : chatWidthPct}
                 rightCollapsed={rightPaneCollapsed}
@@ -5136,7 +5168,10 @@ export default function App() {
                 }}
                 onToast={showToast}
               />
+              </Suspense>
+              </ErrorBoundary>
             ) : (
+            <ErrorBoundary scope="pane" label="对话面板" resetKey={`${activeProjectId}:${activeSession?.id || ""}`}>
             <ChatPane
               projectId={activeProjectId}
               engineKind={activeProjectObj?.kind || "roblox"}
@@ -5415,6 +5450,7 @@ export default function App() {
               onRetryDeliverableDisplay={retryBindDraft}
               onToast={showToast}
             />
+            </ErrorBoundary>
             )}
 
             {wbPhase === "open" && (
@@ -5525,6 +5561,8 @@ export default function App() {
                     </button>
                   </div>
                 ) : (
+                <ErrorBoundary scope="pane" label="实机视口" resetKey={activeProjectId}>
+                <Suspense fallback={lazyPaneFallback}>
                 <SpatialViewport
               projectId={activeProjectId}
               snapshots={snapshots}
@@ -5596,6 +5634,8 @@ export default function App() {
               zenMode={maximizeWorkbench}
               onToggleZenMode={() => setMaximizeWorkbench((v) => !v)}
             />
+                </Suspense>
+                </ErrorBoundary>
                 )}
               </section>
 
@@ -5603,6 +5643,8 @@ export default function App() {
                 className={`wb-slide-page wb-slide-canvas ${rightTab === "canvas" ? "is-active" : "is-inactive"}`}
                 aria-hidden={rightTab !== "canvas"}
               >
+                <ErrorBoundary scope="pane" label="画布工作区" resetKey={`${activeProjectId}:${canvasKind}:${active3dModelPath || ""}`}>
+                <Suspense fallback={lazyPaneFallback}>
                 {active3dModelPath ? (
               <ModelViewer3D
                 projectId={activeProjectId}
@@ -5686,12 +5728,16 @@ export default function App() {
                 ))}
               </div>
             )}
+                </Suspense>
+                </ErrorBoundary>
               </section>
             </div>
           </div>
 
           {drawerTab && (
           <div key={`drawer:${drawerTab}`} className="workbench-view-enter" style={{ display: "contents" }}>
+          <ErrorBoundary scope="pane" label="右侧抽屉" resetKey={`${activeProjectId}:${drawerTab}`} onReset={() => setDrawerTab(null)}>
+          <Suspense fallback={lazyPaneFallback}>
 
           {drawerTab === "diff" && (
             <DiffReviewPane
@@ -5818,6 +5864,8 @@ export default function App() {
               onOpenReceipt={() => setDrawerTab("workflow")}
             />
           )}
+          </Suspense>
+          </ErrorBoundary>
           </div>
           )}
           </div>
@@ -5865,6 +5913,9 @@ export default function App() {
         />
       )}
 
+      {cmdOpen && (
+      <ErrorBoundary scope="modal" label="命令面板" onReset={() => setCmdOpen(false)}>
+      <Suspense fallback={null}>
       <CommandPalette
         open={cmdOpen}
         projectId={activeProjectId}
@@ -5911,8 +5962,13 @@ export default function App() {
           navigateWorkbench("spatial");
         }}
       />
+      </Suspense>
+      </ErrorBoundary>
+      )}
 
       {showMapWizard && (
+        <ErrorBoundary scope="modal" label="地图向导" onReset={() => setShowMapWizard(false)}>
+        <Suspense fallback={null}>
         <MapBuilderWizard
           director={mapDirector}
           hasActiveSnapshot={Boolean(activeSnapshot)}
@@ -5925,9 +5981,12 @@ export default function App() {
           }}
           onClose={() => setShowMapWizard(false)}
         />
+        </Suspense>
+        </ErrorBoundary>
       )}
 
       {showSettings && config && (
+        <ErrorBoundary scope="modal" label="偏好设置" onReset={() => setShowSettings(false)}>
         <Suspense fallback={null}>
           <SettingsModal
             key={settingsInitTab}
@@ -5952,6 +6011,7 @@ export default function App() {
             onClose={() => setShowSettings(false)}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {showSplash && (
@@ -5984,6 +6044,8 @@ export default function App() {
       )}
 
       {showOnboarding && !showSplash && onboardingMountReady && (
+        <ErrorBoundary scope="modal" label="语音引导" onReset={() => setShowOnboarding(false)}>
+        <Suspense fallback={null}>
         <VoiceOnboarding
           voiceActive={Boolean(nativeVoice.active)}
           onToggleVoice={() => nativeVoice.toggle()}
@@ -5997,9 +6059,12 @@ export default function App() {
             void api.getVoiceLiveStatus().then(setVoiceLiveStatus).catch(() => {}).finally(() => setShowOnboarding(false));
           }}
         />
+        </Suspense>
+        </ErrorBoundary>
       )}
 
       {showEvolutionConsole && (
+        <ErrorBoundary scope="modal" label="自进化控制台" onReset={() => setShowEvolutionConsole(false)}>
         <Suspense fallback={null}>
           <EvolutionConsole
             onClose={() => setShowEvolutionConsole(false)}
@@ -6007,20 +6072,50 @@ export default function App() {
             onToast={showToast}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {pendingEvoProposal && (
         <EvolutionProposalCard
           proposal={pendingEvoProposal}
           onConfirm={async (id) => {
-            setPendingEvoProposal(null);
-            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/confirm`, { method: "POST", headers: getAuthHeaders({ "Content-Type": "application/json" }), body: "{}" });
-            showToast("🧬 已打好快照并开始执行自进化...");
+            const current = pendingEvoProposal;
+            try {
+              const resp = await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/confirm`, {
+                method: "POST",
+                headers: getAuthHeaders({ "Content-Type": "application/json" }),
+                body: "{}",
+              });
+              if (!resp.ok) {
+                const body = await resp.json().catch(() => null);
+                const detail = body?.detail || body?.error || `HTTP ${resp.status}`;
+                showToast(`自进化确认失败：${detail}`, "error");
+                return;
+              }
+              setPendingEvoProposal((prev) => (prev?.proposal_id === current.proposal_id ? null : prev));
+              showToast("🧬 已打好快照并开始执行自进化...");
+            } catch (e: any) {
+              showToast(`自进化确认失败：${e?.message || String(e)}`, "error");
+            }
           }}
           onCancel={async (id) => {
-            setPendingEvoProposal(null);
-            await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/cancel`, { method: "POST", headers: getAuthHeaders() });
-            showToast("已取消该自进化方案");
+            const current = pendingEvoProposal;
+            try {
+              const resp = await fetch(`/api/evolution/proposals/${encodeURIComponent(id)}/cancel`, {
+                method: "POST",
+                headers: getAuthHeaders(),
+              });
+              if (!resp.ok) {
+                const body = await resp.json().catch(() => null);
+                const detail = body?.detail || body?.error || `HTTP ${resp.status}`;
+                showToast(`取消自进化方案失败：${detail}`, "error");
+                return;
+              }
+              setPendingEvoProposal((prev) => (prev?.proposal_id === current.proposal_id ? null : prev));
+              showToast("已取消该自进化方案");
+            } catch (e: any) {
+              showToast(`取消自进化方案失败：${e?.message || String(e)}`, "error");
+            }
           }}
         />
       )}
@@ -6059,6 +6154,5 @@ export default function App() {
         </>
       )}
     </div>
-    </Suspense>
   );
 }

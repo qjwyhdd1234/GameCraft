@@ -13,18 +13,20 @@ Supports:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 import zipfile
 
@@ -258,12 +260,160 @@ def _build_auth_headers(provider: str, token: str) -> dict[str, str]:
     return headers
 
 
+_NON_INSTALLER_EXTS = (
+    ".txt",
+    ".json",
+    ".sha256",
+    ".sha256sum",
+    ".sig",
+    ".asc",
+    ".md",
+    ".yml",
+    ".yaml",
+    ".xml",
+    ".csv",
+    ".log",
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _provider_display_name(repo_url: str = "") -> str:
+    parsed = parse_repo_url(repo_url)
+    prov = (parsed or {}).get("provider", "")
+    if prov == "github":
+        return "GitHub"
+    if prov == "gitcode":
+        return "GitCode"
+    if prov == "gitee":
+        return "Gitee"
+    return "远程仓库"
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute lowercase SHA-256 hex digest of a file using streaming reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1048576)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def parse_sha256sums(text: str, asset_name: str) -> str:
+    """Extract lowercase 64-hex SHA-256 digest for `asset_name` from a `SHA256SUMS.txt` payload."""
+    target = Path(asset_name or "").name.strip()
+    if not target:
+        return ""
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+        if not m:
+            continue
+        digest, fname = m.group(1).lower(), Path(m.group(2).strip()).name
+        if fname == target:
+            return digest
+    return ""
+
+
+def parse_build_manifest_sha256(payload: Any, asset_name: str) -> str:
+    """Extract lowercase 64-hex SHA-256 digest for `asset_name` from `build-manifest.json`."""
+    target = Path(asset_name or "").name.strip()
+    if not target or not isinstance(payload, dict):
+        return ""
+    artifacts = payload.get("artifacts")
+    if isinstance(artifacts, list):
+        for item in artifacts:
+            if not isinstance(item, dict):
+                continue
+            if Path(str(item.get("name") or "")).name == target:
+                digest = str(item.get("sha256") or "").strip().lower()
+                if _SHA256_HEX_RE.match(digest):
+                    return digest
+    return ""
+
+
+def find_checksum_assets(assets: list[dict[str, Any]]) -> dict[str, str]:
+    """Locate `SHA256SUMS.txt` and `build-manifest.json` download URLs in a release asset list."""
+    out = {"checksumUrl": "", "manifestUrl": ""}
+    for asset in assets or []:
+        if not isinstance(asset, dict):
+            continue
+        name = Path(str(asset.get("name") or "")).name.lower()
+        url = str(asset.get("browser_download_url") or asset.get("download_url") or "").strip()
+        if not url:
+            continue
+        if name in ("sha256sums.txt", "sha256sums", "checksums.txt") or name.endswith(".sha256") or name.endswith(".sha256sum"):
+            if not out["checksumUrl"] or name == "sha256sums.txt":
+                out["checksumUrl"] = url
+        elif name == "build-manifest.json":
+            out["manifestUrl"] = url
+    return out
+
+
+def build_win_update_script(
+    *,
+    pid: int,
+    src_root: Path,
+    install_dir: Path,
+    next_exe_path: Path,
+    orig_exe_path: Path,
+    backup_dir: Path,
+) -> str:
+    """Generate a fail-safe Windows batch updater with pre-copy backup, robocopy exit-code gate, and rollback."""
+    rollback_log = backup_dir.parent / "update_rollback.log"
+    return (
+        "\r\n".join(
+            [
+                "@echo off",
+                "setlocal enableextensions enabledelayedexpansion",
+                "chcp 65001 >nul",
+                "set /a WAIT_COUNT=0",
+                ":waitloop",
+                f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
+                "if not errorlevel 1 (",
+                "  set /a WAIT_COUNT+=1",
+                "  if !WAIT_COUNT! GEQ 45 goto forcefail",
+                "  ping -n 2 127.0.0.1 >nul",
+                "  goto waitloop",
+                ")",
+                f'if exist "{backup_dir}" rmdir /s /q "{backup_dir}" >nul 2>&1',
+                f'mkdir "{backup_dir}" >nul 2>&1',
+                f'robocopy "{install_dir}" "{backup_dir}" /E /R:2 /W:1 /NFL /NDL /NJH /NJS >nul',
+                "if errorlevel 8 goto backupfail",
+                f'robocopy "{src_root}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
+                "if errorlevel 8 goto rollback",
+                f'if exist "{backup_dir}" rmdir /s /q "{backup_dir}" >nul 2>&1',
+                f'start "" "{next_exe_path}"',
+                "exit /b 0",
+                ":rollback",
+                f'echo [%date% %time%] robocopy update failed; restoring backup >> "{rollback_log}"',
+                f'robocopy "{backup_dir}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
+                f'start "" "{orig_exe_path}"',
+                "exit /b 1",
+                ":backupfail",
+                f'echo [%date% %time%] pre-update backup failed; aborting without modifying install_dir >> "{rollback_log}"',
+                f'start "" "{orig_exe_path}"',
+                "exit /b 1",
+                ":forcefail",
+                f'echo [%date% %time%] timed out waiting for PID {pid} exit >> "{rollback_log}"',
+                "exit /b 1",
+            ]
+        )
+        + "\r\n"
+    )
+
+
 def select_platform_asset(
     assets: list[dict[str, Any]],
     platform_name: str = sys.platform,
     machine: str | None = None,
 ) -> dict[str, Any] | None:
-    """Pick best downloadable release asset for the current OS (preferring matching CPU arch on macOS)."""
+    """Pick best downloadable release asset for the current OS (rejecting metadata files and incompatible CPU arches)."""
     if not assets:
         return None
     import platform as _plat
@@ -278,7 +428,12 @@ def select_platform_asset(
     def _score(asset: dict[str, Any]) -> int:
         name = str(asset.get("name") or "").lower()
         url = str(asset.get("browser_download_url") or asset.get("download_url") or "").lower()
-        if not url:
+        if not url or not name:
+            return -999
+        # Never treat checksums, build manifests, signatures, or text notes as installers
+        if name.endswith(_NON_INSTALLER_EXTS) or any(
+            k in name for k in ("sha256sum", "checksum", "build-manifest")
+        ):
             return -999
         if platform_name == "win32":
             if any(k in name for k in ("mac", "darwin", "dmg", "arm64", "m4", "linux", "appimage")):
@@ -289,27 +444,33 @@ def select_platform_asset(
                 return 90
             if name.endswith(".zip"):
                 return 50
-            return 10
+            return -10
         if platform_name == "darwin":
             if any(k in name for k in ("win", "windows", ".exe", "linux", "appimage")):
                 return -100
+            is_universal = "universal" in name
             has_arm_tag = any(k in name for k in ("arm64", "aarch64", "m4", "apple"))
             has_x64_tag = any(k in name for k in ("x86_64", "x64", "amd64", "intel"))
-            arch_match = (is_arm and has_arm_tag) or (is_x64 and has_x64_tag)
-            arch_mismatch = (is_arm and has_x64_tag and not has_arm_tag) or (is_x64 and has_arm_tag and not has_x64_tag)
-            bonus = 10 if arch_match else (-20 if arch_mismatch else 0)
-            if name.endswith(".dmg") and (has_arm_tag or has_x64_tag or "mac" in name or "darwin" in name):
+            arch_match = is_universal or (is_arm and has_arm_tag) or (is_x64 and has_x64_tag)
+            arch_mismatch = not is_universal and (
+                (is_arm and has_x64_tag and not has_arm_tag)
+                or (is_x64 and has_arm_tag and not has_x64_tag)
+            )
+            if arch_mismatch:
+                return -100
+            bonus = 10 if arch_match else 0
+            if name.endswith(".dmg") and (has_arm_tag or has_x64_tag or is_universal or "mac" in name or "darwin" in name):
                 return 110 + bonus
             if name.endswith(".dmg"):
                 return 100 + bonus
-            if name.endswith(".zip") and (has_arm_tag or has_x64_tag or "mac" in name or "darwin" in name):
+            if name.endswith(".zip") and (has_arm_tag or has_x64_tag or is_universal or "mac" in name or "darwin" in name):
                 return 90 + bonus
             if name.endswith(".zip"):
                 return 40 + bonus
-            return 10
-        if "linux" in name:
+            return -10
+        if "linux" in name and name.endswith((".appimage", ".tar.gz", ".tgz", ".deb", ".rpm", ".zip")):
             return 80
-        return 10
+        return -10
 
     ranked = sorted(assets, key=_score, reverse=True)
     if ranked and _score(ranked[0]) > 0:
@@ -361,6 +522,9 @@ async def check_for_updates(
         "assetName": "",
         "assetSize": 0,
         "downloadUrl": "",
+        "checksumUrl": "",
+        "manifestUrl": "",
+        "expectedSha256": "",
         "applyMode": "git_pull" if _source_repo_root() else "browser",
         "platform": sys.platform,
         "isFrozen": bool(getattr(sys, "frozen", False)),
@@ -435,9 +599,14 @@ async def check_for_updates(
             latest_ver = tag.lstrip("vV") or __version__
             assets = release_obj.get("assets") if isinstance(release_obj.get("assets"), list) else []
             picked = select_platform_asset(assets, sys.platform)
+            checksum_refs = find_checksum_assets(assets)
             asset_name = str(picked.get("name") or "") if picked else ""
             asset_size = int(picked.get("size") or 0) if picked else 0
             dl_url = str(picked.get("browser_download_url") or picked.get("download_url") or "") if picked else ""
+            picked_digest = str((picked or {}).get("digest") or (picked or {}).get("sha256") or "").strip()
+            if picked_digest.lower().startswith("sha256:"):
+                picked_digest = picked_digest.split(":", 1)[1].strip()
+            expected_sha = picked_digest.lower() if _SHA256_HEX_RE.match(picked_digest) else ""
             is_src_archive = False
             if not dl_url and tag:
                 dl_url = f"{canonical}/archive/refs/tags/{tag}.zip"
@@ -457,6 +626,9 @@ async def check_for_updates(
                 "assetName": asset_name,
                 "assetSize": asset_size,
                 "downloadUrl": dl_url,
+                "checksumUrl": checksum_refs["checksumUrl"],
+                "manifestUrl": checksum_refs["manifestUrl"],
+                "expectedSha256": expected_sha,
                 "applyMode": _determine_apply_mode(asset_name, dl_url, is_source_archive=is_src_archive),
                 "error": "",
             }
@@ -515,6 +687,7 @@ class UpdateManager:
         self._lock = threading.RLock()
         self._apply_lock: asyncio.Lock | None = None
         self._task: asyncio.Task | None = None
+        self._shutdown_hook: Callable[[], None] | None = None
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | checking | available | up_to_date | downloading | applying | ready_to_restart | restarting | error
             "currentVersion": __version__,
@@ -526,8 +699,14 @@ class UpdateManager:
             "checkResult": None,
             "downloadedPath": "",
             "stagedDir": "",
+            "verifiedSha256": "",
             "canRestart": False,
         }
+
+    def set_shutdown_hook(self, hook: Callable[[], None] | None) -> None:
+        """Register a graceful desktop/server shutdown callback invoked before updater process exit."""
+        with self._lock:
+            self._shutdown_hook = hook
 
     def get_state(self, configured_repo_url: str = "") -> dict[str, Any]:
         with self._lock:
@@ -545,7 +724,8 @@ class UpdateManager:
 
     async def check(self, updater_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = updater_cfg or {}
-        self._set(status="checking", message="正在连接 GitCode 检查新版本…", error="")
+        prov_label = _provider_display_name(resolve_repo_url(str(cfg.get("repoUrl") or "")))
+        self._set(status="checking", message=f"正在连接 {prov_label} 检查新版本…", error="")
         res = await check_for_updates(
             repo_url=str(cfg.get("repoUrl") or ""),
             token=str(cfg.get("token") or ""),
@@ -615,23 +795,88 @@ class UpdateManager:
         )
         return self.get_state(repo_url)
 
+    async def _fetch_text_following_safe_redirects(
+        self,
+        url: str,
+        headers: dict[str, str],
+    ) -> str:
+        async with create_async_http_client(
+            timeout=httpx.Timeout(15.0, read=30.0),
+            target_url=url,
+            follow_redirects=False,
+        ) as client:
+            cur_url = url
+            cur_headers = dict(headers)
+            origin_host = urlparse(url).netloc.lower()
+            for _ in range(6):
+                resp = await client.get(cur_url, headers=cur_headers)
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                    nxt = resp.headers["location"]
+                    if nxt.startswith("/"):
+                        pu = urlparse(cur_url)
+                        nxt = f"{pu.scheme}://{pu.netloc}{nxt}"
+                    if urlparse(nxt).netloc.lower() != origin_host:
+                        cur_headers = {"User-Agent": cur_headers.get("User-Agent", "GameCraft-Updater/1.0")}
+                    cur_url = nxt
+                    continue
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                return resp.text
+        raise RuntimeError("校验清单重定向次数过多。")
+
+    async def _resolve_expected_sha256(
+        self,
+        check_res: dict[str, Any],
+        asset_name: str,
+        headers: dict[str, str],
+    ) -> str:
+        direct = str(check_res.get("expectedSha256") or "").strip().lower()
+        if direct.startswith("sha256:"):
+            direct = direct.split(":", 1)[1].strip()
+        if _SHA256_HEX_RE.match(direct):
+            return direct
+
+        checksum_url = str(check_res.get("checksumUrl") or "").strip()
+        if checksum_url:
+            try:
+                text = await self._fetch_text_following_safe_redirects(checksum_url, headers)
+                digest = parse_sha256sums(text, asset_name)
+                if digest:
+                    return digest
+            except Exception:
+                pass
+
+        manifest_url = str(check_res.get("manifestUrl") or "").strip()
+        if manifest_url:
+            try:
+                text = await self._fetch_text_following_safe_redirects(manifest_url, headers)
+                digest = parse_build_manifest_sha256(json.loads(text), asset_name)
+                if digest:
+                    return digest
+            except Exception:
+                pass
+
+        return ""
+
     async def _run_apply_pipeline(self, check_res: dict[str, Any], cfg: dict[str, Any]) -> None:
         apply_mode = str(check_res.get("applyMode") or "browser")
         latest_ver = str(check_res.get("latestVersion") or "latest")
         dl_url = str(check_res.get("downloadUrl") or "")
         asset_name = str(check_res.get("assetName") or f"GameCraft-{latest_ver}.zip")
         token = str(cfg.get("token") or "")
+        repo_url = str(check_res.get("repoUrl") or cfg.get("repoUrl") or "")
+        prov_label = _provider_display_name(resolve_repo_url(repo_url))
         tmp_file: Path | None = None
 
         try:
             if apply_mode == "git_pull":
-                await self._apply_git_pull(str(cfg.get("branch") or "main"))
+                await self._apply_git_pull(str(cfg.get("branch") or "main"), repo_url=repo_url)
                 return
 
             if not dl_url or apply_mode == "browser":
                 self._set(
                     status="available",
-                    message="请在浏览器打开 GitCode 发布页下载安装包。",
+                    message=f"请在浏览器打开 {prov_label} 发布页下载安装包。",
                     canRestart=False,
                 )
                 return
@@ -702,11 +947,28 @@ class UpdateManager:
 
             if not tmp_file.is_file() or tmp_file.stat().st_size < 1024:
                 raise RuntimeError("下载的安装包为空或损坏。")
+
+            self._set(status="applying", progressPct=99, message="正在校验安装包 SHA-256 完整性…")
+            actual_sha256 = await asyncio.to_thread(compute_file_sha256, tmp_file)
+            expected_sha256 = await self._resolve_expected_sha256(check_res, asset_name, headers)
+            allow_unverified = str(os.environ.get("GAMECRAFT_ALLOW_UNVERIFIED_UPDATE", "")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            if not expected_sha256:
+                if not allow_unverified:
+                    raise RuntimeError("发布缺少 SHA-256 校验清单（SHA256SUMS.txt / build-manifest.json），已拒绝安装未校验安装包。")
+            elif actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f"安装包 SHA-256 校验失败（预期 {expected_sha256[:12]}…，实际 {actual_sha256[:12]}…），已中止更新。"
+                )
+
             tmp_file.replace(dst_file)
 
             staged_dir = ""
             if dst_file.suffix.lower() == ".zip":
-                self._set(status="applying", progressPct=99, message="正在校验并解压更新包…")
+                self._set(status="applying", progressPct=99, message="正在解压已校验的更新包…")
                 if not zipfile.is_zipfile(dst_file):
                     raise RuntimeError("下载的文件不是有效的 ZIP 安装包。")
                 stage_path = (target_dir / "staged").resolve()
@@ -723,8 +985,9 @@ class UpdateManager:
                 progressPct=100,
                 downloadedPath=str(dst_file),
                 stagedDir=staged_dir,
+                verifiedSha256=actual_sha256 if expected_sha256 else "",
                 canRestart=True,
-                message=f"v{latest_ver} 已就绪，点击「立即重启生效」完成更新。",
+                message=f"v{latest_ver} 已通过完整性校验，点击「立即重启生效」完成更新。",
             )
         except asyncio.CancelledError:
             if tmp_file is not None and tmp_file.exists():
@@ -750,11 +1013,12 @@ class UpdateManager:
                     pass
             self._set(status="error", error=str(exc), message=f"更新失败：{exc}", canRestart=False)
 
-    async def _apply_git_pull(self, branch: str) -> None:
+    async def _apply_git_pull(self, branch: str, repo_url: str = "") -> None:
         repo_root = _source_repo_root()
         if not repo_root:
             raise RuntimeError("当前运行环境不是 Git 源码目录。")
-        self._set(status="applying", progressPct=30, message="正在从 GitCode 拉取最新代码 (git pull)…")
+        prov_label = _provider_display_name(resolve_repo_url(repo_url))
+        self._set(status="applying", progressPct=30, message=f"正在从 {prov_label} 拉取最新代码 (git pull)…")
 
         def _do_pull() -> tuple[bool, str]:
             kwargs: dict[str, Any] = {}
@@ -807,6 +1071,8 @@ class UpdateManager:
             apply_mode = str(check_res.get("applyMode") or "")
             dl_raw = str(self._state.get("downloadedPath") or "").strip()
             staged_raw = str(self._state.get("stagedDir") or "").strip()
+            verified_sha = str(self._state.get("verifiedSha256") or "").strip()
+            shutdown_hook = self._shutdown_hook
             dl_path = Path(dl_raw) if dl_raw else None
             staged_dir = Path(staged_raw) if staged_raw else None
             self._state["status"] = "restarting"
@@ -859,20 +1125,17 @@ class UpdateManager:
             if src_root is None:
                 return {"ok": False, "error": "解压后的更新包不含可执行文件（GameCraft.exe），已中止覆盖以保护当前程序。"}
             next_exe_path = install_dir / target_exe_name
+            backup_dir = UPDATES_DIR / f"rollback_backup_{pid}"
             bat = UPDATES_DIR / "apply_win_update.cmd"
             bat.write_text(
-                "\r\n".join(
-                    [
-                        "@echo off",
-                        "chcp 65001 >nul",
-                        ":waitloop",
-                        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
-                        "if not errorlevel 1 (ping -n 2 127.0.0.1 >nul & goto waitloop)",
-                        f'robocopy "{src_root}" "{install_dir}" /E /R:4 /W:1 /NFL /NDL /NJH /NJS >nul',
-                        f'start "" "{next_exe_path}"',
-                    ]
-                )
-                + "\r\n",
+                build_win_update_script(
+                    pid=pid,
+                    src_root=src_root,
+                    install_dir=install_dir,
+                    next_exe_path=next_exe_path,
+                    orig_exe_path=exe_path,
+                    backup_dir=backup_dir,
+                ),
                 encoding="utf-8",
             )
             subprocess.Popen(
@@ -918,8 +1181,12 @@ class UpdateManager:
                         'if [[ -n "$SRC_APP" ]]; then',
                         f"  rm -rf {q_tmp_app} {q_bak_app}",
                         f'  ditto "$SRC_APP" {q_tmp_app}',
-                        f"  xattr -cr {q_tmp_app} || true",
-                        f"  if [[ -d {q_app} ]]; then mv {q_app} {q_bak_app}; fi",
+                        *(
+                            [f"  xattr -cr {q_tmp_app} || true"]
+                            if verified_sha
+                            else []
+                        ),
+                        f'  if [[ -d {q_app} ]]; then mv {q_app} {q_bak_app}; fi',
                         f"  if mv {q_tmp_app} {q_app}; then",
                         f"    rm -rf {q_bak_app}",
                         "  else",
@@ -952,11 +1219,24 @@ class UpdateManager:
             )
             return {"ok": False, "restarting": False, "error": f"当前模式 ({apply_mode or 'unknown'}) 未找到可启动的更新安装目标。"}
 
-        def _delayed_exit() -> None:
+        def _graceful_exit() -> None:
             time.sleep(0.7)
+            if shutdown_hook is not None:
+                try:
+                    shutdown_hook()
+                except Exception:
+                    pass
+            else:
+                try:
+                    if hasattr(signal, "SIGTERM"):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                except Exception:
+                    pass
+            # Bounded grace period so FastAPI lifespan/tray cleanup runs before forced exit
+            time.sleep(4.0)
             os._exit(0)
 
-        threading.Thread(target=_delayed_exit, daemon=True, name="GAS-UpdateExit").start()
+        threading.Thread(target=_graceful_exit, daemon=True, name="GAS-UpdateExit").start()
         return {"ok": True, "restarting": True, "message": "正在重启并应用更新…"}
 
 
