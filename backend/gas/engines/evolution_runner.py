@@ -24,18 +24,23 @@ from gas.engines.evolution_watchdog import (
 )
 from gas.engines.local_fleet import LocalFleetManager
 
+# Only these fixed command prefixes can edit an isolated worktree.
+_CLI_COMMANDS: dict[str, tuple[str, ...]] = {
+    "cli:claude": ("claude", "-p"),
+    "cli:codex": ("codex", "exec", "-s", "workspace-write", "--skip-git-repo-check"),
+    "cli:opencode": ("opencode", "run"),
+    "cli:gemini": ("gemini", "-p"),
+    "cli:aider": ("aider", "--yes", "--no-auto-commits", "--message"),
+}
 EXECUTOR_PRIORITY: tuple[str, ...] = (
-    "cli:claude",
-    "cli:codex",
-    "cli:opencode",
-    "cli:gemini",
-    "cli:aider",
+    *_CLI_COMMANDS,
     "local:ollama",
     "local:lmstudio",
     "api:gemini",
     "api:openai",
     "api:anthropic",
 )
+_EXECUTOR_DENIED = "指定的 CLI 执行器不可用或未获授权"
 
 
 @dataclass
@@ -135,23 +140,53 @@ class EvolutionRunner:
         p = self._proposals.get(proposal_id)
         return asdict(p) if p else None
 
+    def _authorization(self) -> dict[str, Any]:
+        auth = self.fleet.get_authorization()
+        if not isinstance(auth, dict) or auth.get("authorized") is not True:
+            return {}
+        allowed = auth.get("allowedExecutors", [])
+        if not isinstance(allowed, list) or not all(isinstance(e, str) and e.strip() for e in allowed):
+            return {}
+        return auth
+
+    def _discovered_ids(self) -> list[str]:
+        try:
+            fleet = self.fleet.discover(force=False)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        available = fleet.get("availableIds") if isinstance(fleet, dict) else None
+        if not isinstance(available, list) or not all(isinstance(e, str) for e in available):
+            return []
+        return available
+
+    def _available_executors(self) -> set[str]:
+        if not self._authorization():
+            return set()
+        available = self._discovered_ids()
+        # Discovery can take time. Re-read the live grant before using the result.
+        auth = self._authorization()
+        if not auth:
+            return set()
+        # An empty fleet preference allows all discovered, supported executors.
+        allowed = auth.get("allowedExecutors", [])
+        return set(available).intersection(allowed) if allowed else set(available)
+
     def pick_executor_chain(self, preferred: str = "", cli_only: bool = False) -> list[str]:
-        fleet = self.fleet.discover(force=False)
-        avail = set(fleet.get("availableIds") or [])
-        auth = fleet.get("authorization") or {}
-        allowed = set(auth.get("allowedExecutors") or [])
-        pool = (avail & allowed) if allowed else avail
-        chain: list[str] = []
-        if preferred and preferred in pool and (not cli_only or preferred.startswith("cli:")):
-            chain.append(preferred)
-        for cid in EXECUTOR_PRIORITY:
-            if cid in pool and cid not in chain and (not cli_only or cid.startswith("cli:")):
-                chain.append(cid)
+        pool = self._available_executors()
+        priority = _CLI_COMMANDS if cli_only else EXECUTOR_PRIORITY
+        chain = [cid for cid in priority if cid in pool]
+        if preferred in chain:
+            chain.remove(preferred)
+            chain.insert(0, preferred)
         return chain
 
     def pick_executor(self, preferred: str = "", require_edit: bool = True) -> str:
         chain = self.pick_executor_chain(preferred=preferred, cli_only=require_edit)
         return chain[0] if chain else ""
+
+    def _can_execute(self, eid: str) -> bool:
+        # A preferred executor is a hint to the picker, but confirmation binds an exact ID.
+        return isinstance(eid, str) and bool(eid) and self.pick_executor(eid) == eid
 
     async def _set_stage(self, prop: EvolutionProposal, stage: str, detail: str = "") -> None:
         prop.stage = stage
@@ -189,15 +224,16 @@ class EvolutionRunner:
         req = (request or "").strip()
         if not req:
             return {"ok": False, "status": "invalid", "error": "缺少修改需求描述"}
+        if not isinstance(executor_id, str):
+            return {"ok": False, "status": "invalid", "error": "执行器 ID 必须为字符串"}
 
-        auth = self.fleet.get_authorization()
-        if not auth.get("authorized"):
-            fleet = self.fleet.discover(force=False)
+        auth = self._authorization()
+        if not auth:
             return {
                 "ok": False,
                 "status": "needs_authorization",
                 "reason": "尚未获得用户授权使用本机模型执行自进化",
-                "availableIds": fleet.get("availableIds", []),
+                "availableIds": self._discovered_ids(),
             }
 
         files = [str(f).strip() for f in (touched_files or []) if str(f).strip()]
@@ -205,8 +241,12 @@ class EvolutionRunner:
         if risk["tier"] == "blocked":
             return {"ok": False, "status": "blocked", "reason": risk["reason"], "blockedFiles": risk["blockedFiles"]}
 
-        chosen = self.pick_executor(executor_id)
-        if not chosen:
+        if not auto_execute_if_allowed and executor_id:
+            # A draft can name a fleet CLI. Confirm must independently select a supported editor.
+            chosen = executor_id if executor_id.startswith("cli:") and executor_id in self._available_executors() else ""
+        else:
+            chosen = self.pick_executor(executor_id)
+        if not chosen or (executor_id and chosen != executor_id):
             return {"ok": False, "status": "no_executor", "reason": "当前没有可用且已授权的本机模型或 CLI 执行器"}
 
         policy = auth.get("policy") or "tiered"
@@ -262,8 +302,12 @@ class EvolutionRunner:
             return {"ok": False, "error": f"Proposal not found: {proposal_id}"}
         if prop.status not in ("pending_confirm",):
             return {"ok": False, "error": f"Proposal already in status: {prop.status}"}
-        if executor_id:
-            prop.executor_id = executor_id
+        if not self._authorization():
+            return {"ok": False, "status": "needs_authorization", "error": "尚未获得用户授权使用本机模型执行自进化"}
+        selected = prop.executor_id if executor_id == "" else executor_id
+        if not self._can_execute(selected):
+            return {"ok": False, "status": "no_executor", "error": _EXECUTOR_DENIED}
+        prop.executor_id = selected
         prop.status = "running"
 
         task = asyncio.create_task(self._execute_proposal(prop))
@@ -308,43 +352,38 @@ class EvolutionRunner:
                 break
 
     def _invoke_executor(self, prop: EvolutionProposal, prompt: str) -> tuple[int, str]:
+        eid = prop.executor_id
+        command = _CLI_COMMANDS.get(eid) if isinstance(eid, str) else None
+        if not command or eid not in self._available_executors():
+            return 1, _EXECUTOR_DENIED
         if not (self.project_root / ".git").exists():
             return 1, "需要 Git 工作区才能隔离自进化修改，未写入任何文件"
-        eid = prop.executor_id
-        if eid.startswith("cli:"):
-            bin_name = eid.split(":", 1)[1]
-            exe = shutil.which(bin_name)
-            if not exe:
-                return 127, f"CLI not found: {bin_name}"
-            cmd_map = {
-                "claude": [exe, "-p", prompt],
-                "codex": [exe, "exec", "-s", "workspace-write", "--skip-git-repo-check", prompt],
-                "gemini": [exe, "-p", prompt],
-                "opencode": [exe, "run", prompt],
-                "aider": [exe, "--yes", "--message", prompt],
-            }
-            cmd = cmd_map.get(bin_name, [exe, prompt])
-            wt_dir = Path(tempfile.mkdtemp(prefix="gas_evo_wt_"))
-            try:
-                wt = subprocess.run(["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"], cwd=self.project_root, capture_output=True, text=True, timeout=20)
-                if wt.returncode != 0:
-                    return 1, f"Isolated git worktree creation failed (refusing main-tree fallback): {(wt.stderr or wt.stdout or '').strip()[:300]}"
-                r = subprocess.run(cmd, cwd=wt_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
-                out = (r.stdout or r.stderr or "").strip()
-                if r.returncode == 0:
-                    m_ok, m_err = self._merge_worktree_changes(wt_dir)
-                    if not m_ok:
-                        return 1, m_err
-                return r.returncode, out[-2000:]
-            except subprocess.TimeoutExpired:
-                return 124, f"Executor timed out after 240s: {eid}"
-            except Exception as exc:
-                return 1, f"Executor launch error ({eid}): {exc}"
-            finally:
-                if (wt_dir / ".git").exists():
-                    subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.project_root, capture_output=True, timeout=15)
-                shutil.rmtree(wt_dir, ignore_errors=True)
-        return 1, f"Executor not yet supported for autonomous file editing: {eid}"
+        bin_name, *args = command
+        exe = shutil.which(bin_name)
+        if not exe:
+            return 127, f"CLI not found: {bin_name}"
+        wt_dir = Path(tempfile.mkdtemp(prefix="gas_evo_wt_"))
+        try:
+            wt = subprocess.run(["git", "worktree", "add", "--detach", str(wt_dir), "HEAD"], cwd=self.project_root, capture_output=True, text=True, timeout=20)
+            if wt.returncode != 0:
+                return 1, f"Isolated git worktree creation failed (refusing main-tree fallback): {(wt.stderr or wt.stdout or '').strip()[:300]}"
+            if eid not in self._available_executors():
+                return 1, _EXECUTOR_DENIED
+            r = subprocess.run([exe, *args, prompt], cwd=wt_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+            out = (r.stdout or r.stderr or "").strip()
+            if r.returncode == 0:
+                m_ok, m_err = self._merge_worktree_changes(wt_dir)
+                if not m_ok:
+                    return 1, m_err
+            return r.returncode, out[-2000:]
+        except subprocess.TimeoutExpired:
+            return 124, f"Executor timed out after 240s: {eid}"
+        except Exception as exc:
+            return 1, f"Executor launch error ({eid}): {exc}"
+        finally:
+            if (wt_dir / ".git").exists():
+                subprocess.run(["git", "worktree", "remove", "--force", str(wt_dir)], cwd=self.project_root, capture_output=True, timeout=15)
+            shutil.rmtree(wt_dir, ignore_errors=True)
 
     def _merge_worktree_changes(self, wt_dir: Path) -> tuple[bool, str]:
         """Parse porcelain -z changes in wt_dir, check protected paths & main-workspace conflicts, then merge."""
@@ -527,33 +566,35 @@ class EvolutionRunner:
     async def _run_with_fallback(
         self, prop: EvolutionProposal, prompt: str, files_to_snap: list[str],
     ) -> tuple[int, str]:
-        candidates = self.pick_executor_chain(preferred=prop.executor_id, cli_only=True)
-        if not candidates and prop.executor_id:
-            candidates = [prop.executor_id]
-        candidates = candidates[:3]
-        rc, output = 1, "No available executor"
         prop.attempted_executors = []
-        for idx, cid in enumerate(candidates):
-            prop.executor_id = cid
+        for idx in range(3):
+            cid = prop.executor_id
             self._active_snapshot_id = prop.snapshot_id
             self._last_merge_outcome = ("none", [])
-            prop.attempted_executors.append(cid)
             tag = f"（第 {idx + 1} 顺位容灾切换）" if idx > 0 else ""
             await self._set_stage(prop, "executing", f"调用执行器 {cid}{tag}")
+            if not self._can_execute(cid):
+                prop.output_summary = _EXECUTOR_DENIED
+                return 1, prop.output_summary
+            prop.attempted_executors.append(cid)
             rc, output = await asyncio.to_thread(self._invoke_executor, prop, prompt)
             prop.output_summary = output[-800:]
-            if rc == 0:
+            if rc == 0 or self._last_merge_outcome[0] == "merged" or idx == 2:
                 break
-            if idx + 1 < len(candidates):
-                if self._last_merge_outcome[0] == "merged":
-                    break
-                self.watchdog.discard_unapplied_snapshot(prop.snapshot_id, reason=f"执行器 {cid} 未合并，切换备用执行器")
-                snap = await asyncio.to_thread(
-                    self.watchdog.create_snapshot, title=prop.title, touched_files=files_to_snap,
-                    intent=IntentSpec(goal=prop.title, user_request=prop.request, layer="source" if prop.tier == "major" else "overlay"),
-                    tier=prop.tier, executor=candidates[idx + 1], managed=True,
-                )
-                prop.snapshot_id = snap["snapshot_id"]
+            candidates = self.pick_executor_chain(cli_only=True)
+            if cid not in candidates:
+                break
+            fallback = next((eid for eid in candidates if eid not in prop.attempted_executors), None)
+            if not fallback:
+                break
+            self.watchdog.discard_unapplied_snapshot(prop.snapshot_id, reason=f"执行器 {cid} 未合并，切换备用执行器")
+            snap = await asyncio.to_thread(
+                self.watchdog.create_snapshot, title=prop.title, touched_files=files_to_snap,
+                intent=IntentSpec(goal=prop.title, user_request=prop.request, layer="source" if prop.tier == "major" else "overlay"),
+                tier=prop.tier, executor=fallback, managed=True,
+            )
+            prop.snapshot_id = snap["snapshot_id"]
+            prop.executor_id = fallback
         return rc, output
 
     async def _abort_proposal(self, prop: EvolutionProposal, reason: str) -> None:
@@ -585,6 +626,12 @@ class EvolutionRunner:
             await self._execute_proposal_locked(prop)
 
     async def _execute_proposal_locked(self, prop: EvolutionProposal) -> None:
+        if not self._can_execute(prop.executor_id):
+            prop.status = prop.stage = "failed"
+            prop.error = _EXECUTOR_DENIED
+            prop.finished_at = time.time()
+            self._save_proposals()
+            return
         files_to_snap = list(prop.touched_files)
         for f in files_to_snap:
             if is_path_escaping(f, self.project_root) or is_immutable_path(f) or is_sensitive_path(f):

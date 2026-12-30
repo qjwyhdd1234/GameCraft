@@ -8022,7 +8022,7 @@ def create_app(
 
     @app.post("/api/mcp-gateway/approve/{req_id}")
     async def api_mcp_gateway_approve(req_id: str, payload: dict[str, Any] | None = None):
-        approved = bool((payload or {}).get("approved", True))
+        approved = (payload or {}).get("approved") is True
         try:
             return await mcp_gateway.resolve_approval(req_id, approved)
         except KeyError:

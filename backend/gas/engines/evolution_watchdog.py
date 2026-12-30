@@ -9,7 +9,10 @@ from ..bootstrap_recovery import BOOT_LOOP_THRESHOLD, _atomic_write_json, consum
 
 IMMUTABLE_PROTECTED_PATHS: tuple[str, ...] = (
     "gamecraft_entry.py",
+    "backend/gas/__init__.py",
     "backend/gas/bootstrap_recovery.py",
+    "backend/gas/data_paths.py",
+    "backend/gas/engines/__init__.py",
     "backend/gas/engines/evolution_watchdog.py",
     "backend/gas/engines/local_fleet.py",
     "backend/gas/engines/control_plane.py",

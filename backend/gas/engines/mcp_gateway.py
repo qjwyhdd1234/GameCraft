@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -64,11 +65,17 @@ _GOOGLE_OAUTH_HOSTS = {
     "oauth-redirect-sandbox.googleusercontent.com",
     "oauth-redirect-test.googleusercontent.com",
 }
+_OAUTH_AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+_OAUTH_CLIENT_LIMIT = 128
+_OAUTH_TICKET_TTL = 300
+_S256_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
+_PKCE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 _MUTATING_MCP_TOOLS = {
     "gamecraft_write_file",
     "gamecraft_edit_file",
     "gamecraft_run_command",
     "gamecraft_execute_luau",
+    "gamecraft_playtest_verify",
     "gamecraft_studio_save",
     "gamecraft_open_cloud_upload_asset",
     "gamecraft_open_cloud_invoke",
@@ -127,8 +134,10 @@ def ensure_gateway_secret(secret_path: Path | None = None, *, rotate: bool = Fal
 
 
 def is_allowed_google_redirect(uri: str) -> bool:
+    if not isinstance(uri, str) or any(ord(c) <= 32 or ord(c) == 127 for c in uri) or "#" in uri:
+        return False
     try:
-        u = urllib.parse.urlsplit(str(uri or "").strip())
+        u = urllib.parse.urlsplit(uri)
     except ValueError:
         return False
     return (
@@ -142,6 +151,78 @@ def is_allowed_google_redirect(uri: str) -> bool:
 def _pkce_s256(verifier: str) -> str:
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _is_forwarded(request: Request) -> bool:
+    return any(
+        name.startswith(("x-forwarded-", "cf-")) or name in {"forwarded", "x-real-ip", "via"}
+        for name in request.headers
+    )
+
+
+def _is_direct_loopback(request: Request) -> bool:
+    # cloudflared connects from loopback too. Never infer locality from a
+    # forwarded address or from the socket peer alone.
+    if not request.client or len(request.headers.getlist("host")) != 1:
+        return False
+    try:
+        if not ipaddress.ip_address(request.client.host).is_loopback:
+            return False
+    except ValueError:
+        return False
+    if _is_forwarded(request):
+        return False
+    host = request.headers["host"].lower()
+    if not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", host):
+        return False
+    return all(origin in (f"http://{host}", f"https://{host}") for origin in request.headers.getlist("origin"))
+
+
+async def _oauth_form(request: Request) -> dict[str, Any] | None:
+    """Accept the existing JSON and form transports without flattening repeated form fields."""
+    try:
+        if "application/json" in request.headers.get("content-type", "").lower():
+            data = await request.json()
+            return data if isinstance(data, dict) else None
+        form = await request.form()
+        if len(form) != len(form.multi_items()):
+            return None
+        return dict(form)
+    except ValueError:
+        return None
+
+
+def _oauth_client_matches(request: Request, data: dict[str, Any], client: dict[str, Any]) -> bool:
+    """Check credentials against the client bound to the grant, never a caller-selected client."""
+    cid = client["client_id"]
+    if data.get("client_id", cid) != cid:
+        return False
+    auth = request.headers.getlist("authorization")
+    method = client.get("token_endpoint_auth_method")
+    if auth:
+        scheme, _, encoded = auth[0].partition(" ")
+        if len(auth) != 1 or scheme.lower() != "basic" or "client_secret" in data:
+            return False
+        try:
+            basic_id, secret = base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+        except ValueError:
+            return False
+        if basic_id != cid or method not in (None, "client_secret_basic"):
+            return False
+    elif "client_secret" in data:
+        if data.get("client_id") != cid or method not in (None, "client_secret_post"):
+            return False
+        secret = data["client_secret"]
+    else:
+        return method == "none"
+    # Older registrations did not persist an auth method. Require the issued
+    # secret for those records rather than silently treating them as public.
+    expected = client.get("client_secret")
+    return (
+        isinstance(secret, str) and secret.isascii() and bool(secret)
+        and isinstance(expected, str) and expected.isascii()
+        and hmac.compare_digest(secret, expected)
+    )
 
 
 def find_cloudflared_bin() -> str:
@@ -1038,7 +1119,6 @@ _NON_DESTRUCTIVE_MCP_TOOLS = {
     "gamecraft_studio_save",
     "gamecraft_checkpoint_create",
     "gamecraft_sync_progress",
-    "gamecraft_playtest_verify",
 }
 for _spec in MCP_TOOL_SPECS:
     _tname = str(_spec.get("name") or "")
@@ -1565,15 +1645,20 @@ class GameCraftMcpGateway:
             now = time.time()
             clients = data.get("clients")
             if isinstance(clients, dict):
+                # Older builds could persist 129 records. Capacity is enforced
+                # on registration, never by discarding existing pairings here.
                 self._oauth_clients = {
-                    str(k): v for k, v in list(clients.items())[-128:] if isinstance(v, dict)
+                    k: v for k, v in clients.items()
+                    if isinstance(v, dict) and v.get("client_id") == k and isinstance(v.get("redirect_uris"), list)
                 }
             tokens = data.get("tokens")
             if isinstance(tokens, dict):
                 self._oauth_tokens = {
                     str(k): v
                     for k, v in tokens.items()
-                    if isinstance(v, dict) and float(v.get("exp") or 0) > now
+                    if isinstance(v, dict) and isinstance(v.get("client_id"), str)
+                    and v["client_id"] in self._oauth_clients and isinstance(v.get("exp"), (int, float))
+                    and now < v["exp"] < float("inf")
                 }
         except (OSError, ValueError):
             pass
@@ -1614,6 +1699,17 @@ class GameCraftMcpGateway:
         raw = self.config_store.load().get("mcpGateway")
         return raw if isinstance(raw, dict) else {}
 
+    def _expire_oauth_requests(self, *, enabled: bool = True) -> None:
+        # Pending consent and unused codes must not cross a mode change.
+        # Existing paired clients and their persisted tokens remain intact.
+        now = time.time()
+        for ticket, item in list(self._approvals.items()):
+            if item["kind"] == "oauth_pair" and (not enabled or item["createdAt"] + _OAUTH_TICKET_TTL <= now):
+                self._approvals.pop(ticket, None)
+        for code, grant in list(self._oauth_codes.items()):
+            if not enabled or grant["exp"] <= now:
+                self._oauth_codes.pop(code, None)
+
     def _effective_origin(self) -> str:
         t_st = self.tunnel.status()
         if t_st.get("running") and t_st.get("origin"):
@@ -1622,10 +1718,10 @@ class GameCraftMcpGateway:
 
     def _mcp_endpoint_url(self, origin: str = "") -> str:
         base = (origin or self._effective_origin()).rstrip("/")
-        auth_mode = str(self._cfg().get("authMode") or "secret_url")
+        auth_mode = self._cfg().get("authMode", "secret_url")
         if auth_mode == "oauth":
             return f"{base}/mcp"
-        return f"{base}/mcp/{self._secret}"
+        return f"{base}/mcp/{self._secret}" if auth_mode == "secret_url" else ""
 
     def _mask_endpoint_url(self, url: str) -> str:
         raw = str(url or "")
@@ -1638,7 +1734,8 @@ class GameCraftMcpGateway:
     def status(self, *, include_secrets: bool = False) -> dict[str, Any]:
         cfg = self._cfg()
         t_st = self.tunnel.status()
-        auth_mode = str(cfg.get("authMode") or "secret_url")
+        auth_mode = str(cfg.get("authMode", "secret_url"))
+        self._expire_oauth_requests(enabled=auth_mode == "oauth")
         origin = self._effective_origin()
         pending = [
             {
@@ -1652,7 +1749,7 @@ class GameCraftMcpGateway:
             if not v.get("resolved")
         ]
         local_url = self._mcp_endpoint_url(f"http://127.0.0.1:{self._port}")
-        voice_url = f"http://127.0.0.1:{self._port}/mcp-voice/{self._secret}"
+        voice_url = f"http://127.0.0.1:{self._port}/mcp-voice/{self._secret}" if auth_mode == "secret_url" else ""
         public_url = self._mcp_endpoint_url(t_st["origin"]) if t_st.get("running") and t_st.get("origin") else ""
         active_url = self._mcp_endpoint_url(origin)
         if not include_secrets:
@@ -1670,7 +1767,7 @@ class GameCraftMcpGateway:
             "tunnelMode": str(cfg.get("tunnelMode") or "quick"),
             "namedTunnelOrigin": str(cfg.get("namedTunnelOrigin") or ""),
             "hasNamedTunnelToken": bool(str(cfg.get("namedTunnelToken") or "").strip()),
-            "hasSecretUrl": auth_mode != "oauth" and bool(self._secret),
+            "hasSecretUrl": auth_mode == "secret_url" and bool(self._secret),
             "autoWatchDownloads": bool(cfg.get("autoWatchDownloads", True)),
             "localEndpointUrl": local_url,
             "voiceLocalEndpointUrl": voice_url,
@@ -1701,6 +1798,7 @@ class GameCraftMcpGateway:
                 asgi,
                 host="127.0.0.1",
                 port=self._port,
+                proxy_headers=False,
                 log_level="warning",
                 access_log=False,
                 timeout_graceful_shutdown=2,
@@ -1760,6 +1858,7 @@ class GameCraftMcpGateway:
                 fut.set_result(False)
         self._approval_futures.clear()
         self._approvals.clear()
+        self._oauth_codes.clear()
 
         if self._server is not None:
             self._server.should_exit = True
@@ -1779,17 +1878,19 @@ class GameCraftMcpGateway:
         return st
 
     async def resolve_approval(self, req_id: str, approved: bool) -> dict[str, Any]:
+        self._expire_oauth_requests(enabled=self._cfg().get("authMode") == "oauth")
         rec = self._approvals.get(req_id)
-        if not rec:
+        if not rec or rec.get("resolved"):
             raise KeyError(f"Approval request not found: {req_id}")
+        approved = approved is True
         rec["resolved"] = True
-        rec["approved"] = bool(approved)
+        rec["approved"] = approved
         fut = self._approval_futures.pop(req_id, None)
         if fut is not None and not fut.done():
-            fut.set_result(bool(approved))
+            fut.set_result(approved)
         st = self.status()
         await self._emit({"type": "mcp_gateway_status", "gateway": st})
-        return {"ok": True, "id": req_id, "approved": bool(approved), "gateway": st}
+        return {"ok": True, "id": req_id, "approved": approved, "gateway": st}
 
     async def _request_approval(self, kind: str, title: str, detail: str, timeout: float = 120.0) -> bool:
         req_id = f"apr_{uuid.uuid4().hex[:10]}"
@@ -1806,15 +1907,17 @@ class GameCraftMcpGateway:
         }
         self._approvals[req_id] = item
         self._approval_futures[req_id] = fut
-        await self._emit({"type": "mcp_approval_request", "approval": item, "gateway": self.status()})
         try:
+            await self._emit({"type": "mcp_approval_request", "approval": item, "gateway": self.status()})
             return bool(await asyncio.wait_for(fut, timeout=timeout))
         except asyncio.TimeoutError:
             item["resolved"] = True
             item["approved"] = False
-            self._approval_futures.pop(req_id, None)
             await self._emit({"type": "mcp_gateway_status", "gateway": self.status()})
             return False
+        finally:
+            self._approval_futures.pop(req_id, None)
+            self._approvals.pop(req_id, None)
 
     async def _emit(self, payload: dict[str, Any]) -> None:
         if self._broadcast is not None:
@@ -2003,9 +2106,6 @@ class GameCraftMcpGateway:
         async def healthz(request: Request) -> Response:
             return PlainTextResponse("ready\n", headers={"Cache-Control": "no-store"})
 
-        async def options_any(request: Request) -> Response:
-            return Response(status_code=204, headers=self._cors_headers(request))
-
         # --- OAuth 2.1 Discovery & Authorization Endpoints ---
         async def oauth_protected_resource(request: Request) -> Response:
             if request.method == "OPTIONS":
@@ -2035,7 +2135,7 @@ class GameCraftMcpGateway:
                     "response_types_supported": ["code"],
                     "grant_types_supported": ["authorization_code", "refresh_token"],
                     "code_challenge_methods_supported": ["S256"],
-                    "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+                    "token_endpoint_auth_methods_supported": list(_OAUTH_AUTH_METHODS),
                     "scopes_supported": ["mcp"],
                 },
                 headers=self._cors_headers(request),
@@ -2054,18 +2154,21 @@ class GameCraftMcpGateway:
                     {"error": "invalid_redirect_uri", "error_description": "Only official Google OAuth callbacks are permitted."},
                     status_code=400,
                 )
+            method = body.get("token_endpoint_auth_method", "none")
+            if method not in _OAUTH_AUTH_METHODS:
+                return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+            if len(self._oauth_clients) >= _OAUTH_CLIENT_LIMIT:
+                return JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=self._cors_headers(request))
             cid = f"dc_{secrets.token_urlsafe(16)}"
             csec = secrets.token_urlsafe(24)
             rec = {
                 "client_id": cid,
                 "client_secret": csec,
+                "token_endpoint_auth_method": method,
                 "client_name": str(body.get("client_name") or "Gemini Web")[:80],
                 "redirect_uris": r_uris,
                 "created_at": int(time.time()),
             }
-            if len(self._oauth_clients) > 128:
-                oldest = next(iter(self._oauth_clients))
-                self._oauth_clients.pop(oldest, None)
             self._oauth_clients[cid] = rec
             self._save_oauth_state()
             return JSONResponse(
@@ -2077,7 +2180,7 @@ class GameCraftMcpGateway:
                     "redirect_uris": r_uris,
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
-                    "token_endpoint_auth_method": body.get("token_endpoint_auth_method") or "none",
+                    "token_endpoint_auth_method": method,
                 },
                 status_code=201,
                 headers=self._cors_headers(request),
@@ -2085,15 +2188,19 @@ class GameCraftMcpGateway:
 
         async def oauth_authorize(request: Request) -> Response:
             qp = request.query_params
-            cid = str(qp.get("client_id") or "")
-            redirect_uri = str(qp.get("redirect_uri") or "")
-            state = str(qp.get("state") or "")
-            challenge = str(qp.get("code_challenge") or "")
-            ticket = str(qp.get("ticket") or "")
-
-            if ticket and ticket in self._approvals:
-                rec = self._approvals[ticket]
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+            self._expire_oauth_requests()
+            if len(qp.multi_items()) != len(qp):
+                return PlainTextResponse("Invalid request.", status_code=400, headers=headers)
+            if "ticket" in qp:
+                ticket = qp["ticket"]
+                rec = self._approvals.get(ticket)
+                if len(qp) != 1 or not rec or rec["kind"] != "oauth_pair":
+                    return PlainTextResponse("Invalid or expired pairing ticket.", status_code=400, headers=headers)
                 if rec.get("resolved"):
+                    # Consume either decision before issuing a code. Polling a
+                    # pending request has no effect and never creates a new one.
+                    self._approvals.pop(ticket)
                     if rec.get("approved"):
                         code = secrets.token_urlsafe(32)
                         self._oauth_codes[code] = {
@@ -2102,145 +2209,139 @@ class GameCraftMcpGateway:
                             "code_challenge": rec["code_challenge"],
                             "exp": time.time() + 180,
                         }
-                        sep = "&" if "?" in rec["redirect_uri"] else "?"
                         qs = urllib.parse.urlencode({"code": code, "state": rec["state"]})
-                        return RedirectResponse(f"{rec['redirect_uri']}{sep}{qs}", status_code=302)
+                    else:
+                        qs = urllib.parse.urlencode({"error": "access_denied", "state": rec["state"]})
                     sep = "&" if "?" in rec["redirect_uri"] else "?"
-                    qs = urllib.parse.urlencode({"error": "access_denied", "state": rec["state"]})
-                    return RedirectResponse(f"{rec['redirect_uri']}{sep}{qs}", status_code=302)
+                    return RedirectResponse(f"{rec['redirect_uri']}{sep}{qs}", status_code=302, headers=headers)
                 return HTMLResponse(
                     f"<!doctype html><meta charset=utf-8><meta http-equiv='refresh' content='2'>"
                     f"<body style='font-family:system-ui;background:#0e0f12;color:#e5e7eb;display:flex;align-items:center;justify-content:center;height:100vh'>"
                     f"<div style='text-align:center'><h3>等待在「GameCraft」窗口中点击允许配对…</h3><p style='opacity:.7'>批准后将自动跳回 Gemini</p></div></body>",
-                    headers={"Cache-Control": "no-store"},
+                    headers=headers,
                 )
 
-            if cid not in self._oauth_clients or not is_allowed_google_redirect(redirect_uri):
-                return PlainTextResponse("Invalid client_id or redirect_uri.", status_code=400)
+            cid = qp.get("client_id", "")
+            client = self._oauth_clients.get(cid)
+            redirect_uri = qp.get("redirect_uri", "")
+            challenge = qp.get("code_challenge", "")
+            if not client or redirect_uri not in client["redirect_uris"] or not is_allowed_google_redirect(redirect_uri):
+                return PlainTextResponse("Invalid client_id or redirect_uri.", status_code=400, headers=headers)
+            # Legacy Gemini clients omit the method. Only the S256 transform
+            # is ever used, including when the method is implicit.
+            if (
+                qp.get("response_type", "code") != "code"
+                or qp.get("code_challenge_method", "S256") != "S256"
+                or not _S256_CHALLENGE.fullmatch(challenge)
+            ):
+                return PlainTextResponse("Authorization code and S256 PKCE required.", status_code=400, headers=headers)
 
-            req_id = f"oauth_{secrets.token_hex(8)}"
-            loop = asyncio.get_running_loop()
-            self._approval_futures[req_id] = loop.create_future()
+            req_id = f"oauth_{secrets.token_urlsafe(24)}"
             self._approvals[req_id] = {
                 "id": req_id,
                 "kind": "oauth_pair",
-                "title": f"Gemini 网页请求 OAuth 配对 ({self._oauth_clients[cid]['client_name']})",
+                "title": f"Gemini 网页请求 OAuth 配对 ({client.get('client_name') or 'Gemini Web'})",
                 "detail": f"回调地址：{redirect_uri[:120]}",
                 "client_id": cid,
                 "redirect_uri": redirect_uri,
-                "state": state,
+                "state": qp.get("state", ""),
                 "code_challenge": challenge,
                 "createdAt": int(time.time()),
                 "resolved": False,
                 "approved": False,
             }
             await self._emit({"type": "mcp_approval_request", "approval": self._approvals[req_id], "gateway": self.status()})
-            return RedirectResponse(f"/oauth/authorize?ticket={req_id}", status_code=302)
+            return RedirectResponse(f"/oauth/authorize?ticket={req_id}", status_code=302, headers=headers)
 
         async def oauth_token(request: Request) -> Response:
+            headers = self._cors_headers(request)
             if request.method == "OPTIONS":
-                return Response(status_code=204, headers=self._cors_headers(request))
-            ct = (request.headers.get("content-type") or "").lower()
-            if "application/json" in ct:
-                data = await request.json()
-            else:
-                form = await request.form()
-                data = dict(form)
-            # Support client_secret_basic (Authorization: Basic base64(id:secret)) as well as client_secret_post / none
-            auth_h = str(request.headers.get("authorization") or "")
-            if auth_h.lower().startswith("basic ") and not data.get("client_id"):
-                try:
-                    decoded = base64.b64decode(auth_h[6:].strip()).decode("utf-8", errors="ignore")
-                    if ":" in decoded:
-                        cid_b, csec_b = decoded.split(":", 1)
-                        data["client_id"] = cid_b
-                        data["client_secret"] = csec_b
-                except Exception:
-                    pass
-            grant = str(data.get("grant_type") or "")
+                return Response(status_code=204, headers=headers)
+            data = await _oauth_form(request)
+            if data is None:
+                return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+
+            grant = data.get("grant_type")
             if grant == "authorization_code":
-                code = str(data.get("code") or "")
-                verifier = str(data.get("code_verifier") or "")
-                rec = self._oauth_codes.pop(code, None)
-                if not rec or time.time() > float(rec.get("exp") or 0):
-                    return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=self._cors_headers(request))
-                if rec.get("code_challenge") and _pkce_s256(verifier) != rec["code_challenge"]:
-                    return JSONResponse({"error": "invalid_grant", "error_description": "PKCE mismatch"}, status_code=400, headers=self._cors_headers(request))
-                access_tok = secrets.token_urlsafe(32)
+                code = data.get("code")
+                rec = self._oauth_codes.get(code) if isinstance(code, str) else None
+            elif grant == "refresh_token":
+                refresh_tok = data.get("refresh_token")
+                rec = self._oauth_tokens.get(f"rf:{refresh_tok}") if isinstance(refresh_tok, str) else None
+            else:
+                return JSONResponse({"error": "unsupported_grant_type"}, status_code=400, headers=headers)
+
+            if not rec or time.time() >= rec["exp"]:
+                return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=headers)
+            client = self._oauth_clients.get(rec["client_id"])
+            if not client or not _oauth_client_matches(request, data, client):
+                return JSONResponse({"error": "invalid_client"}, status_code=401, headers=headers)
+
+            if grant == "authorization_code":
+                verifier = data.get("code_verifier")
+                # A public client can send just code + verifier. In that case
+                # the approved code fixes both client and callback unambiguously.
+                if (
+                    rec["redirect_uri"] not in client["redirect_uris"]
+                    or data.get("redirect_uri", rec["redirect_uri"]) != rec["redirect_uri"]
+                    or not isinstance(verifier, str)
+                    or not _PKCE_VERIFIER.fullmatch(verifier)
+                    or not hmac.compare_digest(_pkce_s256(verifier), rec["code_challenge"])
+                ):
+                    return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=headers)
+                self._oauth_codes.pop(code)
                 refresh_tok = secrets.token_urlsafe(32)
-                self._oauth_tokens[access_tok] = {"client_id": rec["client_id"], "exp": time.time() + 86400}
                 self._oauth_tokens[f"rf:{refresh_tok}"] = {"client_id": rec["client_id"], "exp": time.time() + 90 * 86400}
-                self._save_oauth_state()
-                return JSONResponse(
-                    {
-                        "access_token": access_tok,
-                        "token_type": "Bearer",
-                        "expires_in": 86400,
-                        "refresh_token": refresh_tok,
-                        "scope": "mcp",
-                    },
-                    headers=self._cors_headers(request),
-                )
-            if grant == "refresh_token":
-                rt = str(data.get("refresh_token") or "")
-                rec = self._oauth_tokens.get(f"rf:{rt}")
-                if not rec or time.time() > float(rec.get("exp") or 0):
-                    return JSONResponse({"error": "invalid_grant"}, status_code=400, headers=self._cors_headers(request))
-                access_tok = secrets.token_urlsafe(32)
-                self._oauth_tokens[access_tok] = {"client_id": rec["client_id"], "exp": time.time() + 86400}
-                self._save_oauth_state()
-                # Google Persistent Linking requires returning the same refresh_token
-                return JSONResponse(
-                    {
-                        "access_token": access_tok,
-                        "token_type": "Bearer",
-                        "expires_in": 86400,
-                        "refresh_token": rt,
-                        "scope": "mcp",
-                    },
-                    headers=self._cors_headers(request),
-                )
-            return JSONResponse({"error": "unsupported_grant_type"}, status_code=400, headers=self._cors_headers(request))
+
+            # Google Persistent Linking needs the original refresh token.
+            access_tok = secrets.token_urlsafe(32)
+            self._oauth_tokens[access_tok] = {"client_id": rec["client_id"], "exp": time.time() + 86400}
+            self._save_oauth_state()
+            return JSONResponse(
+                {
+                    "access_token": access_tok,
+                    "token_type": "Bearer",
+                    "expires_in": 86400,
+                    "refresh_token": refresh_tok,
+                    "scope": "mcp",
+                },
+                headers=headers,
+            )
 
         async def oauth_revoke(request: Request) -> Response:
+            headers = self._cors_headers(request)
             if request.method == "OPTIONS":
-                return Response(status_code=204, headers=self._cors_headers(request))
-            try:
-                form = await request.form()
-                tok = str(form.get("token") or "")
-            except Exception:
-                tok = ""
-            if tok:
-                self._oauth_tokens.pop(tok, None)
-                self._oauth_tokens.pop(f"rf:{tok}", None)
+                return Response(status_code=204, headers=headers)
+            data = await _oauth_form(request)
+            if data is None or not isinstance(data.get("token"), str) or not data["token"]:
+                return JSONResponse({"error": "invalid_request"}, status_code=400, headers=headers)
+            token = data["token"]
+            key = token if token in self._oauth_tokens else f"rf:{token}"
+            rec = self._oauth_tokens.get(key)
+            if rec:
+                client = self._oauth_clients.get(rec["client_id"])
+                if not client or not _oauth_client_matches(request, data, client):
+                    return JSONResponse({"error": "invalid_client"}, status_code=401, headers=headers)
+                self._oauth_tokens.pop(key)
                 self._save_oauth_state()
-            return Response(status_code=200, headers=self._cors_headers(request))
+            return Response(status_code=200, headers=headers)
 
         # --- Streamable HTTP MCP Endpoint ---
         async def mcp_secret_endpoint(request: Request) -> Response:
+            tok = request.path_params["token"]
+            if not tok.isascii() or not hmac.compare_digest(tok, self._secret):
+                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
             if request.method == "OPTIONS":
                 return Response(status_code=204, headers=self._cors_headers(request))
-            tok = str(request.path_params.get("token") or "")
-            if not tok or not hmac.compare_digest(tok, self._secret):
-                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
+            if request.scope["path"].startswith("/mcp-voice/"):
+                return await self._handle_voice_mcp_http(request)
             return await self._handle_mcp_http(request)
-
-        async def mcp_voice_secret_endpoint(request: Request) -> Response:
-            if request.method == "OPTIONS":
-                return Response(status_code=204, headers=self._cors_headers(request))
-            tok = str(request.path_params.get("token") or "")
-            if not tok or not hmac.compare_digest(tok, self._secret):
-                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
-            return await self._handle_voice_mcp_http(request)
 
         async def mcp_oauth_endpoint(request: Request) -> Response:
             if request.method == "OPTIONS":
                 return Response(status_code=204, headers=self._cors_headers(request))
-            auth_mode = str(self._cfg().get("authMode") or "secret_url")
-            if auth_mode != "oauth":
-                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
-            auth_h = str(request.headers.get("authorization") or "")
-            if not auth_h.startswith("Bearer "):
+            auth = request.headers.getlist("authorization")
+            if len(auth) != 1 or not auth[0].lower().startswith("bearer "):
                 origin = self._effective_origin()
                 return JSONResponse(
                     {"error": "unauthorized"},
@@ -2250,9 +2351,9 @@ class GameCraftMcpGateway:
                         "WWW-Authenticate": f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource"',
                     },
                 )
-            btok = auth_h[7:].strip()
-            rec = self._oauth_tokens.get(btok)
-            if not rec or time.time() > float(rec.get("exp") or 0):
+            btok = auth[0][7:].strip()
+            rec = self._oauth_tokens.get(btok) if btok and not btok.startswith("rf:") else None
+            if not rec or rec["client_id"] not in self._oauth_clients or time.time() >= rec["exp"]:
                 origin = self._effective_origin()
                 return JSONResponse(
                     {"error": "invalid_token"},
@@ -2277,37 +2378,52 @@ class GameCraftMcpGateway:
             Route("/oauth/revoke", oauth_revoke, methods=["POST", "OPTIONS"]),
             Route("/mcp", mcp_oauth_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
             Route("/mcp/{token}", mcp_secret_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
-            Route("/mcp-voice/{token}", mcp_voice_secret_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
+            Route("/mcp-voice/{token}", mcp_secret_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
         ]
         from starlette.middleware.base import BaseHTTPMiddleware
 
         gw_ref = self
 
-        class _TraceMiddleware(BaseHTTPMiddleware):
+        class _GatewayMiddleware(BaseHTTPMiddleware):
             async def dispatch(self, request: Request, call_next):
-                resp = await call_next(request)
-                p = request.url.path
-                if p != "/healthz":
-                    if p.startswith("/mcp-voice/"):
-                        redacted = "/mcp-voice/***"
-                    elif p.startswith("/mcp/"):
-                        redacted = "/mcp/***"
-                    else:
-                        redacted = p
-                    gw_ref._recent_http.append(
-                        {
-                            "method": request.method,
-                            "path": redacted,
-                            "status": resp.status_code,
-                            "at": int(time.time()),
-                        }
-                    )
-                    if len(gw_ref._recent_http) > 40:
-                        gw_ref._recent_http = gw_ref._recent_http[-40:]
+                path = request.scope["path"]
+                if path == "/healthz":
+                    return await call_next(request)
+                mode = gw_ref._cfg().get("authMode", "secret_url")
+                if path.startswith("/mcp-voice/"):
+                    redacted = "/mcp-voice/***"
+                    allowed = mode == "secret_url" and _is_direct_loopback(request)
+                elif path.startswith("/mcp/"):
+                    redacted = "/mcp/***"
+                    allowed = mode == "secret_url"
+                    # Unlike voice, the regular secret URL is advertised on
+                    # the user's active tunnel, but only in secret_url mode.
+                    if allowed and _is_forwarded(request):
+                        origin = gw_ref._effective_origin()
+                        hosts = request.headers.getlist("host")
+                        allowed = len(hosts) == 1 and origin.lower() == "https://" + hosts[0].lower()
+                else:
+                    redacted = path
+                    allowed = mode == "oauth"
+
+                if allowed:
+                    resp = await call_next(request)
+                else:
+                    resp = PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
+                gw_ref._recent_http.append(
+                    {
+                        "method": request.method,
+                        "path": redacted,
+                        "status": resp.status_code,
+                        "at": int(time.time()),
+                    }
+                )
+                if len(gw_ref._recent_http) > 40:
+                    gw_ref._recent_http = gw_ref._recent_http[-40:]
                 return resp
 
         app = Starlette(routes=routes)
-        app.add_middleware(_TraceMiddleware)
+        app.add_middleware(_GatewayMiddleware)
         return app
 
     async def _handle_mcp_http(self, request: Request) -> Response:
@@ -2545,7 +2661,7 @@ class GameCraftMcpGateway:
             wb_action = str(wb_args.get("action") or "").strip().lower()
             if wb_action in _WB_READONLY_ACTIONS:
                 needs_confirm = False
-        if perm_mode == "confirm_write" and needs_confirm:
+        if perm_mode != "auto" and needs_confirm:
             detail_preview = json.dumps(args, ensure_ascii=False)[:220]
             ok_approve = await self._request_approval(
                 "tool_write",
@@ -2916,7 +3032,7 @@ class GameCraftMcpGateway:
         # Reflow meaningful actions (mutating, captures, sync_progress, playtest, 3D builds) into unified timeline!
         if tool_name != "gamecraft_get_session_brief" and (
             tool_name in _MUTATING_MCP_TOOLS
-            or tool_name in ("gamecraft_sync_progress", "gamecraft_studio_capture", "gamecraft_studio_capture_multi_angle", "gamecraft_studio_isolate_inspect", "gamecraft_playtest_verify")
+            or tool_name in ("gamecraft_sync_progress", "gamecraft_studio_capture", "gamecraft_studio_capture_multi_angle", "gamecraft_studio_isolate_inspect")
             or bool(created_snap_id)
         ):
             self._schedule_reflow(rec)
