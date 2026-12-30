@@ -12,7 +12,7 @@ import {
   Sparkles,
   Wrench,
 } from "lucide-react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import "./Stage3Panels.css";
 
 export type MinigamePlatform = "mini_wx" | "mini_tt";
@@ -142,9 +142,8 @@ export const MinigamePreflightPanel: React.FC<Props> = ({
     setLoading(true);
     setErrorMsg("");
     try {
-      const res = await fetch(
-        `/api/stage3/minigame/audit?project_id=${encodeURIComponent(projectId)}&platform=${encodeURIComponent(targetPlatform)}`,
-        { headers: getAuthHeaders() }
+      const res = await apiFetch(
+        `/api/stage3/minigame/audit?project_id=${encodeURIComponent(projectId)}&platform=${encodeURIComponent(targetPlatform)}`
       );
       let data: MinigameAuditResponse | null = null;
       try {
@@ -185,9 +184,9 @@ export const MinigamePreflightPanel: React.FC<Props> = ({
     setErrorMsg("");
     setExportBlockers([]);
     try {
-      const res = await fetch("/api/stage3/minigame/export", {
+      const res = await apiFetch("/api/stage3/minigame/export", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ project_id: projectId, platform }),
       });
       let data: any = null;

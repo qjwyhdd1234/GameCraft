@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 
 import { Cpu, History, GitPullRequest, GitFork, GitMerge, Palette, Undo2, RefreshCw, X } from "lucide-react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 
 interface EvoLogRecord {
   snapshot_id: string;
@@ -101,10 +101,9 @@ const statusNames: Record<string,string> = {
   recovery_failed:"恢复未完成", partial_rollback:"部分撤回", failed:"失败", running:"执行中", cancelled:"已取消",
 };
 async function read(url: string, body?: object, method = body ? "POST" : "GET") {
-  const response = await fetch(url, {
+  const response = await apiFetch(url, {
     method,
-    headers: getAuthHeaders(body ? { "Content-Type": "application/json" } : undefined),
-    ...(body ? { body: JSON.stringify(body) } : {}),
+    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
   const data = await response.json();
   if (!response.ok || data.ok === false) throw Error(data.error || data.detail || data.reason || data.stage || "操作未完成");

@@ -4,7 +4,7 @@
 
 <p align="center">一个为热爱游戏的人而打造的 AI 游戏创作助手。</p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.15"><img src="https://img.shields.io/badge/Version-v0.10.15-blue.svg" alt="Version: v0.10.15" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>下载 GameCraft</strong></a> · <a href="#features">核心功能</a> · <a href="#start">快速开始</a> · <a href="#future">未来展望</a> · <a href="#source">开发指南</a> · <a href="README.en.md">English</a></p>
 
@@ -46,7 +46,7 @@ GameCraft 是一款运行在本地桌面端的 AI 游戏开发助手，将自然
 
 你可以把复杂的技术工作交给 Agent，也可以随时接手，亲自调整自己在意的细节。
 
-目前主要支持 **Roblox Studio**。项目仍处于早期开发阶段，建议先在测试项目或工程副本里体验。
+当前主要支持 **Roblox Studio**（实时联动），并已接入 **Web（HTML5 / Three.js）**、**微信 / 抖音小游戏**（含 4MB 首包体积检查）与 **Godot 4**（一等工程创建、`.tscn` 结构化编辑与安全撤销）。项目仍处于早期开发阶段（当前基线 **`v0.10.15`**），建议先在测试项目或工程副本里体验。
 
 <a id="features"></a>
 ## 核心功能
@@ -60,12 +60,12 @@ GameCraft 将游戏引擎的实时画面带入创作工作台。你可以定格�
 - **实时视口**　查看 Studio 窗口，用 MobileSAM 辅助选取物件轮廓，结合 3D 射线和对象路径核对目标。
 - **设计画布**　把参考图片和场景快照放在一起，标出希望保留的构图、光线或材质，再把意见交给 Agent。
 
-### 02 · 用最自然的方式交流
+### 02 · 用最自然的方式交流（J.A.R.V.I.S. 全息语音）
 
 想到什么，就说出来。你可以随时补充要求、打断对话、修改方向。顶部灵动岛提供快捷控制，让你在专注于游戏画面时也能快速调用助手。
 
-- **实时语音**　按键说话或开启免开关模式。融合模式支持本地语音检测、识别和声纹匹配。Gemini Live 可选发送视口关键帧。
-- **方案讨论**　支持的语音任务可以展示多张方案卡。先比较不同想法，再选一个方向细调。切回文字对话可以查看计划、工具调用和文件变化。
+- **J.A.R.V.I.S. 3D 全息语音**　内置 7 层 Three.js + GLSL 橙金色 3D 全息投影球体、沉稳全息管家男声（Web Audio DSP 声学滤镜 + 5 档音色试听）与「贾维」本地双通唤醒词。按键说话或开启免开关模式，融合模式支持本地语音检测、识别和声纹匹配，Gemini Live 可选发送视口关键帧。
+- **方案讨论与原生提问**　支持的语音任务可以展示多张方案卡。文字对话内置 `QuestionCard` / `user.ask` 创意选项卡，并支持查看语义时间线、文件 `+N -M` Diff 徽章和实时命令输出。
 
 <a id="workbench"></a>
 ### 03 · 一座属于你的创作工作台
@@ -94,11 +94,13 @@ GameCraft 将游戏引擎的实时画面带入创作工作台。你可以定格�
 | 集成 | 用途 |
 | --- | --- |
 | **Roblox Studio** | 实时场景操作、对象读取、脚本开发、空间检测与试玩 |
+| **Web（HTML5 / Three.js）** | 网页端可玩项目构建、实时预览与资源打包 |
+| **微信 / 抖音小游戏** | 小游戏工程适配、4MB 首包体积检查与导出辅助 |
+| **Godot 4** | 一等工程创建、`.tscn` 结构化 CAS 编辑、静态断链体检、读回与撤销 |
 | **Blender** | 外部建模、模型处理与资产制作 |
 | **Sculta（原 Forma）** | 外部模型生成与资产工作流 |
 | **Roblox Creator Store** | 通过 Studio 提供的工具搜索创作者商店或库存，插入有权使用的素材 |
 | **Roblox Open Cloud** | 云端资产上传、内容去重与处理结果查询 |
-| **Godot 4** | 实验性的 `.tscn` 场景文件操作，支持部分 Node3D 的移动、读回和撤销 |
 
 Blender 和 Sculta 需要单独安装。上传 GLB 模型前，GameCraft 可以检查文件结构、三角形数量和场景尺寸。Open Cloud 返回操作 ID 后，本地等待超时可以继续查询处理进度。传输中断时可能需要重新上传。
 
@@ -135,14 +137,14 @@ GameCraft Agent 可以读取项目、编写代码、调用工具、操作连接�
 
 ### 一个拥有游戏开发经验的助手
 
-[经验库](knowledge)覆盖七大创作领域，共有 **51 篇专项经验**。例如，处理「玩家总在岔路走错」时，可以查阅[动线与引导](knowledge/level_design/spatial_flow_guiding_pacing.md)。
+[经验库](knowledge)覆盖七大创作领域，共有 **52 篇专项经验**（另含 2D 美术与根目录综合经验指南）。例如，处理「玩家总在岔路走错」时，可以查阅[动线与引导](knowledge/level_design/spatial_flow_guiding_pacing.md)。
 
 | 创作领域 | 专项经验 | 创作领域 | 专项经验 |
 | --- | ---: | --- | ---: |
 | [3D 建模与资产制作](knowledge/modeling) | 12 | [地图与关卡设计](knowledge/level_design) | 9 |
 | [玩法与游戏系统](knowledge/gameplay) | 6 | [光照与环境氛围](knowledge/lighting_atmosphere) | 6 |
 | [动画与视觉特效](knowledge/animation_vfx) | 6 | [UI 与交互设计](knowledge/ui_hud) | 6 |
-| [音频与声音设计](knowledge/audio) | 6 | **合计** | **51** |
+| [音频与声音设计](knowledge/audio) | 7 | **合计** | **52** |
 
 主对话的[专项选择器](backend/gas/agent/domain_workflows.py)每轮最多选择 3 篇，减少无关内容对上下文和模型额度的占用。
 
@@ -150,7 +152,7 @@ GameCraft Agent 可以读取项目、编写代码、调用工具、操作连接�
 
 GameCraft 的 [S1–S5+ 模型能力分级](backend/gas/agent/model_strength.py)参考代码、视觉理解、空间推理和工具使用能力。需要更多帮助的模型可以获得分步指导。能力较强的模型可以精简重复说明，保留目标、约束和验收条件。
 
-[运行策略](backend/gas/agent/runtime_policy.py)支持折叠长输出、短时复用只读查询、遇到限流后退避，以及限制任务步数和 Token 用量。
+[运行策略](backend/gas/agent/runtime_policy.py)支持折叠长输出、短时复用只读查询、遇到限流后退避、限制任务步数和 Token 用量，并结合 `RunStreamHub` 抗断线流式重连续播、沙盒命令实时 `exec_output` 推送、`project.patch` 行号锚定 CAS 编辑与只读并发池 `ReadOnlyWorkerPool`。
 
 <a id="evolution"></a>
 ### 一个能够积累经验、持续改善的 Agent
@@ -188,7 +190,7 @@ GameCraft 正在持续完善目标对象与项目身份核对、创意约束检�
 
 ### 本地数据与外部服务
 
-桌面端在本机运行。默认数据目录为 Windows 的 `%LOCALAPPDATA%\GameCraft` 或 macOS 的 `~/Library/Application Support/GameCraft`。已有安装会沿用原数据目录，保留配置、会话、日志和快照。
+桌面端在本机运行，默认绑定 `127.0.0.1` 并启用本地高熵令牌鉴权与 `Host`/`Origin` 边界校验。桌面端自动更新器采用 **fail-closed SHA-256 校验**（缺失或不一致时拒绝安装），一键诊断 ZIP 导出会自动脱敏密钥与令牌。默认数据目录为 Windows 的 `%LOCALAPPDATA%\GameCraft` 或 macOS 的 `~/Library/Application Support/GameCraft`。已有安装会沿用原数据目录，保留配置、会话、日志和快照。
 
 所选 CLI、模型 API、实时语音或云端资产服务可能接收提示词、项目片段、画面、音频或上传的文件。使用私有项目时先检查服务和授权设置。分享日志前移除密钥、令牌、个人路径与未公开素材。
 

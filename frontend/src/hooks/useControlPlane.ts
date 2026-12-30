@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { getAuthHeaders, withWsAuthToken } from "../api";
+import { apiFetch, withWsAuthToken } from "../api";
 
 export interface ControlCommand {
   commandId: string;
@@ -34,9 +34,8 @@ interface UseControlPlaneOptions {
 
 async function syncEvolutionOverlayCss() {
   try {
-    const res = await fetch(`/api/evolution/overlays/combined.css?t=${Date.now()}`, {
+    const res = await apiFetch(`/api/evolution/overlays/combined.css?t=${Date.now()}`, {
       cache: "no-store",
-      headers: getAuthHeaders(),
     });
     if (!res.ok) return;
     const css = await res.text();
@@ -64,9 +63,9 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
   useEffect(() => {
     syncEvolutionOverlayCss();
     const timer = window.setTimeout(() => {
-      fetch("/api/control/heartbeat", {
+      apiFetch("/api/control/heartbeat", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           snapshotId: document.querySelector<HTMLMetaElement>('meta[name="gamecraft-snapshot"]')?.content,
           clientInfo: { userAgent: navigator.userAgent.slice(0, 120), href: window.location.pathname },
@@ -158,7 +157,7 @@ export function useControlPlane({ uiState, onCommand, onRecoveryNotice }: UseCon
 
   const dismissRecoveryReport = async () => {
     setRecoveryReport(null);
-    await fetch("/api/evolution/recovery/ack", { method: "POST", headers: getAuthHeaders() }).catch(() => {});
+    await apiFetch("/api/evolution/recovery/ack", { method: "POST" }).catch(() => {});
   };
 
   return { connected, recoveryReport, dismissRecoveryReport };

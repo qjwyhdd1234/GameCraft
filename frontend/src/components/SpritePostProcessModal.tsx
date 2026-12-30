@@ -7,7 +7,7 @@ import {
   Scissors,
   X,
 } from "lucide-react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import "./Stage3Panels.css";
 
 export type SpriteAnchor = "bottom_center" | "center" | "top_left";
@@ -95,9 +95,9 @@ export const SpritePostProcessModal: React.FC<Props> = ({
     setSubmitting(true);
     setErrorMsg("");
     try {
-      const res = await fetch("/api/stage2/sprite/process-external", {
+      const res = await apiFetch("/api/stage2/sprite/process-external", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
       let data: SpriteProcessExternalResponse | null = null;

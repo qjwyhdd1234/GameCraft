@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Box, Sparkles } from "lucide-react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import type { CanvasCreation } from "../types";
 
 type EffectFrame = { timeSec: number; activeLayers: string[] };
@@ -16,8 +16,8 @@ function DraftCover({ projectId, entry }: { projectId: string; entry: CanvasCrea
     const load = async () => {
       try {
         const params = new URLSearchParams({ project_id: projectId, version_id: entry.version });
-        const res = await fetch("/api/workbench/assets/" + encodeURIComponent(entry.id) + "/canvas-geometry?" + params,
-          { headers: getAuthHeaders(), signal });
+        const res = await apiFetch("/api/workbench/assets/" + encodeURIComponent(entry.id) + "/canvas-geometry?" + params,
+          { signal });
         if (res.status !== 200 || signal.aborted) return;
         const snapshot = await res.json();
         if (signal.aborted || snapshot.projectId !== projectId || snapshot.draftId !== entry.id ||
@@ -55,9 +55,7 @@ export function CreationCard({ projectId, entry, pos, onOpenDraft }: {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/workbench/vfx/" + encodeURIComponent(entry.id) + "/timeline/preview?sample_count=24", {
-        headers: getAuthHeaders(),
-      });
+      const response = await apiFetch("/api/workbench/vfx/" + encodeURIComponent(entry.id) + "/timeline/preview?sample_count=24");
       if (!response.ok) throw Error();
       const data = await response.json();
       if (!data.ok || data.vfxId !== entry.id || data.versionId !== entry.version ||

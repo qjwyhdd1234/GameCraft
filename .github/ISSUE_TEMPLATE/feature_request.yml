@@ -23,8 +23,9 @@ body:
       label: 所属模块 / Area
       options:
         - 实时 3D 视口 / MobileSAM 空间锚定
-        - 实时语音 / 灵动岛
+        - J.A.R.V.I.S. 语音 / 灵动岛
         - Roblox Studio / Open Cloud
-        - Blender / Forma 3D 管线
-        - 多模型 / MCP 网关
+        - Godot 4 / Web / 微信·抖音小游戏
+        - Blender / Sculta（原 Forma）3D 管线
+        - Agent Core / 多模型 / MCP 网关
         - 打包 / 自动更新 / 文档

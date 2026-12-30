@@ -1,4 +1,4 @@
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Crosshair, RefreshCw, Search, Undo2, UserRound, Trash2 } from "lucide-react";
 
@@ -87,8 +87,8 @@ export function EntityInspector({ project, pick, connected, onTarget, onDraftCha
     const gen = ++generation.current;
     setBusy(op); setError(""); setNote("");
     try {
-      const res = await fetch("/api/workbench/entities", { method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+      const res = await apiFetch("/api/workbench/entities", { method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ op, token: snap?.token, ...extra }) });
       const data = await res.json();
       if (gen !== generation.current) return;

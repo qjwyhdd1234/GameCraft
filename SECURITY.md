@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest `0.x` release line (currently **`v0.10.3`**) receives security fixes.
+Only the latest `0.x` release line (currently **`v0.10.15`**) receives security fixes.
 
 ## Reporting a Vulnerability
 
@@ -18,5 +18,6 @@ Include:
 ## Security Boundaries
 
 - **Never commit secrets**: API keys, GitHub PATs, and OAuth tokens are stored exclusively in local app-data directories (`%LOCALAPPDATA%\GameCraft\` on Windows, `~/Library/Application Support/GameCraft/` on macOS).
-- Local MCP endpoints bind to `127.0.0.1` by default and require high-entropy secret tokens.
-- High-risk Roblox Open Cloud actions (`DELETE`, publish, monetization writes) require explicit confirmation.
+- **Default local token auth**: Local FastAPI and MCP endpoints bind to `127.0.0.1` by default, enforce loopback `Host` / `Origin` checks, and require high-entropy local auth tokens.
+- **Fail-closed SHA-256 updater**: The desktop updater verifies downloaded release packages against `SHA256SUMS.txt` / `build-manifest.json` and fails closed when a checksum is missing or mismatched.
+- **High-risk action confirmation & redaction**: High-risk Roblox Open Cloud actions (`DELETE`, publish, monetization writes) require explicit confirmation, and exported diagnostic ZIP bundles automatically redact secrets and tokens.

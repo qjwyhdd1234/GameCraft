@@ -4,7 +4,7 @@ import { Boxes, ChevronDown, Keyboard, Layers, Map as MapIcon, PanelLeft, Play, 
 import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { RenderStage3D, partBounds, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
 import type { DraftOpenResult, ToonMaterialProfile, TurnDeliverable } from "../types";
-import { api, getAuthHeaders } from "../api";
+import { api, apiFetch, getAuthHeaders } from "../api";
 import {
   STAGE_TABS,
   viewActions,
@@ -360,9 +360,9 @@ function computePartsDimensions(parts: StagePart[], scale: [number, number, numb
 }
 
 async function apiJson(url: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(url, {
+  const res = await apiFetch(url, {
     ...init,
-    headers: getAuthHeaders({ "Content-Type": "application/json", ...((init?.headers as Record<string, string>) || {}) }),
+    headers: { "Content-Type": "application/json", ...((init?.headers as Record<string, string>) || {}) },
   });
   const data = await res.json();
   if (!res.ok) throw Error(data.detail || data.error || "请求失败");

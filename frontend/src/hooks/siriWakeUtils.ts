@@ -1,4 +1,4 @@
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import { concatInt16 } from "./onboardingMic";
 
 export type WakePresetId = "jarvi" | "steve" | "gamecraft";
@@ -264,9 +264,8 @@ export async function createStandbyListener(opts: {
       report("唤醒检测超时");
     }, 12000);
     try {
-      const response = await fetch("/api/voice-live/wake-probe", {
+      const response = await apiFetch("/api/voice-live/wake-probe", {
         method: "POST",
-        headers: getAuthHeaders(),
         body: pcm.buffer as ArrayBuffer,
         signal: controller.signal,
       });

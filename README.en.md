@@ -4,13 +4,13 @@
 
 <p align="center">An AI game development assistant for anyone who’s ever said, “You know what would make this game even better?”</p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.15"><img src="https://img.shields.io/badge/Version-v0.10.15-blue.svg" alt="Version: v0.10.15" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>Download GameCraft</strong></a> · <a href="#features">Features</a> · <a href="#start">Quick start</a> · <a href="#future">Roadmap</a> · <a href="#source">Build from source</a> · <a href="README.md">简体中文</a></p>
 
 **GameCraft is a desktop app for making games with an AI agent.** Point at something in a live view of Roblox Studio, talk through a change, or take the mouse and fine-tune it yourself. Start with an idea or pick up a project you’ve been working on for months.
 
-**Roblox Studio is the primary integration today.** GameCraft is in early development. Try it on a copy of your project first.
+**Roblox Studio is the primary real-time integration today**, alongside **Web (HTML5 / Three.js)**, **WeChat / Douyin Mini Game** (with 4MB initial-package checks), and **Godot 4** (first-class project creation, structured `.tscn` CAS editing, and undo). GameCraft is in early development (current baseline **`v0.10.15`**). Try it on a copy of your project first.
 
 ## For everyone who grew up playing games
 
@@ -49,11 +49,11 @@ Freeze the live Studio view, click the tree, and check its outline and object pa
 
 On the **design canvas**, put a reference image next to a scene capture. Mark the lighting, framing, or texture you’d like to keep and send those notes to the agent.
 
-### 02 · Talk it through while you work
+### 02 · Talk it through while you work (J.A.R.V.I.S. Holographic Voice)
 
-Open the voice controls at the top of the window. Use push-to-talk or go hands-free. Interrupt a reply when you change your mind, then switch to chat to review tool calls and file changes.
+Open the voice controls at the top of the window. Use push-to-talk or go hands-free. Interrupt a reply when you change your mind, then switch to chat to review the semantic timeline, tool calls, `+N -M` file diffs, and live command output.
 
-Hybrid voice mode supports local speech detection, recognition, and speaker verification. Gemini Live supports real-time conversation with optional frames from the viewport. Some voice tasks let you compare several proposals before picking a direction.
+A 7-layer Three.js + GLSL **J.A.R.V.I.S. 3D holographic voice orb** pairs with a calm butler voice (Web Audio DSP + 5 preview presets) and dual-pass local wake word detection. Hybrid voice mode supports local speech detection, recognition, and speaker verification, and Gemini Live supports real-time conversation with optional viewport frames. Some voice tasks let you compare several proposals before picking a direction.
 
 <a id="workbench"></a>
 ### 03 · Plant a forest, then get one tree just right
@@ -78,10 +78,12 @@ Use the workbench’s 3D stage to compare drafts. Head back to Studio to check c
 | Integration | What works today |
 | --- | --- |
 | **Roblox Studio** | Inspect and edit scenes, work on scripts, run spatial checks, and playtest through a local Studio MCP connection. |
+| **Web (HTML5 / Three.js)** | Build, preview, and package playable web games directly inside the workspace. |
+| **WeChat / Douyin Mini Game** | Mini-game project adapters with 4MB initial-package size checks and export guidance. |
+| **Godot 4** | First-class project creation, structured `.tscn` CAS editing, static link checks, readback, and undo. |
 | **Blender and Sculta** | Use separately installed modeling tools to create and process assets. Sculta was formerly called Forma. |
 | **Roblox Creator Store** | Use Studio tools to search the store or your inventory and insert assets you have permission to use. |
 | **Roblox Open Cloud** | Upload assets, check for duplicates, and track processing jobs. |
-| **Godot 4** | Experimental file-based editing for a subset of Node3D objects in `.tscn` scenes, including move, readback, and undo. |
 
 Before a GLB upload, GameCraft checks the file structure, triangle count, and scene dimensions. Once Open Cloud returns an operation ID, you can check the same job again after a timeout. A connection drop during the upload itself may require another upload.
 
@@ -104,15 +106,15 @@ That’s the kind of question we want GameCraft to help you answer.
 
 ### Game development know-how, when you need it
 
-The [knowledge library](knowledge) contains **51 focused guides across seven disciplines**. The [chat workflow](backend/gas/agent/domain_workflows.py) selects up to three per turn. If players keep taking the wrong turn, for instance, the agent can draw on [level flow and wayfinding](knowledge/level_design/spatial_flow_guiding_pacing.md).
+The [knowledge library](knowledge) contains **52 focused guides across seven disciplines** (plus 2D art and top-level experience guides). The [chat workflow](backend/gas/agent/domain_workflows.py) selects up to three per turn. If players keep taking the wrong turn, for instance, the agent can draw on [level flow and wayfinding](knowledge/level_design/spatial_flow_guiding_pacing.md).
 
-[3D modeling (12)](knowledge/modeling) · [Level design (9)](knowledge/level_design) · [Gameplay (6)](knowledge/gameplay) · [Lighting and atmosphere (6)](knowledge/lighting_atmosphere) · [Animation and VFX (6)](knowledge/animation_vfx) · [UI and HUD (6)](knowledge/ui_hud) · [Audio (6)](knowledge/audio)
+[3D modeling (12)](knowledge/modeling) · [Level design (9)](knowledge/level_design) · [Gameplay (6)](knowledge/gameplay) · [Lighting and atmosphere (6)](knowledge/lighting_atmosphere) · [Animation and VFX (6)](knowledge/animation_vfx) · [UI and HUD (6)](knowledge/ui_hud) · [Audio (7)](knowledge/audio)
 
 ### Guidance that fits the model
 
 GameCraft’s [S1–S5+ capability tiers](backend/gas/agent/model_strength.py) account for coding, visual understanding, spatial reasoning, and tool use. Models that benefit from step-by-step guidance get more detail. Stronger models can skip repeated instructions while keeping the goal, constraints, and acceptance criteria.
 
-The [runtime policy](backend/gas/agent/runtime_policy.py) can condense long tool outputs, briefly reuse read-only queries, back off after rate limits, and cap steps and token use.
+The [runtime policy](backend/gas/agent/runtime_policy.py) can condense long tool outputs, briefly reuse read-only queries, back off after rate limits, and cap steps and token use. Core runtime reliability is backed by reconnectable streaming (`RunStreamHub` + WebSocket `attach`), live sandbox `exec_output` streaming, line-anchored CAS `project.patch` editing, and `ReadOnlyWorkerPool` concurrency.
 
 <a id="evolution"></a>
 ### What GameCraft can learn and change
@@ -144,7 +146,7 @@ Creative misunderstandings happen. You should be able to see what changed and de
 
 GameCraft supports local CLIs and the OpenAI Chat Completions, Responses, Anthropic, and Gemini protocols. Tool use, vision, and voice support vary by provider.
 
-The desktop app runs locally. Settings, sessions, logs, and snapshots can live in `%LOCALAPPDATA%\GameCraft` on Windows or `~/Library/Application Support/GameCraft` on macOS. Existing installations keep their original data directory.
+The desktop app runs locally on `127.0.0.1` with default high-entropy local token authentication and loopback `Host`/`Origin` enforcement. The auto-updater performs **fail-closed SHA-256 verification** (rejecting missing or mismatched digests), and diagnostic ZIP exports automatically redact secrets and tokens. Settings, sessions, logs, and snapshots can live in `%LOCALAPPDATA%\GameCraft` on Windows or `~/Library/Application Support/GameCraft` on macOS. Existing installations keep their original data directory.
 
 Depending on your setup, external services may receive prompts, project excerpts, images, audio, or uploaded files. Review your provider settings before using private projects. Remove secrets, personal paths, and unpublished assets from logs before sharing them.
 

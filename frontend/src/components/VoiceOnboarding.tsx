@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getAuthHeaders } from "../api";
+import { apiFetch } from "../api";
 import { useDialogFocusTrap } from "../hooks/useDialogFocusTrap";
 import {
   AudioWaveform,
@@ -169,9 +169,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
     setSelectedVoice(nextVoice);
     selectedVoiceRef.current = nextVoice;
     try {
-      await fetch("/api/voice-live/config", {
+      await apiFetch("/api/voice-live/config", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ttsVoice: nextVoice }),
       });
     } catch {}
@@ -194,9 +194,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
       ? [name, `嘿${name}`, `你好${name}`]
       : WAKE_WORD_PRESETS[preset].words;
     try {
-      const saved = await fetch("/api/voice-live/config", {
+      const saved = await apiFetch("/api/voice-live/config", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           wakePreset: preset,
           wakeWords: words,
@@ -239,9 +239,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
   const handleAuthorize = useCallback(async () => {
     setAuthorizing(true);
     try {
-      const resp = await fetch("/api/fleet/authorize", {
+      const resp = await apiFetch("/api/fleet/authorize", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ authorized: true, policy, allowedExecutors: selectedIds }),
       });
       const res = await resp.json().catch(() => ({}));
@@ -267,7 +267,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
     let kicked = false;
     const poll = async () => {
       try {
-        const resp = await fetch("/api/voice-live/status", { headers: getAuthHeaders() });
+        const resp = await apiFetch("/api/voice-live/status");
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const st = await resp.json();
         if (!alive) return;
@@ -290,7 +290,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
         setDlError(m.downloadError || "");
         if (!m.downloading && !m.downloadError && !kicked) {
           kicked = true;
-          await fetch("/api/voice-live/models/download", { method: "POST", headers: getAuthHeaders() });
+          await apiFetch("/api/voice-live/models/download", { method: "POST" });
         }
       } catch {
         if (alive) {
@@ -331,7 +331,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
     let alive = true;
     const checkExt = async () => {
       try {
-        const resp = await fetch("/api/voice-live/status", { headers: getAuthHeaders() });
+        const resp = await apiFetch("/api/voice-live/status");
         if (!resp.ok) return;
         const st = await resp.json();
         if (!alive) return;
@@ -359,7 +359,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
   // Auto-scan local fleet when reaching fleet_auth
   useEffect(() => {
     if (phase !== "fleet_auth") return;
-    fetch("/api/fleet/discover?force=true", { headers: getAuthHeaders() })
+    apiFetch("/api/fleet/discover?force=true")
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d: FleetDiscovery) => {
         setFleet(d);
@@ -374,7 +374,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
     if (phase !== "fleet_auth") return;
     const iv = window.setInterval(async () => {
       try {
-        const resp = await fetch("/api/fleet/discover?force=false", { headers: getAuthHeaders() });
+        const resp = await apiFetch("/api/fleet/discover?force=false");
         if (!resp.ok) return;
         const d: FleetDiscovery = await resp.json();
         if (d?.authorization?.authorized) {
@@ -422,9 +422,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
       fleet_auth: `本机已探测到 ${availCnt} 个可用执行工具。若您同意，我可在安全快照保护下协助自进化升级，说「同意」即可授权。`,
       ready: "全部就绪。随时可以开始创作您的游戏，告诉我「进入工作台」即可关闭引导。",
     };
-    void fetch("/api/voice-agent/onboarding-state", {
+    void apiFetch("/api/voice-agent/onboarding-state", {
       method: "POST",
-      headers: getAuthHeaders({ "Content-Type": "application/json" }),
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         active: true,
         step: phase,
@@ -438,9 +438,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
   }, [phase, extTakeover, fleet]);
 
   useEffect(() => () => {
-    void fetch("/api/voice-agent/onboarding-state", {
+    void apiFetch("/api/voice-agent/onboarding-state", {
       method: "POST",
-      headers: getAuthHeaders({ "Content-Type": "application/json" }),
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ active: false }),
     }).catch(() => {});
   }, []);
@@ -463,9 +463,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
     setResolving(true);
     try {
       const qs = new URLSearchParams({ phase: p, expected_name: displayNameRef.current });
-      const res = await fetch(`/api/voice-live/onboarding-listen?${qs.toString()}`, {
+      const res = await apiFetch(`/api/voice-live/onboarding-listen?${qs.toString()}`, {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/octet-stream" }),
+        headers: { "Content-Type": "application/octet-stream" },
         body: new Blob([pcm.buffer as ArrayBuffer]),
       }).then((r) => r.json());
       if (phaseRef.current !== p || !micRef.current) return;
@@ -512,9 +512,9 @@ export const VoiceOnboarding: React.FC<Props> = ({
         } else {
           setHintMsg("正在生成专属声纹特征…");
           const merged = concatInt16(enrollClipsRef.current);
-          const er = await fetch("/api/voice-live/voiceprint/enroll", {
+          const er = await apiFetch("/api/voice-live/voiceprint/enroll", {
             method: "POST",
-            headers: getAuthHeaders({ "Content-Type": "application/octet-stream" }),
+            headers: { "Content-Type": "application/octet-stream" },
             body: new Blob([merged.buffer as ArrayBuffer]),
           }).then((r) => r.json());
           if (phaseRef.current !== p || !micRef.current) return;
@@ -844,7 +844,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
                 <div className="mc-onb-err">
                   模型下载失败：{dlError}
                   <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
-                    <button type="button" className="mc-onb-btn" onClick={() => { setDlError(""); void fetch("/api/voice-live/models/download", { method: "POST", headers: getAuthHeaders() }); }}>
+                    <button type="button" className="mc-onb-btn" onClick={() => { setDlError(""); void apiFetch("/api/voice-live/models/download", { method: "POST" }); }}>
                       重试下载
                     </button>
                     <button type="button" className="mc-onb-btn" onClick={() => { firstPromptPendingRef.current = true; setPhase("prelude"); }}>
@@ -1099,7 +1099,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
           <div className="mc-onb-err">
             {micError}
             <div style={{ marginTop: 6 }}>
-              <button type="button" className="mc-onb-btn compact" onClick={() => void fetch("/api/system/open-mic-settings", { method: "POST", headers: getAuthHeaders() })}>
+              <button type="button" className="mc-onb-btn compact" onClick={() => void apiFetch("/api/system/open-mic-settings", { method: "POST" })}>
                 打开系统麦克风设置
               </button>
             </div>
