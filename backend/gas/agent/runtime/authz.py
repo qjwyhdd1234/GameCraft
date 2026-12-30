@@ -17,6 +17,7 @@ SFX_WRITES = frozenset(sfx2d.SCHEMAS) - sfx2d.READS
 MCP_WRITES = frozenset(mcp_bridge.SCHEMAS) - mcp_bridge.READS
 EXEC_WRITES = frozenset(workspace_exec.SCHEMAS) - workspace_exec.READS
 DEFERRED_EXTRA_WRITES = PROGRESS_WRITES | SFX_WRITES | MCP_WRITES | EXEC_WRITES
+GODOT_INSPECTION = frozenset({"godot.inspect", "godot.read_scene"})
 GODOT_WRITES = frozenset(godot4.SCHEMAS) - godot4.READS
 
 READS: frozenset[str] = frozenset(
@@ -192,7 +193,7 @@ def visible_tools(ctx: dict[str, Any], modules: list[Any]) -> dict[str, tuple[st
         name: (desc, mod.invoke)
         for mod in modules
         for name, desc in mod.SCHEMAS.items()
-        if not name.endswith(".undo") and (not ro or name in READS)
+        if not name.endswith(".undo") and (not ro or name in READS or name in GODOT_INSPECTION)
     }
 
 
@@ -408,7 +409,7 @@ def authorize_operation(
     engine_kind = str(ctx.get("engineKind") or "").strip().lower()
     if not engine_kind:
         engine_kind = "roblox"
-    elif engine_kind not in ("roblox", "web", "mini_wx", "mini_tt"):
+    elif engine_kind not in ("roblox", "web", "mini_wx", "mini_tt", "godot"):
         engine_kind = "unsupported"
     if engine_kind == "roblox" and tool.startswith(("web.", "mini.")):
         return _verdict(
@@ -426,7 +427,7 @@ def authorize_operation(
             target=target,
             effect=effect,
         )
-    if engine_kind == "unsupported" and tool.startswith(("web.", "mini.")):
+    if engine_kind in ("unsupported", "godot") and tool.startswith(("web.", "mini.")):
         return _verdict(
             False,
             reason=f"当前工程引擎（{engine_kind}）不受支持。",
@@ -442,7 +443,7 @@ def authorize_operation(
             target=target,
             effect=effect,
         )
-    if tool in READS:
+    if tool in READS or tool in GODOT_INSPECTION:
         return _verdict(True, target=target, effect=effect)
 
     context_ok = ctx.get("context_ok")

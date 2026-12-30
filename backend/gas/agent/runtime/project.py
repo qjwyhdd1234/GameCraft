@@ -436,10 +436,13 @@ _WEB_CREATE_EXTENSIONS = frozenset({
     ".js", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".css", ".json",
     ".svg", ".glsl", ".vert", ".frag", ".txt", ".md",
 })
+_GODOT_CREATE_EXTENSIONS = frozenset({".gd", ".tscn", ".tres"})
 _SCRIPT_CREATE_EXTENSIONS = frozenset({".lua", ".luau", ".txt"})
 
 
 def create_extensions(ctx):
+    if str(ctx.get("engineKind") or "").strip().lower() == "godot":
+        return _SCRIPT_CREATE_EXTENSIONS | _GODOT_CREATE_EXTENSIONS
     return _WEB_CREATE_EXTENSIONS if _web_project(ctx) else _SCRIPT_CREATE_EXTENSIONS
 
 
@@ -448,6 +451,8 @@ def _web_project(ctx):
 
 
 def _text_types(ctx):
+    if str(ctx.get("engineKind") or "").strip().lower() == "godot":
+        return _TEXT | _GODOT_CREATE_EXTENSIONS
     return _WEB_TEXT if _web_project(ctx) else _TEXT
 
 

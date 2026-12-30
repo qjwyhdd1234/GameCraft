@@ -47,6 +47,17 @@ def _scrub_host_paths(text: str, project_root: Path | None = None) -> str:
     return out
 
 
+def _godot_env() -> dict[str, str]:
+    # Allow only process/runtime settings, never the caller's provider credentials.
+    allowed = {
+        "PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TMP", "TEMP",
+        "TMPDIR", "SYSTEMROOT", "WINDIR", "APPDATA", "LOCALAPPDATA", "XDG_RUNTIME_DIR",
+        "GODOT_SILENCE_ROOT_WARNING", "GODOT_USER_HOME", "GODOT_PROJECT_MANAGER_CONFIG_DIR",
+        "GODOT_DISABLE_LEAK_CHECKS", "GODOT_EDITOR_SETTINGS_DIR",
+    }
+    return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+
+
 def _candidate_cli_paths(explicit_path: str | None = None) -> list[str]:
     candidates: list[str] = []
     if explicit_path and str(explicit_path).strip():
@@ -103,13 +114,16 @@ def _probe_godot_binary(binary_path: str) -> dict[str, Any] | None:
             timeout=5,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_godot_env(),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
 
     output = (proc.stdout or proc.stderr or "").strip()
-    if not output:
+    if proc.returncode != 0 or not output:
         return None
     first_line = output.splitlines()[0].strip()
     m = _VERSION_RE.search(first_line)
@@ -265,6 +279,9 @@ def run_godot4_headless_check(
             timeout=bounded_timeout,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_godot_env(),
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -310,6 +327,10 @@ def run_godot4_headless_check(
     diagnostics = _parse_godot_diagnostics(combined, root_res)
     has_diag_errors = any(d["severity"] == "error" for d in diagnostics)
     exit_code = proc.returncode
+    if exit_code and not has_diag_errors:
+        message = (proc.stderr or combined).strip()[-2000:] or f"Godot exited with code {exit_code}"
+        diagnostics.append({"severity": "error", "kind": "process_exit",
+                            "message": _scrub_host_paths(message, root_res), "file": None, "line": None})
     ok = static_ok and exit_code == 0 and not has_diag_errors
     note = (
         "已完成静态体检与 Godot 4 无头实机冒烟校验。"

@@ -526,7 +526,15 @@ def read_tscn_scene(project_root: Path, rel_path: str) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         return {"ok": False, "code": "INVALID_SCENE", "error": f"Scene is not valid UTF-8: {exc}"}
 
-    parsed = parse_tscn(text)
+    preamble, sections = _split_tscn_sections(text)
+    parsed = _build_parsed_scene(sections)
+    nodes = parsed["nodes"]
+    if (not sections or sections[0].kind != "gd_scene"
+            or any(line.strip() and not line.lstrip().startswith((";", "#")) for line in preamble)
+            or not nodes or nodes[0]["parent"] is not None or any(not n["name"] for n in nodes)
+            or any(n["parent"] is None for n in nodes[1:])
+            or ("format" in parsed["headerAttrs"] and parsed["format"] is None)):
+        return {"ok": False, "code": "INVALID_SCENE", "error": f"Invalid scene header or node tree: {norm}"}
     return {
         "ok": True,
         "path": norm,
@@ -939,14 +947,11 @@ def lint_godot_project_static(project_root: Path) -> dict[str, Any]:
                 )
 
     for rel_scene in info["scenes"]:
-        try:
-            sp = _safe_godot_path(root_res, rel_scene)
-            if sp.stat().st_size > _MAX_FILE_BYTES:
-                continue
-            text = sp.read_text(encoding="utf-8-sig", errors="replace")
-        except (ValueError, OSError):
+        parsed = read_tscn_scene(root_res, rel_scene)
+        if not parsed["ok"]:
+            issues.append({"severity": "error", "code": parsed["code"], "file": rel_scene,
+                           "line": 1, "message": parsed["error"]})
             continue
-        parsed = parse_tscn(text)
         for ext in parsed["extResources"]:
             res_uri = str(ext.get("path") or "").strip()
             if res_uri.startswith("res://"):

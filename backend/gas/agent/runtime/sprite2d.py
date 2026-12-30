@@ -1261,7 +1261,7 @@ def _handle_process_sheet_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dic
             (tmp_dir / "aseprite.json").write_text(json.dumps(ase_doc, ensure_ascii=False, indent=2), encoding="utf-8")
             meta_paths["aseprite"] = f"{export_dir_rel}/aseprite.json"
         if "godot" in formats:
-            tres_txt = build_godot_spriteframes_tres(sheet_filename="sheet.png", frame_rects=rects, fps=fps, loop=loop)
+            tres_txt = build_godot_spriteframes_tres(sheet_filename=f"{export_dir_rel}/sheet.png", frame_rects=rects, fps=fps, loop=loop)
             (tmp_dir / "sprite_frames.tres").write_text(tres_txt, encoding="utf-8")
             meta_paths["godot"] = f"{export_dir_rel}/sprite_frames.tres"
 

@@ -140,6 +140,11 @@ def build_godot_spriteframes_tres(
     loop: bool = True,
 ) -> str:
     """Build Godot 4 SpriteFrames .tres text resource using AtlasTexture sub-resources."""
+    path = sheet_filename.replace("\\", "/").removeprefix("res://")
+    if (any(part in ("", ".", "..") for part in path.split("/"))
+            or any(ord(c) < 32 or c in '":' for c in path)):
+        raise ValueError("Invalid Godot resource path")
+    sheet_filename = f"res://{path}"
     lines: list[str] = [
         f'[gd_resource type="SpriteFrames" load_steps={len(frame_rects) + 2} format=3]',
         "",

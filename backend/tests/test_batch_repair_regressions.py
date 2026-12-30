@@ -232,6 +232,7 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_godot_interleaved_sessions(self):
         name = "multi_engine_command"
+        await self.call(name, "godot_fixture")
         mv = await self.call(
             name,
             "move",

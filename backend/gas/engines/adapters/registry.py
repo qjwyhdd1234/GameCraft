@@ -6,6 +6,7 @@ from typing import Any
 
 from .base import EngineAdapter, validate_adapter_contract
 from .roblox import RobloxEngineAdapter
+from .scene_binding import load_scene_path
 
 
 class EngineRegistry:
@@ -13,8 +14,9 @@ class EngineRegistry:
 
     def __init__(
         self, *, studio_bridge: Any = None, viewport_stream: Any = None,
-        adapters_dir: Path | None = None, auto_discover: bool = True,
+        adapters_dir: Path | None = None, auto_discover: bool = True, data_dir: Path | None = None,
     ) -> None:
+        self.data_dir = data_dir
         self._deps: dict[str, Any] = {"studio_bridge": studio_bridge, "viewport_stream": viewport_stream}
         self._adapters: dict[str, EngineAdapter] = {}
         self._disabled: dict[str, dict[str, Any]] = {}
@@ -107,6 +109,7 @@ class EngineRegistry:
         active_id = active.engine_id if active else self.active_engine_id
         manifests = build_all_engine_manifests(
             active_engine=active_id or "roblox",
+            godot_scene_path=load_scene_path(self.data_dir),
             roblox_configured="roblox" in self._adapters,
             roblox_connected=rbx_connected,
             roblox_mode="Edit" if rbx_connected else "Disconnected",

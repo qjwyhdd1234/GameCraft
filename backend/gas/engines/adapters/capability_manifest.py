@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .scene_binding import load_scene_path
+
 
 MANIFEST_VERSION = "1.0.0"
 
@@ -139,8 +141,14 @@ def build_engine_capability_manifest(
         }
 
     if eid == "godot":
-        scene_exists = bool(godot_scene_path and Path(godot_scene_path).is_file())
-        is_configured = True if configured is None else bool(configured)
+        scene = Path(godot_scene_path) if godot_scene_path else None
+        if scene and project_root:
+            root = Path(project_root).resolve()
+            scene = (root / scene).resolve()
+            if not scene.is_relative_to(root):
+                scene = None
+        scene_exists = bool(scene and scene.suffix.lower() == ".tscn" and scene.is_file())
+        is_configured = bool(scene) if configured is None else bool(configured and scene)
         return {
             "manifestVersion": MANIFEST_VERSION,
             "engineId": "godot",
@@ -284,6 +292,7 @@ def build_all_engine_manifests(
             "godot",
             configured=True,
             allow_write=allow_write,
+            project_root=project_root if act == "godot" else None,
             godot_scene_path=godot_scene_path,
             source_revision=source_revision if act == "godot" else "",
         ),
@@ -350,7 +359,7 @@ def manifests_from_runtime_ctx(
         web_preview_running=web_running,
         web_preview_page_connected=web_page_connected,
         web_verified_level=web_vlevel,
-        godot_scene_path=ctx.get("godotScenePath"),
+        godot_scene_path=ctx.get("godotScenePath") or load_scene_path(ctx.get("dataDir")),
     )
     active = manifests.get(ek) or build_engine_capability_manifest(ek, allow_write=not is_ro)
     # The active entry describes what this caller can do now. Static adapter
