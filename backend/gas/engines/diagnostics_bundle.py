@@ -26,6 +26,8 @@ _MAX_LOG_FILES = 5
 _MAX_LOG_TAIL_BYTES = 64 * 1024  # 64 KiB
 
 _HOME_TOKEN = "<HOME>"
+_DATA_DIR_TOKEN = "<DATA_DIR>"
+_PROJECT_ROOT_TOKEN = "<PROJECT_ROOT>"
 _REDACTED_TOKEN = "[REDACTED]"
 
 # Pre-compiled redaction regexes
@@ -118,8 +120,73 @@ def _home_path_variants() -> list[str]:
     return sorted(variants, key=len, reverse=True)
 
 
-def redact_diagnostics_text(text: str, *, extra_secrets: list[str] | None = None) -> str:
-    """Strictly redact credentials, API keys, tokens, cookies, and personal home paths from text."""
+def _path_variants(path_val: Path | str | None) -> list[str]:
+    if not path_val:
+        return []
+    variants: set[str] = set()
+
+    def _record(candidate: Path) -> None:
+        raw = str(candidate)
+        if len(raw) <= 3:
+            return
+        variants.add(raw)
+        posix = candidate.as_posix()
+        variants.add(posix)
+        variants.add(raw.replace("\\", "\\\\"))
+        for prefix in ("/private/var/", "/private/tmp/"):
+            if posix.startswith(prefix):
+                short = posix[len("/private"):]
+                variants.add(short)
+
+    try:
+        p = Path(path_val)
+        _record(p)
+        try:
+            _record(p.resolve())
+        except OSError:
+            pass
+    except Exception:
+        pass
+    return sorted(variants, key=len, reverse=True)
+
+
+def _collect_host_path_replacements(
+    cfg: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> list[tuple[str, str]]:
+    """Collect host-local data/project root paths so diagnostics ZIP never leaks non-HOME paths."""
+    home_variants = set(_home_path_variants())
+    pairs: dict[str, str] = {}
+
+    def _add(path_val: Path | str | None, token: str) -> None:
+        for variant in _path_variants(path_val):
+            if variant in home_variants:
+                continue
+            pairs.setdefault(variant, token)
+
+    _add(project_root, _PROJECT_ROOT_TOKEN)
+    projects = cfg.get("projects")
+    if isinstance(projects, list):
+        for item in projects:
+            if not isinstance(item, dict):
+                continue
+            for key in ("root", "path", "projectRoot", "rootDir"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    _add(val.strip(), _PROJECT_ROOT_TOKEN)
+    _add(data_dir, _DATA_DIR_TOKEN)
+    return sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def redact_diagnostics_text(
+    text: str,
+    *,
+    extra_secrets: list[str] | None = None,
+    extra_path_replacements: list[tuple[str, str]] | None = None,
+) -> str:
+    """Strictly redact credentials, API keys, tokens, cookies, and personal/host paths from text."""
     out = str(text or "")
     if not out:
         return out
@@ -169,7 +236,11 @@ def redact_diagnostics_text(text: str, *, extra_secrets: list[str] | None = None
 
     out = _PLAIN_SECRET_KV_RE.sub(_replace_plain_kv, out)
 
-    # 5. Personal home directories (exact host home + generic macOS/Linux/Windows patterns)
+    # 5. Host-local project/data directories (longest first) & personal home directories
+    if extra_path_replacements:
+        for raw_path, token in extra_path_replacements:
+            if raw_path and raw_path in out:
+                out = out.replace(raw_path, token)
     for variant in _home_path_variants():
         if variant in out:
             out = out.replace(variant, _HOME_TOKEN)
@@ -180,26 +251,61 @@ def redact_diagnostics_text(text: str, *, extra_secrets: list[str] | None = None
     return out
 
 
-def sanitize_diagnostics_obj(obj: Any, *, extra_secrets: list[str] | None = None) -> Any:
+def sanitize_diagnostics_obj(
+    obj: Any,
+    *,
+    extra_secrets: list[str] | None = None,
+    extra_path_replacements: list[tuple[str, str]] | None = None,
+) -> Any:
     """Recursively sanitize dicts/lists/strings so sensitive keys become '[REDACTED]' and values are scrubbed."""
     if isinstance(obj, dict):
         sanitized: dict[str, Any] = {}
         for k, v in obj.items():
             key_str = str(k)
-            safe_key = redact_diagnostics_text(key_str, extra_secrets=extra_secrets)
+            safe_key = redact_diagnostics_text(
+                key_str,
+                extra_secrets=extra_secrets,
+                extra_path_replacements=extra_path_replacements,
+            )
             if _is_sensitive_key(key_str):
                 sanitized[safe_key] = _REDACTED_TOKEN
             else:
-                sanitized[safe_key] = sanitize_diagnostics_obj(v, extra_secrets=extra_secrets)
+                sanitized[safe_key] = sanitize_diagnostics_obj(
+                    v,
+                    extra_secrets=extra_secrets,
+                    extra_path_replacements=extra_path_replacements,
+                )
         return sanitized
     if isinstance(obj, list):
-        return [sanitize_diagnostics_obj(item, extra_secrets=extra_secrets) for item in obj]
+        return [
+            sanitize_diagnostics_obj(
+                item,
+                extra_secrets=extra_secrets,
+                extra_path_replacements=extra_path_replacements,
+            )
+            for item in obj
+        ]
     if isinstance(obj, tuple):
-        return [sanitize_diagnostics_obj(item, extra_secrets=extra_secrets) for item in obj]
+        return [
+            sanitize_diagnostics_obj(
+                item,
+                extra_secrets=extra_secrets,
+                extra_path_replacements=extra_path_replacements,
+            )
+            for item in obj
+        ]
     if isinstance(obj, str):
-        return redact_diagnostics_text(obj, extra_secrets=extra_secrets)
+        return redact_diagnostics_text(
+            obj,
+            extra_secrets=extra_secrets,
+            extra_path_replacements=extra_path_replacements,
+        )
     if isinstance(obj, Path):
-        return redact_diagnostics_text(str(obj), extra_secrets=extra_secrets)
+        return redact_diagnostics_text(
+            str(obj),
+            extra_secrets=extra_secrets,
+            extra_path_replacements=extra_path_replacements,
+        )
     return obj
 
 
@@ -838,6 +944,7 @@ def collect_environment_health(
     cfg = _safe_load_config(cfg_store)
     proj, project_root = _resolve_active_project(cfg_store, project_id)
     extra_secrets = _gather_extra_secrets(cfg, data_dir=dd, project_root=project_root)
+    path_replacements = _collect_host_path_replacements(cfg, data_dir=dd, project_root=project_root)
 
     checks = [
         _check_runtime(dd),
@@ -869,7 +976,11 @@ def collect_environment_health(
         },
         "checks": checks,
     }
-    return sanitize_diagnostics_obj(payload, extra_secrets=extra_secrets)
+    return sanitize_diagnostics_obj(
+        payload,
+        extra_secrets=extra_secrets,
+        extra_path_replacements=path_replacements,
+    )
 
 
 def _read_tail_bytes(path: Path, max_bytes: int) -> str:
@@ -884,7 +995,11 @@ def _read_tail_bytes(path: Path, max_bytes: int) -> str:
     return text
 
 
-def _collect_redacted_usage_ledger_tail(data_dir: Path, extra_secrets: list[str]) -> str | None:
+def _collect_redacted_usage_ledger_tail(
+    data_dir: Path,
+    extra_secrets: list[str],
+    extra_path_replacements: list[tuple[str, str]] | None = None,
+) -> str | None:
     ledger_path = data_dir / "agent_usage_ledger.jsonl"
     if not ledger_path.is_file():
         return None
@@ -898,14 +1013,28 @@ def _collect_redacted_usage_ledger_tail(data_dir: Path, extra_secrets: list[str]
     for line in tail:
         try:
             parsed = json.loads(line)
-            safe_obj = sanitize_diagnostics_obj(parsed, extra_secrets=extra_secrets)
+            safe_obj = sanitize_diagnostics_obj(
+                parsed,
+                extra_secrets=extra_secrets,
+                extra_path_replacements=extra_path_replacements,
+            )
             out_lines.append(json.dumps(safe_obj, ensure_ascii=False))
         except Exception:
-            out_lines.append(redact_diagnostics_text(line, extra_secrets=extra_secrets))
+            out_lines.append(
+                redact_diagnostics_text(
+                    line,
+                    extra_secrets=extra_secrets,
+                    extra_path_replacements=extra_path_replacements,
+                )
+            )
     return ("\n".join(out_lines) + "\n") if out_lines else ""
 
 
-def _collect_redacted_recent_logs(data_dir: Path, extra_secrets: list[str]) -> list[tuple[str, str]]:
+def _collect_redacted_recent_logs(
+    data_dir: Path,
+    extra_secrets: list[str],
+    extra_path_replacements: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
     logs_dir = data_dir / "logs"
     if not logs_dir.is_dir():
         return []
@@ -933,7 +1062,11 @@ def _collect_redacted_recent_logs(data_dir: Path, extra_secrets: list[str]) -> l
             tail_text = _read_tail_bytes(path, _MAX_LOG_TAIL_BYTES)
         except OSError:
             continue
-        redacted = redact_diagnostics_text(tail_text, extra_secrets=extra_secrets)
+        redacted = redact_diagnostics_text(
+            tail_text,
+            extra_secrets=extra_secrets,
+            extra_path_replacements=extra_path_replacements,
+        )
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", path.name) or "log.log"
         if not safe_name.endswith(".log"):
             safe_name = f"{safe_name}.log"
@@ -960,11 +1093,16 @@ def build_redacted_diagnostics_zip(
     cfg = _safe_load_config(cfg_store)
     proj, project_root = _resolve_active_project(cfg_store, project_id)
     extra_secrets = _gather_extra_secrets(cfg, data_dir=dd, project_root=project_root)
+    path_replacements = _collect_host_path_replacements(cfg, data_dir=dd, project_root=project_root)
 
     health = collect_environment_health(cfg_store, dd, project_id=project_id)
-    config_sanitized = sanitize_diagnostics_obj(cfg, extra_secrets=extra_secrets)
-    ledger_tail = _collect_redacted_usage_ledger_tail(dd, extra_secrets)
-    recent_logs = _collect_redacted_recent_logs(dd, extra_secrets)
+    config_sanitized = sanitize_diagnostics_obj(
+        cfg,
+        extra_secrets=extra_secrets,
+        extra_path_replacements=path_replacements,
+    )
+    ledger_tail = _collect_redacted_usage_ledger_tail(dd, extra_secrets, path_replacements)
+    recent_logs = _collect_redacted_recent_logs(dd, extra_secrets, path_replacements)
 
     entries: list[tuple[str, bytes]] = [
         (
@@ -985,7 +1123,11 @@ def build_redacted_diagnostics_zip(
     safe_entries: list[tuple[str, bytes]] = []
     manifest_files: list[dict[str, Any]] = []
     for arc_name, raw_bytes in entries:
-        text = redact_diagnostics_text(raw_bytes.decode("utf-8", errors="replace"), extra_secrets=extra_secrets)
+        text = redact_diagnostics_text(
+            raw_bytes.decode("utf-8", errors="replace"),
+            extra_secrets=extra_secrets,
+            extra_path_replacements=path_replacements,
+        )
         final_bytes = text.encode("utf-8")
         safe_entries.append((arc_name, final_bytes))
         manifest_files.append(
@@ -1006,12 +1148,14 @@ def build_redacted_diagnostics_zip(
             "redactionPolicy": {
                 "apiKeysAndTokens": "replaced with [REDACTED]",
                 "homeDirectories": "replaced with <HOME>",
+                "projectAndDataDirs": "replaced with <PROJECT_ROOT> / <DATA_DIR>",
                 "usageLedgerMaxLines": _USAGE_LEDGER_TAIL_LINES,
                 "logMaxFiles": _MAX_LOG_FILES,
                 "logMaxTailBytes": _MAX_LOG_TAIL_BYTES,
             },
         },
         extra_secrets=extra_secrets,
+        extra_path_replacements=path_replacements,
     )
 
     buf = io.BytesIO()

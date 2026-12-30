@@ -425,6 +425,8 @@ class TestStage4BHealthDiagnostics(unittest.TestCase):
                         "logpass_6",
                         "/Users/alice_dev",
                         str(Path.home()),
+                        str(proj_dir),
+                        str(data_dir),
                     ):
                         self.assertNotIn(forbidden, body, f"Leaked {forbidden!r} inside ZIP entry {member}")
 

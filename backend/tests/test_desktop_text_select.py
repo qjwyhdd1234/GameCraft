@@ -4,11 +4,23 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
 import unittest
 from pathlib import Path
 
 
 DESKTOP_PY = Path(__file__).resolve().parents[1] / "gas" / "desktop.py"
+_CSS_IMPORT_RE = re.compile(r'@import\s+["\']([^"\']+)["\']\s*;')
+
+
+def _read_styles_with_imports(entry: Path) -> str:
+    root_text = entry.read_text(encoding="utf-8")
+    parts = [root_text]
+    for rel in _CSS_IMPORT_RE.findall(root_text):
+        target = (entry.parent / rel).resolve()
+        if target.is_file():
+            parts.append(target.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 
 class DesktopTextSelectTests(unittest.TestCase):
@@ -36,7 +48,7 @@ class DesktopTextSelectTests(unittest.TestCase):
 
     def test_chat_feed_styles_enable_text_selection(self) -> None:
         styles_css = DESKTOP_PY.parents[2] / "frontend" / "src" / "styles.css"
-        css = styles_css.read_text(encoding="utf-8")
+        css = _read_styles_with_imports(styles_css)
         self.assertIn(".chat-feed .md-body", css)
         self.assertIn(".chat-feed .gc-receipt-card", css)
         self.assertIn("user-select: text;", css)
