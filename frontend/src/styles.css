@@ -39,10 +39,10 @@
   --axis-y: #4ade80;
   --axis-z: #60a5fa;
 
-  --r-xs: 6px;
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: 16px;
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 16px;
+  --r-lg: 22px;
 
   --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.34);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.48);
@@ -1923,7 +1923,7 @@ body,
   width: 100%;
   max-width: 520px;
   margin-top: 6px;
-  border-radius: 13px;
+  border-radius: 18px;
   overflow: hidden;
   background: var(--bg-stage);
   cursor: pointer;
@@ -2003,8 +2003,8 @@ body,
   z-index: 0;
   background: transparent;
   border: 1px solid var(--glass-border);
-  border-radius: 17px;
-  padding: 9px 12px 7px;
+  border-radius: 24px;
+  padding: 10px 14px 8px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32), var(--glass-highlight);
   transition: border-color 180ms var(--ease-apple), box-shadow 200ms var(--ease-apple);
 }
@@ -2054,8 +2054,8 @@ body,
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  padding: 3px 8px 3px 5px;
-  border-radius: 8px;
+  padding: 3px 9px 3px 6px;
+  border-radius: 12px;
   font-size: 11px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.042);
@@ -2088,7 +2088,7 @@ body,
 .ctx-chip img {
   width: 22px;
   height: 22px;
-  border-radius: 5px;
+  border-radius: 8px;
   object-fit: cover;
   border: 1px solid rgba(255, 255, 255, 0.12);
 }
@@ -2491,7 +2491,7 @@ body,
   display: flex;
   flex-direction: column;
   background: rgba(17, 19, 26, 0.86);
-  border-radius: 14px;
+  border-radius: 20px;
   border: 1px solid rgba(255, 255, 255, 0.075);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 4px 20px rgba(0, 0, 0, 0.24);
   overflow: hidden;
@@ -2520,7 +2520,7 @@ body,
   bottom: 8px;
   flex: none;
   z-index: 25;
-  border-radius: 14px;
+  border-radius: 20px;
   border: 1px solid rgba(255, 255, 255, 0.06);
   box-shadow: none;
   background: var(--bg-surface);
@@ -7614,8 +7614,8 @@ body,
     padding: 6px 10px 11px;
   }
   .composer-shell {
-    border-radius: 15px;
-    padding: 10px 11px 8px;
+    border-radius: 22px;
+    padding: 9px 12px 7px;
   }
   .chat-subbar {
     padding: 0 8px;
@@ -7776,7 +7776,7 @@ body,
   width: fit-content;
   max-width: min(72%, 620px);
   padding: 11px 16px;
-  border-radius: 22px;
+  border-radius: 24px;
   background: var(--user-bubble-bg);
   color: var(--ink);
   text-align: left;
@@ -10548,7 +10548,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   border-color: rgba(245, 158, 11, 0.56);
 }
 .di-shell.is-open {
-  --di-r: 24px;
+  --di-r: 28px;
   width: var(--di-open-w);
   max-height: calc(100vh - 20px);
   box-shadow:
@@ -10933,7 +10933,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   background: linear-gradient(160deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.035) 100%);
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
-  border-radius: 16px;
+  border-radius: 18px;
   padding: 7px;
   display: flex;
   flex-direction: column;
@@ -10950,7 +10950,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   width: 100%;
   aspect-ratio: 16 / 9;
   padding: 0;
-  border-radius: 11px;
+  border-radius: 13px;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: radial-gradient(circle at 50% 25%, #1d263b 0%, #0d1018 100%);

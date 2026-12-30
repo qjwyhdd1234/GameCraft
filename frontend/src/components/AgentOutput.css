@@ -681,8 +681,8 @@ button[aria-expanded="true"] > .ag-tl-chevron {
   gap: 3px;
   max-width: 240px;
   height: 18px;
-  padding: 0 5.5px;
-  border-radius: 4.5px;
+  padding: 0 6px;
+  border-radius: 6px;
   border: 1px solid var(--ag-soft-border);
   background: var(--ag-soft-surface);
   color: var(--ink-2);
@@ -796,7 +796,7 @@ button.ag-tl-target-chip:hover {
 /* --- Step Raw Output Drawer --- */
 .ag-tl-raw-box {
   margin: 2px 0 5px 18px;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px solid var(--ag-soft-border);
   background: var(--ag-soft-surface);
   overflow: hidden;
@@ -857,7 +857,7 @@ button.ag-tl-target-chip:hover {
 
 .ag-tl-stream-box {
   margin-top: 6px;
-  border-radius: 7px;
+  border-radius: 10px;
   border: 1px solid var(--ag-soft-border);
   background: var(--ag-soft-surface);
   overflow: hidden;
@@ -888,7 +888,7 @@ button.ag-tl-target-chip:hover {
   flex-direction: column;
   gap: 0;
   min-width: 0;
-  border-radius: 10px;
+  border-radius: 14px;
   border: 1px solid var(--ag-soft-border);
   background: var(--ag-soft-surface);
   overflow: hidden;
@@ -1025,8 +1025,8 @@ button.ag-tl-target-chip:hover {
 .msg-block.assistant.ag-assistant-msg .gc-result-row > .btn {
   height: 22px;
   min-height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
+  padding: 0 9px;
+  border-radius: 8px;
   font-size: 11px;
   color: var(--ink-2);
   flex-shrink: 0;
@@ -1093,8 +1093,8 @@ button.ag-tl-target-chip:hover {
 
 .msg-block.assistant.ag-assistant-msg .dc-files-review-btn {
   height: 23px;
-  padding: 0 9px;
-  border-radius: 6px;
+  padding: 0 10px;
+  border-radius: 8px;
   border: 1px solid var(--ag-soft-border-hover);
   background: var(--ag-soft-surface-hover);
   box-shadow: none;
@@ -1116,9 +1116,9 @@ button.ag-tl-target-chip:hover {
 .msg-block.assistant.ag-assistant-msg .dc-deliverable-card {
   display: grid !important;
   gap: 10px !important;
-  padding: 11px 12px !important;
+  padding: 11px 13px !important;
   margin-bottom: 2px !important;
-  border-radius: 11px !important;
+  border-radius: 16px !important;
   border: 1px solid var(--ag-ready-bd) !important;
   background: var(--ag-ready-bg) !important;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14) !important;
@@ -1149,7 +1149,7 @@ button.ag-tl-target-chip:hover {
   height: 58px;
   object-fit: cover;
   flex-shrink: 0;
-  border-radius: 8px !important;
+  border-radius: 11px !important;
   border: 1px solid var(--ag-soft-border);
   background: var(--bg-stage);
 }
@@ -1209,8 +1209,8 @@ button.ag-tl-target-chip:hover {
   display: inline-flex;
   align-items: center;
   height: 18px;
-  padding: 0 6px;
-  border-radius: 5px;
+  padding: 0 7px;
+  border-radius: 7px;
   font-size: 10.5px;
   font-weight: 500;
   color: var(--ink-2);
@@ -1226,8 +1226,8 @@ button.ag-tl-target-chip:hover {
 
 .msg-block.assistant.ag-assistant-msg .dc-deliverable-card .btn-sm {
   height: 26px;
-  padding: 0 10px;
-  border-radius: 7px;
+  padding: 0 11px;
+  border-radius: 9px;
   font-size: 11.5px;
   font-weight: 520;
 }
@@ -1394,9 +1394,9 @@ button.ag-tl-target-chip:hover {
 
 .pt-usage-popover > .ag-telemetry.pt-stats-card {
   margin: 0;
-  padding: 10px 12px 9px;
+  padding: 11px 13px 10px;
   width: 100%;
-  border-radius: 11px;
+  border-radius: 15px;
   border: 1px solid rgba(255, 255, 255, 0.13);
   background: rgba(20, 22, 28, 0.94);
   backdrop-filter: blur(20px) saturate(145%);
