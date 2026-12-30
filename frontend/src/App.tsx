@@ -3234,7 +3234,8 @@ export default function App() {
     text: string,
     picksOverride?: AttachedPickDraft[],
     filesOverride?: string[],
-    featureBuild?: { action: "plan_and_run" | "resume" | "run_step"; goal?: string; stepId?: string; mode?: "append" | "replace_pending" }
+    featureBuild?: { action: "plan_and_run" | "resume" | "run_step"; goal?: string; stepId?: string; mode?: "append" | "replace_pending" },
+    options?: { hideUserBubble?: boolean }
   ) => {
     if (!activeSession || !config || activeSession.project_id !== activeProjectId) {
       showToast("请先选择当前工程的会话");
@@ -3299,7 +3300,9 @@ export default function App() {
         return false;
       }
       if (!queued) releaseDraftReferences();
-      setMessages(prev => [...prev, optimistic]);
+      if (!options?.hideUserBubble) {
+        setMessages(prev => [...prev, optimistic]);
+      }
       const mc = (modelContext || {}) as Record<string, any>;
       const toStrList = (v: unknown): string[] =>
         Array.isArray(v)
@@ -3315,6 +3318,7 @@ export default function App() {
         project_id: projectId,
         model_context: modelContext,
         preview_only: previewOnly,
+        ...(options?.hideUserBubble ? { hide_user_message: true } : {}),
         ...(lockedObjects.length > 0 ? { locked_objects: lockedObjects } : {}),
         ...(lockedPartPaths.length > 0 ? { locked_part_paths: lockedPartPaths } : {}),
         ...(editableFields.length > 0 ? { editable_fields: editableFields } : {}),
@@ -5310,6 +5314,15 @@ export default function App() {
                 }
               }}
               onSend={(text) => dispatchTurn(text)}
+              onResumeTask={() =>
+                dispatchTurn(
+                  "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。",
+                  [],
+                  [],
+                  undefined,
+                  { hideUserBubble: true }
+                )
+              }
               onRetryMessage={handleRetryMessage}
               onRestoreToComposer={handleRestoreToComposer}
               onInspectPick={(pick, focused) => {

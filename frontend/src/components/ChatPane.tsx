@@ -178,6 +178,7 @@ interface Props {
     prompt?: string
   ) => void;
   onSend: (text: string) => void | Promise<boolean | void>;
+  onResumeTask?: () => void | Promise<boolean | void>;
   onRetryMessage?: (userMsg: ChatMessage) => void;
   onRestoreToComposer?: (userMsg: ChatMessage) => void;
   onInspectPick?: (pick: SpatialPick, focusedPartPaths?: string[]) => void;
@@ -980,6 +981,7 @@ export const ChatPane: React.FC<Props> = ({
   onAttachSnapshot,
   onQuickAction,
   onSend,
+  onResumeTask,
   onRetryMessage,
   onRestoreToComposer,
   onInspectPick,
@@ -1867,6 +1869,7 @@ export const ChatPane: React.FC<Props> = ({
   const displayEntries = useMemo(() => {
     const out: Array<{ msg: ChatMessage; isPureMcpSync: boolean; key: string }> = [];
     for (const m of messages) {
+      if (m.role === "user" && m.meta?.hiddenInChat) continue;
       const isMcp =
         m.role === "assistant" &&
         Boolean(m.tool_events && m.tool_events.length > 0) &&
@@ -2031,7 +2034,7 @@ export const ChatPane: React.FC<Props> = ({
       anchorScrollRafRef.current = null;
       const feed = feedRef.current;
       const anchors = turnAnchorsRef.current;
-      if (!feed || anchors.length === 0) return;
+      if (!feed || anchors.length === 0 || typeof IntersectionObserver === "undefined") return;
       if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 36) {
         const lastKey = anchors[anchors.length - 1].key;
         setActiveAnchorKey((prev) => (prev === lastKey ? prev : lastKey));
@@ -2042,7 +2045,7 @@ export const ChatPane: React.FC<Props> = ({
   useEffect(() => {
     const feed = feedRef.current;
     const anchors = turnAnchorsRef.current;
-    if (!feed || anchors.length === 0) return;
+    if (!feed || anchors.length === 0 || typeof IntersectionObserver === "undefined") return;
     const visible = new Set<string>();
     const io = new IntersectionObserver(
       (entries) => {
@@ -3789,9 +3792,11 @@ export const ChatPane: React.FC<Props> = ({
                   title="使用当前模型核对进度，仅继续未完成的部分"
                   aria-label="继续上次任务"
                   onClick={() =>
-                    onSend(
-                      "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。"
-                    )
+                    onResumeTask
+                      ? onResumeTask()
+                      : onSend(
+                          "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。"
+                        )
                   }
                 >
                   <Play size={11} fill="currentColor" />

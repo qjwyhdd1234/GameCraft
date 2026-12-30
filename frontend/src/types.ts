@@ -814,6 +814,7 @@ export interface MessageMeta {
   questionCard?: QuestionCard;
   focusedPartPaths?: string[];
   mentionedFiles?: string[];
+  hiddenInChat?: boolean;
   source?: string;
   toolCount?: number;
   deliverable?: TurnDeliverable;

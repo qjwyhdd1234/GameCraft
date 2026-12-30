@@ -353,6 +353,10 @@ class ChatTurnReq(BaseModel):
         default=None,
         validation_alias=AliasChoices("approval_id", "approvalId"),
     )
+    hide_user_message: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("hide_user_message", "hideUserMessage"),
+    )
 
 
 class RuntimeApprovalResolveReq(BaseModel):
@@ -2899,6 +2903,7 @@ def create_app(
         editable_fields: list[str] | None = None,
         require_approval_tools: list[str] | None = None,
         approval_id: str | None = None,
+        hide_user_message: bool = False,
         emit: Any = None,
         on_context: Any = None,
     ) -> dict[str, Any]:
@@ -3139,6 +3144,7 @@ def create_app(
             editable_fields=_merge_unique_str_list(editable_fields or []),
             require_approval_tools=_merge_unique_str_list(require_approval_tools or []),
             approval_id=eff_approval_id or None,
+            hide_user_message=bool(hide_user_message),
         )
         if model_frames:
             kwargs["model_frames"] = True
@@ -3323,6 +3329,7 @@ def create_app(
                 editable_fields=req.editable_fields,
                 require_approval_tools=req.require_approval_tools,
                 approval_id=req.approval_id,
+                hide_user_message=req.hide_user_message,
             )
             http_status = res.pop("_http_status", None) if isinstance(res, dict) else None
             if http_status:
@@ -3761,6 +3768,7 @@ def create_app(
                 ws_pending_op_id = str(raw.get("pending_operation_id") or raw.get("pendingOperationId") or "").strip() or None
                 ws_confirm_dec = raw.get("confirmation_decision") if "confirmation_decision" in raw else raw.get("confirmationDecision")
                 ws_approval_id = str(raw.get("approval_id") or raw.get("approvalId") or "").strip() or None
+                ws_hide_user_message = bool(raw.get("hide_user_message") or raw.get("hideUserMessage"))
 
                 submit_res = await _submit_agent_turn(
                     session_id=session_id,
@@ -3787,6 +3795,7 @@ def create_app(
                     editable_fields=_opt_str_list(raw, "editable_fields", "editableFields"),
                     require_approval_tools=_opt_str_list(raw, "require_approval_tools", "requireApprovalTools"),
                     approval_id=ws_approval_id,
+                    hide_user_message=ws_hide_user_message,
                     emit=_send,
                     on_context=_set_ctx,
                 )

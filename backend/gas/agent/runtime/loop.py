@@ -854,12 +854,15 @@ async def run(agent, req):
             for m in prior
             if m.get("role") != "system"
         ]
+        user_meta = dict(runId=rid, origin=ctx["origin"], requestId=ctx["requestId"])
+        if req.get("hide_user_message"):
+            user_meta["hiddenInChat"] = True
         user_msg = agent.db.add_message(
             sid,
             "user",
             req["user_text"],
             pick_ids=req.get("pick_ids"),
-            meta=dict(runId=rid, origin=ctx["origin"], requestId=ctx["requestId"]),
+            meta=user_meta,
         )
         if not prior:
             agent.db.update_session(sid, title=req["user_text"][:32])

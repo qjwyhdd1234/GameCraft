@@ -250,6 +250,61 @@ describe("Stage 6 frontend polish upgrades", () => {
     }
   });
 
+  it("hides silent-resume user bubbles marked hiddenInChat and invokes onResumeTask without echoing prompt", () => {
+    const onSend = vi.fn();
+    const onResumeTask = vi.fn();
+    const msgs: ChatMessage[] = [
+      {
+        id: "u_real",
+        session_id: "sess_ui",
+        role: "user",
+        content: "做一个像素骑士",
+        created_at: "2026-12-30T11:40:00Z",
+        tool_events: [],
+        pick_ids: [],
+      },
+      {
+        id: "u_hidden",
+        session_id: "sess_ui",
+        role: "user",
+        content: "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。",
+        created_at: "2026-12-30T11:41:00Z",
+        tool_events: [],
+        pick_ids: [],
+        meta: { hiddenInChat: true },
+      },
+      {
+        id: "a_partial",
+        session_id: "sess_ui",
+        role: "assistant",
+        content: "已完成前半部分。",
+        created_at: "2026-12-30T11:42:00Z",
+        tool_events: [],
+        pick_ids: [],
+        meta: {
+          operationReceipt: {
+            operationId: "op_p",
+            turnId: "t_p",
+            projectId: "proj_ui",
+            sessionId: "sess_ui",
+            status: "partial",
+            mutationStatus: "verified",
+            mutated: true,
+          },
+        },
+      },
+    ];
+
+    const { container } = renderChat(msgs, { onSend, onResumeTask });
+    expect(container.textContent).toContain("做一个像素骑士");
+    expect(container.textContent).not.toContain("请继续上次中断的任务");
+    expect(container.querySelectorAll(".msg-block.user")).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("composer-resume-btn"));
+    expect(onResumeTask).toHaveBeenCalledTimes(1);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("drives continuous smooth gradient and responsive pointer dragging on reasoning joystick", () => {
     const onChangeEffort = vi.fn();
     const groups: ModelCatalogGroup[] = [
