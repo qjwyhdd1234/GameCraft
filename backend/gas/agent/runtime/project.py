@@ -2163,6 +2163,35 @@ def _undo_committed_stage(original, undo_token, token, digest, scope, ctx, folde
     )
 
 
+def _file_write_denial(ctx, paths, *, preview=False):
+    """Recheck live restrictions without changing the approved tool arguments."""
+    from .authz import is_read_only, locked_project_path
+
+    target = ""
+    if ctx.get("worker"):
+        code, reason = "worker_forbidden", "后台工作任务无权暂存、提交或恢复文件。"
+    elif not preview and (is_read_only(ctx) or ctx.get("readOnly") is True):
+        code, reason = "read_only", "当前为只读模式，禁止写入。"
+    else:
+        target = locked_project_path(ctx, paths)
+        if not target:
+            return None
+        code, reason = "locked", f"目标已锁定，禁止修改：{target}"
+    return dict(ok=False, verified=False, mutated=False, status="rejected",
+                code=code, errorCode=code.upper(), target=target, summary=reason)
+
+
+def _stage_paths(items: list[dict]) -> list[str]:
+    paths = []
+    for item in items:
+        _require(isinstance(item, dict), "Each stage item must be an object")
+        path = item.get("path")
+        _require(isinstance(path, str) and bool(path.strip()), "Each stage item requires a relative path")
+        _parts(path)
+        paths.append(path)
+    return paths
+
+
 def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack) -> dict:
     root, data = ctx["root"], ctx["dataDir"]
     use_posix = _use_posix_dirfd()
@@ -2252,26 +2281,29 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             if time.time() > float(manifest.get("expiresAt") or 0):
                 raise _ProjectError("STALE_REVISION", "Stage has expired; create a new stage.")
             stage_id = existing_stage_id
-            staged_items = list(manifest.get("items") or [])
+            staged_items = manifest.get("items")
+            _require(isinstance(staged_items, list) and 1 <= len(staged_items) <= _STAGE_MAX_FILES,
+                     "Invalid staged item list")
+            _require(_stage_manifest_digest(staged_items) == existing_digest, "Invalid stage manifest")
         else:
             stage_id = "stage_" + secrets.token_hex(12)
             staged_items = []
 
+        # An append republishes the whole manifest, including earlier members.
+        paths = _stage_paths(staged_items + raw_items)
+        if blocked := _file_write_denial(ctx, paths):
+            return blocked
         seen_paths = {it["path"].casefold() for it in staged_items}
         total_bytes = sum(int(it.get("bytes") or 0) for it in staged_items)
         conflicts: list[dict] = []
 
         for entry in raw_items:
-            _require(isinstance(entry, dict), "Each stage item must be an object")
+            canon_path = entry["path"]
             op = str(entry.get("op") or "").strip().lower()
             _require(op in ("create", "replace", "patch"), "Stage op must be create, replace, or patch")
-            rel_path = entry.get("path")
-            _require(isinstance(rel_path, str) and bool(rel_path.strip()), "Each stage item requires a relative path")
-            parts = _parts(rel_path)
-            canon_path = "/".join(parts)
             if canon_path.casefold() in seen_paths:
                 raise _ProjectError("STAGING_CONFLICT", f"Duplicate or case-colliding path in stage: {canon_path}")
-            _require(_stage_allowed_ext(op, parts[-1], ctx), f"Unsupported project file: {canon_path}")
+            _require(_stage_allowed_ext(op, canon_path, ctx), f"Unsupported project file: {canon_path}")
             live_content, live_version, live_mode = _read_live_for_stage(root, data, canon_path, limit)
             if op == "create":
                 if live_content is not None:
@@ -2360,6 +2392,8 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             "rolledBack": [],
             "operationId": str(ctx.get("callId") or ""),
         }
+        if blocked := _file_write_denial(ctx, paths):
+            return blocked
         _stage_file_write_atomic(storage, stage_id, manifest)
         return _ok(
             f"Staged {len(staged_items)} file(s) ({total_bytes} bytes); project untouched",
@@ -2409,11 +2443,15 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
     if time.time() > float(manifest.get("expiresAt") or 0):
         raise _ProjectError("STALE_REVISION", "Stage has expired; create a new stage.")
 
-    items = list(manifest.get("items") or [])
-    _require(1 <= len(items) <= _STAGE_MAX_FILES, "Invalid staged item list")
+    items = manifest.get("items")
+    _require(isinstance(items, list) and 1 <= len(items) <= _STAGE_MAX_FILES, "Invalid staged item list")
+    paths = _stage_paths(items)
+    _require(_stage_manifest_digest(items) == req_digest, "Invalid stage manifest")
+    if blocked := _file_write_denial(ctx, paths):
+        return blocked
     claim = ctx.get("_claimStagePaths")
     if claim:
-        blocked_path = claim(stage_id, [item["path"] for item in items])
+        blocked_path = claim(stage_id, paths)
         if blocked_path:
             return dict(ok=False, verified=False, mutated=False, status="conflict",
                         code="WRITE_RECONCILIATION_REQUIRED", target=blocked_path,
@@ -2466,6 +2504,8 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             "conflicts": pre_conflicts,
         }
 
+    if blocked := _file_write_denial(ctx, paths):
+        return blocked
     # Transition to committing and fsync recovery log BEFORE first replacement.
     root_resolved = root.resolve()
     root_stat = root_resolved.stat()
@@ -2486,6 +2526,8 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
         for it in sorted_items:
             _require(ctx["context_ok"](), "Project context changed")
             _require_stage_epoch_match(manifest, ctx, op_name="project.commit_stage")
+            if blocked := _file_write_denial(ctx, paths):
+                raise _ProjectError(blocked["errorCode"], blocked["summary"])
             parts = _parts(it["path"])
             filename = parts[-1]
             if it["op"] == "create" and len(parts) > 1:
@@ -2546,6 +2588,9 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
                         }
                         raise _ProjectError("STAGING_CONFLICT", f"File modified externally before publish: {it['path']}")
 
+                # A lock change after preflight must use the normal rollback path.
+                if blocked := _file_write_denial(ctx, paths):
+                    raise _ProjectError(blocked["errorCode"], blocked["summary"])
                 # A link/swap may have taken effect even when it raises. Treat
                 # that target as uncertain until rollback checks its version.
                 rollback_candidates.append(it)
@@ -2665,8 +2710,10 @@ def _stage_op(name: str, args: dict, ctx: dict, pending: dict, stack: ExitStack)
             "mutated": mutated_out,
             "status": final_state,
             "errorCode": err_code,
+            **({"code": blocked["code"], "target": blocked["target"]} if blocked and not mutated_out else {}),
             "summary": (
-                f"Stage commit failed at '{failed_path}'; "
+                (blocked["summary"] + " " if blocked else "")
+                + f"Stage commit failed at '{failed_path}'; "
                 + (
                     f"state unknown for {len(read_errors)} file(s); reconciliation required."
                     if final_state == "unknown"
@@ -3444,12 +3491,12 @@ def preview_partial_recovery(
             original = _record(folder, undo_token, op_scope)
             if not original:
                 return {"ok": False, "verified": False, "mutated": False, "code": "unauthorized_or_missing_record", "summary": "未找到当前工程与会话下的可信操作记录。"}
-            path = str(original.get("path") or "")
+            path = original.get("path")
             if original.get("tool") != "project.patch":
                 diag = _build_conflict_diagnostics(
                     original,
                     {"exists": False, "ok": False, "error": "non_single_text_patch", "version": None},
-                    path=path,
+                    path=str(path or ""),
                     scope="operation",
                     operation_id=operation_id,
                     max_bytes=limit,
@@ -3462,7 +3509,10 @@ def preview_partial_recovery(
                     "summary": "仅支持单文件文本补丁（project.patch）的三方安全局部恢复，已保留当前文件不变。",
                     "conflictDiagnostics": diag,
                 }
+            _require(isinstance(path, str), "Invalid recovery target")
             parts = _parts(path)
+            if blocked := _file_write_denial(ctx, [path], preview=True):
+                return blocked
             try:
                 directory = _directory(stack, root, parts[:-1], data)
                 current_snap = _snapshot_raw(directory, parts[-1], max_bytes=limit)
@@ -3523,6 +3573,8 @@ def preview_partial_recovery(
                 "expiresAt": expires_at,
                 "state": "previewed",
             }
+            if blocked := _file_write_denial(ctx, [path], preview=True):
+                return blocked
             _recovery_plan_write_atomic(rec_storage, plan_id, plan)
             return {
                 "ok": True,
@@ -3589,7 +3641,8 @@ def apply_partial_recovery(
             if expected_operation_id and expected_operation_id != source_op_id:
                 return {"ok": False, "verified": False, "mutated": False, "code": "operation_mismatch", "summary": "指定的 operationId 与恢复计划不匹配，已拒绝写入。"}
 
-            path = str(plan.get("path") or "")
+            path = plan.get("path")
+            _require(isinstance(path, str), "Invalid recovery target")
             parts = _parts(path)
             filename = parts[-1]
             op_storage = data / ".project-ops"
@@ -3650,6 +3703,8 @@ def apply_partial_recovery(
                     "summary": f"恢复计划 {plan_id} 已被使用，且当前文件版本已变化，拒绝重复应用。",
                 }
 
+            if blocked := _file_write_denial(ctx, [path]):
+                return blocked
             if time.time() > float(plan.get("expiresAt") or 0):
                 return {
                     "ok": False,
@@ -3699,7 +3754,7 @@ def apply_partial_recovery(
 
             source_undo_token = str(plan.get("sourceUndoToken") or "")
             original = _record(folder, source_undo_token, op_scope)
-            if not original:
+            if not original or original.get("path") != path:
                 return {"ok": False, "verified": False, "mutated": False, "code": "missing_trusted_baseline", "target": path, "summary": "源操作的可信基线已不存在，已取消恢复写入。"}
 
             sub_conflict = (
@@ -3759,6 +3814,8 @@ def apply_partial_recovery(
             if callable(active) and not active():
                 return {"ok": False, "verified": False, "mutated": False, "code": "context_changed", "summary": "工程或会话已变化，已取消局部恢复写入。"}
 
+            if blocked := _file_write_denial(ctx, [path]):
+                return blocked
             comp_digest = _hash("operation.recover", plan_id, cur_version, analysis["candidateDigest"])
             _prepare(
                 folder,
