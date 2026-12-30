@@ -599,7 +599,6 @@ function MessageTelemetrySummary({ metrics }: { metrics: TurnMetrics }) {
   const shortModel = shortModelBadge(metrics);
   const costStr = fmtUsd(metrics.costUsd);
   const tps = resolveTurnTps(metrics);
-  const fuvSec = resolveFirstVisibleSec(metrics);
   const cachePct =
     metrics.cacheHitPct != null && metrics.cacheReadStatus !== "partial"
       ? Number(metrics.cacheHitPct)
@@ -607,35 +606,128 @@ function MessageTelemetrySummary({ metrics }: { metrics: TurnMetrics }) {
 
   return (
     <span className="pt-usage-summary" data-testid="pt-usage-summary">
-      <span className="pt-usage-model" title={modelSummary(metrics)}>
-        {shortModel}
-      </span>
+      <span className="pt-usage-model">{shortModel}</span>
       {metrics.totalTokens != null && (
         <span className="pt-usage-metric mono">{fmtTokens(metrics.totalTokens)}</span>
       )}
       {cachePct != null && (
-        <span className="pt-usage-metric pt-usage-cache mono" title="输入上下文缓存命中率">
+        <span className="pt-usage-metric pt-usage-cache mono">
           缓存 {cachePct}%
         </span>
       )}
       {tps != null && (
-        <span className="pt-usage-metric pt-usage-speed mono" title="估算生成吞吐速度">
+        <span className="pt-usage-metric pt-usage-speed mono">
           {tps} tok/s
         </span>
       )}
       {metrics.durationSec != null && (
-        <span
-          className="pt-usage-metric mono"
-          title={fuvSec != null ? `首字延迟 ${fmtDuration(fuvSec)}` : undefined}
-        >
+        <span className="pt-usage-metric mono">
           {fmtDuration(metrics.durationSec)}
         </span>
       )}
       {costStr && (
         <span className="pt-usage-metric mono">{metrics.costUsd === 0 ? "$0" : costStr}</span>
       )}
-      <ChevronRight size={11} className="pt-usage-chevron" aria-hidden="true" />
     </span>
+  );
+}
+
+const TELEMETRY_HOVER_OPEN_MS = 260;
+const TELEMETRY_HOVER_CLOSE_MS = 180;
+
+function MessageTelemetryHover({ metrics, rulesApplied }: { metrics: TurnMetrics; rulesApplied?: string[] }) {
+  const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<"top" | "bottom">("top");
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const openTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const clearTimers = () => {
+    if (openTimerRef.current !== null) {
+      window.clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => clearTimers, []);
+
+  const syncPlacement = () => {
+    const rect = wrapRef.current?.getBoundingClientRect();
+    if (rect && rect.top > 0 && rect.top < 270) {
+      setPlacement("bottom");
+    } else {
+      setPlacement("top");
+    }
+  };
+
+  const handleMouseEnter = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (open || openTimerRef.current !== null) return;
+    openTimerRef.current = window.setTimeout(() => {
+      openTimerRef.current = null;
+      syncPlacement();
+      setOpen(true);
+    }, TELEMETRY_HOVER_OPEN_MS);
+  };
+
+  const handleMouseLeave = () => {
+    if (openTimerRef.current !== null) {
+      window.clearTimeout(openTimerRef.current);
+      openTimerRef.current = null;
+    }
+    if (!open || closeTimerRef.current !== null) return;
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, TELEMETRY_HOVER_CLOSE_MS);
+  };
+
+  return (
+    <div
+      ref={wrapRef}
+      className={`gc-usage pt-usage-hover-wrap ${open ? "is-open" : ""}`}
+      data-testid="pt-usage-hover"
+      data-open={open ? "true" : "false"}
+      data-placement={placement}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      onFocus={() => {
+        clearTimers();
+        syncPlacement();
+        setOpen(true);
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          clearTimers();
+          setOpen(false);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && open) {
+          clearTimers();
+          setOpen(false);
+        }
+      }}
+    >
+      <div className="pt-usage-trigger" tabIndex={0}>
+        <MessageTelemetrySummary metrics={metrics} />
+      </div>
+      <div
+        className={`pt-usage-popover ${open ? "is-open" : ""}`}
+        data-testid="pt-usage-popover"
+        data-open={open ? "true" : "false"}
+        aria-hidden={!open}
+      >
+        <MessageTelemetryBar metrics={metrics} rulesApplied={rulesApplied} />
+      </div>
+    </div>
   );
 }
 
@@ -2953,9 +3045,13 @@ export const ChatPane: React.FC<Props> = ({
                 const hasDiffStats = diffStats.added > 0 || diffStats.removed > 0;
                 if (!receiptNode && changedFiles.length === 0) return null;
                 const isFilesExp = Boolean(expandedFileCards[entryKey]);
+                const isUnified = Boolean(receiptNode && changedFiles.length > 0);
                 return (
-                  <div className="ag-msg-outcome-dock" data-testid="outcome-dock">
-                    {receiptNode}
+                  <div
+                    className={`ag-msg-outcome-dock ${isUnified ? "is-unified" : ""}`}
+                    data-testid="outcome-dock"
+                    data-unified={isUnified ? "true" : "false"}
+                  >
                     {changedFiles.length > 0 && (
                       <div className={`dc-files-changed-card ${isFilesExp ? "is-open" : ""}`}>
                         <div className="dc-files-changed-row">
@@ -3019,6 +3115,7 @@ export const ChatPane: React.FC<Props> = ({
                         )}
                       </div>
                     )}
+                    {receiptNode}
                   </div>
                 );
               })()}
@@ -3026,12 +3123,10 @@ export const ChatPane: React.FC<Props> = ({
               <div className="ag-msg-footer">
                 <div className="ag-msg-footer-left">
                   {m.meta?.metrics || m.meta?.workflow?.metrics ? (
-                    <details className="gc-inline-actions gc-usage">
-                      <summary>
-                        <MessageTelemetrySummary metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} />
-                      </summary>
-                      <MessageTelemetryBar metrics={m.meta.metrics ?? m.meta.workflow!.metrics!} rulesApplied={m.meta.rulesApplied} />
-                    </details>
+                    <MessageTelemetryHover
+                      metrics={m.meta.metrics ?? m.meta.workflow!.metrics!}
+                      rulesApplied={m.meta.rulesApplied}
+                    />
                   ) : (
                     <span className="ag-tel-item mono">{m.created_at?.slice(11, 16)}</span>
                   )}

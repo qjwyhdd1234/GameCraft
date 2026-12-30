@@ -90,7 +90,7 @@
   display: flex;
   flex-direction: column;
   padding: 2px 2px 6px;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 6px;
 }
 
@@ -879,46 +879,102 @@ button.ag-tl-target-chip:hover {
 }
 
 /* ==========================================================================
- * 3. Codex Minimalist Receipt Bar (.gc-result) & Files-Changed Bar
+ * 3. Unified Single-Surface Outcome Dock (.ag-msg-outcome-dock)
+ *    Merges Files-Changed header + slim Receipt status strip into ONE card
+ *    (no duplicate stacked bordered boxes or loud yellow banners).
  * ========================================================================== */
+.msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  border-radius: 10px;
+  border: 1px solid var(--ag-soft-border);
+  background: var(--ag-soft-surface);
+  overflow: hidden;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock:hover {
+  border-color: var(--ag-soft-border-hover);
+}
+
+:root[data-theme="light"] .msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(15, 23, 42, 0.085);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
 .msg-block.assistant.ag-assistant-msg .gc-result {
   --gc-warning: var(--ag-warn-ink);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 5px;
+  gap: 4px;
+  margin: 0;
   padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--ag-soft-border);
-  background: var(--ag-soft-surface);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.52;
-  transition: border-color 140ms ease, background 140ms ease;
+  font-size: 11.5px;
+  line-height: 1.5;
+  transition: background 140ms ease;
 }
 
-.msg-block.assistant.ag-assistant-msg .gc-result:hover {
-  border-color: var(--ag-soft-border-hover);
+.msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock > .dc-files-changed-card + .gc-result {
+  border-top: 1px solid var(--ag-soft-border);
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+:root[data-theme="light"] .msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock > .dc-files-changed-card + .gc-result {
+  background: rgba(15, 23, 42, 0.018);
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result.is-warning {
-  background: var(--ag-warn-bg);
-  border-color: var(--ag-warn-bd);
+  background: rgba(245, 158, 11, 0.042);
+  box-shadow: inset 2.5px 0 0 var(--ag-warn-ink);
   color: var(--ag-warn-ink);
+}
+
+:root[data-theme="light"] .msg-block.assistant.ag-assistant-msg .gc-result.is-warning {
+  background: rgba(245, 158, 11, 0.055);
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result[data-receipt-status="failed"],
 .msg-block.assistant.ag-assistant-msg .gc-result[data-receipt-status="blocked"] {
-  background: var(--ag-err-bg);
-  border-color: var(--ag-err-bd);
+  background: rgba(248, 113, 113, 0.055);
+  box-shadow: inset 2.5px 0 0 var(--ag-err-ink);
   color: var(--ag-err-ink);
+}
+
+.msg-block.assistant.ag-assistant-msg .gc-result-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.msg-block.assistant.ag-assistant-msg .gc-result-details,
+.msg-block.assistant.ag-assistant-msg .gc-result-label {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result-label,
 .msg-block.assistant.ag-assistant-msg .gc-result-details > summary {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--ink-2);
+  line-height: 22px;
+  min-height: 22px;
+  color: var(--ink-3);
   gap: 5px;
+}
+
+.msg-block.assistant.ag-assistant-msg .gc-result-details > summary:hover {
+  color: var(--ink);
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result.is-warning .gc-result-label,
@@ -938,7 +994,7 @@ button.ag-tl-target-chip:hover {
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result-body {
-  margin: 6px 0 2px 3px;
+  margin: 5px 0 2px 3px;
   padding-inline-start: 11px;
   border-inline-start: 1px solid var(--ag-rail-line-strong);
   font-size: 11.5px;
@@ -957,7 +1013,7 @@ button.ag-tl-target-chip:hover {
   border-radius: 4px;
   background: var(--ag-soft-surface-hover);
   border: 1px solid var(--ag-soft-border);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--ink-2);
 }
 
@@ -969,10 +1025,11 @@ button.ag-tl-target-chip:hover {
 .msg-block.assistant.ag-assistant-msg .gc-result-row > .btn {
   height: 22px;
   min-height: 22px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 6px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ink-2);
+  flex-shrink: 0;
 }
 
 .msg-block.assistant.ag-assistant-msg .gc-result-row > .btn:hover {
@@ -980,19 +1037,21 @@ button.ag-tl-target-chip:hover {
   color: var(--ink);
 }
 
-/* --- Files Changed Card (Unified with .gc-result) --- */
-.msg-block.assistant.ag-assistant-msg .dc-files-changed-card {
-  margin-top: 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--ag-soft-surface);
-  border: 1px solid var(--ag-soft-border);
+/* --- Files Changed Row (Seamless Top Row inside .ag-msg-outcome-dock) --- */
+.msg-block.assistant.ag-assistant-msg .dc-files-changed-card,
+:root[data-theme="light"] .msg-block.assistant.ag-assistant-msg .dc-files-changed-card {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
   box-shadow: none;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: background 140ms ease;
 }
 
-.msg-block.assistant.ag-assistant-msg .dc-files-changed-card:hover {
-  border-color: var(--ag-soft-border-hover);
+.msg-block.assistant.ag-assistant-msg .dc-files-changed-card:hover,
+:root[data-theme="light"] .msg-block.assistant.ag-assistant-msg .dc-files-changed-card:hover {
+  border-color: transparent;
 }
 
 .msg-block.assistant.ag-assistant-msg .dc-files-changed-left {
@@ -1033,15 +1092,16 @@ button.ag-tl-target-chip:hover {
 }
 
 .msg-block.assistant.ag-assistant-msg .dc-files-review-btn {
-  height: 24px;
-  padding: 0 10px;
+  height: 23px;
+  padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--ag-soft-border-hover);
   background: var(--ag-soft-surface-hover);
   box-shadow: none;
   color: var(--ink);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 520;
+  flex-shrink: 0;
 }
 
 .msg-block.assistant.ag-assistant-msg .dc-files-review-btn:hover {
@@ -1138,13 +1198,6 @@ button.ag-tl-target-chip:hover {
   gap: 6px;
 }
 
-.msg-block.assistant.ag-assistant-msg .ag-msg-outcome-dock {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-  min-width: 0;
-}
-
 .msg-block.assistant.ag-assistant-msg .dc-deliverable-card strong {
   font-size: 13px;
   font-weight: 600;
@@ -1191,14 +1244,14 @@ button.ag-tl-target-chip:hover {
 }
 
 /* ==========================================================================
- * 5. Invisible Refined Footer (.ag-msg-footer & .gc-usage)
+ * 5. Invisible Refined Footer (.ag-msg-footer & Hover-Intent PowerTools Card)
  * ========================================================================== */
 .msg-block.assistant.ag-assistant-msg .ag-msg-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 0;
+  margin-top: -1px;
   padding-top: 2px;
   min-height: 22px;
 }
@@ -1208,44 +1261,47 @@ button.ag-tl-target-chip:hover {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 10px;
-  opacity: 0.48;
-  transition: opacity 160ms var(--ease-apple);
-}
-
-.msg-block.assistant.ag-assistant-msg:hover .ag-msg-footer-left,
-.msg-block.assistant.ag-assistant-msg .ag-msg-footer:focus-within .ag-msg-footer-left,
-.msg-block.assistant.ag-assistant-msg .gc-usage[open] {
   opacity: 1;
 }
 
-.msg-block.assistant.ag-assistant-msg .ag-msg-footer-left .gc-usage {
+.msg-block.assistant.ag-assistant-msg .ag-msg-footer-left .gc-usage.pt-usage-hover-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
   max-width: 100%;
 }
 
-.msg-block.assistant.ag-assistant-msg .gc-usage > summary {
-  list-style: none;
+.pt-usage-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   padding: 2px 6px 2px 2px;
   border-radius: 6px;
   font-size: 11px;
   font-weight: 480;
   color: var(--ink-3);
-  cursor: pointer;
+  cursor: default;
   user-select: none;
-  transition: color 140ms ease, background 140ms ease;
+  opacity: 0.56;
+  transition: opacity 150ms var(--ease-apple), color 140ms ease, background 140ms ease;
 }
 
-.msg-block.assistant.ag-assistant-msg .gc-usage > summary::-webkit-details-marker {
-  display: none;
+.pt-usage-trigger:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+  opacity: 1;
 }
 
-.msg-block.assistant.ag-assistant-msg .gc-usage > summary:hover,
-.msg-block.assistant.ag-assistant-msg .gc-usage[open] > summary {
-  color: var(--ink);
+.msg-block.assistant.ag-assistant-msg:hover .pt-usage-trigger,
+.pt-usage-hover-wrap:hover .pt-usage-trigger,
+.pt-usage-hover-wrap.is-open .pt-usage-trigger {
+  opacity: 1;
+  color: var(--ink-2);
+}
+
+.pt-usage-hover-wrap.is-open .pt-usage-trigger {
   background: var(--ag-soft-surface-hover);
+  color: var(--ink);
 }
 
 /* Antigravity Power Tools style inline compact telemetry summary */
@@ -1282,32 +1338,82 @@ button.ag-tl-target-chip:hover {
   font-weight: 520;
 }
 
-.pt-usage-chevron {
-  color: var(--ink-3);
-  opacity: 0.72;
-  transition: transform 140ms ease, opacity 140ms ease;
+/* Hover-Intent Floating PowerTools Telemetry Popover (Zero Layout Shift) */
+.pt-usage-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 65;
+  width: min(330px, calc(100vw - 44px));
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(5px) scale(0.985);
+  transform-origin: bottom left;
+  transition:
+    opacity 170ms var(--ease-apple),
+    transform 190ms var(--ease-apple),
+    visibility 0ms linear 170ms;
 }
 
-.msg-block.assistant.ag-assistant-msg .gc-usage[open] .pt-usage-chevron {
-  transform: rotate(90deg);
+.pt-usage-popover::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -10px;
+  height: 10px;
+}
+
+.pt-usage-hover-wrap[data-placement="bottom"] .pt-usage-popover {
+  bottom: auto;
+  top: calc(100% + 8px);
+  transform: translateY(-5px) scale(0.985);
+  transform-origin: top left;
+}
+
+.pt-usage-hover-wrap[data-placement="bottom"] .pt-usage-popover::after {
+  bottom: auto;
+  top: -10px;
+}
+
+.pt-usage-popover.is-open {
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 170ms var(--ease-apple),
+    transform 200ms var(--ease-apple),
+    visibility 0ms linear 0ms;
 }
 
-/* Antigravity Power Tools style expanded stats popover card */
-.msg-block.assistant.ag-assistant-msg .gc-usage > .ag-telemetry.pt-stats-card {
-  margin-top: 6px;
+.pt-usage-popover > .ag-telemetry.pt-stats-card {
+  margin: 0;
   padding: 10px 12px 9px;
-  width: min(320px, 100%);
-  border-radius: 10px;
-  border: 1px solid var(--ag-soft-border-hover);
-  background: var(--ag-ready-bg);
+  width: 100%;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(20, 22, 28, 0.94);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 8px;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+:root[data-theme="light"] .pt-usage-popover > .ag-telemetry.pt-stats-card {
+  border-color: rgba(15, 23, 42, 0.11);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.14),
+    inset 0 1px 0 #ffffff;
 }
 
 .pt-stats-head {

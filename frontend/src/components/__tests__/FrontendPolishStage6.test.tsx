@@ -1,6 +1,6 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatPane } from "../ChatPane";
 import { DynamicIsland } from "../DynamicIsland";
 import { JarvisMiniMorphOrb } from "../JarvisMiniMorphOrb";
@@ -178,15 +178,20 @@ describe("Stage 6 frontend polish upgrades", () => {
     fireEvent.click(resumeBtn);
     expect(onSend).toHaveBeenCalledWith(expect.stringContaining("继续上次中断的任务"));
 
-    // 4. Reply comes before deliverable and outcome-dock ("已更改") in DOM order
+    // 4. Reply comes before deliverable and unified outcome-dock ("已更改" + receipt merged into 1 surface)
     const replyEl = screen.getByTestId("assistant-model-reply");
     const delivEl = screen.getByTestId("deliverable-card");
     const outcomeEl = screen.getByTestId("outcome-dock");
     expect(replyEl.compareDocumentPosition(delivEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(replyEl.compareDocumentPosition(outcomeEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(outcomeEl.getAttribute("data-unified")).toBe("true");
     expect(outcomeEl.textContent).toContain("1 个文件已更改");
+    const filesCard = outcomeEl.querySelector(".dc-files-changed-card")!;
+    const receiptRow = outcomeEl.querySelector(".gc-result")!;
+    expect(filesCard.compareDocumentPosition(receiptRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // 5. PowerTools-style compact inline telemetry + expandable cache breakdown card
+    // 5. PowerTools-style compact inline telemetry opens on hover dwell (no <details> click-to-expand)
+    expect(container.querySelector("details.gc-usage")).toBeNull();
     const summary = screen.getByTestId("pt-usage-summary");
     expect(summary.textContent).toContain("gemini-4-neon-medium");
     expect(summary.textContent).toContain("缓存 49.3%");
@@ -194,6 +199,55 @@ describe("Stage 6 frontend polish upgrades", () => {
     const card = screen.getByTestId("pt-stats-card");
     expect(card.textContent).toContain("缓存复用上下文");
     expect(card.textContent).toContain("未缓存输入");
+  });
+
+  it("reveals the floating PowerTools telemetry popover after brief hover dwell without clicking", () => {
+    vi.useFakeTimers();
+    try {
+      const msg: ChatMessage = {
+        id: "m_hover",
+        session_id: "sess_ui",
+        role: "assistant",
+        content: "已完成优化。",
+        created_at: "2026-12-30T11:20:00Z",
+        tool_events: [],
+        pick_ids: [],
+        meta: {
+          metrics: {
+            provider: "cli_agy",
+            model: "gemini-4-neon-medium",
+            totalTokens: 15200,
+            uncachedInputTokens: 6000,
+            cacheReadTokens: 9200,
+            cacheHitPct: 60.5,
+            outputTokens: 1400,
+            durationSec: 18.2,
+          } as any,
+        },
+      };
+      renderChat([msg]);
+      const hoverWrap = screen.getByTestId("pt-usage-hover");
+      const popover = screen.getByTestId("pt-usage-popover");
+      expect(popover.getAttribute("data-open")).toBe("false");
+
+      // Quick pass-through (< 260ms) does not open
+      fireEvent.mouseEnter(hoverWrap);
+      act(() => { vi.advanceTimersByTime(120); });
+      expect(popover.getAttribute("data-open")).toBe("false");
+
+      // Lingering >= 260ms opens floating popover cleanly
+      act(() => { vi.advanceTimersByTime(180); });
+      expect(popover.getAttribute("data-open")).toBe("true");
+
+      // Leaving closes after grace delay (180ms)
+      fireEvent.mouseLeave(hoverWrap);
+      act(() => { vi.advanceTimersByTime(100); });
+      expect(popover.getAttribute("data-open")).toBe("true");
+      act(() => { vi.advanceTimersByTime(120); });
+      expect(popover.getAttribute("data-open")).toBe("false");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drives continuous smooth gradient and responsive pointer dragging on reasoning joystick", () => {
