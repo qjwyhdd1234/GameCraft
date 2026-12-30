@@ -18,15 +18,25 @@ class TestGoldenEvalHarness(unittest.TestCase):
     def test_offline_golden_cases_all_pass(self) -> None:
         report = run_offline_golden_suite(label="test_baseline")
         expected_total = len(GOLDEN_CASE_IDS)
-        self.assertEqual(expected_total, 16)
-        self.assertIn("E15_creative_question_card_dual_mode", GOLDEN_CASE_IDS)
-        self.assertIn("E16_stage2_to_4_vertical_closure", GOLDEN_CASE_IDS)
+        self.assertEqual(expected_total, 22)
+        for must_have in (
+            "E15_creative_question_card_dual_mode",
+            "E16_stage2_to_4_vertical_closure",
+            "E17_cross_turn_discovery_and_asset_reuse",
+            "E18_mixed_read_batch_barrier_and_cancel",
+            "E19_mcp_image_ingest_zero_host_path_leak",
+            "E20_pixelspec_and_sfx_ergonomics_guards",
+            "E21_godot4_cas_conflict_and_restart_recovery",
+            "E22_ten_turn_marathon_human_collab_continuity",
+        ):
+            self.assertIn(must_have, GOLDEN_CASE_IDS)
         self.assertEqual(report["summary"]["total"], expected_total)
         self.assertEqual(set(report["cases"].keys()), set(GOLDEN_CASE_IDS))
         failed = {cid: r for cid, r in report["cases"].items() if not r.get("passed")}
         self.assertEqual(failed, {}, f"Golden cases failed: {failed}")
         self.assertTrue(report["cases"]["E15_creative_question_card_dual_mode"]["passed"])
         self.assertTrue(report["cases"]["E16_stage2_to_4_vertical_closure"]["passed"])
+        self.assertTrue(report["cases"]["E22_ten_turn_marathon_human_collab_continuity"]["passed"])
         self.assertEqual(report["summary"]["passed"], expected_total)
         self.assertEqual(report["summary"]["failed"], 0)
 

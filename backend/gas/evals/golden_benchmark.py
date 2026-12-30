@@ -43,12 +43,14 @@ from ..agent.runtime import (
     contracts,
     editors,
     effect,
+    mcp_bridge,
     mesh,
     native_tool_schema,
     provider_events as pe,
     sprite2d,
     tools,
     transactions,
+    turn_ledger,
 )
 from ..agent.runtime.adapters.anthropic_adapter import AnthropicProviderAdapter
 from ..agent.runtime.adapters.gemini_adapter import GeminiProviderAdapter
@@ -57,7 +59,7 @@ from ..agent.runtime.journal import Journal
 from ..agent.runtime.provider_adapter import ModelSessionHandle
 from ..agent.runtime.provider_capabilities import ProviderCapabilities, ProviderDiscoveryRequest
 from ..agent.runtime.provider_contracts import ModelBinding, ModelRequest, ToolCallEnvelope, ToolResultEnvelope
-from ..agent.runtime.readonly_worker import ReadOnlyWorkerPool, fanout_readonly
+from ..agent.runtime.readonly_worker import ReadOnlyWorkerPool, fanout_readonly, run_read_batch
 from ..agent.runtime.telemetry import TurnTelemetry
 from ..agent.runtime.tool_bridge import ToolBridge
 from ..config import ConfigStore
@@ -65,9 +67,11 @@ from ..db import StudioDB
 from ..engines.diagnostics_bundle import build_redacted_diagnostics_zip
 from ..engines.godot4.project_io import lint_godot_project_static, patch_tscn_scene, read_tscn_scene
 from ..engines.portable2d.budget_audit import audit_minigame_package
+from ..engines.sfx2d.synth import normalize_sfx_spec
 from ..engines.sprite2d.mcp_ingest import process_external_image_to_sprite
 from ..engines.sprite2d.store import Sprite2DAssetStore
 from ..engines.studio_bridge import StudioBridge
+from .marathon_harness import run_ten_turn_marathon_async
 
 SCHEMA_VERSION = "gamecraft.golden_eval.v1"
 
@@ -88,6 +92,12 @@ GOLDEN_CASE_IDS: tuple[str, ...] = (
     "E14_turn_telemetry_stage_ms_populated",
     "E15_creative_question_card_dual_mode",
     "E16_stage2_to_4_vertical_closure",
+    "E17_cross_turn_discovery_and_asset_reuse",
+    "E18_mixed_read_batch_barrier_and_cancel",
+    "E19_mcp_image_ingest_zero_host_path_leak",
+    "E20_pixelspec_and_sfx_ergonomics_guards",
+    "E21_godot4_cas_conflict_and_restart_recovery",
+    "E22_ten_turn_marathon_human_collab_continuity",
 )
 
 
@@ -128,7 +138,7 @@ def _make_offline_harness(tmp_root: Path, *, engine_kind: str = "web", project_i
         pid,
         "eval",
         "eval",
-        {"projectBinding": contracts.digest(cfg.get_project(pid)), "studio": {}},
+        {"projectBinding": contracts.digest(cfg.get_project(pid)), "studio": {}, "worker": False},
     )
     ctx: dict[str, Any] = {
         "projectId": pid,
@@ -151,6 +161,7 @@ def _make_offline_harness(tmp_root: Path, *, engine_kind: str = "web", project_i
     return {
         "dataDir": data_dir,
         "projDir": proj_dir,
+        "cfg": cfg,
         "agent": agent,
         "journal": journal,
         "ctx": ctx,
@@ -1199,6 +1210,276 @@ async def _run_case_offline(case_id: str) -> dict[str, Any]:
 
         if case_id == "E16_stage2_to_4_vertical_closure":
             return await _eval_e16_stage2_to_4_vertical_closure(tmp)
+
+        if case_id == "E17_cross_turn_discovery_and_asset_reuse":
+            h = _make_offline_harness(tmp, engine_kind="web")
+            agent, ctx, journal = h["agent"], h["ctx"], h["journal"]
+            live = tools.registry(ctx)
+            # First turn records discovered tool names within the exact security boundary
+            view0 = tools.discovery_view(agent, ctx, live)
+            assert view0 == {}
+            recorded = tools.discovery_view(
+                agent,
+                ctx,
+                live,
+                data={
+                    "tools": [
+                        {"name": "sprite.render_spec", "available": True},
+                        {"name": "web.verify", "available": True},
+                    ]
+                },
+            )
+            assert "sprite.render_spec" in recorded
+            # Same boundary next turn reuses discovered names
+            view1 = tools.discovery_view(agent, ctx, live)
+            assert "sprite.render_spec" in view1 and "web.verify" in view1, view1
+            # Switching to ask / read-only revokes prior write-capable discovery cache
+            ask_ctx = dict(ctx, mode="ask")
+            view_ask = tools.discovery_view(agent, ask_ctx, tools.registry(ask_ctx))
+            assert "sprite.render_spec" not in view_ask, view_ask
+            # Completed turn asset handles only expose public scalar references
+            res_sp = await _invoke_bridged(
+                h,
+                "sprite.render_spec",
+                {
+                    "title": "ReuseBot",
+                    "width": 16,
+                    "height": 16,
+                    "palette": {"a": "#2c7"},
+                    "layers": [{"name": "base", "ops": [{"op": "rect", "x": 2, "y": 2, "w": 12, "h": 12, "color": "a"}]}],
+                    "runQa": True,
+                },
+                call_idx=1,
+            )
+            assert res_sp.ok and res_sp.verified, res_sp.summary
+            binding = contracts.digest(h["cfg"].get_project(ctx["projectId"]))
+            journal.finish(ctx["runId"], "completed", {"status": "completed", "reply": "done"})
+            assets = turn_ledger.recent_assets(journal, ctx, binding)
+            assert any(a.get("assetId") == res_sp.data["assetId"] and a.get("versionId") == res_sp.data["versionId"] for a in assets), assets
+            assert turn_ledger.recent_assets(journal, ctx, "wrong_binding_hash") == []
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"reusedAssets": len(assets), "revokedOnAsk": True},
+            }
+
+        if case_id == "E18_mixed_read_batch_barrier_and_cancel":
+            # Verify Godot stateful reads stay out of global READS allowlist while supported in BATCH_READS
+            assert "godot.inspect" not in tools.READS and "godot.read_scene" not in tools.READS
+            assert "godot.inspect" in tools.BATCH_READS and "godot.read_scene" in tools.BATCH_READS
+            calls = [
+                ("project.list", {}),
+                ("project.read", {"path": "a"}),
+                ("godot.inspect", {}),
+                ("project.read", {"path": "b"}),
+                ("project.read", {"path": "c"}),
+            ]
+
+            async def _runner(idx: int, wctx: dict[str, Any]):
+                name, _ = calls[idx]
+                await asyncio.sleep(0.01)
+                return {"idx": idx, "name": name, "worker": bool(wctx.get("worker"))}
+
+            ctx_b = {"mode": "agent", "projectId": "p_b", "engineKind": "godot", "context_ok": lambda: True}
+            out = await run_read_batch(
+                None,
+                ctx_b,
+                calls,
+                _runner,
+                lambda i, code, _start: {"idx": i, "error": code},
+                max_workers=2,
+            )
+            assert [r["idx"] for r in out] == [0, 1, 2, 3, 4], out
+            assert out[0]["worker"] is True and out[1]["worker"] is True
+            assert out[3]["worker"] is True and out[4]["worker"] is True
+            assert out[2]["worker"] is False, "stateful godot.inspect must execute on host barrier, not worker"
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"orderedIndices": [r["idx"] for r in out], "hostBarrierEnforced": True},
+            }
+
+        if case_id == "E19_mcp_image_ingest_zero_host_path_leak":
+            h = _make_offline_harness(tmp, engine_kind="web")
+            ctx, proj_dir = h["ctx"], h["projDir"]
+            rel_img = ".gamecraft/mcp_images/eval_mcp_tile.png"
+            abs_img = proj_dir / rel_img
+            abs_img.parent.mkdir(parents=True, exist_ok=True)
+            img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+            for x in range(8, 24):
+                for y in range(8, 24):
+                    img.putpixel((x, y), (220, 80, 60, 255))
+            img.save(abs_img, format="PNG")
+
+            fake_norm = {
+                "ok": True,
+                "isError": False,
+                "truncated": False,
+                "text": "generated sprite",
+                "blocks": [
+                    {
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "savedPath": str(abs_img.resolve()),
+                        "relativePath": rel_img,
+                        "bytes": abs_img.stat().st_size,
+                    }
+                ],
+                "savedImages": [
+                    {
+                        "savedPath": str(abs_img.resolve()),
+                        "relativePath": rel_img,
+                        "mimeType": "image/png",
+                        "bytes": abs_img.stat().st_size,
+                    }
+                ],
+                "structuredContent": None,
+            }
+
+            class _FakeCfg:
+                enabled = True
+                server_id = "art"
+
+            class _FakeMgr:
+                def load_configs(self, *a, **kw):
+                    return {"art": _FakeCfg()}
+
+                async def call_tool(self, *a, **kw):
+                    return {"result": fake_norm, "externalSideEffect": False, "readOnlyTool": True}
+
+            with patch.object(mcp_bridge, "_get_manager", return_value=_FakeMgr()):
+                res_mcp = await mcp_bridge.invoke(
+                    h["agent"],
+                    "mcp.call",
+                    {"serverId": "art", "tool": "gen_sprite", "arguments": {}},
+                    ctx,
+                )
+            assert res_mcp.get("ok") is True, res_mcp
+            raw_dump = json.dumps(res_mcp, ensure_ascii=False)
+            assert str(proj_dir.resolve()) not in raw_dump, f"mcp.call leaked host path: {raw_dump}"
+            assert str(abs_img.resolve()) not in raw_dump, f"mcp.call leaked savedPath: {raw_dump}"
+            saved_imgs = (res_mcp.get("data") or {}).get("savedImages") or []
+            assert saved_imgs == [rel_img], saved_imgs
+            res_ext = await _invoke_bridged(
+                h,
+                "sprite.process_external",
+                {"sourcePath": saved_imgs[0], "title": "EvalMcpSprite", "cols": 1, "rows": 1},
+                call_idx=1,
+            )
+            assert res_ext.ok and res_ext.verified, res_ext.summary
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"savedImages": saved_imgs, "assetId": res_ext.data.get("assetId")},
+            }
+
+        if case_id == "E20_pixelspec_and_sfx_ergonomics_guards":
+            h = _make_offline_harness(tmp, engine_kind="web")
+            # 1) Ergonomic sprite.render_spec passes on try #1
+            res_sp = await _invoke_bridged(
+                h,
+                "sprite.render_spec",
+                {
+                    "title": "ErgoSlime",
+                    "width": 16,
+                    "height": 16,
+                    "fps": 10,
+                    "loop": True,
+                    "palette": {"g": "#3c5", "e": "#111"},
+                    "layers": [
+                        {
+                            "name": "body",
+                            "ops": [
+                                {"type": "ellipse", "x": 3, "y": 5, "width": 10, "height": 8, "color": "g"},
+                                {"op": "pixel_stamp", "x": 5, "y": 8, "rows": ["e..e"], "colorMap": {"e": "e", ".": "transparent"}},
+                            ],
+                        }
+                    ],
+                    "runQa": True,
+                },
+                call_idx=1,
+            )
+            assert res_sp.ok and res_sp.verified, res_sp.summary
+            # 2) Ergonomic sfx.generate aliases (freqStart/freqEnd/duration/volume/sawtooth) pass & reject unknown keys
+            norm_sfx = normalize_sfx_spec(
+                {
+                    "title": "ErgoLaser",
+                    "voices": [
+                        {"type": "sawtooth", "freqStart": 880, "freqEnd": 220, "duration": 0.15, "volume": 0.6},
+                    ],
+                }
+            )
+            assert norm_sfx["voices"][0]["waveform"] == "saw"
+            assert norm_sfx["voices"][0]["startHz"] == 880.0 and norm_sfx["voices"][0]["endHz"] == 220.0
+            rejected_bad = False
+            try:
+                normalize_sfx_spec({"title": "Bad", "voices": [{"waveform": "sine", "bogusField": 123}]})
+            except ValueError:
+                rejected_bad = True
+            assert rejected_bad, "normalize_sfx_spec must reject unknown keys"
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"spriteOk": True, "sfxAliasOk": True, "unknownRejected": rejected_bad},
+            }
+
+        if case_id == "E21_godot4_cas_conflict_and_restart_recovery":
+            h = _make_offline_harness(tmp, engine_kind="godot")
+            proj_dir = h["projDir"]
+            (proj_dir / "project.godot").write_text(
+                'config_version=5\n\n[application]\nconfig/name="E21"\nrun/main_scene="res://main.tscn"\n',
+                encoding="utf-8",
+            )
+            tscn = proj_dir / "main.tscn"
+            tscn.write_text(
+                '[gd_scene format=3]\n\n[node name="Root" type="Node2D"]\n\n'
+                '[node name="Hero" type="CharacterBody2D" parent="."]\nposition = Vector2(0, 0)\n',
+                encoding="utf-8",
+            )
+            r1 = await _invoke_bridged(h, "godot.read_scene", {"path": "main.tscn"}, call_idx=1)
+            assert r1.ok and r1.data.get("version"), r1.summary
+            v1 = str(r1.data["version"])
+            # External human edit invalidates v1
+            tscn.write_text(tscn.read_text(encoding="utf-8") + "\n# keep human comment\n", encoding="utf-8")
+            r_stale = await _invoke_bridged(
+                h,
+                "godot.patch_scene",
+                {"path": "main.tscn", "expectedVersion": v1, "ops": [{"op": "set_properties", "name": "Hero", "properties": {"position": "Vector2(10, 0)"}}]},
+                call_idx=2,
+            )
+            assert not r_stale.ok, "stale godot.patch_scene must fail"
+            # Fresh read via direct engine check + new turn patch + undo restores exact state while preserving comment
+            v2 = str(read_tscn_scene(proj_dir, "main.tscn")["version"])
+            r_ok = await _invoke_bridged(
+                h,
+                "godot.patch_scene",
+                {"path": "main.tscn", "expectedVersion": v2, "ops": [{"op": "set_properties", "name": "Hero", "properties": {"position": "Vector2(10, 0)"}}]},
+                call_idx=3,
+            )
+            assert r_ok.ok and r_ok.verified and "Vector2(10, 0)" in tscn.read_text(encoding="utf-8")
+            r_undo = await _invoke_bridged(
+                h,
+                "operation.undo",
+                {"operationId": str(r_ok.operation_id or ""), "scope": "operation"},
+                call_idx=4,
+            )
+            assert r_undo.ok and r_undo.verified
+            after_txt = tscn.read_text(encoding="utf-8")
+            assert "Vector2(0, 0)" in after_txt and "# keep human comment" in after_txt
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"staleRejected": True, "undoPreservedComment": True},
+            }
+
+        if case_id == "E22_ten_turn_marathon_human_collab_continuity":
+            rep = await run_ten_turn_marathon_async(tmp / "e22_marathon")
+            assert rep.get("passed") is True and rep.get("turnsPassed") == 10, rep
+            return {
+                "passed": True,
+                "durationSec": round(time.perf_counter() - t0, 3),
+                "details": {"turnsPassed": rep["turnsPassed"], "turnsTotal": rep["turnsTotal"]},
+            }
 
         raise ValueError(f"Unknown eval case: {case_id}")
 

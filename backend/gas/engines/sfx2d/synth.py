@@ -44,6 +44,51 @@ _ALLOWED_VOICE_KEYS = frozenset(
 )
 
 
+_VOICE_KEY_ALIASES: dict[str, str] = {
+    "type": "waveform",
+    "wave": "waveform",
+    "freqStart": "startHz",
+    "startFreq": "startHz",
+    "freqEnd": "endHz",
+    "endFreq": "endHz",
+    "duration": "durationSec",
+    "delay": "startSec",
+    "offsetSec": "startSec",
+    "volume": "gain",
+    "attack": "attackSec",
+    "decay": "decaySec",
+    "sustain": "sustainLevel",
+    "release": "releaseSec",
+}
+_WAVEFORM_ALIASES: dict[str, str] = {
+    "sawtooth": "saw",
+    "tri": "triangle",
+    "white_noise": "noise",
+    "whitenoise": "noise",
+}
+
+
+def _canonicalize_voice_dict(v: dict[str, Any]) -> dict[str, Any]:
+    """Accept common LLM shorthand keys (freqStart/freqEnd/duration/volume/sawtooth) without loosening validation."""
+    out: dict[str, Any] = {}
+    freq_single = None
+    for k, val in v.items():
+        if k in ("freq", "frequency", "hz"):
+            freq_single = val
+            continue
+        target = _VOICE_KEY_ALIASES.get(k, k)
+        if target in out and k != target:
+            continue
+        out[target] = val
+    if freq_single is not None:
+        out.setdefault("startHz", freq_single)
+        out.setdefault("endHz", freq_single)
+    if "waveform" in out and isinstance(out["waveform"], str):
+        wf = out["waveform"].strip().lower()
+        out["waveform"] = _WAVEFORM_ALIASES.get(wf, wf)
+    return out
+
+
 def sanitize_slug(raw: Any, fallback: str = "sfx") -> str:
     txt = str(raw or "").strip()
     s = _SLUG_RE.sub("_", txt).strip("_-").lower()
@@ -93,9 +138,10 @@ def normalize_sfx_spec(raw: dict[str, Any]) -> dict[str, Any]:
     voices: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     max_end = 0.0
-    for idx, v in enumerate(raw_voices):
-        if not isinstance(v, dict):
+    for idx, raw_v in enumerate(raw_voices):
+        if not isinstance(raw_v, dict):
             raise ValueError(f"voices[{idx}] 必须为对象。")
+        v = _canonicalize_voice_dict(raw_v)
         unknown = sorted(set(v.keys()) - _ALLOWED_VOICE_KEYS)
         if unknown:
             raise ValueError(f"voices[{idx}] 包含不支持的字段：{', '.join(unknown)}。")
