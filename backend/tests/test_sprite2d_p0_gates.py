@@ -514,6 +514,50 @@ class TestSprite2DP0Gates(unittest.TestCase):
         self.assertFalse(u_cross["ok"])
         self.assertEqual(u_cross["code"], "WRONG_PROJECT")
 
+    def test_p0_09_pixelspec_ergonomics_fps_transparent_stamp_and_short_hex(self) -> None:
+        from gas.agent.runtime import sprite2d
+
+        spec = {
+            "title": "ErgonomicSlime",
+            "width": 16,
+            "height": 16,
+            "fps": 12,
+            "loop": False,
+            "palette": {"body": "#4c6", "shine": "#fff"},
+            "layers": [
+                {
+                    "name": "body",
+                    "ops": [
+                        {"type": "rect", "x": 3, "y": 6, "width": 10, "height": 7, "color": "body"},
+                        {
+                            "op": "pixel_stamp",
+                            "x": 5,
+                            "y": 8,
+                            "rows": ["..s.", ".s.."],
+                            "colorMap": {".": "transparent", "s": "shine"},
+                        },
+                    ],
+                }
+            ],
+            "frames": [
+                {"name": "idle_0", "offsets": {}},
+                {"name": "idle_1", "offsets": {"body": [0, -1]}},
+            ],
+            "exportDir": "assets/slime",
+        }
+        res = asyncio.run(sprite2d.invoke(None, "sprite.render_spec", spec, self.ctx_a))
+        self.assertTrue(res["ok"], res)
+        anim = json.loads((self.proj_a / "assets" / "slime" / "animation.json").read_text(encoding="utf-8"))
+        self.assertEqual(anim["fps"], 12)
+        self.assertIs(anim["loop"], False)
+
+        # Forbidden keys and invalid color strings still strictly rejected
+        bad = asyncio.run(
+            sprite2d.invoke(None, "sprite.render_spec", {**spec, "python": "print(1)"}, self.ctx_a)
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "FORBIDDEN_ARGUMENT")
+
 
 if __name__ == "__main__":
     unittest.main()

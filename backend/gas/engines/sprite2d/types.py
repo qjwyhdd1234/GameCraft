@@ -26,12 +26,12 @@ DEFAULT_PIXEL_QA_MAX_COLORS = 32
 MAX_SCALE = 8
 MAX_IMAGE_PIXELS = 4096 * 4096  # 16.7M pixels decompression bomb ceiling
 
-_HEX_RGBA_RE = re.compile(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_HEX_RGBA_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 def parse_hex_rgba(value: Any, field: str = "color") -> tuple[int, int, int, int]:
-    """Parse #RRGGBB or #RRGGBBAA into (r, g, b, a) 0..255 tuple."""
+    """Parse #RGB, #RGBA, #RRGGBB, or #RRGGBBAA into (r, g, b, a) 0..255 tuple."""
     if not isinstance(value, str):
         raise ValueError(f"{field} 必须为 #RRGGBB 或 #RRGGBBAA 颜色字符串。")
     raw = value.strip()
@@ -39,6 +39,8 @@ def parse_hex_rgba(value: Any, field: str = "color") -> tuple[int, int, int, int
     if not m:
         raise ValueError(f"{field} 颜色格式无效（需要 #RRGGBB 或 #RRGGBBAA）：{raw!r}")
     hx = m.group(1)
+    if len(hx) in (3, 4):
+        hx = "".join(ch * 2 for ch in hx)
     r = int(hx[0:2], 16)
     g = int(hx[2:4], 16)
     b = int(hx[4:6], 16)

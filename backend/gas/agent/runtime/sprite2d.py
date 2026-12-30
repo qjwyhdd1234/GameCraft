@@ -66,6 +66,8 @@ _RENDER_SPEC_ALLOWED_KEYS = frozenset(
         "layers",
         "frames",
         "outline",
+        "fps",
+        "loop",
         "exportDir",
         "runQa",
         "profile",
@@ -231,6 +233,8 @@ DETAILED_SCHEMAS: dict[str, dict[str, Any]] = {
                 ),
             },
             "outline": {"type": "object", "required": False, "description": "{enabled:bool, color:'#RRGGBB'|paletteKey} 1px outer pixel outline."},
+            "fps": {"type": "integer", "required": False, "min": 1, "max": 60, "default": 8},
+            "loop": {"type": "boolean", "required": False, "default": True},
             "exportDir": {"type": "string", "required": False},
             "runQa": {"type": "boolean", "required": False, "default": True},
             "assetId": {"type": "string", "required": False, "description": "Existing managed 2D assetId for in-place iteration (requires baseVersion)."},
@@ -976,11 +980,19 @@ def _handle_render_spec_sync(args: dict[str, Any], ctx: dict[str, Any]) -> dict[
             ok_at, at_err, _ = audit_png_integrity(atlas_fp, expected_size=atlas_im.size)
             if not ok_at:
                 return _err("PREVIEW_INVALID", at_err, stage="sprite.render_spec")
+            raw_fps = effective_args.get("fps", 8)
+            try:
+                anim_fps = max(1, min(60, int(raw_fps))) if not isinstance(raw_fps, bool) else 8
+            except (TypeError, ValueError):
+                anim_fps = 8
+            anim_loop = bool(effective_args.get("loop", True))
             anim_doc = build_web_animation_json(
                 title=spec["title"],
                 sheet_filename="sheet.png",
                 atlas_size=atlas_im.size,
                 frame_rects=rects,
+                fps=anim_fps,
+                loop=anim_loop,
             )
             (tmp_dir / "animation.json").write_text(json.dumps(anim_doc, ensure_ascii=False, indent=2), encoding="utf-8")
             atlas_rel = f"{export_dir_rel}/sheet.png"

@@ -407,6 +407,33 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
             data={"serverId": sid, "tool": tool_name, "result": norm},
         )
 
+    proj_res = proj_root.resolve()
+
+    def _to_rel_image_path(item: dict[str, Any]) -> str:
+        rel = str(item.get("relativePath") or item.get("path") or "").strip().replace("\\", "/")
+        if rel and not Path(rel).is_absolute() and not rel.startswith("/"):
+            return rel
+        raw_saved = str(item.get("savedPath") or "").strip()
+        if raw_saved:
+            try:
+                p = Path(raw_saved).resolve()
+                if p.is_relative_to(proj_res):
+                    return p.relative_to(proj_res).as_posix()
+            except (OSError, ValueError):
+                pass
+        return ""
+
+    safe_blocks: list[dict[str, Any]] = []
+    for blk in (norm.get("blocks") or ()):
+        if not isinstance(blk, dict):
+            continue
+        clean_blk = {k: v for k, v in blk.items() if k != "savedPath"}
+        rel_p = _to_rel_image_path(blk)
+        if rel_p:
+            clean_blk["path"] = rel_p
+            clean_blk["relativePath"] = rel_p
+        safe_blocks.append(clean_blk)
+
     data = {
         "serverId": sid,
         "tool": tool_name,
@@ -415,15 +442,21 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         "undoable": False,
         "verifiedLevel": "external_mcp",
         "text": norm["text"],
-        "blocks": norm["blocks"],
+        "blocks": safe_blocks,
         **({"structuredContent": norm["structuredContent"]} if "structuredContent" in norm else {}),
         "truncated": norm["truncated"],
     }
     if isinstance(norm.get("savedImages"), list):
-        data["savedImages"] = [
-            str(item.get("path") or item) if isinstance(item, dict) else str(item)
-            for item in norm["savedImages"]
-        ]
+        rel_images: list[str] = []
+        for item in norm["savedImages"]:
+            if isinstance(item, dict):
+                rp = _to_rel_image_path(item)
+                if rp:
+                    rel_images.append(rp)
+            elif isinstance(item, str) and item.strip() and not Path(item.strip()).is_absolute():
+                rel_images.append(item.strip().replace("\\", "/"))
+        if rel_images:
+            data["savedImages"] = rel_images
     summary = (
         f"已调用外部只读 MCP 工具 '{sid}.{tool_name}'。"
         if not ext_mut

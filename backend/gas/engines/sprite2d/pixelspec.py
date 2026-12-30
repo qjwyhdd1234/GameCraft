@@ -90,14 +90,16 @@ def normalize_pixelspec(raw: dict[str, Any]) -> dict[str, Any]:
         for oi, op_obj in enumerate(ops):
             if not isinstance(op_obj, dict):
                 raise ValueError(f"layers[{li}].ops[{oi}] 必须为对象。")
-            op_kind = str(op_obj.get("op") or "").strip().lower()
+            op_kind = str(op_obj.get("op") or op_obj.get("type") or "").strip().lower()
             if op_kind not in _ALLOWED_OPS:
                 raise ValueError(f"layers[{li}].ops[{oi}].op 不支持：{op_kind!r}（允许 {sorted(_ALLOWED_OPS)}）")
             if op_kind in ("rect", "ellipse"):
                 x = bounded_int(op_obj.get("x", 0), f"ops[{oi}].x", -width, width * 2)
                 y = bounded_int(op_obj.get("y", 0), f"ops[{oi}].y", -height, height * 2)
-                w = bounded_int(op_obj.get("w", 1), f"ops[{oi}].w", 1, width * 2)
-                h = bounded_int(op_obj.get("h", 1), f"ops[{oi}].h", 1, height * 2)
+                w_raw = op_obj["w"] if "w" in op_obj else op_obj.get("width", 1)
+                h_raw = op_obj["h"] if "h" in op_obj else op_obj.get("height", 1)
+                w = bounded_int(w_raw, f"ops[{oi}].w", 1, width * 2)
+                h = bounded_int(h_raw, f"ops[{oi}].h", 1, height * 2)
                 _resolve_color(op_obj.get("color"), palette_rgba, f"ops[{oi}].color")
                 norm_ops.append({"op": op_kind, "x": x, "y": y, "w": w, "h": h, "color": str(op_obj["color"]).strip()})
             elif op_kind == "pixel":
@@ -144,8 +146,12 @@ def normalize_pixelspec(raw: dict[str, Any]) -> dict[str, Any]:
                 for ch, cref in cmap.items():
                     if not isinstance(ch, str) or len(ch) != 1:
                         raise ValueError(f"ops[{oi}].colorMap 键必须为单字符：{ch!r}")
+                    if cref is None or (isinstance(cref, str) and cref.strip().lower() in ("", "transparent", "none")):
+                        continue
                     _resolve_color(cref, palette_rgba, f"ops[{oi}].colorMap.{ch}")
                     clean_cmap[ch] = str(cref).strip()
+                if not clean_cmap:
+                    raise ValueError(f"ops[{oi}].colorMap 必须至少包含一个非透明颜色映射。")
                 norm_ops.append({"op": "pixel_stamp", "x": x, "y": y, "rows": clean_rows, "colorMap": clean_cmap})
 
         norm_layers.append(
