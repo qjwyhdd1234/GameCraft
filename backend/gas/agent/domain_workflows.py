@@ -1415,6 +1415,22 @@ _COLLOQUIAL_SKILL_PATTERNS: dict[str, re.Pattern[str]] = {
 }
 
 
+# Additional official references are available on demand. They have no
+# routing patterns and are never selected from the user's phrasing.
+CATALOG_GUIDES = {
+    "2d_art": [
+        {"id": "pixel_art_and_spritesheet_guide", "label": "像素美术与精灵表",
+         "file": "2d_art/pixel_art_and_spritesheet_guide.md"},
+        {"id": "autotile_and_2d_maps_guide", "label": "自动瓦片与 2D 地图",
+         "file": "2d_art/autotile_and_2d_maps_guide.md"},
+    ],
+    "audio": [
+        {"id": "procedural_sfx_guide", "label": "程序化音效 SFX",
+         "file": "audio/procedural_sfx_guide.md"},
+    ],
+}
+
+
 def _all_subtopic_clusters() -> list[tuple[str, list[dict[str, Any]]]]:
     return [
         ("modeling", MODELING_SUBTOPIC_SKILLS),

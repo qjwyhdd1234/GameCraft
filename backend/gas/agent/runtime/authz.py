@@ -198,7 +198,7 @@ def visible_tools(ctx: dict[str, Any], modules: list[Any]) -> dict[str, tuple[st
 
 
 def operation_effect(tool: str) -> str:
-    if tool in READS:
+    if tool in READS or tool in GODOT_INSPECTION:
         return "read"
     return _EFFECTS.get(tool, "write")
 

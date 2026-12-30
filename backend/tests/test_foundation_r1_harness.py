@@ -497,7 +497,7 @@ class FoundationR1HarnessTests(unittest.TestCase):
     def test_sec06_skill_catalog_search_and_missing_suggestions(self) -> None:
         """Read-only skill catalog/search API and missing-ID suggestions work cleanly."""
         cat = kn.list_skills_catalog()
-        self.assertEqual(cat.get("total"), 51)
+        self.assertEqual(cat.get("total"), 54)
         self.assertTrue(cat.get("ok"))
         found = kn.search_skills("隔壁声音像在耳边", limit=5)
         self.assertTrue(found.get("ok"))

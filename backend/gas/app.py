@@ -26,16 +26,15 @@ import uuid
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, Field
 
 from . import __version__
-from .agent.diagnostics import (
-    get_diagnostic_for_message,
-    list_recent_diagnostics,
-    load_latest_diagnostic,
-)
+from .routers import diagnostics, multi_engine, network, sessions
+from .routers.errors import JSONResponse, install_error_handlers
+from .routers.network import ProxyDelayReq, ProxySelectReq
+from .routers.sessions import GameEngine, SessionCreateReq, SessionUpdateReq
 from .agent.feature_builder import (
     builds_stats,
     delete_build_step,
@@ -162,8 +161,7 @@ _NON_MUTATING_TOOL_NAMES = frozenset(_READ_ONLY_TOOL_NAMES) | frozenset(
     {"checkpoint", "ask_user", "intent_resolution", "critic", "gate", "verify"}
 )
 from .engines.voice_realtime import VoiceRealtimeEngine
-from .engines.proxy import apply_system_proxy_to_env, format_network_error, resolve_proxy_settings
-from .engines.clash_ctl import ClashControllerClient
+from .engines.proxy import apply_system_proxy_to_env, format_network_error
 from .engines.sam_engine import get_sam_status, is_sam_ready
 from .engines.spatial_3d import ground_2d_render_pick, inspect_glb_hierarchy, save_threejs_model_pick
 from .engines.spatial_studio import (
@@ -202,9 +200,6 @@ class NewWebProjectReq(BaseModel):
     expectedProjectId: str = Field(min_length=1, max_length=256)
 
 
-GameEngine = Literal["roblox", "web", "mini_wx", "mini_tt", "godot"]
-
-
 class NewGameProjectReq(NewWebProjectReq):
     kind: GameEngine
     name: str = Field(default="", max_length=80)
@@ -214,19 +209,6 @@ class ProjectAddReq(BaseModel):
     root: str
     name: str | None = None
     kind: str = "roblox"
-
-
-class SessionCreateReq(BaseModel):
-    expectedKind: GameEngine | None = None
-    project_id: str | None = None
-    title: str = "新对话"
-    provider: str | None = None
-
-
-class SessionUpdateReq(BaseModel):
-    title: str | None = None
-    provider: str | None = None
-    gemini_web_url: str | None = None
 
 
 class CaptureStudioReq(BaseModel):
@@ -490,17 +472,6 @@ class UpdaterCheckReq(BaseModel):
     token: str | None = None
     branch: str | None = None
     include_prerelease: bool | None = None
-
-
-class ProxySelectReq(BaseModel):
-    group: str
-    node: str
-
-
-class ProxyDelayReq(BaseModel):
-    group: str = ""
-    nodes: list[str] | None = None
-    timeout_ms: int = Field(default=3500, ge=500, le=10000)
 
 
 class MotionCaptureReq(BaseModel):
@@ -861,7 +832,7 @@ def create_app(
         except Exception:
             pass
 
-    app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="GameCraft", version=__version__, lifespan=lifespan, default_response_class=JSONResponse)
     run_stream_hub = RunStreamHub()
     app.state.run_stream_hub = run_stream_hub
     app.state.degraded_mode = orchestrator is None
@@ -888,9 +859,7 @@ def create_app(
         allow_headers=["*"],
     )
 
-    @app.exception_handler(PermissionError)
-    async def _handle_permission_error(_request: Request, exc: PermissionError):
-        return JSONResponse(status_code=403, content={"detail": str(exc) or "Forbidden path"})
+    install_error_handlers(app)
 
     class _CancelableOpASGIMiddleware:
         """Pure ASGI middleware tracking X-GameCraft-Op-Id without Starlette BaseHTTPMiddleware traceback spam."""
@@ -1388,68 +1357,9 @@ def create_app(
         mcp_st = mcp_gateway.status()
         return {"ok": True, **probed, "studio": studio_st, "sam": sam_st, "mcpGateway": mcp_st}
 
-    @app.get("/api/diagnostics/latest")
-    async def diagnostics_latest():
-        return load_latest_diagnostic()
+    app.include_router(diagnostics.create_router())
 
-    @app.get("/api/diagnostics/turns")
-    async def diagnostics_turns(limit: int = Query(default=20, ge=1, le=100)):
-        latest_meta = load_latest_diagnostic()
-        return {
-            "ok": True,
-            "reportPath": latest_meta["reportPath"],
-            "jsonlPath": latest_meta["jsonlPath"],
-            "turns": list_recent_diagnostics(limit=limit),
-        }
-
-    @app.get("/api/diagnostics/message/{message_id}")
-    async def diagnostics_for_message(message_id: str):
-        found = get_diagnostic_for_message(message_id)
-        if not found:
-            return {"ok": True, "found": False, "record": None, "reportMarkdown": ""}
-        return {"ok": True, "found": True, **found}
-
-    @app.get("/api/network/proxy")
-    async def network_proxy_status():
-        cfg = cfg_store.load()
-        net = cfg.get("network") or {}
-        st = resolve_proxy_settings(net)
-        ctl = ClashControllerClient(net)
-        summary = await ctl.list_selector_groups(preferred_group=str(net.get("clashGroup") or ""))
-        return {
-            "ok": True,
-            **cfg_store.mask_for_ui(st),
-            "controllerConnected": bool(summary.get("connected")),
-            "activeGroup": summary.get("activeGroup") or "",
-            "activeNode": summary.get("activeNode") or "",
-            "activeDelayMs": summary.get("activeDelayMs") or 0,
-        }
-
-    @app.get("/api/network/proxy/nodes")
-    async def network_proxy_nodes():
-        cfg = cfg_store.load()
-        net = cfg.get("network") or {}
-        ctl = ClashControllerClient(net)
-        res = await ctl.list_selector_groups(preferred_group=str(net.get("clashGroup") or ""))
-        return {"ok": True, **res}
-
-    @app.post("/api/network/proxy/select")
-    async def network_proxy_select(req: ProxySelectReq):
-        cfg = cfg_store.load()
-        net = cfg.get("network") or {}
-        ctl = ClashControllerClient(net)
-        res = await ctl.select_node(req.group, req.node)
-        if not res.get("ok"):
-            raise HTTPException(status_code=400, detail=res.get("error") or "切换代理节点失败")
-        cfg_store.update({"network": {"clashGroup": req.group}})
-        return res
-
-    @app.post("/api/network/proxy/test-delay")
-    async def network_proxy_test_delay(req: ProxyDelayReq):
-        cfg = cfg_store.load()
-        net = cfg.get("network") or {}
-        ctl = ClashControllerClient(net)
-        return await ctl.test_group_delays(req.group, nodes=req.nodes, timeout_ms=req.timeout_ms)
+    app.include_router(network.create_router(cfg_store))
 
     # -- Auto-Updater (GitCode Releases / version.json / git pull) --
     @app.get("/api/updater/status")
@@ -2615,63 +2525,10 @@ def create_app(
             return {"ok": False, "connected": False, "studios": [], "error": str(exc)}
 
     # -- Sessions & Chat --
-    @app.get("/api/sessions")
-    async def list_sessions(project_id: str | None = None):
-        return {"sessions": store_db.list_sessions(project_id)}
-
-    @app.post("/api/sessions")
-    async def create_session(req: SessionCreateReq):
-        cfg = cfg_store.load()
-        pid = req.project_id or cfg["activeProjectId"]
-        if req.expectedKind is not None:
-            active = next((p for p in cfg["projects"] if p.get("id") == pid), None)
-            if not req.project_id or pid != cfg["activeProjectId"] or not active or (
-                str(active.get("kind") or "roblox").strip().lower() != req.expectedKind
-            ):
-                raise HTTPException(status_code=409, detail="工程或引擎已切换，请重新选择。")
-            if getattr(orchestrator, "running", None):
-                raise HTTPException(status_code=409, detail="请等待当前任务结束。")
-        provider = req.provider or cfg["engine"].get("provider") or "cli_agy"
-        return store_db.create_session(pid, title=req.title, provider=provider)
-
-    @app.patch("/api/sessions/{session_id}")
-    async def update_session(session_id: str, req: SessionUpdateReq):
-        updated = store_db.update_session(
-            session_id,
-            title=req.title,
-            provider=req.provider,
-            gemini_web_url=req.gemini_web_url,
-        )
-        if not updated:
-            raise HTTPException(status_code=404, detail="Session not found")
-        mcp_gateway.set_active_session(session_id)
-        return updated
-
-    @app.delete("/api/sessions/{session_id}")
-    async def delete_session(session_id: str):
-        await planner_pool.invalidate(session_id=session_id)
-        store_db.delete_session(session_id)
-        return {"ok": True}
-
-    @app.get("/api/sessions/{session_id}/messages")
-    async def list_messages(session_id: str):
-        msgs = store_db.list_messages(session_id)
-        snap_cache: dict[str, Any] = {}
-        pick_cache: dict[str, Any] = {}
-        for m in msgs:
-            sid = m.get("snapshot_id")
-            if sid:
-                if sid not in snap_cache:
-                    snap_cache[sid] = _decorate_snapshot(store_db.get_snapshot(sid))
-                m["snapshot"] = snap_cache[sid]
-            picks_out = []
-            for pid in m.get("pick_ids") or []:
-                if pid not in pick_cache:
-                    pick_cache[pid] = _decorate_pick(store_db.get_pick(pid))
-                if pick_cache[pid]:
-                    picks_out.append(pick_cache[pid])
-            m["picks"] = picks_out
-        return {"messages": msgs}
+    app.include_router(sessions.create_router(
+        cfg_store, store_db, orchestrator, mcp_gateway,
+        _decorate_snapshot=_decorate_snapshot, _decorate_pick=_decorate_pick,
+    ))
 
     def _collect_intent_context(
         project_id: str | None = None,
@@ -7727,77 +7584,15 @@ def create_app(
             return res if isinstance(res, dict) else {"ok": False, "error": "studio_snapshot_failed"}
         return await _safe_studio_call(_run())
 
-    from .engines.multi_engine_adapter import MultiEngineCommandRouter, check_engine_capability
+    from .engines.multi_engine_adapter import MultiEngineCommandRouter
     multi_engine_router = MultiEngineCommandRouter(_MAP_DATA_DIR, roblox_bridge=bridge)
 
-    @app.get("/api/multi-engine/capabilities")
-    async def api_multi_engine_capabilities():
-        return await multi_engine_router.probe_adapters()
-
-    @app.get("/api/multi-engine/probe")
-    async def api_multi_engine_probe():
-        return await multi_engine_router.probe_adapters()
-
-    @app.post("/api/multi-engine/check")
-    async def api_multi_engine_check(payload: dict[str, Any]):
-        return check_engine_capability(
-            str(payload.get("engine") or "godot"),
-            str(payload.get("operation") or ""),
-        )
-
-    @app.post("/api/multi-engine/godot/fixture")
-    async def api_multi_engine_godot_fixture():
-        path = multi_engine_router.reset_godot_fixture()
-        return {"ok": True, "engine": "godot", "scenePath": str(path), "objects": multi_engine_router.godot.list_objects()}
-
-    async def _list_me_scene(eng_id: str):
-        return {"ok": True, "engine": eng_id, "objects": await multi_engine_router.list_scene_objects(eng_id)}
-
-    @app.get("/api/multi-engine/scene/{engine_id}")
-    async def api_multi_engine_scene(engine_id: str):
-        return await _safe_studio_call(_list_me_scene(engine_id))
-
-    @app.post("/api/multi-engine/execute")
-    async def api_multi_engine_execute(payload: dict[str, Any]):
-        action = str(payload.get("action") or "").strip().lower()
-        raw_utterance = payload.get("utterance")
-        if action == "execute_spoken" or (raw_utterance is not None and str(raw_utterance).strip() != ""):
-            return JSONResponse(
-                status_code=410,
-                content={
-                    "ok": False,
-                    "error": "AI_NATIVE_STRUCTURED_ONLY",
-                    "code": "AI_NATIVE_STRUCTURED_ONLY",
-                    "structuredRequired": True,
-                    "message": "POST /api/multi-engine/execute no longer accepts natural-language utterance or execute_spoken. Pass structured action (select, move, undo) with explicit objectId, delta, and expectedPosition.",
-                },
-            )
-        if action not in ("select", "move", "undo"):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "ok": False,
-                    "error": "AI_NATIVE_STRUCTURED_ONLY",
-                    "code": "AI_NATIVE_STRUCTURED_ONLY",
-                    "structuredRequired": True,
-                    "message": "Structured action (select, move, undo) is required.",
-                },
-            )
-        nested = payload.get("args") if isinstance(payload.get("args"), dict) else {}
-        return await _safe_studio_call(
-            multi_engine_router.execute_structured_command(
-                engine_id=str(payload.get("engine") or payload.get("engineId") or "godot"),
-                action=action,
-                object_id=str(payload.get("objectId") or payload.get("object_id") or nested.get("objectId") or nested.get("object_id") or ""),
-                delta=payload.get("delta") if "delta" in payload else nested.get("delta"),
-                expected_position=payload.get("expectedPosition") if "expectedPosition" in payload else (payload.get("expected_position") if "expected_position" in payload else (nested.get("expectedPosition") if "expectedPosition" in nested else nested.get("expected_position"))),
-                expected_version=payload.get("expectedVersion") or payload.get("expected_version") or nested.get("expectedVersion") or nested.get("expected_version"),
-                session_id=str(payload.get("sessionId") or payload.get("session_id") or "default"),
-                force_undo=bool(payload.get("forceUndo", payload.get("force_undo", False))),
-                operation=payload.get("operation") or nested.get("operation"),
-                reason=str(payload.get("reason") or nested.get("reason") or ""),
-            )
-        )
+    app.include_router(multi_engine.create_router(multi_engine_router, _safe_studio_call))
+    # Workbench clients also discover this endpoint directly in app.routes.
+    app.add_api_route(
+        "/api/multi-engine/execute", multi_engine.create_execute_endpoint(multi_engine_router, _safe_studio_call),
+        methods=["POST"],
+    )
 
     from .engines.adaptive_builder import AdaptiveBuildManager
     m4_builder = workbench_service(AdaptiveBuildManager, _MAP_DATA_DIR)

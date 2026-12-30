@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 from ._io import atomic_write_json, atomic_write_text, file_lock
+from ._luau import escape_luau_literal
 from .adapters.scene_binding import bind_scene_path, load_scene_path
 from .studio_bridge import decode_bridge_payload
 
@@ -280,7 +281,7 @@ class RobloxMoveAdapter:
         return list(parsed.get("objects") or []) if parsed.get("ok") else []
 
     async def set_position(self, object_id: str, new_pos: List[float], expected: List[float] | None = None) -> Dict[str, Any]:
-        oid_j = json.dumps(object_id)
+        oid_j = escape_luau_literal(object_id)
         x, y, z = float(new_pos[0]), float(new_pos[1]), float(new_pos[2])
         guard = f"Vector3.new({expected[0]}, {expected[1]}, {expected[2]})" if expected is not None else "nil"
         luau = f"""

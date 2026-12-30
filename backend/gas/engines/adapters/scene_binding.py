@@ -18,7 +18,7 @@ def load_scene_path(data_dir: Path | str | None) -> Path | None:
             path = Path(raw)
             if path.is_absolute() and path.suffix.lower() == ".tscn":
                 return path
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         pass
     return None
 

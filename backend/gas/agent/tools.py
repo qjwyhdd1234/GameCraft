@@ -1015,7 +1015,7 @@ STUDIO_TOOL_NAMES: frozenset[str] = frozenset(
 _READ_SKILL_SECTION_SCHEMA: dict[str, Any] = {
     "name": "read_skill_section",
     "description": (
-        "按需读取本地专项经验 Skill 的指定章节、参数表或完整代码模板，或只读浏览/搜索全部 51 个正式 Skill 目录"
+        "按需读取本地专项经验 Skill 的指定章节、参数表或完整代码模板，或只读浏览/搜索全部正式 Skill 目录"
         "（mode='catalog' 列出目录，mode='search' 按自然语言或关键词搜索，默认 mode='read' 读取章节）。"
     ),
     "parameters": {
@@ -1040,7 +1040,7 @@ _READ_SKILL_SECTION_SCHEMA: dict[str, Any] = {
             },
             "limit": {
                 "type": "integer",
-                "description": "目录或搜索返回的最大条目数（默认 search=8 / catalog=51）。",
+                "description": "目录或搜索返回的最大条目数（默认 search=8 / catalog=200）。",
             },
             "section": {
                 "type": "string",
@@ -1058,7 +1058,7 @@ _DISCOVER_CAPABILITIES_SCHEMA: dict[str, Any] = {
     "description": (
         "动态查询本轮实际可用的真实能力清单（严格与当前轮下发工具集合一致）："
         "返回 availableInCurrentTurn、allCapabilities、unavailableInCurrentTurn（含不可用原因与启用方式）、"
-        "51 个正式 Skill 分类、引擎适配状态与安全护栏。"
+        "正式 Skill 分类、引擎适配状态与安全护栏。"
         "如需在当前轮临时解锁未下发但获允许的工具，可传 request_tools 或 request_domain（由宿主独立校验权限）。"
     ),
     "parameters": {
@@ -1321,7 +1321,7 @@ def build_capability_manifest(
                 }
             )
 
-    cat = list_skills_catalog(limit=51)
+    cat = list_skills_catalog()
     skills_clusters: dict[str, int] = {}
     for s in cat.get("skills") or []:
         c = str(s.get("cluster") or "other")
@@ -3302,7 +3302,7 @@ class LocalToolExecutor:
             sid = str(args.get("skill_id") or "").strip()
             if mode == "catalog":
                 raw_lim = args.get("limit")
-                lim = int(raw_lim) if raw_lim is not None else 51
+                lim = int(raw_lim) if raw_lim is not None else 200
                 return list_skills_catalog(cluster=cluster, query=query, limit=lim)
             if mode == "search":
                 raw_lim = args.get("limit")

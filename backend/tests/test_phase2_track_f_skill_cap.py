@@ -641,8 +641,8 @@ class TestTrackFKnowledgeAndRecall(unittest.TestCase):
     def test_catalog_digest_and_sectioned_read_compatibility(self) -> None:
         cat = list_skills_catalog(limit=200)
         self.assertTrue(cat["ok"])
-        self.assertEqual(cat["total"], 51)
-        self.assertEqual(len(cat["clusters"]), 7)
+        self.assertEqual(cat["total"], 54)
+        self.assertEqual(len(cat["clusters"]), 8)
         total_sections = 0
         for entry in cat["skills"]:
             self.assertTrue(entry["exists"], entry["id"])
@@ -650,7 +650,7 @@ class TestTrackFKnowledgeAndRecall(unittest.TestCase):
             self.assertTrue(entry["purpose"], f"Missing purpose for {entry['id']}")
             self.assertTrue(entry["platforms"], f"Missing platforms for {entry['id']}")
             total_sections += entry["sectionCount"]
-        self.assertEqual(total_sections, 255)
+        self.assertEqual(total_sections, 266)
 
         # Digest matches load_skill_section version/digest
         sid = "trees_foliage"

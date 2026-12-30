@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -10,7 +11,6 @@ import unittest
 
 import httpx
 
-from gas.agent.micro_ops import parse_direct_studio_micro_op
 from gas.agent.orchestrator import _build_destroy_fx_items
 from gas.agent.rules import RulesStore
 from gas.agent.telemetry import TurnMetricsAccumulator, estimate_cost_usd, normalize_usage
@@ -74,7 +74,7 @@ class TelemetryRulesAndFastLaneTests(unittest.TestCase):
         self.assertEqual(m_zero["totalTokens"], 0)
         self.assertTrue(m_zero["pricingMatched"])
 
-    def test_micro_fast_detection_and_direct_studio_op_parser(self):
+    def test_micro_fast_detection_and_selection_forwarding(self):
         # Simple atomic edits enter micro-fast lane
         self.assertTrue(is_micro_fast_task("删掉这个屋顶部件", has_picks=True))
         self.assertTrue(is_micro_fast_task("把这个模型往左移 3 格", has_picks=True))
@@ -106,27 +106,49 @@ class TelemetryRulesAndFastLaneTests(unittest.TestCase):
                 },
             }
         ]
-        # Delete part -> targets hitInstance
-        op_del_part = parse_direct_studio_micro_op("删掉这个部件", sample_picks)
-        self.assertIsNotNone(op_del_part)
-        assert op_del_part is not None
-        self.assertEqual(op_del_part["op"], "delete")
-        self.assertEqual(op_del_part["targets"], ["Workspace.Village.Windmill.RoofPlanks"])
+        # Map the former part/model/move/compound parser assertions to the
+        # externally visible first model request, with no pre-call execution.
+        from unittest.mock import AsyncMock, patch
+        from gas.agent.orchestrator import AgentOrchestrator
+        from gas.agent.runtime.providers import Provider
+        from gas.engines.studio_bridge import StudioBridge
 
-        # Delete whole model -> targets ownerModel
-        op_del_model = parse_direct_studio_micro_op("删掉整个模型", sample_picks)
-        assert op_del_model is not None
-        self.assertEqual(op_del_model["targets"], ["Workspace.Village.Windmill"])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "project"
+            root.mkdir()
+            cfg = ConfigStore(Path(td) / "config.json")
+            cfg.update({"engine": {"provider": "openai_compat", "openaiModel": "gpt-test",
+                                   "openaiApiKey": "offline-test", "openaiBaseUrl": "http://127.0.0.1:9"}})
+            pid = cfg.add_project(str(root), name="Windmill", kind="roblox")["activeProjectId"]
+            db = StudioDB(Path(td) / "db.sqlite")
+            snapshot = db.create_snapshot(project_id=pid, source="roblox_studio", image_path="", meta={})
+            pick = db.create_pick(snapshot_id=snapshot["id"], project_id=pid, kind="point", u=0.5, v=0.5,
+                                  box=None, annotated_path="", crop_path="", anchor=sample_picks[0]["anchor"])
+            bridge = StudioBridge()
+            agent = AgentOrchestrator(cfg, db, bridge)
+            payloads = []
 
-        # Directional move relative to camera basis
-        cam = {"right": [0.0, 0.0, 1.0], "look": [1.0, 0.0, 0.0]}
-        op_move = parse_direct_studio_micro_op("往右移 4 格往上移 2 格", sample_picks, camera=cam)
-        assert op_move is not None
-        self.assertEqual(op_move["op"], "move_by")
-        self.assertEqual(op_move["delta"], [0.0, 2.0, 4.0])
+            async def capture(system, prompt, images=(), **kwargs):
+                payloads.append(json.loads(prompt))
+                return {"text": json.dumps({"kind": "finish", "message": "ok", "outcome": "answer"}),
+                        "usage": {}, "resolved_model": "gpt-test"}
 
-        # Compound instruction must NOT use deterministic parser -> falls back cleanly to LLM
-        self.assertIsNone(parse_direct_studio_micro_op("删掉这个部件并且顺便把旁边草地优化一下", sample_picks))
+            with (patch.object(Provider, "ask", new=AsyncMock(side_effect=capture)),
+                  patch.object(bridge, "execute_luau", new_callable=AsyncMock) as execute):
+                for text in ("删掉这个部件", "删掉整个模型", "往右移 4 格往上移 2 格", "删掉这个部件并且顺便把旁边草地优化一下"):
+                    sid = db.create_session(pid)["id"]
+                    result = asyncio.run(agent.run_turn(
+                        session_id=sid, user_text=text, pick_ids=[pick["id"]], allow_studio=False,
+                        mode="agent", provider_override="openai_compat", model_override="gpt-test",
+                    ))
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(payloads[-1]["user"], text)
+                    self.assertEqual(payloads[-1]["selections"][0]["anchor"], pick["anchor"])
+                    for field in ("tools", "readOnly", "mode", "selections"):
+                        self.assertEqual(payloads[-1][field], payloads[0][field])
+                self.assertEqual(len(payloads), 4)
+                execute.assert_not_awaited()
+                self.assertEqual(list(root.iterdir()), [])
 
         # Destroy VFX payload builder extracts contour/box/centroid/label
         fx_picks = [

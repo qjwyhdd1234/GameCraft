@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 
 def probe():
     from gas.agent.basic_models import model_subject
-    from gas.agent.micro_ops import parse_direct_studio_micro_op
+    from gas.agent.runtime.tools import registry
     from gas.agent.models import _resolve_agy_model_and_effort
     from gas.agent.studio_scene import live_scene_intent
     from gas.agent.telemetry import TurnMetricsAccumulator
@@ -30,9 +30,9 @@ def probe():
                  "往右移3格可以吗", "删除这个模型？", "请把它改成红色"):
         intent = resolve_intent(text, has_pick=True)
         speed = resolve_execution_speed("auto", text, has_picks=True)
-        spec = parse_direct_studio_micro_op(text, [pick])
+        visible = registry({"engineKind": "roblox", "mode": "ask", "selection": [pick]})
         edits.append(dict(text=text, strategy=intent["strategy"], risk=intent["riskLevel"],
-                          speed=speed["resolved"], parsedOp=(spec or {}).get("op")))
+                          speed=speed["resolved"], readOnlyTools=sorted(visible)))
 
     events = {}
     for detail in ('gamecraft execute-luau --code "return 2+2"', 'echo gamecraft scene-patch',

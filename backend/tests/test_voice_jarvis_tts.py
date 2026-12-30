@@ -200,7 +200,7 @@ class VoiceJarvisTTSTests(unittest.IsolatedAsyncioTestCase):
 
             blank_resp = client.post("/api/voice-live/tts", headers=hdr, json={"text": "   "})
             self.assertEqual(blank_resp.status_code, 200)
-            self.assertEqual(blank_resp.json(), {"ok": False, "error": "empty_text", "data": ""})
+            self.assertEqual(blank_resp.json(), {"ok": False, "error": "empty_text", "detail": "empty_text", "data": ""})
 
             with patch.dict(sys.modules, {"edge_tts": fake_mod}):
                 tts_resp = client.post(

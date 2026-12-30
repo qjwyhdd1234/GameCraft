@@ -20,6 +20,9 @@ import time
 from typing import Any
 import uuid
 
+from ._io import atomic_write_json as _atomic_write_json
+from ._luau import escape_luau_literal as _escape_luau_literal, validate_path_segment
+
 
 BUILTIN_MAP_ASSETS: list[dict[str, Any]] = [
     {
@@ -107,13 +110,6 @@ BUILTIN_MAP_ASSETS: list[dict[str, Any]] = [
         "tags": ["camp", "sign", "prop", "路牌"],
     },
 ]
-
-
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
 
 
 def _point_to_segment_dist_2d(px: float, pz: float, ax: float, az: float, bx: float, bz: float) -> float:
@@ -512,15 +508,15 @@ def build_place_map_batch_luau(placements: list[dict[str, Any]], container_name:
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
-local rootName = {json.dumps(container_name)}
+local rootName = {_escape_luau_literal(validate_path_segment(container_name))}
 local root = ws:FindFirstChild(rootName)
 if not root then
     root = Instance.new("Folder")
     root.Name = rootName
     root.Parent = ws
 end
-local assetDefs = HttpService:JSONDecode({json.dumps(json.dumps(asset_defs))})
-local instances = HttpService:JSONDecode({json.dumps(json.dumps(compact_instances))})
+local assetDefs = HttpService:JSONDecode({_escape_luau_literal(json.dumps(asset_defs))})
+local instances = HttpService:JSONDecode({_escape_luau_literal(json.dumps(compact_instances))})
 local items = {{}}
 for _, inst in ipairs(instances) do
     local def = assetDefs[tostring(inst.defKey or "")]
@@ -1034,7 +1030,7 @@ def _map_snapshot_luau(object_ids: list[str]) -> str:
 local HttpService = game:GetService("HttpService")
 local ws = workspace
 local wanted = {{}}
-for _, id in ipairs(HttpService:JSONDecode({json.dumps(json.dumps(object_ids))})) do wanted[id] = true end
+for _, id in ipairs(HttpService:JSONDecode({_escape_luau_literal(json.dumps(object_ids))})) do wanted[id] = true end
 local found = {{}}
 local instances = {{}}
 local function fingerprint(root)
@@ -1123,7 +1119,7 @@ def build_inspect_instance_spatial_luau(object_ids: list[str] | None = None) -> 
     return f"""
 local HttpService = game:GetService("HttpService")
 local ws = workspace
-local reqIds = HttpService:JSONDecode({json.dumps(json.dumps(ids_list))})
+local reqIds = HttpService:JSONDecode({_escape_luau_literal(json.dumps(ids_list))})
 local wanted = {{}}
 local filterAll = (#reqIds == 0)
 for _, id in ipairs(reqIds) do wanted[id] = true end
@@ -1272,7 +1268,7 @@ return "@@GAS_JSON@@" .. HttpService:JSONEncode({{ok = true, objects = objects}}
 
 def build_delete_map_objects_luau(object_ids: list[str], expected: dict[str, Any]) -> str:
     return _map_snapshot_luau(object_ids) + f"""
-local expected = HttpService:JSONDecode({json.dumps(json.dumps(expected))})
+local expected = HttpService:JSONDecode({_escape_luau_literal(json.dumps(expected))})
 local removed = {{}}
 -- Recheck the live tree in the same engine call, before destroying any object.
 for oid, prior in pairs(expected) do
@@ -1296,7 +1292,7 @@ def build_set_map_locks_luau(object_ids: list[str], locked: bool) -> str:
 local HttpService = game:GetService("HttpService")
 local ws = workspace
 local wanted = {{}}
-for _, id in ipairs(HttpService:JSONDecode({json.dumps(json.dumps(object_ids))})) do wanted[id] = true end
+for _, id in ipairs(HttpService:JSONDecode({_escape_luau_literal(json.dumps(object_ids))})) do wanted[id] = true end
 local updated, targets = {{}}, {{}}
 for _, d in ipairs(ws:GetDescendants()) do
     if d:IsA("Model") or d:IsA("BasePart") then
@@ -2380,8 +2376,8 @@ def build_write_terrain_voxels_luau(
         return (
             'local HttpService = game:GetService("HttpService")\n'
             "local Terrain = workspace.Terrain\n"
-            f"local beforeSnap = HttpService:JSONDecode({json.dumps(before_json)})\n"
-            f"local afterSnap = HttpService:JSONDecode({json.dumps(after_json)})\n"
+            f"local beforeSnap = HttpService:JSONDecode({_escape_luau_literal(before_json)})\n"
+            f"local afterSnap = HttpService:JSONDecode({_escape_luau_literal(after_json)})\n"
             "local r = Region3.new(Vector3.new(beforeSnap.min[1], beforeSnap.min[2], beforeSnap.min[3]), Vector3.new(beforeSnap.max[1], beforeSnap.max[2], beforeSnap.max[3])):ExpandToGrid(4)\n"
             "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
             'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
@@ -2449,7 +2445,7 @@ def build_write_terrain_voxels_luau(
     return (
         'local HttpService = game:GetService("HttpService")\n'
         "local Terrain = workspace.Terrain\n"
-        f"local snap = HttpService:JSONDecode({json.dumps(before_json)})\n"
+        f"local snap = HttpService:JSONDecode({_escape_luau_literal(before_json)})\n"
         "local r = Region3.new(Vector3.new(snap.min[1], snap.min[2], snap.min[3]), Vector3.new(snap.max[1], snap.max[2], snap.max[3])):ExpandToGrid(4)\n"
         "local ok, mats, occs = pcall(function() return Terrain:ReadVoxels(r, 4) end)\n"
         'if not ok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = "read_voxels_failed"}) .. "@@END_GAS_JSON@@" end\n'
@@ -2482,30 +2478,6 @@ def build_write_terrain_voxels_luau(
         'if not wok then return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = false, error = tostring(werr)}) .. "@@END_GAS_JSON@@" end\n'
         'return "@@GAS_JSON@@" .. HttpService:JSONEncode({ok = true, restored = true, size = {sz.X, sz.Y, sz.Z}}) .. "@@END_GAS_JSON@@"\n'
     )
-
-
-def _escape_luau_literal(val: Any) -> str:
-    """Safely quote a Python string as a valid Luau double-quoted string literal."""
-    s = "" if val is None else str(val)
-    out: list[str] = ['"']
-    for ch in s:
-        code = ord(ch)
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif code < 32 or code == 127:
-            out.append(f"\\{code:03d}")
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
 
 
 def build_terrain_sculpt_luau(op_spec: dict[str, Any], *, revert: bool = False) -> str:
@@ -4327,7 +4299,7 @@ def build_spatial_probe_luau(
     return (
         'local HttpService = game:GetService("HttpService")\n'
         'local ws = workspace\n'
-        f'local spec = HttpService:JSONDecode({json.dumps(spec_json)})\n'
+        f'local spec = HttpService:JSONDecode({_escape_luau_literal(spec_json)})\n'
         'local rp = RaycastParams.new()\n'
         'rp.FilterType = Enum.RaycastFilterType.Exclude\n'
         'local excludes = {}\n'

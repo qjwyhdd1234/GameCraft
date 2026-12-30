@@ -777,7 +777,7 @@ def build_compact_skill_card(
     - Never alters the full Markdown file on disk.
     - Strips verbose code templates & Section 6 source links from initial prompt.
     - ALWAYS preserves Section 5 verification / redline rules verbatim.
-    - Appends a 1-line lazy-load index for `read_skill_section`.
+    - Appends a 1-line lazy-load index for `skills.read`.
     """
     raw = (md_text or "").strip()
     if not raw:
@@ -838,7 +838,7 @@ def build_compact_skill_card(
         code_hint = " 或 section='code' 读取完整代码模板" if has_code_blocks else ""
         toc_str = " | ".join(toc_entries)
         out_parts.append(
-            f"[按需展开] 如需完整参数表/源码模板，调用 `read_skill_section(skill_id=\"{skill_id}\", section=\"1..4\"|\"code\"|\"full\")`{code_hint}。目录: {toc_str}"
+            f"[按需展开] 如需完整参数表/源码模板，调用 `skills.read(id=\"{skill_id}\", section=\"full\")`{code_hint}。目录: {toc_str}"
         )
 
     return "\n\n".join(p for p in out_parts if p).strip()
@@ -862,6 +862,8 @@ def _resolve_skill_file_path(skill_id: str) -> Path | None:
             "animation_vfx_subtopics",
             "ui_hud_subtopics",
             "audio_subtopics",
+            "audio",
+            "2d_art",
         ):
             candidates.append(KNOWLEDGE_DIR / sub / f"{sid}.md")
 
@@ -1309,12 +1311,12 @@ def get_skill_digest(skill_id: str) -> str:
 def _load_skill_catalog_entries() -> list[dict[str, Any]]:
     """Build read-only metadata entries for all official Skills declared in domain_workflows."""
     try:
-        from .domain_workflows import _COLLOQUIAL_SKILL_PATTERNS, _all_subtopic_clusters
+        from .domain_workflows import CATALOG_GUIDES, _COLLOQUIAL_SKILL_PATTERNS, _all_subtopic_clusters
     except Exception:
         return []
     entries: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    for cluster_name, skills in _all_subtopic_clusters():
+    for cluster_name, skills in [*_all_subtopic_clusters(), *CATALOG_GUIDES.items()]:
         for item in skills:
             sid = str(item.get("id") or "").strip()
             if not sid or sid in seen_ids:
@@ -1392,13 +1394,13 @@ def list_skills_catalog(
     *,
     cluster: str = "",
     query: str = "",
-    limit: int = 51,
+    limit: int = 200,
 ) -> dict[str, Any]:
     """Return a read-only catalog of official Skills (optionally filtered by cluster/query)."""
     if str(query or "").strip():
         return search_skills(query, cluster=cluster, limit=limit)
     want_cluster = str(cluster or "").strip().lower()
-    cap = max(1, min(200, int(limit or 51)))
+    cap = max(1, min(200, int(limit or 200)))
     all_entries = _load_skill_catalog_entries()
     entries = (
         [e for e in all_entries if e["cluster"].lower() == want_cluster]
@@ -1436,7 +1438,7 @@ def search_skills(
     raw_tokens = _tokenize_skill_query(q)
     q_tokens = [tok for tok in raw_tokens if tok not in _SKILL_STOP_TOKENS]
     want_cluster = str(cluster or "").strip().lower()
-    cap = max(1, min(51, int(limit or 8)))
+    cap = max(1, min(200, int(limit or 8)))
 
     all_entries = _load_skill_catalog_entries()
     total_docs = max(1, len(all_entries))
@@ -1630,7 +1632,7 @@ def load_skill_section(
             "errorCode": "NOT_FOUND",
             "error": f"Skill not found: {skill_id}",
             "suggestions": suggestions,
-            "hint": "可先调用 read_skill_section(mode='search', query='关键词') 或 mode='catalog' 浏览全部正式 Skill ID。",
+            "hint": "可先调用 skills.search(query='关键词') 查找正式 Skill ID，再用 skills.read(id='正式 ID') 读取。",
         }
     raw = path.read_text(encoding="utf-8")
     parsed = parse_skill_sections(raw)

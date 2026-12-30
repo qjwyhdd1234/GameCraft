@@ -6,12 +6,13 @@ from __future__ import annotations
 import copy
 import json
 import math
-import os
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from ._io import atomic_write_json
 
 VALID_DIMENSIONS = ("code", "spatial", "visual", "tool_use")
 VALID_TASK_PROFILES = (
@@ -63,21 +64,7 @@ class CreativeCardManager:
         return {"cards": {}, "decisions": {}, "branches": {}}
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
-        payload = json.dumps(self._state, ensure_ascii=False, indent=2)
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(self.path, self._state)
 
     def upsert_card(
         self,
@@ -230,7 +217,7 @@ class ModelExperienceLedger:
         return {"records": []}
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(self.path, self._state)
 
     def record(
         self,
@@ -358,7 +345,7 @@ class AdaptiveBuildManager:
         return {"runs": {}}
 
     def _save(self) -> None:
-        self.path.write_text(json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(self.path, self._state)
 
     @staticmethod
     def check_permission_guardrail(requested_actions: List[str]) -> Dict[str, Any]:

@@ -16,6 +16,11 @@ class EngineRegistry:
         self, *, studio_bridge: Any = None, viewport_stream: Any = None,
         adapters_dir: Path | None = None, auto_discover: bool = True, data_dir: Path | None = None,
     ) -> None:
+        if data_dir is None:
+            # The application constructs the multi-engine router in this same directory.
+            from ...config import APP_DATA_DIR
+
+            data_dir = APP_DATA_DIR
         self.data_dir = data_dir
         self._deps: dict[str, Any] = {"studio_bridge": studio_bridge, "viewport_stream": viewport_stream}
         self._adapters: dict[str, EngineAdapter] = {}

@@ -68,12 +68,22 @@ class TestEngineHonesty(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_corrupt_and_non_utf8_scenes(self):
         for raw, code in ((None, "NOT_FOUND"), (b"garbage", "INVALID_SCENE"),
+                          ((SCENE + '[node name="Child"').encode(), "INVALID_SCENE"),
+                          ((SCENE + "position = Vector2(12,").encode(), "INVALID_SCENE"),
+                          ((SCENE + "position = Vector2(12, 8]").encode(), "INVALID_SCENE"),
+                          ((SCENE + 'text = "unfinished').encode(), "INVALID_SCENE"),
+                          ((SCENE + "\0").encode(), "INVALID_SCENE"),
                           (b"[gd_scene format=3]\n[node", "INVALID_SCENE"), (b"\xff", "INVALID_SCENE")):
             if raw is not None:
                 (self.root / "bad.tscn").write_bytes(raw)
             result = await godot4.invoke(None, "godot.read_scene", {"path": "bad.tscn"}, self.ctx)
             self.assertFalse(result["ok"] or result["verified"])
             self.assertEqual(result["code"], code)
+        scene = SCENE.replace('type="Node2D"', 'type="Node2D" groups=["a", "b"]')
+        (self.root / "groups.tscn").write_text(scene + 'text = "line 1\nline 2 [)"\n')
+        result = await godot4.invoke(None, "godot.read_scene", {"path": "groups.tscn"}, self.ctx)
+        self.assertTrue(result["verified"], result)
+        self.assertEqual(result["data"]["nodes"][0]["properties"]["text"], '"line 1\nline 2 [)"')
 
     async def test_headless_off_loop_and_unavailable_is_not_verified(self):
         threads = []
@@ -118,6 +128,8 @@ class TestEngineHonesty(unittest.IsolatedAsyncioTestCase):
             ctx = dict(self.ctx, **flags)
             visible = {n for n in tools.registry(ctx) if n.startswith("godot.")}
             self.assertEqual(visible, {"godot.inspect", "godot.read_scene"})
+            for name in visible:
+                self.assertEqual(authz.operation_effect(name), "read")
             for name in godot4.SCHEMAS:
                 self.assertEqual(authz.authorize_operation(ctx, name, {})["allowed"], name in visible)
             self.assertFalse(authz.authorize_operation(ctx, "project.create", {})["allowed"])

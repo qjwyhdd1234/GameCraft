@@ -400,7 +400,9 @@ class TestAudit47bb63aFixes(unittest.TestCase):
             / "components"
             / "CreatorWorkbenchPane.tsx"
         ).read_text(encoding="utf-8")
-        self.assertIn("interface EditingContext", tsx)
+        types = (Path(__file__).resolve().parents[2] / "frontend/src/components/workbenchTypes.ts").read_text(encoding="utf-8")
+        self.assertIn("export interface EditingContext", types)
+        self.assertRegex(tsx, r'import\s*\{[^}]*\btype EditingContext\b[^}]*\}\s*from\s*"\./workbenchTypes"')
         self.assertIn("editingRevisionRef", tsx)
         self.assertNotIn("/api/workbench/assets/tree/presets", tsx)
         self.assertNotIn("treeRecipe.trunkCurve", tsx)

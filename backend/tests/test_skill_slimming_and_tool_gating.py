@@ -51,7 +51,8 @@ class TestSkillSlimmingAndToolGating(unittest.TestCase):
                 )
                 # Section 6 sources MUST be stripped
                 self.assertNotIn("## 六、参考来源", card, f"Section 6 leaked in {s['id']}")
-                self.assertIn("read_skill_section", card)
+                self.assertIn(f'skills.read(id="{s["id"]}"', card)
+                self.assertNotIn("read_skill_section", card)
 
         self.assertEqual(skill_count, 51)
         reduction = 1.0 - (card_total / max(1, raw_total))
