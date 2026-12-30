@@ -4,7 +4,7 @@
 
 <p align="center">一个为热爱游戏的人而打造的 AI 游戏创作助手。</p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.15"><img src="https://img.shields.io/badge/Version-v0.10.15-blue.svg" alt="Version: v0.10.15" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.16"><img src="https://img.shields.io/badge/Version-v0.10.16-blue.svg" alt="Version: v0.10.16" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>下载 GameCraft</strong></a> · <a href="#features">核心功能</a> · <a href="#start">快速开始</a> · <a href="#future">未来展望</a> · <a href="#source">开发指南</a> · <a href="README.en.md">English</a></p>
 
@@ -46,7 +46,7 @@ GameCraft 是一款运行在本地桌面端的 AI 游戏开发助手，将自然
 
 你可以把复杂的技术工作交给 Agent，也可以随时接手，亲自调整自己在意的细节。
 
-当前主要支持 **Roblox Studio**（实时联动），并已接入 **Web（HTML5 / Three.js）**、**微信 / 抖音小游戏**（含 4MB 首包体积检查）与 **Godot 4**（一等工程创建、`.tscn` 结构化编辑与安全撤销）。项目仍处于早期开发阶段（当前基线 **`v0.10.15`**），建议先在测试项目或工程副本里体验。
+当前主要支持 **Roblox Studio**（实时联动），并已接入 **Web（HTML5 / Three.js）**、**微信 / 抖音小游戏**（含 4MB 首包体积检查）与 **Godot 4**（一等工程创建、`.tscn` 结构化编辑与安全撤销）。项目仍处于早期开发阶段（当前基线 **`v0.10.16`**），建议先在测试项目或工程副本里体验。
 
 <a id="features"></a>
 ## 核心功能

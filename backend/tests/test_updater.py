@@ -227,14 +227,14 @@ class TestGitCodeUpdater(unittest.TestCase):
         py = tomllib.loads((root / "backend" / "pyproject.toml").read_text(encoding="utf-8"))
 
         ver = vj["version"]
-        self.assertEqual(ver, "0.10.15")
+        self.assertEqual(ver, "0.10.16")
         self.assertEqual(__version__, ver)
         self.assertEqual(fe["version"], ver)
         self.assertEqual(el["version"], ver)
         py_ver = py["project"]["version"]
         self.assertEqual(Version(py_ver), Version(ver))
-        self.assertEqual(py_ver, "0.10.15")
-        self.assertTrue(Version("0.10.14") < Version(py_ver) < Version("0.10.16"))
+        self.assertEqual(py_ver, "0.10.16")
+        self.assertTrue(Version("0.10.15") < Version(py_ver) < Version("0.10.17"))
 
     def test_select_platform_asset_rejects_metadata_and_intel_arm_mismatch(self) -> None:
         metadata_only = [
@@ -246,13 +246,13 @@ class TestGitCodeUpdater(unittest.TestCase):
         self.assertIsNone(select_platform_asset(metadata_only, "linux", machine="x86_64"))
 
         arm_only = [
-            {"name": "GameCraft-0.10.15-macOS-arm64.dmg", "browser_download_url": "https://github.com/a/b/arm64.dmg", "size": 200},
+            {"name": "GameCraft-0.10.16-macOS-arm64.dmg", "browser_download_url": "https://github.com/a/b/arm64.dmg", "size": 200},
             {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/a/b/SHA256SUMS.txt", "size": 256},
         ]
         self.assertIsNone(select_platform_asset(arm_only, "darwin", machine="x86_64"))
         picked_arm = select_platform_asset(arm_only, "darwin", machine="arm64")
         assert picked_arm is not None
-        self.assertEqual(picked_arm["name"], "GameCraft-0.10.15-macOS-arm64.dmg")
+        self.assertEqual(picked_arm["name"], "GameCraft-0.10.16-macOS-arm64.dmg")
 
     def test_sha256_verification_and_win_rollback_script(self) -> None:
         import hashlib

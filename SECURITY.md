@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Only the latest `0.x` release line (currently **`v0.10.15`**) receives security fixes.
+Only the latest `0.x` release line (currently **`v0.10.16`**) receives security fixes.
 
 ## Reporting a Vulnerability
 

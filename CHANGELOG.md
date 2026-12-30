@@ -4,6 +4,20 @@ All notable changes to **GameCraft** are documented here.
 
 > **Version numbering note**: Earlier releases used `v1.0.x` (up to `v1.0.9` during the Dreamcraft → GameCraft rebrand). Starting with `v0.10`, release numbering was normalized to `0.x` to accurately reflect active pre-1.0 development.
 
+## [0.10.16] - 2026-12-30
+
+### Added
+- **全仓库三阶段工程体检（Wave 1–3）全面收口**：
+  - **Wave 3 引擎与后端结构化治理（W3-C1 / W3-C2）**：统一多引擎 QA 失败诚实回报与资源生命周期保护，闭合 Godot 4 读回/校验链路；抽离共享文件持久化 `gas.engines._io`、Luau 公共转义 `gas.engines._luau` 与场景绑定抽象；拆分 `gas.routers`（`diagnostics` / `errors` / `multi_engine` / `network` / `sessions`）模块并移除已废弃的 `micro_ops.py`；Golden Eval 离线质量门禁扩展至 **26/26**（新增 `E23` 沙盒拒执、`E24` 四协议原生多模态透传、`E25` Godot 4 工程创建读回、`E26` 锁定文件防写拦截）。
+  - **Wave 3 前端、CI 与构建卫生治理（W3-G1 / W3-G2）**：将 15,322 行 `frontend/src/styles.css` 按原始级联顺序拆分为 15 个可维护模块并清理 297 条死样式（构建产物 `index.css` 由 `351.43 kB` 降至 `318.49 kB`）；全站统一封装 `apiFetch` 收口 34 处裸 `fetch` 调用并移除死组件 `ModelPicker`；清理冗余图标与未引用文档图片（-3.4 MB）；`.github/workflows/windows-compat.yml` 补充 `push`/`pull_request` 自动门禁；`macos/build_mac_app.sh` 与 `build-macos.yml` 统一 `build_info.json` 身份契约并修复嵌套 venv 问题；`mcp_client/transport.py` 改为动态读取 `__version__`。
+- **Wave 1–2 安全、稳定性与桌面端深度加固**：
+  - 落地 17 项 P0 安全、更新器校验、沙盒边界与 CORS/Origin 隔离修复，以及 22 项 P1 运行时（Agent 并发/取消/账本）、SQLite/配置原子持久化、语音会话隔离与 Electron/WebView 桌面生命周期修复。
+
+### Fixed
+- 修复 `diagnostics_bundle.py` 在工程或数据目录位于用户 Home 目录之外（如 macOS `/var/folders/...` 或 Windows 非系统盘）时未脱敏 `<DATA_DIR>` / `<PROJECT_ROOT>` 的隐私边界问题。
+- 双端 PyInstaller 打包配置（`release.yml` 与 `macos/build_mac_app.sh`）对称补齐 `gas.routers`、`gas.engines.adapters` 及 `gas.engines._io` / `_luau` 收集规则。
+- 修复 `test_desktop_text_select.py` 在模块化 CSS 架构下仅扫描入口文件未解析 `@import` 的测试断言。
+
 ## [0.10.15] - 2026-12-30
 
 ### Added

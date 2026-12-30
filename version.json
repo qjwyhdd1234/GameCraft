@@ -1,7 +1,7 @@
 {
-  "version": "0.10.15",
+  "version": "0.10.16",
   "repo": "https://github.com/qjwyhdd1234/GameCraft",
   "branch": "main",
   "publishedAt": "2026-12-30",
-  "notes": "GameCraft v0.10.15：全面完成双 AI 协作 Agent 核心架构加固与重磅语音体验升级——新增抗断线流式中枢（RunStreamHub + WS attach 无感重连续播与刷新续看）、沙盒命令实时流式输出（exec_output）、一等 Godot 4 工程创建与安全撤销、native_loop 多模态/审批暂停/上下文溢出自动压缩重试全量拉齐、只读工具并发池正式接入与 project.patch 行号锚定零重读补丁；重构 Codex 风格 Agent 排版输出与字体层级；全新升级电影级 7 层 Three.js GLSL J.A.R.V.I.S. 橙金色 3D 全息球体、全息序幕语音引导、沉稳管家全息男声（Web Audio DSP + 5 档试听）与「贾维」100% 双通高召回语音唤醒。"
+  "notes": "GameCraft v0.10.16：全仓库架构体检（Wave 1–3）全面收口发布——补齐 17 项 P0 安全/沙盒/更新器/CORS/路径逃逸修复与 22 项 P1 运行时/SQLite/语音会话隔离/前端与 Electron 生命周期加固；完成多引擎诚信 QA 回读与 Godot 4 撤销/校验闭环、后端 FastAPI 路由模块化拆分（gas.routers）、共享工程 I/O 与 Luau 安全工具抽象，并将 Golden Eval 离线门禁扩展至 26/26（新增沙盒拒执、原生多模态透传、Godot 4 工程创建与锁定文件拒写，并补齐非 HOME 宿主机路径脱敏）；前端 15,322 行 styles.css 拆分为 15 个按序模块（剔除 297 条死样式，产物缩减 33KB）、统一全站 apiFetch 与 0 处裸 fetch，CI 补齐双端 Windows 兼容触发与 macOS build_info 契约统一。"
 }

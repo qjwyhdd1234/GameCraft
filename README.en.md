@@ -4,13 +4,13 @@
 
 <p align="center">An AI game development assistant for anyone who’s ever said, “You know what would make this game even better?”</p>
 
-<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.15"><img src="https://img.shields.io/badge/Version-v0.10.15-blue.svg" alt="Version: v0.10.15" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0" /></a> &nbsp; <a href="https://github.com/qjwyhdd1234/GameCraft/releases/tag/v0.10.16"><img src="https://img.shields.io/badge/Version-v0.10.16-blue.svg" alt="Version: v0.10.16" /></a> &nbsp; <a href="https://m8ven.ai/mcp/qjwyhdd1234-gamecraft-qwpaet?s=readme"><img src="https://m8ven.ai/badge/mcp/qjwyhdd1234-gamecraft-qwpaet?v=43cc37850e739dff280d106006ffdd74" alt="M8ven MCP Verified" /></a></p>
 
 <p align="center"><a href="https://github.com/qjwyhdd1234/GameCraft/releases/latest"><strong>Download GameCraft</strong></a> · <a href="#features">Features</a> · <a href="#start">Quick start</a> · <a href="#future">Roadmap</a> · <a href="#source">Build from source</a> · <a href="README.md">简体中文</a></p>
 
 **GameCraft is a desktop app for making games with an AI agent.** Point at something in a live view of Roblox Studio, talk through a change, or take the mouse and fine-tune it yourself. Start with an idea or pick up a project you’ve been working on for months.
 
-**Roblox Studio is the primary real-time integration today**, alongside **Web (HTML5 / Three.js)**, **WeChat / Douyin Mini Game** (with 4MB initial-package checks), and **Godot 4** (first-class project creation, structured `.tscn` CAS editing, and undo). GameCraft is in early development (current baseline **`v0.10.15`**). Try it on a copy of your project first.
+**Roblox Studio is the primary real-time integration today**, alongside **Web (HTML5 / Three.js)**, **WeChat / Douyin Mini Game** (with 4MB initial-package checks), and **Godot 4** (first-class project creation, structured `.tscn` CAS editing, and undo). GameCraft is in early development (current baseline **`v0.10.16`**). Try it on a copy of your project first.
 
 ## For everyone who grew up playing games
 
