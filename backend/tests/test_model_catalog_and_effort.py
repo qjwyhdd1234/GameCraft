@@ -403,9 +403,14 @@ class TestCatalogEndpointAndProviderEffort(unittest.TestCase):
                         ]
                     ),
                 ):
+                    from gas.app import get_local_auth_token
                     app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
                     transport = httpx.ASGITransport(app=app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url="http://127.0.0.1",
+                        headers={"X-GameCraft-Token": get_local_auth_token()},
+                    ) as client:
                         resp = await client.get("/api/models/catalog")
                         self.assertEqual(resp.status_code, 200)
                         groups = {g["provider"]: g for g in resp.json()["groups"]}

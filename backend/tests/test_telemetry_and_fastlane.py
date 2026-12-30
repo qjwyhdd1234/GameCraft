@@ -205,8 +205,13 @@ class TelemetryRulesAndFastLaneTests(unittest.TestCase):
             app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
 
             async def _check_api():
+                from gas.app import get_local_auth_token
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://127.0.0.1",
+                    headers={"X-GameCraft-Token": get_local_auth_token()},
+                ) as client:
                     r = await client.get("/api/rules")
                     self.assertEqual(r.status_code, 200)
                     self.assertTrue(r.json()["ok"])

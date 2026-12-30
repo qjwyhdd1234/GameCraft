@@ -24,7 +24,7 @@ from gas.agent.models import (
     parse_openai_responses_body,
 )
 from gas.agent.orchestrator import build_spatial_context_prompt
-from gas.app import create_app
+from gas.app import create_app, get_local_auth_token
 from gas.config import ConfigStore
 from gas.db import StudioDB
 from gas.engines.cc_switch import discover_cc_switch_providers
@@ -372,7 +372,7 @@ class SpatialAndApiTests(unittest.TestCase):
                 app = create_app(config_store=cfg_store, db=db, studio_bridge=bridge, frontend_dist=tmp_p / "no_dist")
 
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"X-GameCraft-Token": get_local_auth_token()}) as client:
                     # 1. Capture live Studio spatial snapshot
                     r_cap = await client.post("/api/snapshots/capture-studio", json={"project_id": "demo_game"})
                     self.assertEqual(r_cap.status_code, 200, r_cap.text)
@@ -751,7 +751,7 @@ class SpatialAndApiTests(unittest.TestCase):
                 db = StudioDB(root / "studio.sqlite3")
                 app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"X-GameCraft-Token": get_local_auth_token()}) as client:
                     r_st = await client.get("/api/cc-switch/status")
                     self.assertEqual(r_st.status_code, 200)
                     self.assertEqual(r_st.json()["count"], 2)
@@ -817,7 +817,7 @@ class SpatialAndApiTests(unittest.TestCase):
                 db = StudioDB(root / "studio.sqlite3")
                 app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"X-GameCraft-Token": get_local_auth_token()}) as client:
                     r_get = await client.get("/api/knowledge")
                     self.assertEqual(r_get.status_code, 200)
                     body = r_get.json()
@@ -1044,7 +1044,7 @@ class SpatialAndApiTests(unittest.TestCase):
                 # Hook API & Diff API
                 app = create_app(config_store=cfg, db=db, frontend_dist=root / "no_dist")
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"X-GameCraft-Token": get_local_auth_token()}) as client:
                     rd = await client.get("/api/diff", params={"project_id": "game_repo"})
                     self.assertEqual(rd.status_code, 200)
                     self.assertEqual(rd.json()["totalFiles"], 2)
@@ -1125,7 +1125,7 @@ class SpatialAndApiTests(unittest.TestCase):
                     )
 
                     transport = httpx.ASGITransport(app=app)
-                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", headers={"X-GameCraft-Token": get_local_auth_token()}) as client:
                         r1 = await client.delete(f"/api/snapshots/{s1['id']}")
                         self.assertEqual(r1.status_code, 200)
                         self.assertTrue(r1.json()["ok"])
