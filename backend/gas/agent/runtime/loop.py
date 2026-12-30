@@ -15,6 +15,7 @@ from . import (
     delivery,
     intake,
     observation_summary,
+    planner_pool,
     provider_events as pe_mod,
     playtest,
     providers as providers_mod,
@@ -518,6 +519,9 @@ async def decide(client, prompt, acc, ctx, agent):
             pf.visual_receipt = dict(vis_rcpt)
             raise pf from exc
         raise
+    measurement = (result.get("requestMeasurement") or {}) if isinstance(result, dict) else {}
+    if measurement.get("outboundPrefixMatchRatio") is not None:
+        ctx.setdefault("_outboundRatios", []).append(measurement["outboundPrefixMatchRatio"])
     vis_receipt = result.get("visualReceipt") if isinstance(result, dict) else None
     if isinstance(vis_receipt, dict):
         ctx["_lastVisualAttemptReceipt"] = dict(vis_receipt)
@@ -622,6 +626,20 @@ async def decide(client, prompt, acc, ctx, agent):
 async def run(agent, req):
     req = providers_mod.normalize_gemini_request(agent, req)
     ctx, client = intake.resolve(agent, req)
+    try:
+        return await _run_bound(agent, req, ctx, client)
+    finally:
+        # Only release a lease after finish_turn and the durable receipt have succeeded.
+        if hasattr(client, "end_turn"):
+            await client.end_turn()
+
+
+def _history_stamp(rows):
+    return digest([(m.get("id"), m.get("role"), m.get("content"),
+                    (m.get("meta") or {}).get("runtimeRefs")) for m in rows])
+
+
+async def _run_bound(agent, req, ctx, client):
     sid, pid = ctx["sessionId"], ctx["projectId"]
     binding = client.binding
     studio = {}
@@ -704,6 +722,8 @@ async def run(agent, req):
                         meta["deliverable"] = replayed_deliv
         return await send_done(replay)
     ctx["emit"] = emit
+    if binding.provider != "cli_agy" or ctx["worker"] or ctx.get("approval") or ctx.get("approvals"):
+        await planner_pool.invalidate(session_id=sid)
     agent.running[sid] = rid
     # Emit one non-terminal host acceptance ACK immediately after binding requestId/runId.
     await emit({
@@ -1068,6 +1088,7 @@ async def run(agent, req):
         session_handle = None
         session_reused = False
         if use_native_loop:
+            await planner_pool.invalidate(session_id=sid)
             active_adapter = injected_adapter
             if active_adapter is None:
                 active_adapter = adapters_mod.create_provider_adapter(
@@ -1144,6 +1165,31 @@ async def run(agent, req):
         else:
             if hasattr(client, "begin_turn"):
                 client.begin_turn(pid, sid)
+                if binding.provider == "cli_agy" and hasattr(client, "configure_pool"):
+                    if (ctx.get("_compaction") or ctx.get("worker") or ctx.get("approvalId")
+                            or ctx.get("approval") or ctx.get("approvals") or prior_run):
+                        await planner_pool.invalidate(session_id=sid)
+                    else:
+                        boundary = digest([str(ctx.get(k)) for k in (
+                            "scopeBootId", "scopeEpoch", "rootIdentity", "bindingRev", "userId",
+                            "allowStudio", "studioId", "studioMode", "activeEditor", "permissionVersion",
+                            "lockedFields", "lockedObjects", "lockedPartPaths", "editableFields",
+                            "requireApprovalTools", "memoryMode", "memoryExplicitlyDisabled",
+                        )] + [sorted(tools.registry(ctx))])
+                        memory_stamp = digest(memory)
+                        context_ok = ctx["context_ok"]
+
+                        def lease_valid():
+                            return (context_ok() and not (cancel_event is not None and cancel_event.is_set())
+                                    and (mem_explicitly_off or digest(agent.db.get_session_memory(sid)) == memory_stamp))
+
+                        client.configure_pool(
+                            project_binding=scope["projectBinding"], mode=ctx["mode"],
+                            read_only=intake.read_only(ctx), preview_only=bool(ctx.get("previewOnly")),
+                            owner=str(ctx.get("scopeBootId") or ""), valid=lease_valid,
+                            compaction_epoch=memory_stamp, undo_epoch=getattr(agent, "_planner_undo_epoch", 0),
+                            boundary=boundary, history=_history_stamp(prior),
+                        )
             if model_sessions is not None:
                 session_handle, session_reused = await model_sessions.acquire(
                     _CompatSessionOpener(),
@@ -1224,7 +1270,10 @@ async def run(agent, req):
         watch = ProgressWatch()
         previous_scope = None
         outcome_hint_sent = False
+        window = turn_context.ResultWindow()
         for step in loop_steps:
+            if (results and results[-1].get("ok") is False and hasattr(client, "discard_planner")):
+                await client.discard_planner()
             if draft:  # prior decision discarded (retry, selection change, steer)
                 await emit({"type":"assistant_draft", "source":"model", "step":step, "text":""})
             draft = ""
@@ -1371,15 +1420,13 @@ async def run(agent, req):
             ctx["expectedHighlightVersion"] = step_start_hl_ver
             if results and ctx.get("root"):
                 results[:] = await asyncio.to_thread(revalidate_reads, ctx["root"], results)
-            # Keep the receipt, but send a domain list only once when its entire
-            # contract is already present. Preserve named detailed schemas.
-            prompt_base = base
-            if turn_context.enabled(ctx) and results:
-                prompt_base = dict(base, results=[
-                    turn_context.fold_discovery(row, loaded, registry) for row in results
-                ])
-            compact_payload, prompt_breakdown = _compact_prompt_payload(prompt_base, latest_batch_size=latest_batch_size)
-            delivered_count = min(len(results), max(3, latest_batch_size))
+            # Keep wire receipts separate from the ledger's freshly validated copies.
+            # The budget pass below is the sole owner of pressure-driven folding.
+            prompt_base = window.project(base, loaded, registry, incremental=binding.provider == "cli_agy")
+            wire_rows = prompt_base.pop("results")
+            compact_payload, prompt_breakdown = _compact_prompt_payload(prompt_base)
+            compact_payload["results"] = wire_rows
+            delivered_count = min(len(wire_rows), max(3, latest_batch_size))
             if ctx_budget_enabled:
                 if hasattr(policy, "resolve_model_window_tokens"):
                     cb_window = policy.resolve_model_window_tokens(binding.model, binding.provider)
@@ -1397,6 +1444,8 @@ async def run(agent, req):
                 )
                 compact_payload = cb_res["payload"]
                 cb_budget = cb_res["budget"]
+                if cb_budget.get("compactionActions"):
+                    window.archive(compact_payload.get("results", ()))
                 seg_metrics = context_budget.measure_payload_segments(
                     SYSTEM,
                     compact_payload,
@@ -1428,6 +1477,10 @@ async def run(agent, req):
                     exit_kind, state = "budget", "blocked"
                     error_reason = reply = budget_report["message"]
                     break
+            if not ctx_budget_enabled:
+                model_prompt_text = serialize_model_payload(compact_payload)
+            prompt_breakdown.update(results=len(encode(compact_payload["results"])),
+                                    payloadChars=len(model_prompt_text), totalChars=len(SYSTEM) + len(model_prompt_text))
             latest_batch_size = 0
             prompt_steps += 1
             prompt_chars = int(prompt_breakdown.get("totalChars") or 0)
@@ -1441,8 +1494,6 @@ async def run(agent, req):
             decision_after_reject = ledger.first_reject_at is not None
             ctx["_currentPromptBreakdown"] = prompt_breakdown
             ctx["_currentDecisionStep"] = step
-            if not ctx_budget_enabled:
-                model_prompt_text = serialize_model_payload(compact_payload)
             prev_model_prompt_text = model_prompt_text
             try:
                 raw = await _decide_with_progress(
@@ -1462,6 +1513,8 @@ async def run(agent, req):
                             post_reject_known_tokens += int(att_u["totalTokens"])
             post_hl_ver = vp_stream.get_highlight_version() if vp_stream is not None and hasattr(vp_stream, "get_highlight_version") else 0
             if agent.steer_broker.has_pending(sid) or post_hl_ver != step_start_hl_ver:
+                if hasattr(client, "discard_planner"):
+                    await client.discard_planner()
                 ctx.pop("_lastVisualAttemptImages", None)
                 continue
             if ctx_budget_enabled:
@@ -1590,8 +1643,6 @@ async def run(agent, req):
                             "data": {"goalValidationIssues": invalid_goal_feedback},
                         }
                     )
-                    if len(results) > 8:
-                        results.pop(0)
                     # A malformed goal set cannot be silently dropped while its write or finish proceeds.
                     continue
                 if valid_incoming_goals:
@@ -1651,8 +1702,6 @@ async def run(agent, req):
                 if not batch_ok:
                     err_msg = batch_err or f"观察批量请求仅允许只读工具，包含不可用或写操作工具：{', '.join(bad_tools)}"
                     results.append({"ok": False, "status": "rejected", "errorCode": "INVALID_OBSERVE_BATCH", "summary": err_msg})
-                    if len(results) > 8:
-                        results.pop(0)
                     continue
                 batch_tick = time.monotonic()
                 for idx, call_item in enumerate(d.calls):
@@ -1859,13 +1908,13 @@ async def run(agent, req):
                                             queue.pop(0)
                                     if isinstance(br.get("data"), dict):
                                         br["data"]["visualAttachedForNextTurn"] = True
+                    if not br.get("ok") and hasattr(client, "discard_planner"):
+                        await client.discard_planner()
                     if b_tool == "tools.describe" and br.get("ok"):
                         tools.discovery_view(agent, ctx, registry, data=br.get("data"))
                     elif br.get("ok") and b_tool not in turn_context.core_names(ctx):
                         tools.discovery_view(agent, ctx, registry, used=b_tool)
                     results.append(dict(tool=b_tool, **_summarize_with_tel(br, turn_tel)))
-                    if len(results) > max(8, len(d.calls)):
-                        results.pop(0)
                 watch.record([_canonical_obs_fingerprint(x["tool"],x["args"],x["result"]) for x in obs_batch_items])
                 obs_batch_outcome = obs_ledger.record_batch(
                     obs_batch_items,
@@ -2002,6 +2051,13 @@ async def run(agent, req):
                     turn_tel.mark_first_useful()
                 elif not r.get("ok"):
                     turn_tel.mark_first_user_visible("error")
+            if (not r.get("ok") or r.get("requiresApproval") or r.get("status") == "awaiting_approval"
+                    or d.tool in ("operation.undo", "operation.recover", "memory.remember")):
+                if hasattr(client, "discard_planner"):
+                    await client.discard_planner()
+            if d.tool in ("operation.undo", "operation.recover"):
+                agent._planner_undo_epoch = getattr(agent, "_planner_undo_epoch", 0) + 1
+                await planner_pool.invalidate(project_id=pid)
             if d.tool == "tools.describe" and r.get("ok"):
                 tools.discovery_view(agent, ctx, registry, data=r.get("data"))
             elif r.get("ok") and (r.get("mutated") or d.tool not in turn_context.core_names(ctx)):
@@ -2053,8 +2109,6 @@ async def run(agent, req):
                 # Same-turn steer interruption before draft persistence: reset frame cursors and re-decide cleanly.
                 await _drain_and_consume_steers(reset_frame=True, new_call_id=uid("call"))
                 results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
-                if len(results) > 8:
-                    results.pop(0)
                 continue
             if r.get("status") == "stale_target":
                 if r.get("code") == "TARGET_PENDING":
@@ -2074,8 +2128,6 @@ async def run(agent, req):
                         error_reason = reply
                         break
                 results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
-                if len(results) > 8:
-                    results.pop(0)
                 continue
             if r.get("requiresApproval"):
                 exit_kind = "awaiting_approval"
@@ -2674,8 +2726,6 @@ async def run(agent, req):
                                 r["data"]["visualStatus"] = "VISION_UNAVAILABLE"
                                 r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入（VISION_UNAVAILABLE），仅返回元数据摘要，未向模型发送像素图像。"
             results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
-            if len(results) > 8:
-                results.pop(0)
             if event["ok"]:
                 failure_streak_sigs.clear()
                 if r.get("mutated") and r.get("verified"):
@@ -2701,6 +2751,8 @@ async def run(agent, req):
                     reply = summary
                     break
     except (asyncio.CancelledError, Exception) as exc:
+        if hasattr(client, "discard_planner"):
+            await client.discard_planner()
         exit_kind, state, reply, error_reason = await handle_interruption(exc, ledger, emit, status)
     finally:
         if finish_compaction:
@@ -2708,8 +2760,8 @@ async def run(agent, req):
                 await finish_compaction()
             except Exception as exc:
                 ctx["_compaction"].update(fallback=type(exc).__name__)
-        if hasattr(client, "end_turn"):
-            await client.end_turn()
+        if exit_kind not in ("finish", "final") and hasattr(client, "discard_planner"):
+            await client.discard_planner()
         if studio_probe is not None:
             studio_probe.cancel()
             await asyncio.gather(studio_probe, return_exceptions=True)
@@ -2786,6 +2838,7 @@ async def run(agent, req):
         "avgPromptChars": round(prompt_sum_chars / prompt_steps) if prompt_steps else 0,
         "maxPromptChars": prompt_max_chars,
         "lastBreakdown": last_prompt_breakdown,
+        "outboundPrefixMatchRatios": ctx.get("_outboundRatios", []),
     }
     post_reject_wait_out = round(post_reject_model_wait_ms, 2) if ledger.first_reject_at is not None else None
     post_reject_tokens_out = post_reject_known_tokens if post_reject_has_known_tokens else None
@@ -2816,6 +2869,11 @@ async def run(agent, req):
     transport_stats = getattr(client, "transport_stats", None)
     if isinstance(transport_stats, dict) and transport_stats.get("sentChars"):
         metrics["transportStats"] = dict(transport_stats)
+
+    ratio = transport_stats.get("outboundPrefixMatchRatio") if isinstance(transport_stats, dict) else None
+    if native_last_wire:
+        ratio = native_last_wire.get("outboundPrefixMatchRatio")
+    prompt_profile["outboundPrefixMatchRatio"] = turn_tel_summary["outboundPrefixMatchRatio"] = ratio
 
     def _seconds(ms: float | None, fallback: float | None = None) -> float | None:
         return round(ms / 1000, 3) if ms is not None else fallback
@@ -3012,4 +3070,12 @@ async def run(agent, req):
         )
     except Exception:
         pass
-    return await send_done(result)
+    delivered = await send_done(result)
+    if (binding.provider == "cli_agy" and hasattr(client, "settle") and exit_kind in ("finish", "final")
+            and not pending_approval and not error_reason and not ledger.unresolved_failures
+            and not result.get("error") and not result.get("pendingApproval")
+            and result.get("mutationStatus") not in ("unknown", "partial")
+            and not ctx.get("_compaction") and ctx["context_ok"]()
+            and not (cancel_event is not None and cancel_event.is_set())):
+        client.settle(result.get("status"), history=_history_stamp(agent.db.list_messages(sid, limit=16)))
+    return delivered

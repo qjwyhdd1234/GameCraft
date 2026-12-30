@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected, fit_body
+from .request_state import PreparedHistory, RequestRejected
+from ..turn_context import native_body, native_request
 
 from .. import native_tool_schema as schema
 
@@ -178,6 +179,7 @@ class OpenAIProviderAdapter:
         *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
         st = (prepared or PreparedHistory(self._state(session.handle_id))).state
+        request = native_request(st, request)
         proto = session.binding.protocol or self.protocol
         tools = request.context_projection.get("tools") if isinstance(request.context_projection, dict) else None
         catalog = bool(tools and "providerName" in tools[0])
@@ -217,7 +219,7 @@ class OpenAIProviderAdapter:
             if request.max_output_tokens:
                 body["max_output_tokens"] = int(request.max_output_tokens)
             body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
-            return url, fit_body(body, st, request, "responses")
+            return url, native_body(body, st, request, "responses")
 
         # openai_chat / openai_compat
         url = f"{self.base_url}/chat/completions"
@@ -246,7 +248,7 @@ class OpenAIProviderAdapter:
         if request.max_output_tokens:
             body["max_tokens"] = int(request.max_output_tokens)
         body["prompt_cache_key"] = schema.prompt_cache_key(request, body, context)
-        return url, fit_body(body, st, request, "openai")
+        return url, native_body(body, st, request, "openai")
 
     async def run_turn(
         self,

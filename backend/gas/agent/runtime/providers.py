@@ -1,6 +1,7 @@
 """Adapters return model data only. The host owns all editor and project tools."""
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import inspect
 import json
@@ -11,7 +12,7 @@ from typing import Any
 from ...engines.cc_switch import resolve_cc_switch_provider
 from .. import models as m
 from ..runtime_policy import AgentRuntimePolicy
-from . import context_budget as cb, evidence as ev_mod
+from . import context_budget as cb, evidence as ev_mod, planner_pool, turn_transport
 from .contracts import Binding
 from .provider_contracts import classify_runtime_error
 from .turn_directory import TurnDirectory
@@ -165,11 +166,33 @@ class Provider:
     def begin_turn(self, project_id, session_id):
         self._turn = TurnTransport(project_id, session_id)
         self.transport_stats = self._turn.stats
+        self._settled = False
+
+    def configure_pool(self, *, project_binding, mode, read_only, preview_only,
+                       compaction_epoch=0, undo_epoch=0, boundary="", history="", owner="", valid=None):
+        if self.binding.provider == "cli_agy" and project_binding and all(self._turn.scope):
+            self._turn.pool_options = dict(
+                project_binding=project_binding, mode=mode, read_only=read_only, preview_only=preview_only,
+                compaction_epoch=compaction_epoch, undo_epoch=undo_epoch, boundary=boundary, history=history,
+                owner=owner, valid=valid,
+            )
+
+    def settle(self, status, *, history=None):
+        self._settled = status in ("completed", "answered", "partial")
+        if self._turn and self._turn.pool_options and history is not None:
+            self._turn.pool_options["history"] = history
+
+    async def discard_planner(self):
+        if self._turn and self.binding.provider == "cli_agy":
+            self._turn.pool_options = None
+            await self._turn.close()
 
     async def end_turn(self):
         if self._turn is not None:
-            await self._turn.close()
-            self._turn = None
+            transport, self._turn = self._turn, None
+            key = transport.pool_key
+            await planner_pool.release(transport, self._settled and key is not None
+                                       and key.credentials == turn_transport._credentials())
 
     def planning_seconds(self) -> int:
         return CLI_IDLE_SEC
@@ -263,6 +286,7 @@ class Provider:
             est_tokens = cb.estimate_tokens_conservative(sys_s) + cb.estimate_tokens_conservative(prm_s)
         win = self.model_window_info()
         return {
+            "outboundPrefixMatchRatio": None,
             "attemptId": attempt_id,
             "adapterKind": adapter_kind,
             "provider": self.binding.provider,
@@ -520,7 +544,8 @@ class Provider:
                 if transport and not _supports_kwarg(m.run_local_cli_turn, "transport"):
                     transport = None
                 if transport and b.provider == "cli_agy":
-                    system, prompt, reusable = await transport.prepare(system, prompt, b)
+                    system, prompt, reusable = await transport.prepare(
+                        system, prompt, b, window_tokens=self.model_window_tokens())
                     if not reusable:
                         transport = None
                 req_measurement = self._measure_outbound_request(
@@ -558,7 +583,13 @@ class Provider:
                     cli_kwargs["micro_fast"] = True
                 # Never point a planning subprocess at the game or grant write access.
                 try:
-                    with TurnDirectory(prefix="gc-plan-") as folder:
+                    # AGY has a separate profile directory. Its outer launch root
+                    # must remain empty even for the isolated guard retry.
+                    workspace = (nullcontext(self._turn.workspace())
+                                 if self._turn and b.provider == "cli_codex"
+                                 else TurnDirectory(prefix="gc-plan-"))
+                    previous = transport.last_decision if transport else ""
+                    with workspace as folder:
                         r = await m.run_local_cli_turn(
                             b.provider,
                             system + "\n" + prompt,
@@ -572,7 +603,12 @@ class Provider:
                         setattr(exc, "error_category", classify_runtime_error(exc))
                     raise
                 if self._turn:
+                    req_measurement["outboundPrefixMatchRatio"] = self.transport_stats.get("outboundPrefixMatchRatio")
                     self._turn.stats["processReuses"] += int(bool(r.get("process_reused")))
+                    if previous and r.get("process_reused"):
+                        counts = self._turn.stats["reuseByDecision"]
+                        counts[previous] = counts.get(previous, 0) + 1
+                        self._turn.stats["crossTurnReused"] |= previous == "cross_turn"
                 if not r.get("ok") or r.get("timed_out") or r.get("tool_events"):
                     err_msg = (
                         "规划进程尝试自行执行工具，已停止。"
@@ -640,6 +676,7 @@ class Provider:
                     self._turn.stats["sentChars"] += len(system) + len(prompt)
                 res = await self._api(system, prompt, send_images)
                 if self._turn:
+                    req_measurement["outboundPrefixMatchRatio"] = self.transport_stats.get("outboundPrefixMatchRatio")
                     self._turn.stats["httpClientReuses"] += int(bool(res.get("http_client_reused")))
             except BaseException as exc:
                 setattr(exc, "visual_receipt", _make_receipt(request_succeeded=False, error=str(exc)))
@@ -680,6 +717,7 @@ class Provider:
                 _kw["effort"] = api_effort
             if self._turn:
                 client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
+                client._wire_transport = self._turn
             data = await client.generate(**_kw)
             answer, calls, _ = m.parse_gemini_response(data)
             if calls:
@@ -697,6 +735,7 @@ class Provider:
                 _kw["effort"] = api_effort
             if self._turn:
                 client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
+                client._wire_transport = self._turn
             data = await client.messages(**_kw)
             blocks = data.get("content") if isinstance(data.get("content"), list) else []
             if any(isinstance(p, dict) and p.get("type") == "tool_use" for p in blocks):
@@ -721,6 +760,7 @@ class Provider:
                 _kw["effort"] = api_effort
             if self._turn:
                 client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
+                client._wire_transport = self._turn
             data = await client.respond(**_kw)
             answer, calls, _ = m.extract_responses_output(data)
             if calls:
@@ -738,6 +778,7 @@ class Provider:
                 _kw["effort"] = api_effort
             if self._turn:
                 client._turn_scope = (*self._turn.scope, b.provider, b.model, b.effort)
+                client._wire_transport = self._turn
             data = await client.chat(**_kw)
             choices = data.get("choices") if isinstance(data.get("choices"), list) else []
             msg = (

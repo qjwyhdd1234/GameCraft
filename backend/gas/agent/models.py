@@ -885,6 +885,9 @@ def codex_exec_args(exe: str, model: str, effort: str, mode: str, resume: str = 
             args.append("--no-read-memories")
         if flags and "--web-search" in flags:
             args.extend(["--web-search", "disabled"])
+        elif "--config" in flags:
+            # Versions without a dedicated exec flag accept a config override.
+            args.extend(["-c", 'web_search="disabled"'])
         if flags and "--disable" in flags:
             if disabled_features is not None:
                 feats_to_disable = sorted(f for f in disabled_features if f)
@@ -1061,6 +1064,17 @@ def _provider_error(detail: Any) -> str:
     return "模型服务报告错误或未完成响应。"
 
 
+def _record_http_body(adapter, response):
+    # Use exactly the body encoded by httpx. Never capture headers, query
+    # strings, or the URL (some channels put credentials there).
+    transport = getattr(adapter, "_wire_transport", None)
+    if transport and isinstance(response, httpx.Response):
+        try:
+            transport.record_outbound(response.request.content)
+        except (RuntimeError, httpx.RequestNotRead):
+            pass  # Test doubles may return a response without a bound request.
+
+
 @asynccontextmanager
 async def _model_http(adapter, timeout):
     scope = getattr(adapter, "_turn_scope", None)
@@ -1152,6 +1166,7 @@ class GeminiAPIAdapter:
                     for offset, key in enumerate(avail):
                         url = f"{base_prefix}/models/{self.model}:generateContent"
                         resp = await client.post(url, params={"key": key}, json=payload)
+                        _record_http_body(self, resp)
                         if resp.status_code == 200:
                             self._key_idx = (self._key_idx + offset) % max(1, len(keys))
                             _mark_key_success(bucket, keys, key)
@@ -1325,6 +1340,7 @@ class OpenAICompatAdapter:
                     for key in avail:
                         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                         resp = await client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+                        _record_http_body(self, resp)
                         if resp.status_code == 200:
                             _mark_key_success(bucket, keys, key)
                             return _checked_response(resp.json())
@@ -1433,6 +1449,7 @@ class OpenAIResponsesAdapter:
                         }
                         if not stream:
                             resp = await client.post(f"{self.base_url}/responses", headers=headers, json=payload)
+                            _record_http_body(self, resp)
                             if resp.status_code == 200:
                                 return parse_openai_responses_body(resp)
                             last_err = f"HTTP {resp.status_code}: {_provider_error(resp.text)}"
@@ -1644,6 +1661,7 @@ class AnthropicAPIAdapter:
                         payload = _build_ant_payload(enable_prompt_cache)
                         if not stream:
                             resp = await client.post(ep, headers=headers, json=payload)
+                            _record_http_body(self, resp)
                             if resp.status_code == 200:
                                 _mark_key_success(_ab, self.api_keys, key)
                                 return _checked_response(resp.json())
@@ -2621,6 +2639,8 @@ async def _stream_cli_process(
             try:
                 proc.stdin.write(stdin_payload)
                 await proc.stdin.drain()
+                if transport is not None:
+                    transport.record_outbound(stdin_payload)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # collect the provider's terminal failure from stderr
             finally:
@@ -2775,6 +2795,20 @@ async def _stream_cli_process(
                 if reused and first_event and (ev_type != "step_update" or
                         (ev.get("step_update") or {}).get("step_type") != "user_input"):
                     raise RuntimeError("模型会话返回了与本次输入不匹配的事件，已丢弃。")
+                if live:
+                    # Check every event, including a transient mismatch that a
+                    # subsequent terminal event could otherwise overwrite.
+                    detail_row = ev.get(ev_type) or {}
+                    for item in (ev, detail_row):
+                        if not isinstance(item, dict):
+                            continue
+                        cid = item.get("conversation_id")
+                        if cid and (found_cid or live.cid) and str(cid) != (found_cid or live.cid):
+                            raise RuntimeError("模型会话标识已变化，已丢弃本次回复。")
+                        if cid:
+                            found_cid = str(cid)
+                        if model and item.get("model") not in (None, "", model):
+                            raise RuntimeError("agy 返回模型与指定模型不一致，已停止。")
                 if ev_type == "init":
                     init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
                     if init_obj.get("model"):
@@ -2901,21 +2935,30 @@ async def _stream_cli_process(
                     if res.get("error"):
                         result_error = str(res["error"])[:240]
                     if live:
-                        from .runtime.turn_transport import planner_decision
-                        if reused and live.cid and found_cid != live.cid:
+                        from .runtime.turn_transport import can_keep_planner_alive, _TERMINAL
+                        if not live.previous or (reused and live.cid and found_cid != live.cid):
                             raise RuntimeError("模型会话标识已变化，已丢弃本次回复。")
-                        # Only an approved read-only observation can keep stdin open.
-                        # Writes and final replies still require clean EOF + exit 0.
+                        scope = live.pool_options or {}
                         available = set(live.previous["tools"])
                         loaded = live.previous.get("loadedTools")
                         if isinstance(loaded, dict):
                             available.update(loaded)
-                        decision = planner_decision(final_response, available) if final_response else "empty"
+                        keep, decision = can_keep_planner_alive(
+                            final_response, available,
+                            read_only=bool(scope.get("read_only") or scope.get("preview_only")
+                                           or scope.get("mode") in ("ask", "plan")
+                                           or live.previous.get("readOnly") or live.previous.get("previewOnly")
+                                           or live.previous.get("mode") in ("ask", "plan")),
+                            allow_terminal_park=live.pool_key is not None,
+                        )
                         if (completed and not invalid_output and not result_error and not denied_actions
                                 and found_cid and final_response and cli_first_input_sec is not None
                                 and attempt.get("reported_model") in (None, "", model)
-                                and decision == "readonly"):
+                                and not attempt.get("planner_tool_attempted") and keep):
                             live.cid = found_cid
+                            live.last_decision = decision
+                            live.terminal = decision in _TERMINAL
+                            live.accumulated += len(final_response)
                             paused = True
                             return
                         if not completed or invalid_output or result_error or denied_actions:

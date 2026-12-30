@@ -28,21 +28,25 @@ from ..runtime_policy import AgentRuntimePolicy
 
 OPT_CONTEXT_BUDGET_ENV = "GAMECRAFT_OPT_CONTEXT_BUDGET"
 
-# Stable catalog and bounded turn context precede changing task state.
-# Keep growing results before the per-step ledger and budget.
-_PAYLOAD_ORDER = (
-    "tools", "engineKind", "mode", "readOnly", "origin", "previewOnly", "role",
-    "feature", "preferences", "user", "history", "files", "memory", "memoryFragment",
-    "capabilityAdvice", "capabilitySelection", "capabilitySelectionPrompt", "resumeContext",
+# A single order for the budget estimator and the bytes sent to the provider.
+PREFIX_FIELDS = (
+    "tools", "toolDomains", "project", "engineKind", "mode", "readOnly", "origin",
+    "previewOnly", "role", "feature", "preferences", "user", "history", "files",
+    "memory", "memoryFragment", "capabilityAdvice", "capabilitySelection",
+    "capabilitySelectionPrompt", "resumeContext", "priorAssetVersions", "priorVerifiedWrites",
+)
+_PAYLOAD_ORDER = PREFIX_FIELDS + (
+    "results", "loadedDomains", "loadedTools", "loadedToolSchemas", "progressSummary",
     "editor", "studio", "studioMode", "selections", "selectionCount", "focused",
-    "localHighlight", "highlightVersion", "task", "pendingPlan",
-    "steering", "userCorrections", "pendingUserCorrection", "results", "ledger",
+    "localHighlight", "highlightVersion", "task", "pendingPlan", "approvalContext",
+    "steering", "userCorrections", "pendingUserCorrection", "staleResults", "ledger",
     "observationSummary", "webPreview", "preview", "unresolvedSummary", "budget",
 )
 
 SEGMENT_NAMES: tuple[str, ...] = (
     "system",
     "tools",
+    "context",
     "history",
     "memory",
     "scene",
@@ -55,7 +59,12 @@ SEGMENT_NAMES: tuple[str, ...] = (
 )
 
 _SEGMENT_KEY_MAP: dict[str, tuple[str, ...]] = {
-    "tools": ("tools",),
+    "tools": ("tools", "toolDomains", "loadedDomains", "loadedTools", "loadedToolSchemas",
+              "availableToolDomains", "discoveryReceipt"),
+    "context": ("project", "engineKind", "mode", "readOnly", "origin", "previewOnly", "role",
+                "feature", "preferences", "user", "files", "capabilityAdvice", "capabilitySelection",
+                "capabilitySelectionPrompt", "resumeContext", "priorAssetVersions", "priorVerifiedWrites",
+                "task", "pendingPlan", "approvalContext", "progressSummary"),
     "history": ("history",),
     "memory": ("memory", "memoryFragment", "projectMemory"),
     "scene": (
@@ -66,11 +75,12 @@ _SEGMENT_KEY_MAP: dict[str, tuple[str, ...]] = {
         "selectionCount",
         "focused",
         "preview",
+        "webPreview",
         "localHighlight",
         "highlightVersion",
     ),
     "results": ("results",),
-    "ledger": ("ledger", "unresolvedSummary"),
+    "ledger": ("ledger", "unresolvedSummary", "observationSummary", "staleResults"),
     "steering": ("steering", "userCorrections", "pendingUserCorrection"),
     "attachments": ("attachments", "images", "references", "visualAttachments", "imageSpecs"),
     "budget": ("budget",),
@@ -238,6 +248,8 @@ def serialize_payload_stable(payload: dict[str, Any]) -> str:
     tools = ordered.get("tools")
     if isinstance(tools, dict) and all(isinstance(k, str) for k in tools):
         ordered["tools"] = dict(sorted(tools.items()))
+    if "budget" in ordered:
+        ordered["budget"] = ordered.pop("budget")
     return _json_compact(ordered)
 
 

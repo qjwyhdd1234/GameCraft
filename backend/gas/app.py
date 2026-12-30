@@ -67,6 +67,7 @@ try:
 except Exception as _exc:
     WorkerManager = None  # type: ignore[assignment]
     _ORCHESTRATOR_IMPORT_ERROR = _ORCHESTRATOR_IMPORT_ERROR or f"WorkerManager import failed: {_exc}"
+from .agent.runtime import planner_pool
 from .agent.workflow import run_independent_visual_critic, update_session_facts_and_compact
 from .config import (
     SNAPSHOTS_DIR,
@@ -778,6 +779,7 @@ def create_app(
             pass
         yield
         from .agent.runtime.adapters.http_pool import get_http_pool
+        await planner_pool.shutdown()
         await get_http_pool().aclose_all()
         if bg_tunnel_task and not bg_tunnel_task.done():
             bg_tunnel_task.cancel()
@@ -2591,6 +2593,7 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str):
+        await planner_pool.invalidate(session_id=session_id)
         store_db.delete_session(session_id)
         return {"ok": True}
 
@@ -3437,6 +3440,7 @@ def create_app(
                 kwargs["scope"] = payload["scope"]
             else:
                 kwargs["scope"] = _UNSET
+            await planner_pool.invalidate(project_id=payload.get("projectId"))
             return await _require_orchestrator().undo_turn(
                 payload.get("projectId"),
                 payload.get("sessionId"),

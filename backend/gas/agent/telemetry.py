@@ -718,7 +718,16 @@ class AgentUsageLedger:
             else None
         )
 
+        transport = m.get("transportStats")
+        if not isinstance(transport, dict):
+            transport = {}
+        reuse = transport.get("reuseByDecision")
         row = {
+            "outboundPrefixMatchRatio": prompt_profile.get("outboundPrefixMatchRatio"),
+            "warmPoolHit": transport.get("warmPoolHit"),
+            "crossTurnReused": transport.get("crossTurnReused"),
+            "reuseByDecision": {k: reuse[k] for k in ("readonly", "host_call", "cross_turn")
+                                if isinstance(reuse, dict) and self._is_nonneg_int(reuse.get(k))},
             "ts": round(time.time(), 3), "sessionId": str(session_id or ""),
             "projectId": eff_project_id, "runId": eff_run_id, "status": eff_status,
             "protocol": eff_protocol, "toolMode": eff_tool_mode,

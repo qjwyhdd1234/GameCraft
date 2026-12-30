@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected, fit_body
+from .request_state import PreparedHistory, RequestRejected
+from ..turn_context import native_body, native_request
 
 from .. import native_tool_schema as schema
 
@@ -181,6 +182,7 @@ class GeminiProviderAdapter:
         *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
         st = (prepared or PreparedHistory(self._state(session.handle_id))).state
+        request = native_request(st, request)
         if st["pending_fn_responses"]:
             st["contents"].append({"role": "user", "parts": list(st["pending_fn_responses"])})
             st["pending_fn_responses"].clear()
@@ -213,7 +215,7 @@ class GeminiProviderAdapter:
             request.wire_metrics["effectiveEffort"] = effort
         if gen_cfg:
             body["generationConfig"] = gen_cfg
-        return url, fit_body(body, st, request, "gemini")
+        return url, native_body(body, st, request, "gemini")
 
     async def run_turn(
         self,

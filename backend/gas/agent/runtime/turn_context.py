@@ -163,23 +163,97 @@ def serialize_model_payload(payload: dict) -> str:
     """Measure and send the exact same representation. Keep digest encoding separate."""
     if not isinstance(payload, dict):
         return encode(payload)
-    # Extend the budget serializer's order for fields otherwise sorted after budget.
-    ordered = {}
-    for key in context_budget._PAYLOAD_ORDER:
-        if key == "engineKind":
-            for extra in ("toolDomains", "project"):
-                if extra in payload:
-                    ordered[extra] = payload[extra]
-        if key == "editor":
-            for extra in ("progressSummary", "loadedDomains", "loadedTools", "loadedToolSchemas", "priorAssetVersions", "priorVerifiedWrites"):
-                if extra in payload:
-                    ordered[extra] = payload[extra]
-        if key in payload:
-            ordered[key] = payload[key]
-    ordered.update((k, payload[k]) for k in sorted(payload.keys() - ordered.keys()))
-    if isinstance(ordered.get("tools"), dict):
-        ordered["tools"] = dict(sorted(ordered["tools"].items()))
-    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return context_budget.serialize_payload_stable(payload)
+
+
+def prefix_ratio(previous: bytes, current: bytes) -> float | None:
+    """Exact common wire bytes relative to the *previous* request, never a cache hit estimate."""
+    if not previous:
+        return None
+    lo, hi = 0, min(len(previous), len(current))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if previous[:mid] == current[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return round(lo / len(previous), 6)
+
+
+class ResultWindow:
+    """Keep sent receipts immutable while the host independently expires read proofs."""
+
+    def __init__(self):
+        self.rows = []
+        self.refs = None
+        self.catalog = None
+        self.indices = []
+
+    def archive(self, rows):
+        # The budget pass folds in place in a private copy. Preserve those
+        # substitutions on subsequent frames instead of oscillating at the limit.
+        for index, entry in zip(self.indices, rows):
+            if entry.get("compactedReason") in ("older_result", "duplicate_read"):
+                self.rows[index] = entry
+
+    def project(self, base, loaded, registry, *, incremental):
+        snapshot = dict(base)
+        # Only freeze a prefix within the same permission boundary. Late Studio
+        # discovery may add domains. Never advertise a revoked signature.
+        catalog = dict(base["tools"])
+        if (self.catalog is None or not self.catalog[2].issubset(registry)
+                or any(catalog.get(k) != v for k, v in self.catalog[0].items())):
+            self.catalog = (catalog, base.get("toolDomains"), frozenset(registry))
+            self.refs = None
+        if catalog != self.catalog[0]:
+            snapshot["tools"] = self.catalog[0]
+            extra = {k: v for k, v in catalog.items() if k not in self.catalog[0]}
+            snapshot["loadedTools"] = {**extra, **base.get("loadedTools", {})}
+        if "toolDomains" in base and self.catalog[1] != base["toolDomains"]:
+            snapshot["availableToolDomains"] = base["toolDomains"]
+            snapshot["toolDomains"] = self.catalog[1]
+        if self.refs is None:
+            self.refs = {k: base[k] for k in ("priorAssetVersions", "priorVerifiedWrites") if k in base}
+        for k in ("priorAssetVersions", "priorVerifiedWrites"):
+            snapshot.pop(k, None)
+            if k in self.refs and all(row["tool"] in registry for row in self.refs[k]):
+                snapshot[k] = self.refs[k]
+
+        results, stale = [], []
+        self.indices.clear()
+        for index, row in enumerate(base["results"]):
+            if index == len(self.rows):
+                self.rows.append(fold_discovery(row, loaded, registry))
+            original = self.rows[index]
+            if row.get("tool") == "tools.describe":
+                fresh = fold_discovery(row, loaded, registry)
+                if fresh.get("stale"):
+                    self.rows[index] = original = fresh
+                # A successfully loaded domain already lives in the dynamic catalog.
+                # Retain its receipt there without evicting any earlier file reads.
+                data = original.get("data")
+                if isinstance(data, dict) and data.get("see") == "loadedTools":
+                    if index == len(base["results"]) - 1:
+                        snapshot["discoveryReceipt"] = original
+                    continue
+            expired = False
+            parts = row["items"] if isinstance(row.get("items"), list) else []
+            for part in [row, *parts]:
+                if isinstance(part, dict) and (part.get("stale") or part.get("supersededByMutation")
+                                               or part.get("modifiedExternally")):
+                    expired = True
+                    stale.append(dict(index=len(results), tool=row.get("tool"), path=part.get("path") or original.get("path"),
+                                      stale=True, reason="版本已失效，禁止沿用旧内容或版本，修改前须重新读取。"))
+            self.indices.append(index)
+            # A search is a multi-file authorization proof. Once any dependency
+            # expires, revoke the whole hit map, including every version token.
+            if expired and row.get("tool") == "project.search":
+                self.rows[index] = original = row
+            results.append(row if incremental and expired else original)
+        if stale:
+            snapshot["staleResults"] = stale
+        snapshot["results"] = results
+        return snapshot
 
 
 def _find_balanced_brace_end(text: str) -> int:
@@ -517,3 +591,89 @@ def native_projection(ctx, history, base, tool_defs, index):
                            + "Engine: " + str(ctx.get("engineKind") or "roblox") + "\n" + index,
                     dynamic=strip_sensitive_payload(view))
     return ctx_proj
+
+
+# Retain only host snapshots, never per-frame diagnostics or arbitrary extension fields.
+_NATIVE_STATE = frozenset(context_budget._PAYLOAD_ORDER) | {"verifiedWrites", "studioDiscovery"}
+
+
+def native_request(state, request):
+    """Build a private projection. Only PreparedHistory.commit installs this snapshot."""
+    from copy import deepcopy
+    from dataclasses import replace
+
+    projection = dict(request.context_projection or {})
+    scope = (request.turn_id, request.project_id, request.session_id, request.scope_epoch)
+    continuing = request.continuation and state.get("_wireScope") == scope
+    if not continuing:
+        state.pop("_lastWire", None)
+    state["_wireScope"] = scope
+    if continuing:
+        projection["system"] = state["_system"]
+    else:
+        state["_system"] = projection.get("system", "")
+    tools = projection.get("tools") or []
+    # Canonicalize order drift only. A real addition, revocation or schema
+    # change must never be covered up by reusing a previous declaration.
+    catalog = sorted(encode(t) for t in tools)
+    if continuing and catalog == state.get("_catalog"):
+        projection["tools"] = state["_tools"]
+    else:
+        state["_catalog"] = catalog
+        state["_tools"] = deepcopy(tools)
+    current = projection.get("dynamic") or {}
+    old = state.get("_dynamic") if continuing else None
+    if old is not None:
+        delta = {k: v for k, v in current.items() if k not in old or encode(old[k]) != encode(v)}
+        removed = sorted(old.keys() - current.keys())
+        if removed:
+            delta["clearedFields"] = removed
+        projection["dynamic"] = delta
+    state["_dynamic"] = deepcopy(current) if current.keys() <= _NATIVE_STATE else {}
+    return replace(request, context_projection=projection)
+
+
+def native_body(body, state, request, protocol, *, breakpoint=None):
+    """Place static wire keys first and record actual compact UTF-8 JSON order."""
+    from .adapters.request_state import fit_body
+
+    key = {"responses": "input", "gemini": "contents"}.get(protocol, "messages")
+    original = list(state.get(key, ()))
+    original_wire = body[key]
+    fitted = fit_body(body, state, request, protocol)
+    metrics = request.wire_metrics
+    if metrics.get("droppedItems") and state["_dynamic"]:
+        # Recovery cannot assume any previously projected delta survived.
+        if protocol != "responses":
+            state[key] = original
+        projection = dict(request.context_projection)
+        projection["dynamic"] = {**state["_dynamic"], **projection.get("dynamic", {})}
+        from dataclasses import replace
+        body[key] = original_wire
+        fitted = fit_body(body, state, replace(request, context_projection=projection), protocol)
+    # fit_body may proactively fold older tool messages over 24k characters.
+    # Keep an already committed prefix when the complete frame still fits.
+    if state.get("_lastWire") and metrics.get("microCompactedResults") and not metrics.get("droppedItems"):
+        suffix = fitted[key][-1:] if metrics.get("tailChars") else []
+        uncompressed = {**fitted, key: original_wire + suffix}
+        tokens = context_budget.estimate_tokens_conservative(encode(uncompressed))
+        if request.input_limit_tokens is None or tokens <= request.input_limit_tokens:
+            state[key] = original
+            fitted = uncompressed
+            metrics.update(estimatedTokens=tokens, microCompactedResults=0, microCompactedSavedChars=0)
+    if breakpoint:
+        breakpoint(fitted, len(state[key]))
+    if protocol != "responses" and metrics.get("tailChars"):
+        dynamic = request.context_projection.get("dynamic") or {}
+        if dynamic and set(dynamic) <= _NATIVE_STATE | {"clearedFields"}:
+            # The next delta must have a real predecessor on the wire. Never
+            # append cache_control markers or touch already committed blocks.
+            state[key].append(fitted[key][-1])
+    ordered = {k: v for k, v in fitted.items() if k not in (key, "previous_response_id")}
+    if fitted.get("previous_response_id"):
+        ordered["previous_response_id"] = fitted["previous_response_id"]
+    ordered[key] = fitted[key]
+    wire = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    metrics.update(requestBytes=len(wire), outboundPrefixMatchRatio=prefix_ratio(state.get("_lastWire"), wire))
+    state["_lastWire"] = wire
+    return ordered

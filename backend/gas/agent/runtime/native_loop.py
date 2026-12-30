@@ -688,6 +688,8 @@ async def _run_native_adapter_loop(
             if model_req.wire_metrics:
                 wm = dict(model_req.wire_metrics)
                 ctx["_wireBudget"] = wm
+                if wm.get("outboundPrefixMatchRatio") is not None:
+                    ctx.setdefault("_outboundRatios", []).append(wm["outboundPrefixMatchRatio"])
                 req_bytes = wm.get("requestBytes")
                 step_chars = (
                     int(req_bytes)

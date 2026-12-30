@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .request_state import PreparedHistory, RequestRejected, fit_body
+from .request_state import PreparedHistory, RequestRejected
+from ..turn_context import native_body, native_request
 from ..contracts import encode
 
 from .. import native_tool_schema as schema
@@ -284,6 +285,7 @@ class AnthropicProviderAdapter:
         *, prepared: PreparedHistory | None = None,
     ) -> tuple[str, dict[str, Any]]:
         st = (prepared or PreparedHistory(self._state(session.handle_id))).state
+        request = native_request(st, request)
         if st["pending_tool_results"]:
             st["messages"].append({"role": "user", "content": list(st["pending_tool_results"])})
             st["pending_tool_results"].clear()
@@ -305,11 +307,8 @@ class AnthropicProviderAdapter:
             declared = schema.to_anthropic_tools(tools) if "providerName" in tools[0] else tools
             body["tools"] = [*declared[:-1], {**declared[-1], "cache_control": {"type": "ephemeral"}}]
         base = self.base_url if self.base_url.endswith("/v1") else self.base_url + "/v1"
-        fitted = fit_body(body, st, request, "anthropic")
-        _apply_rolling_cache_breakpoint(fitted, len(st["messages"]))
+        fitted = native_body(body, st, request, "anthropic", breakpoint=_apply_rolling_cache_breakpoint)
         request.wire_metrics["cacheBreakpoints"] = _count_cache_control_blocks(fitted)
-        if "requestBytes" in request.wire_metrics:
-            request.wire_metrics["requestBytes"] = len(encode(fitted).encode())
         return f"{base}/messages", fitted
 
     async def run_turn(
