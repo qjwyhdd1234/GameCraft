@@ -2100,9 +2100,22 @@ export const ChatPane: React.FC<Props> = ({
     }
   };
 
+  const scrubCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
+    };
+  }, []);
+
   // Drag-scrub vertically along left turn dots for instant iOS-style timeline navigation
   const handleDotRailPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || turnAnchorsRef.current.length < 2) return;
+    scrubCleanupRef.current?.();
     const findNearestAnchor = (clientY: number) => {
       const list = turnAnchorsRef.current;
       let bestIdx = 0;
@@ -2138,16 +2151,22 @@ export const ChatPane: React.FC<Props> = ({
       }
     };
 
-    const onUp = () => {
+    const detach = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      if (scrubCleanupRef.current === detach) scrubCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      detach();
       if (scrubbing) {
         setScrubbingDots(false);
         setHoveredAnchorKey("");
       }
     };
 
+    scrubCleanupRef.current = detach;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
@@ -2435,7 +2454,7 @@ export const ChatPane: React.FC<Props> = ({
                   padding: "6px 8px",
                   borderRadius: 8,
                   border: "1px solid rgba(56, 189, 248, 0.28)",
-                  background: "var(--surface)",
+                  background: "var(--bg-surface)",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11 }}>

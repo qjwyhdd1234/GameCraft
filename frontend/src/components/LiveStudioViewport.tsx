@@ -413,6 +413,7 @@ export const LiveStudioViewport: React.FC<Props> = ({
         if (wsRef.current !== ws) return;
         wsRef.current = null;
         setConnected(false);
+        setLocating(false);
         selectionEpochRef.current += 1;
         inFlightPickRef.current = false;
         pendingPickSeqRef.current = null;
@@ -438,6 +439,11 @@ export const LiveStudioViewport: React.FC<Props> = ({
     return () => {
       closed = true;
       if (timer !== null) { window.clearTimeout(timer); timer = null; }
+      if (wheelAccRef.current.timer !== null) {
+        window.clearTimeout(wheelAccRef.current.timer);
+        wheelAccRef.current.timer = null;
+        wheelAccRef.current.delta = 0;
+      }
       const cur = wsRef.current; wsRef.current = null;
       if (cur) { try { cur.onopen = null; cur.onmessage = null; cur.onclose = null; cur.onerror = null; cur.close(); } catch {} }
     };

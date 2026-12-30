@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld("gamecraftShell", {
 // Drop-in compatible window control shim for App.tsx's existing dark/light frameless titlebar
 contextBridge.exposeInMainWorld("pywebview", {
   api: {
+    is_desktop: () => Promise.resolve(true),
+    get_platform: () => Promise.resolve(process.platform),
     is_frameless: () => ipcRenderer.invoke("win:is-frameless"),
     is_maximized: () => ipcRenderer.invoke("win:is-maximized"),
     signal_ready: () => ipcRenderer.invoke("win:signal-ready"),

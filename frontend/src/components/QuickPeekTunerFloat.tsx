@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -123,13 +123,24 @@ export const QuickPeekTunerFloat: React.FC<Props> = ({
   const [studioUis, setStudioUis] = useState<StudioTunableUi[]>([]);
   const [loadingUi, setLoadingUi] = useState(false);
 
+  // Project-switch & async-race guard
+  const activeProjectRef = useRef(projectId);
+  activeProjectRef.current = projectId;
+  const overviewSeqRef = useRef(0);
+  const lightingSeqRef = useRef(0);
+  const objectsSeqRef = useRef(0);
+  const uiSeqRef = useRef(0);
+
   const refreshOverview = async () => {
+    const pid = projectId;
+    const seq = ++overviewSeqRef.current;
     setLoadingOverview(true);
     try {
       const [res, evoRes] = await Promise.all([
-        api.getTuningOverview(projectId),
-        api.listEvolutions(projectId, 12).catch(() => ({ ok: true, projectId, evolutions: [] })),
+        api.getTuningOverview(pid),
+        api.listEvolutions(pid, 12).catch(() => ({ ok: true, projectId: pid, evolutions: [] })),
       ]);
+      if (seq !== overviewSeqRef.current || activeProjectRef.current !== pid) return;
       setConfigs(res.configs || []);
       setTimePresets(res.timePresets || []);
       setEvolutions(evoRes.evolutions || []);
@@ -137,9 +148,11 @@ export const QuickPeekTunerFloat: React.FC<Props> = ({
         setSelectedConfigPath(res.configs[0].path);
       }
     } catch (e: any) {
-      onToast(`加载调参配置失败：${e?.message || String(e)}`);
+      if (seq === overviewSeqRef.current && activeProjectRef.current === pid) {
+        onToast(`加载调参配置失败：${e?.message || String(e)}`);
+      }
     } finally {
-      setLoadingOverview(false);
+      if (seq === overviewSeqRef.current) setLoadingOverview(false);
     }
   };
 
@@ -167,22 +180,28 @@ export const QuickPeekTunerFloat: React.FC<Props> = ({
 
   const refreshLighting = async () => {
     if (!studioConnected) return;
+    const pid = projectId;
+    const seq = ++lightingSeqRef.current;
     setLoadingLighting(true);
     try {
       const res = await api.getStudioLighting();
+      if (seq !== lightingSeqRef.current || activeProjectRef.current !== pid) return;
       if (res?.ok) setLighting(res);
     } catch {
       // ignore
     } finally {
-      setLoadingLighting(false);
+      if (seq === lightingSeqRef.current) setLoadingLighting(false);
     }
   };
 
   const refreshObjects = async (qStr = objQuery, targetPath = focusedObjectPath || selectedObj?.path || "") => {
     if (!studioConnected) return;
+    const pid = projectId;
+    const seq = ++objectsSeqRef.current;
     setLoadingObjects(true);
     try {
       const res = await api.listStudioTunableObjects(qStr, targetPath, 40);
+      if (seq !== objectsSeqRef.current || activeProjectRef.current !== pid) return;
       if (res?.ok) {
         setStudioObjects(res.objects || []);
         if (res.focused) {
@@ -194,20 +213,23 @@ export const QuickPeekTunerFloat: React.FC<Props> = ({
     } catch {
       // ignore
     } finally {
-      setLoadingObjects(false);
+      if (seq === objectsSeqRef.current) setLoadingObjects(false);
     }
   };
 
   const refreshUi = async () => {
     if (!studioConnected) return;
+    const pid = projectId;
+    const seq = ++uiSeqRef.current;
     setLoadingUi(true);
     try {
       const res = await api.getStudioUiTuning();
+      if (seq !== uiSeqRef.current || activeProjectRef.current !== pid) return;
       if (res?.ok) setStudioUis(res.screenGuis || []);
     } catch {
       // ignore
     } finally {
-      setLoadingUi(false);
+      if (seq === uiSeqRef.current) setLoadingUi(false);
     }
   };
 

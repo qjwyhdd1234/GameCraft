@@ -17,6 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../api";
+import { useDialogFocusTrap } from "../hooks/useDialogFocusTrap";
 import type { AgentMode, ModelCatalogGroup, ModelInfo, SearchFileItem, Snapshot } from "../types";
 
 export interface PaletteAction {
@@ -82,6 +83,8 @@ export const CommandPalette: React.FC<Props> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(dialogRef, open, () => onCloseRef.current());
 
   useEffect(() => {
     if (!open) return;
@@ -343,7 +346,15 @@ export const CommandPalette: React.FC<Props> = ({
 
   return (
     <div className={`cmd-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
-      <div className="cmd-dialog" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="cmd-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="cmd-input-row">
           <Search size={15} color="var(--ink-3)" />
           <input

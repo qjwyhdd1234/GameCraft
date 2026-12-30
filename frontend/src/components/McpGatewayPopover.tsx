@@ -1422,7 +1422,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
                   </div>
                   {voiceStatus.recentCalls.slice(-5).reverse().map((c) => (
                     <div key={c.id} className="mcp-recent-item">
-                      <CheckCircle2 size={11} color={c.ok ? "var(--green)" : "var(--red)"} />
+                      <CheckCircle2 size={11} color={c.ok ? "var(--green)" : "var(--pin)"} />
                       <span className="mono" style={{ fontSize: 10.5 }}>
                         {c.tool.replace(/^gamecraft_voice_/, "")}
                       </span>
@@ -1709,7 +1709,7 @@ export const McpGatewayPopover: React.FC<Props> = ({
               </div>
               {status.recentCalls.slice(-5).reverse().map((c) => (
                 <div key={c.id} className="mcp-recent-item">
-                  <CheckCircle2 size={11} color={c.ok ? "var(--green)" : "var(--red)"} />
+                  <CheckCircle2 size={11} color={c.ok ? "var(--green)" : "var(--pin)"} />
                   <span className="mono" style={{ fontSize: 10.5 }}>{c.tool.replace(/^(?:gamecraft|dreamcraft)_/, "")}</span>
                   <span className="mcp-recent-sum">{c.summary}</span>
                 </div>

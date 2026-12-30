@@ -9264,7 +9264,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background: var(--bg-surface);
 }
 .qpt-head-right {
   display: flex;
@@ -9281,8 +9281,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   font-size: 10px;
   font-weight: 550;
   color: var(--ink-3);
-  background: color-mix(in srgb, var(--bg) 75%, transparent);
-  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+  border: 1px solid var(--border);
 }
 .qpt-conn-pill.on {
   color: #34d399;
@@ -9305,7 +9305,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 22px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: transparent;
   color: var(--ink-3);
   font-size: 10.5px;
@@ -9328,8 +9328,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border-right: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 68%, var(--panel));
+  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-surface) 68%, var(--bg-panel));
 }
 .qpt-inspector {
   display: flex;
@@ -9343,7 +9343,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   align-items: center;
   gap: 2px;
   padding: 5px 8px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 .qpt-subtabs button {
@@ -9390,7 +9390,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   flex: 1;
   min-height: 170px;
   border-radius: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: #10131a;
   overflow: hidden;
   display: flex;
@@ -9483,8 +9483,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 26px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--ink);
   font-size: 11px;
 }
@@ -9499,7 +9499,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: transparent;
   color: var(--ink-2);
   cursor: pointer;
@@ -9517,8 +9517,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   gap: 6px;
   padding: 7px 8px;
   border-radius: 8px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--panel) 86%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-panel) 86%, transparent);
   flex-shrink: 0;
 }
 .qpt-3d-grid {
@@ -9556,7 +9556,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   align-items: center;
   gap: 6px;
   padding-top: 5px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border);
 }
 
 .qpt-chip-row {
@@ -9572,7 +9572,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 21px;
   padding: 0 7px;
   border-radius: 99px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: transparent;
   color: var(--ink-2);
   font-size: 10.5px;
@@ -9601,8 +9601,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   flex-shrink: 0;
   padding: 3px;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--ink-2);
   display: flex;
   flex-direction: column;
@@ -9612,7 +9612,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
 }
 .qpt-thumb.active {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
 }
 .qpt-thumb img {
   width: 100%;
@@ -9648,8 +9648,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 26px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--ink-3);
   flex-shrink: 0;
 }
@@ -9684,11 +9684,11 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   gap: 4px;
   padding: 7px 8px;
   border-radius: 7px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 52%, var(--panel));
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-surface) 52%, var(--bg-panel));
 }
 .qpt-param-row.dirty {
-  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
 }
 .qpt-param-top {
   display: flex;
@@ -9728,7 +9728,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   width: 18px;
   height: 18px;
   border-radius: 4px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: transparent;
   color: var(--ink-2);
   cursor: pointer;
@@ -9747,8 +9747,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 22px;
   padding: 0 5px;
   border-radius: 5px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--ink);
   font-size: 11px;
   text-align: right;
@@ -9758,7 +9758,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   height: 22px;
   padding: 0 9px;
   border-radius: 99px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: transparent;
   color: var(--ink-3);
   font-size: 10.5px;
@@ -9783,7 +9783,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
 .qpt-color-item input[type="color"] {
   width: 28px;
   height: 20px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   border-radius: 4px;
   padding: 0;
   background: transparent;
@@ -9829,7 +9829,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   }
   .qpt-stage {
     border-right: none;
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--border);
   }
 }
 
@@ -9846,7 +9846,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   flex: 1;
   min-height: 210px;
   border-radius: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border);
   background: #0e1118;
   overflow: hidden;
   cursor: ew-resize;
@@ -9943,8 +9943,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   width: 68px;
   padding: 3px;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
   color: var(--ink-2);
   font-size: 10px;
   cursor: pointer;
@@ -9953,7 +9953,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
 .ba-step-pill.active {
   border-color: var(--accent);
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
 }
 .ba-step-pill img {
   width: 100%;
@@ -9987,8 +9987,8 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
   gap: 4px;
   padding: 2px 4px;
   border-radius: 7px;
-  border: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 60%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
 }
 .qpt-playtest-bar {
   display: flex;
@@ -10012,7 +10012,7 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
 :root[data-theme="light"] .qpt-playtest-bar.ok { color: #047857; }
 :root[data-theme="light"] .qpt-playtest-bar.err { color: #be123c; }
 .sp-tuner-card {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -11809,9 +11809,17 @@ button.gc-turn-activity:focus-visible { outline: 2px solid var(--accent); outlin
 
 
 /* Electron single-window frameless drag region (Windows/Linux) */
+html.electron-shell .topbar,
 html.electron-shell .titlebar {
   -webkit-app-region: drag;
 }
+html.electron-shell .topbar button,
+html.electron-shell .topbar input,
+html.electron-shell .topbar select,
+html.electron-shell .topbar a,
+html.electron-shell .topbar .no-drag,
+html.electron-shell .topbar .dynamic-island-shell,
+html.electron-shell .topbar .popover-wrap,
 html.electron-shell .titlebar button,
 html.electron-shell .titlebar input,
 html.electron-shell .titlebar select,

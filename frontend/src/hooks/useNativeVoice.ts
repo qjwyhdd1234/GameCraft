@@ -152,6 +152,18 @@ export function useNativeVoice(opts: {
   const aiTurnDoneRef = useRef<boolean>(false);
   const aiChunkBufRef = useRef<string>("");
   const aiChunkTimerRef = useRef<number | null>(null);
+  const connectTimerRef = useRef<number | null>(null);
+  const captureWatchdogRef = useRef<number | null>(null);
+  const clearStartTimers = useCallback(() => {
+    if (connectTimerRef.current !== null) {
+      window.clearTimeout(connectTimerRef.current);
+      connectTimerRef.current = null;
+    }
+    if (captureWatchdogRef.current !== null) {
+      window.clearTimeout(captureWatchdogRef.current);
+      captureWatchdogRef.current = null;
+    }
+  }, []);
   const clearAiChunkBuf = useCallback(() => {
     if (aiChunkTimerRef.current !== null) { window.clearTimeout(aiChunkTimerRef.current); aiChunkTimerRef.current = null; }
     aiChunkBufRef.current = "";
@@ -271,7 +283,15 @@ export function useNativeVoice(opts: {
 
   const stopActiveOnly = useCallback(() => {
     sessionGenRef.current += 1;
+    clearStartTimers();
+    clearAiChunkBuf();
     stopPlayback();
+    if (playCtxRef.current) {
+      try {
+        playCtxRef.current.close().catch(() => {});
+      } catch {}
+      playCtxRef.current = null;
+    }
     try {
       if (procRef.current) procRef.current.onaudioprocess = null;
       procRef.current?.disconnect();
@@ -315,7 +335,7 @@ export function useNativeVoice(opts: {
     aiTurnDoneRef.current = false;
     aiStreamingRef.current = false;
     setAiStreaming(false);
-  }, [stopPlayback]);
+  }, [clearAiChunkBuf, clearStartTimers, stopPlayback]);
 
   const stop = useCallback(() => {
     manualStoppedRef.current = true;
@@ -422,10 +442,16 @@ export function useNativeVoice(opts: {
         setError(reason);
         onToastRef.current(reason);
       };
-      window.setTimeout(() => {
+      clearStartTimers();
+      connectTimerRef.current = window.setTimeout(() => {
+        connectTimerRef.current = null;
         if (ws.readyState === WebSocket.CONNECTING) captureError("语音服务连接超时，请点击麦克风重新开启。");
       }, 5000);
       ws.onopen = () => {
+        if (connectTimerRef.current !== null) {
+          window.clearTimeout(connectTimerRef.current);
+          connectTimerRef.current = null;
+        }
         if (unmountedRef.current || gen !== sessionGenRef.current || wsRef.current !== ws) { try { ws.close(); } catch {} return; }
         setConnecting(false);
         activeRef.current = true;
@@ -444,7 +470,8 @@ export function useNativeVoice(opts: {
           return;
         }
         let captured = false;
-        window.setTimeout(() => {
+        captureWatchdogRef.current = window.setTimeout(() => {
+          captureWatchdogRef.current = null;
           if (!captured) captureError("未收到麦克风音频，请检查输入设备和麦克风权限。");
         }, 3500);
         for (const track of stream.getTracks()) {
@@ -962,9 +989,11 @@ export function useNativeVoice(opts: {
 
       onToast("请正常语速说 5 秒话（中英文皆可），正在录入你的专属声纹…");
       for (let s = 5; s >= 1; s--) {
+        if (unmountedRef.current) return;
         setEnrollingSec(s);
         await new Promise((r) => setTimeout(r, 1000));
       }
+      if (unmountedRef.current) return;
       setEnrollingSec(0);
       proc.disconnect();
 
@@ -977,6 +1006,7 @@ export function useNativeVoice(opts: {
       }
       const b64 = bytesToBase64(new Uint8Array(merged.buffer));
       const res = await api.enrollVoiceprintPcm(b64);
+      if (unmountedRef.current) return;
       if (res.ok) {
         onToast(res.spokenSummary || "主人声纹已锁定！旁人与手机外放将自动忽略");
         onStatusRefresh();
@@ -984,13 +1014,15 @@ export function useNativeVoice(opts: {
         onToast(`声纹录入失败：${res.error || "请重试"}`);
       }
     } catch (e: any) {
-      setEnrollingSec(0);
-      onToast(`无法录音录入声纹：${e?.message || String(e)}`);
+      if (!unmountedRef.current) {
+        setEnrollingSec(0);
+        onToast(`无法录音录入声纹：${e?.message || String(e)}`);
+      }
     } finally {
       try {
         recCtx?.close();
       } catch {}
-      setRecordingProfile(false);
+      if (!unmountedRef.current) setRecordingProfile(false);
       recStream?.getTracks().forEach((t) => {
         try {
           t.stop();

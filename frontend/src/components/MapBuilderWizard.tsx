@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { useDialogFocusTrap } from "../hooks/useDialogFocusTrap";
 import { Camera, CheckCircle2, Compass, Layers, Lock, Palette, Sparkles, Trees, Wand2, X } from "lucide-react";
 import type { MapDirectorState } from "../types";
 
@@ -98,17 +99,21 @@ export const MapBuilderWizard: React.FC<Props> = ({
     []
   );
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") requestClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(dialogRef, true, requestClose);
 
   return (
     <div className={`modal-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
-      <div className="modal-card" style={{ width: 660 }} onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="效果图对照建图向导"
+        tabIndex={-1}
+        style={{ width: 660 }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Sparkles size={15} color="var(--accent)" />

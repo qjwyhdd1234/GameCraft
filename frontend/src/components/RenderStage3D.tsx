@@ -1102,12 +1102,22 @@ export const RenderStage3D: React.FC<{
   // =========================================================================
   useEffect(() => {
     let raf = 0;
+    let disposed = false;
     let lastT = performance.now();
     const mountTime = lastT;
     let lastCapture = 0;
 
-    const tick = (now: number) => {
+    const scheduleNext = () => {
+      if (disposed || raf !== 0) return;
+      if (typeof document !== "undefined" && document.hidden) return;
       raf = requestAnimationFrame(tick);
+    };
+
+    const tick = (now: number) => {
+      raf = 0;
+      if (disposed) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      scheduleNext();
       if (!activeRef.current) return;
       const renderer = rendererRef.current;
       const scene = sceneRef.current;
@@ -1213,8 +1223,23 @@ export const RenderStage3D: React.FC<{
       }
     };
 
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVisChange = () => {
+      if (!disposed && !document.hidden) {
+        lastT = performance.now();
+        scheduleNext();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisChange);
+    }
+    scheduleNext();
+    return () => {
+      disposed = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisChange);
+      }
+      if (raf !== 0) cancelAnimationFrame(raf);
+    };
   }, []);
 
   const modelingStats = useMemo(() => {

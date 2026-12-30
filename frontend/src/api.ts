@@ -164,9 +164,10 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
   let timer: number | null = null;
   let signal = rest.signal;
   let localAc: AbortController | null = null;
+  let onExtAbort: (() => void) | null = null;
   if (timeoutMs && timeoutMs > 0) {
     localAc = new AbortController();
-    const onExtAbort = () => localAc?.abort();
+    onExtAbort = () => localAc?.abort();
     if (rest.signal) {
       if (rest.signal.aborted) localAc.abort();
       else rest.signal.addEventListener("abort", onExtAbort, { once: true });
@@ -200,6 +201,9 @@ async function req<T>(url: string, init?: RequestInit & { opId?: string; timeout
     return res.json();
   } finally {
     if (timer !== null) window.clearTimeout(timer);
+    if (rest.signal && onExtAbort) {
+      rest.signal.removeEventListener("abort", onExtAbort);
+    }
   }
 }
 
@@ -834,11 +838,12 @@ export const api = {
     ),
   // -- Built-In MCP Gateway & Gemini Web Sync --
   getMcpGatewayStatus: () => req<McpGatewayStatus>("/api/mcp-gateway/status"),
-  startMcpGateway: (payload?: { withTunnel?: boolean; tunnelMode?: string }) =>
+  startMcpGateway: (payload?: { withTunnel?: boolean; tunnelMode?: string }, ctrl?: ReqControl) =>
     req<McpGatewayStatus>("/api/mcp-gateway/start", {
       method: "POST",
       body: JSON.stringify(payload || { withTunnel: true }),
       timeoutMs: 50000,
+      ...withCtrl(ctrl),
     }),
   stopMcpGateway: () =>
     req<McpGatewayStatus>("/api/mcp-gateway/stop", { method: "POST" }),

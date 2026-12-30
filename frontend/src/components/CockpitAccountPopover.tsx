@@ -249,7 +249,7 @@ export const CockpitAccountPopover: React.FC<Props> = ({
                                 fontSize: 9.5,
                                 padding: "1px 5px",
                                 borderRadius: 4,
-                                background: "var(--surface-2)",
+                                background: "var(--bg-elevated)",
                                 color: acc.tierLabel === "ULTRA" ? "var(--amber)" : "var(--accent)",
                                 fontWeight: 650,
                               }}

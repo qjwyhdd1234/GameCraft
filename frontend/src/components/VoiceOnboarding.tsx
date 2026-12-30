@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getAuthHeaders } from "../api";
+import { useDialogFocusTrap } from "../hooks/useDialogFocusTrap";
 import {
   AudioWaveform,
   Check,
@@ -116,6 +117,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
   const preludeChimeRef = useRef(false);
   const firstPromptPendingRef = useRef(false);
   const finishTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [reading, setReading] = useState(false);
   const [resolving, setResolving] = useState(false);
 
@@ -678,9 +680,18 @@ export const VoiceOnboarding: React.FC<Props> = ({
   const activePreset = ttsPresets.find((p) => p.id === selectedVoice);
   const hasSelectedVoice = Boolean(activePreset);
 
+  useDialogFocusTrap(dialogRef, true, handleFinish);
+
   if (phase === "prelude") {
     return (
-      <div className={`mc-onb-overlay ${exiting ? "is-exiting" : ""}`}>
+      <div
+        ref={dialogRef}
+        className={`mc-onb-overlay ${exiting ? "is-exiting" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="GameCraft 语音引导"
+        tabIndex={-1}
+      >
         <style>{VOICE_ONBOARDING_CSS}</style>
         <div className="mc-onb-prelude" role="status" aria-live="polite">
           <JarvisHoloOrb
@@ -701,7 +712,14 @@ export const VoiceOnboarding: React.FC<Props> = ({
   }
 
   return (
-    <div className={`mc-onb-overlay ${exiting ? "is-exiting" : ""}`}>
+    <div
+      ref={dialogRef}
+      className={`mc-onb-overlay ${exiting ? "is-exiting" : ""}`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="GameCraft 语音引导"
+      tabIndex={-1}
+    >
       <style>{VOICE_ONBOARDING_CSS}</style>
       <div className="mc-onb-card">
         <div className="mc-onb-steps" aria-label={`引导进度 ${stepIndex} / 4`}>

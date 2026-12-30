@@ -41,12 +41,33 @@ if sys.platform == "win32":
             u32.PostMessageW.restype = wintypes.BOOL
             u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
             u32.GetAsyncKeyState.restype = ctypes.c_short
+            u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            u32.ShowWindow.restype = wintypes.BOOL
+            u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u32.SetForegroundWindow.restype = wintypes.BOOL
+            u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u32.FindWindowW.restype = wintypes.HWND
             u32._gas_typed = True
         return u32
+
+    def _win_kernel32():
+        k32 = ctypes.windll.kernel32
+        if not getattr(k32, "_gas_typed", False):
+            k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            k32.GetLastError.argtypes = []
+            k32.GetLastError.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32._gas_typed = True
+        return k32
 else:
     wintypes = None  # type: ignore
 
     def _win_user32():
+        return None
+
+    def _win_kernel32():
         return None
 
 import uvicorn
@@ -78,17 +99,227 @@ def _ensure_macos_path() -> None:
     os.environ["PATH"] = ":".join(merged)
 
 
+_MAX_DESKTOP_LOG_BYTES = 5 * 1024 * 1024
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\GameCraft_Desktop_SingleInstance"
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_ASYNCWINDOWPOS = 0x4000
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = _MAX_DESKTOP_LOG_BYTES) -> bool:
+    """Rotate `desktop.log` -> `desktop.log.1` when it exceeds `max_bytes`."""
+    try:
+        if log_path.is_file() and log_path.stat().st_size >= max_bytes:
+            backup = log_path.with_name(f"{log_path.name}.1")
+            log_path.replace(backup)
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _ensure_stdio() -> None:
     """Under Windows pythonw.exe, sys.stdout/sys.stderr are None; bind them to a log file."""
     if sys.stdout is not None and sys.stderr is not None:
         return
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     log_path = APP_DATA_DIR / "desktop.log"
+    _rotate_log_if_needed(log_path)
     fh = open(log_path, "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = fh
     if sys.stderr is None:
         sys.stderr = fh
+
+
+def _wake_existing_window(title: str = "GameCraft") -> bool:
+    """Bring an already-running GameCraft desktop window to the foreground on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        u32 = _win_user32()
+        if u32 is None:
+            return False
+        hwnd = u32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        u32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def _acquire_single_instance_lock(
+    *,
+    lock_dir: Path | None = None,
+    mutex_name: str = _SINGLE_INSTANCE_MUTEX_NAME,
+) -> Any | None:
+    """Acquire an OS-level single-instance lock. Returns handle on success, None if another instance owns it."""
+    if sys.platform == "win32":
+        try:
+            k32 = _win_kernel32()
+            if k32 is None:
+                return ("noop", None)
+            handle = k32.CreateMutexW(None, False, mutex_name)
+            err = int(k32.GetLastError())
+            if not handle:
+                return ("noop", None)
+            if err == 183:  # ERROR_ALREADY_EXISTS
+                try:
+                    k32.CloseHandle(handle)
+                except Exception:
+                    pass
+                return None
+            return ("win32_mutex", handle)
+        except Exception:
+            return ("noop", None)
+
+    try:
+        import fcntl  # type: ignore
+
+        target_dir = lock_dir or APP_DATA_DIR
+        target_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = target_dir / "desktop.lock"
+        fh = open(lock_file, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            return None
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+        except OSError:
+            pass
+        return ("posix_flock", fh)
+    except Exception:
+        return ("noop", None)
+
+
+def _release_single_instance_lock(lock_handle: Any) -> None:
+    """Release a lock handle previously acquired by `_acquire_single_instance_lock`."""
+    if not lock_handle or not isinstance(lock_handle, tuple) or len(lock_handle) != 2:
+        return
+    kind, raw = lock_handle
+    if kind == "win32_mutex" and raw:
+        try:
+            k32 = _win_kernel32()
+            if k32 is not None:
+                k32.CloseHandle(raw)
+        except Exception:
+            pass
+    elif kind == "posix_flock" and raw is not None:
+        try:
+            import fcntl  # type: ignore
+
+            fcntl.flock(raw.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
+def _write_server_info(port: int, pid: int, path: Path | None = None) -> None:
+    """Atomically publish `server.json` only after uvicorn has bound its port."""
+    import json as _json
+
+    target = path or SERVER_INFO_PATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        info_payload = {
+            "url": f"http://127.0.0.1:{port}",
+            "port": port,
+            "pid": pid,
+            "startedAt": int(time.time()),
+            "token": get_local_auth_token(),
+        }
+        tmp_info = target.with_name(f"{target.name}.{pid}.tmp")
+        tmp_info.write_text(_json.dumps(info_payload), encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_info, 0o600)
+            except OSError:
+                pass
+        tmp_info.replace(target)
+        if os.name != "nt":
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _cleanup_server_info(pid: int, path: Path | None = None) -> None:
+    import json as _json
+
+    target = path or SERVER_INFO_PATH
+    try:
+        if target.is_file():
+            info = _json.loads(target.read_text(encoding="utf-8"))
+            if info.get("pid") == pid:
+                target.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _has_interactive_console() -> bool:
+    """Return True only when attached to a live interactive terminal (never in frozen/pythonw windowed apps)."""
+    if getattr(sys, "frozen", False):
+        return False
+    stdin = getattr(sys, "stdin", None)
+    if stdin is None:
+        return False
+    try:
+        return bool(stdin.isatty())
+    except Exception:
+        return False
+
+
+def _handle_webview_start_failure(
+    *,
+    url: str,
+    server: Any,
+    server_thread: threading.Thread,
+    interactive: bool | None = None,
+) -> bool:
+    """Handle `webview.start()` failure cleanly without hanging windowed builds in `t.join()`.
+
+    Returns True when it kept serving in interactive browser fallback mode, False when exiting cleanly.
+    """
+    is_interactive = _has_interactive_console() if interactive is None else bool(interactive)
+    if not is_interactive:
+        print(
+            f"[GameCraft] Native WebView startup failed in windowed mode; stopping local server cleanly ({url}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            server.should_exit = True
+        except Exception:
+            pass
+        return False
+
+    if getattr(server, "started", False) and server_thread.is_alive():
+        webbrowser.open(url)
+        try:
+            server_thread.join()
+        except KeyboardInterrupt:
+            server.should_exit = True
+        return True
+    try:
+        server.should_exit = True
+    except Exception:
+        pass
+    return False
 
 
 def _find_port(preferred: int = 47890) -> int:
@@ -669,7 +900,15 @@ class _DesktopWindowApi:
                     if "s" in edge:
                         nb = max(st + min_h, sb + dy)
 
-                    user32.SetWindowPos(hwnd, 0, nl, nt, nr - nl, nb - nt, 0x0004 | 0x0010)
+                    user32.SetWindowPos(
+                        hwnd,
+                        0,
+                        nl,
+                        nt,
+                        nr - nl,
+                        nb - nt,
+                        _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS,
+                    )
                     time.sleep(0.008)
             finally:
                 self._resizing = False
@@ -744,7 +983,7 @@ class _DesktopWindowApi:
 
         def _animate():
             u32 = _win_user32()
-            flags = 0x0004 | 0x0010  # SWP_NOZORDER | SWP_NOACTIVATE
+            flags = _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS
             t0 = time.perf_counter()
             while True:
                 if self._anim_seq != seq or self._maximized:
@@ -796,6 +1035,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--browser", action="store_true", help="Open in default browser instead of WebView2 window")
     args, _unknown = parser.parse_known_args(argv)
 
+    want_single_instance = (
+        not args.server_only
+        and not args.browser
+        and os.environ.get("GAMECRAFT_ALLOW_MULTI_INSTANCE", "").strip() != "1"
+    )
+    single_instance_lock = _acquire_single_instance_lock() if want_single_instance else None
+    if want_single_instance and single_instance_lock is None:
+        _wake_existing_window("GameCraft")
+        return
+
     port = _find_port(args.port)
     app = create_app()
     config = uvicorn.Config(
@@ -808,63 +1057,75 @@ def main(argv: list[str] | None = None) -> None:
     )
     server = uvicorn.Server(config)
 
-    import json as _json
-    import os as _os
-
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    _my_pid = _os.getpid()
-    try:
-        info_payload = {
-            "url": f"http://127.0.0.1:{port}",
-            "port": port,
-            "pid": _my_pid,
-            "startedAt": int(time.time()),
-            "token": get_local_auth_token(),
-        }
-        tmp_info = SERVER_INFO_PATH.with_name(f"{SERVER_INFO_PATH.name}.{_my_pid}.tmp")
-        tmp_info.write_text(_json.dumps(info_payload), encoding="utf-8")
-        if _os.name != "nt":
-            try:
-                _os.chmod(tmp_info, 0o600)
-            except OSError:
-                pass
-        tmp_info.replace(SERVER_INFO_PATH)
-        if _os.name != "nt":
-            try:
-                _os.chmod(SERVER_INFO_PATH, 0o600)
-            except OSError:
-                pass
-    except OSError:
-        pass
+    _my_pid = os.getpid()
+    _info_published = threading.Event()
+    _info_stop = threading.Event()
 
-    def _cleanup_server_info() -> None:
-        try:
-            if SERVER_INFO_PATH.is_file():
-                info = _json.loads(SERVER_INFO_PATH.read_text(encoding="utf-8"))
-                if info.get("pid") == _my_pid:
-                    SERVER_INFO_PATH.unlink(missing_ok=True)
-        except Exception:
-            pass
+    def _publish_server_info_once(*, print_ready: bool = False) -> None:
+        if _info_published.is_set():
+            return
+        _info_published.set()
+        _write_server_info(port, _my_pid)
+        if print_ready:
+            print(f"GameCraft running at http://127.0.0.1:{port}", flush=True)
+
+    def _watch_server_started(*, print_ready: bool = False) -> None:
+        while not _info_stop.is_set():
+            if getattr(server, "started", False):
+                _publish_server_info_once(print_ready=print_ready)
+                return
+            if getattr(server, "should_exit", False):
+                return
+            time.sleep(0.05)
 
     if args.server_only:
-        print(f"GameCraft running at http://127.0.0.1:{port}", flush=True)
+        threading.Thread(
+            target=_watch_server_started,
+            kwargs={"print_ready": True},
+            daemon=True,
+            name="GAS-ServerInfo",
+        ).start()
+        try:
+            from .engines.updater import get_update_manager
+
+            get_update_manager().set_shutdown_hook(lambda: setattr(server, "should_exit", True))
+        except Exception:
+            pass
         try:
             server.run()
         finally:
-            _cleanup_server_info()
+            _info_stop.set()
+            try:
+                from .engines.updater import get_update_manager
+
+                get_update_manager().set_shutdown_hook(None)
+            except Exception:
+                pass
+            _cleanup_server_info(_my_pid)
+            _release_single_instance_lock(single_instance_lock)
         return
 
     t = threading.Thread(target=server.run, daemon=True, name="GAS-Server")
     t.start()
+    threading.Thread(
+        target=_watch_server_started,
+        kwargs={"print_ready": False},
+        daemon=True,
+        name="GAS-ServerInfo",
+    ).start()
 
     url = f"http://127.0.0.1:{port}/"
-    # On a slow cold start the HTTP listener may come up after WebKit's
-    # first navigation. A refused navigation leaves a blank native window.
+    # On a slow cold start (macOS WebKit or Windows EdgeWebView2) the HTTP listener may
+    # come up after the first navigation. Show a lightweight splash and poll readiness
+    # rather than leaving a stuck ERR_CONNECTION_REFUSED / blank native window.
     native_mac = sys.platform == "darwin" and not args.browser
     deadline = time.monotonic() + (2.5 if native_mac else 5.0)
     while not server.started and t.is_alive() and time.monotonic() < deadline:
         time.sleep(0.05)
-    splash = native_mac and not server.started
+    if server.started:
+        _publish_server_info_once(print_ready=False)
+    splash = (not args.browser) and not server.started
 
     if args.browser:
         webbrowser.open(url)
@@ -873,7 +1134,9 @@ def main(argv: list[str] | None = None) -> None:
         except KeyboardInterrupt:
             server.should_exit = True
         finally:
-            _cleanup_server_info()
+            _info_stop.set()
+            _cleanup_server_info(_my_pid)
+            _release_single_instance_lock(single_instance_lock)
         return
 
     def _install_macos_media_capture_permission_handler() -> None:
@@ -959,6 +1222,7 @@ def main(argv: list[str] | None = None) -> None:
         except Exception:
             pass
 
+    win_api: _DesktopWindowApi | None = None
     try:
         import webview  # type: ignore
 
@@ -997,6 +1261,45 @@ def main(argv: list[str] | None = None) -> None:
             js_api=win_api,
         )
         win_api._window = win
+
+        if splash:
+            splash_nav_started = [False]
+
+            def _navigate_when_ready():
+                if splash_nav_started[0]:
+                    return
+                splash_nav_started[0] = True
+
+                def _poll():
+                    started = time.monotonic()
+                    warned = False
+                    while not win.events.closed.is_set():
+                        if server.started and t.is_alive():
+                            _publish_server_info_once(print_ready=False)
+                            try:
+                                win.load_url(url)
+                            except Exception:
+                                pass
+                            return
+                        if not t.is_alive():
+                            try:
+                                win.load_html(startup_page("本地服务启动失败，请退出并重新打开 GameCraft。"))
+                            except Exception:
+                                pass
+                            return
+                        if not warned and time.monotonic() - started > 45:
+                            try:
+                                win.load_html(startup_page("本地服务仍在启动，请检查系统是否有待处理的提示。"))
+                            except Exception:
+                                pass
+                            warned = True
+                        time.sleep(0.1)
+
+                threading.Thread(target=_poll, daemon=True, name="GAS-SplashNav").start()
+
+            win.events.shown += _navigate_when_ready
+            win.events.loaded += _navigate_when_ready
+
         if sys.platform == "darwin":
             try:
                 from .engines.gemini_dock import register_host_window
@@ -1007,6 +1310,8 @@ def main(argv: list[str] | None = None) -> None:
 
             def _mac_setup() -> None:
                 _style_macos_unified_titlebar(win, dark=win_api._dark)
+                if getattr(win_api, "_mac_mouse_monitor_installed", False):
+                    return
                 try:
                     import AppKit  # type: ignore
 
@@ -1022,29 +1327,9 @@ def main(argv: list[str] | None = None) -> None:
                         return event
 
                     AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask_down, _on_mouse_down)
+                    setattr(win_api, "_mac_mouse_monitor_installed", True)
                 except Exception:
                     pass
-
-            if splash:
-                def _navigate_when_ready():
-                    def _poll():
-                        started = time.monotonic()
-                        warned = False
-                        while not win.events.closed.is_set():
-                            if server.started and t.is_alive():
-                                win.load_url(url)
-                                return
-                            if not t.is_alive():
-                                win.load_html(startup_page("本地服务启动失败，请退出并重新打开 GameCraft。"))
-                                return
-                            if not warned and time.monotonic() - started > 45:
-                                win.load_html(startup_page("本地服务仍在启动，请检查系统是否有待处理的提示。"))
-                                warned = True
-                            time.sleep(0.1)
-
-                    threading.Thread(target=_poll, daemon=True, name="GAS-SplashNav").start()
-
-                win.events.shown += _navigate_when_ready
 
             win.events.shown += _mac_setup
             win.events.loaded += lambda: _style_macos_unified_titlebar(win, dark=win_api._dark)
@@ -1124,10 +1409,32 @@ def main(argv: list[str] | None = None) -> None:
             if not is_win:
                 return
             time.sleep(1.8)
-            for _ in range(40):
+            wd_deadline = time.monotonic() + 300.0
+            while not win.events.closed.is_set() and time.monotonic() < wd_deadline:
                 if win_api.signal_ready():
                     return
                 time.sleep(0.35)
+
+        def _request_graceful_shutdown() -> None:
+            try:
+                win_api.dispose_tray()
+            except Exception:
+                pass
+            try:
+                server.should_exit = True
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        try:
+            from .engines.updater import get_update_manager
+
+            get_update_manager().set_shutdown_hook(_request_graceful_shutdown)
+        except Exception:
+            pass
 
         win.events.loaded += _on_loaded
         if is_win:
@@ -1135,7 +1442,7 @@ def main(argv: list[str] | None = None) -> None:
                 win.events.closing += lambda: win_api.dispose_tray()
             except Exception:
                 pass
-            threading.Thread(target=_watchdog, daemon=True).start()
+            threading.Thread(target=_watchdog, daemon=True, name="GAS-WinWatchdog").start()
 
         wv_profile = APP_DATA_DIR / "webview_profile"
         wv_profile.mkdir(parents=True, exist_ok=True)
@@ -1149,13 +1456,20 @@ def main(argv: list[str] | None = None) -> None:
         webview.start(**start_kwargs)
     except Exception:
         traceback.print_exc()
-        webbrowser.open(url)
-        t.join()
+        _handle_webview_start_failure(url=url, server=server, server_thread=t)
     finally:
+        _info_stop.set()
         try:
-            win_api.dispose_tray()
+            from .engines.updater import get_update_manager
+
+            get_update_manager().set_shutdown_hook(None)
         except Exception:
             pass
+        if win_api is not None:
+            try:
+                win_api.dispose_tray()
+            except Exception:
+                pass
         try:
             from .engines.gemini_dock import shutdown_gemini_embed
 
@@ -1170,7 +1484,8 @@ def main(argv: list[str] | None = None) -> None:
                 t.join(timeout=1.5)
         except Exception:
             pass
-        _cleanup_server_info()
+        _cleanup_server_info(_my_pid)
+        _release_single_instance_lock(single_instance_lock)
 
 
 if __name__ == "__main__":

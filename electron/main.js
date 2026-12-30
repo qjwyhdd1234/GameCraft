@@ -12,14 +12,18 @@ const {
   Menu,
   Tray,
 } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const fs = require("fs");
 const http = require("http");
 const os = require("os");
 const path = require("path");
 
-const BACKEND_PORT = Number(process.env.GAMECRAFT_PORT || process.env.DREAMCRAFT_PORT || 47890);
-const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
+const DEFAULT_BACKEND_PORT = Number(process.env.GAMECRAFT_PORT || process.env.DREAMCRAFT_PORT || 47890);
+let backendPort = DEFAULT_BACKEND_PORT;
+let backendToken = "";
+function getBackendUrl() {
+  return `http://127.0.0.1:${backendPort}`;
+}
 const DEFAULT_GEMINI_URL = "https://gemini.google.com/app";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
@@ -65,7 +69,48 @@ let geminiLoaded = false;
 let geminiAttached = false;
 let lastGeminiBounds = { visible: false, x: 0, y: 0, width: 0, height: 0 };
 let spawnedBackend = null;
-let quitting = false;
+let shutdownPromise = null;
+let shutdownDone = false;
+
+function readServerInfo() {
+  const candidates = [path.join(LOG_DIR, "server.json"), path.join(dataRoot, "server.json")];
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function syncBackendInfoFromDisk(expectedPid = null) {
+  const info = readServerInfo();
+  if (!info) return null;
+  if (expectedPid !== null && Number(info.pid) !== Number(expectedPid)) {
+    return null;
+  }
+  const p = Number(info.port);
+  if (Number.isInteger(p) && p > 0 && p < 65536) {
+    backendPort = p;
+  }
+  if (typeof info.token === "string" && info.token.trim()) {
+    backendToken = info.token.trim();
+  }
+  return info;
+}
+
+function getBackendAuthToken() {
+  if (!backendToken) {
+    const info = readServerInfo();
+    if (info && typeof info.token === "string" && info.token.trim()) {
+      backendToken = info.token.trim();
+    }
+  }
+  return backendToken;
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -80,22 +125,26 @@ app.on("second-instance", () => {
   }
 });
 
-function httpJson(method, urlPath, bodyObj, timeoutMs = 4000) {
+function httpJson(method, urlPath, bodyObj, timeoutMs = 4000, portOverride = null) {
   return new Promise((resolve, reject) => {
     const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const headers = {};
+    const tok = getBackendAuthToken();
+    if (tok) {
+      headers["X-GameCraft-Token"] = tok;
+    }
+    if (payload) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(payload);
+    }
     const req = http.request(
       {
         hostname: "127.0.0.1",
-        port: BACKEND_PORT,
+        port: portOverride || backendPort,
         path: urlPath,
         method,
         timeout: timeoutMs,
-        headers: payload
-          ? {
-              "Content-Type": "application/json",
-              "Content-Length": Buffer.byteLength(payload),
-            }
-          : {},
+        headers,
       },
       (res) => {
         let raw = "";
@@ -120,9 +169,9 @@ function httpJson(method, urlPath, bodyObj, timeoutMs = 4000) {
   });
 }
 
-async function isBackendHealthy() {
+async function isBackendHealthy(portOverride = null) {
   try {
-    const r = await httpJson("GET", "/api/health", undefined, 1200);
+    const r = await httpJson("GET", "/api/health", undefined, 1200, portOverride);
     return r.status === 200 && Boolean(r.data && r.data.ok);
   } catch {
     return false;
@@ -130,34 +179,41 @@ async function isBackendHealthy() {
 }
 
 function findBackendCommand() {
-  const configuredRoot = process.env.GAMECRAFT_REPO_ROOT || process.env.DREAMCRAFT_REPO_ROOT;
-  const repoRoot = configuredRoot
+  const configuredRoot = (process.env.GAMECRAFT_REPO_ROOT || process.env.DREAMCRAFT_REPO_ROOT || "").trim();
+  const hasExplicitRepoRoot = Boolean(configuredRoot);
+  const repoRoot = hasExplicitRepoRoot
     ? path.resolve(configuredRoot)
     : path.resolve(__dirname, "..");
   if (process.platform === "win32") {
     const localApp = dataRoot;
+    const venvPy = localApp ? path.join(localApp, "venv", "Scripts", "python.exe") : "";
+    const entry = path.join(repoRoot, "gamecraft_entry.py");
+    if (hasExplicitRepoRoot && fs.existsSync(entry)) {
+      if (venvPy && fs.existsSync(venvPy)) {
+        return { cmd: venvPy, args: [entry, "--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: repoRoot };
+      }
+      return { cmd: "python", args: [entry, "--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: repoRoot };
+    }
     const installedGcExe = localApp ? path.join(localApp, "app", "GameCraft.exe") : "";
     if (installedGcExe && fs.existsSync(installedGcExe)) {
-      return { cmd: installedGcExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedGcExe) };
+      return { cmd: installedGcExe, args: ["--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: path.dirname(installedGcExe) };
     }
     const installedExe = localApp ? path.join(localApp, "app", "造梦工坊.exe") : "";
     if (installedExe && fs.existsSync(installedExe)) {
-      return { cmd: installedExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(installedExe) };
+      return { cmd: installedExe, args: ["--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: path.dirname(installedExe) };
     }
-    const venvPy = localApp ? path.join(localApp, "venv", "Scripts", "python.exe") : "";
-    const entry = path.join(repoRoot, "gamecraft_entry.py");
     if (venvPy && fs.existsSync(venvPy) && fs.existsSync(entry)) {
-      return { cmd: venvPy, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
+      return { cmd: venvPy, args: [entry, "--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: repoRoot };
     }
     const gcExe = path.join(repoRoot, "dist_local", "GameCraft", "GameCraft.exe");
     if (fs.existsSync(gcExe)) {
-      return { cmd: gcExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(gcExe) };
+      return { cmd: gcExe, args: ["--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: path.dirname(gcExe) };
     }
     const distExe = path.join(repoRoot, "dist_local", "造梦工坊", "造梦工坊.exe");
     if (fs.existsSync(distExe)) {
-      return { cmd: distExe, args: ["--server-only", "--port", String(BACKEND_PORT)], cwd: path.dirname(distExe) };
+      return { cmd: distExe, args: ["--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: path.dirname(distExe) };
     }
-    return { cmd: "python", args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
+    return { cmd: "python", args: [entry, "--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: repoRoot };
   }
 
   // macOS / Linux
@@ -165,26 +221,54 @@ function findBackendCommand() {
   const macVenv = path.join(repoRoot, ".venv-mac", "bin", "python");
   const localVenv = path.join(dataRoot, "venv", "bin", "python");
   const pyCmd = fs.existsSync(macVenv) ? macVenv : fs.existsSync(localVenv) ? localVenv : "python3";
-  return { cmd: pyCmd, args: [entry, "--server-only", "--port", String(BACKEND_PORT)], cwd: repoRoot };
+  return { cmd: pyCmd, args: [entry, "--server-only", "--port", String(DEFAULT_BACKEND_PORT)], cwd: repoRoot };
 }
 
 async function ensureBackendRunning() {
   logShell("Checking existing backend health...");
-  if (await isBackendHealthy()) {
-    logShell("Reusing already-running backend on " + BACKEND_URL);
+  const diskInfo = readServerInfo();
+  const diskPort = diskInfo && Number.isInteger(Number(diskInfo.port)) ? Number(diskInfo.port) : null;
+  if (await isBackendHealthy(backendPort)) {
+    if (diskInfo && diskPort === backendPort && typeof diskInfo.token === "string") {
+      backendToken = diskInfo.token.trim();
+    }
+    logShell("Reusing already-running backend on " + getBackendUrl());
     return;
   }
+  if (diskPort && diskPort !== backendPort && (await isBackendHealthy(diskPort))) {
+    backendPort = diskPort;
+    if (typeof diskInfo.token === "string") {
+      backendToken = diskInfo.token.trim();
+    }
+    logShell("Reusing already-running backend from server.json on " + getBackendUrl());
+    return;
+  }
+  backendPort = DEFAULT_BACKEND_PORT;
+  backendToken = "";
   const spec = findBackendCommand();
   logShell(`Spawning backend: cmd=${spec.cmd} args=${JSON.stringify(spec.args)} cwd=${spec.cwd}`);
   const envCopy = { ...process.env };
+  let backendExitedEarly = false;
   spawnedBackend = spawn(spec.cmd, spec.args, {
     cwd: spec.cwd,
     env: envCopy,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const spawnedPid = spawnedBackend.pid || null;
   if (spawnedBackend.stdout) {
-    spawnedBackend.stdout.on("data", (d) => logShell("BACKEND_OUT: " + d.toString("utf8").trim().slice(0, 300)));
+    spawnedBackend.stdout.on("data", (d) => {
+      const text = d.toString("utf8").trim();
+      logShell("BACKEND_OUT: " + text.slice(0, 300));
+      const m = text.match(/running at http:\/\/127\.0\.0\.1:(\d+)/i);
+      if (m) {
+        const parsedPort = Number(m[1]);
+        if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort < 65536) {
+          backendPort = parsedPort;
+        }
+        syncBackendInfoFromDisk(spawnedPid);
+      }
+    });
   }
   if (spawnedBackend.stderr) {
     spawnedBackend.stderr.on("data", (d) => logShell("BACKEND_ERR: " + d.toString("utf8").trim().slice(0, 1600)));
@@ -194,18 +278,26 @@ async function ensureBackendRunning() {
   });
   spawnedBackend.on("exit", (code, sig) => {
     logShell(`Backend exited: code=${code} sig=${sig}`);
+    backendExitedEarly = true;
     spawnedBackend = null;
   });
 
   const deadline = Date.now() + 28000;
   while (Date.now() < deadline) {
-    if (await isBackendHealthy()) {
-      logShell("Backend became healthy on " + BACKEND_URL);
+    if (backendExitedEarly) {
+      throw new Error("GameCraft backend exited unexpectedly during startup");
+    }
+    if (spawnedPid) {
+      syncBackendInfoFromDisk(spawnedPid);
+    }
+    if (await isBackendHealthy(backendPort)) {
+      syncBackendInfoFromDisk(spawnedPid);
+      logShell("Backend became healthy on " + getBackendUrl());
       return;
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error("Timed out waiting for GameCraft backend on port " + BACKEND_PORT);
+  throw new Error("Timed out waiting for GameCraft backend on port " + backendPort);
 }
 
 function buildCleanChromeUA(rawUa) {
@@ -633,7 +725,7 @@ async function createMainWindow() {
     }
   }, 3500);
 
-  await mainView.webContents.loadURL(BACKEND_URL);
+  await mainView.webContents.loadURL(getBackendUrl());
 }
 
 // --- IPC Handlers ---
@@ -829,28 +921,54 @@ ipcMain.handle("shell:send-to-gemini", async (_e, payload) => {
   };
 });
 
-async function shutdownCleanly() {
-  if (quitting) return;
-  quitting = true;
-  try {
-    await httpJson("POST", "/api/mcp-gateway/stop", { keepTunnel: true }, 1500);
-  } catch {}
-  if (spawnedBackend && !spawnedBackend.killed) {
+function terminateSpawnedBackend(proc) {
+  if (!proc || proc.killed) return;
+  const pid = proc.pid;
+  if (process.platform === "win32" && pid) {
     try {
-      spawnedBackend.kill();
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 3000,
+      });
+      return;
     } catch {}
-    spawnedBackend = null;
+  }
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    try {
+      proc.kill();
+    } catch {}
   }
 }
 
-app.on("before-quit", () => {
-  void shutdownCleanly();
+function shutdownCleanly() {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    try {
+      await httpJson("POST", "/api/mcp-gateway/stop", { keepTunnel: true }, 1500);
+    } catch {}
+    if (spawnedBackend) {
+      const proc = spawnedBackend;
+      spawnedBackend = null;
+      terminateSpawnedBackend(proc);
+    }
+  })();
+  return shutdownPromise;
+}
+
+app.on("before-quit", (event) => {
+  if (shutdownDone) return;
+  event.preventDefault();
+  void shutdownCleanly().finally(() => {
+    shutdownDone = true;
+    app.quit();
+  });
 });
 
 app.on("window-all-closed", () => {
-  void shutdownCleanly().finally(() => {
-    app.quit();
-  });
+  app.quit();
 });
 
 app.whenReady().then(async () => {

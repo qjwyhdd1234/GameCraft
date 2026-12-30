@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { api, CancelableOp, isAbortError } from "../api";
+import { useDialogFocusTrap } from "../hooks/useDialogFocusTrap";
 import { PopoverMenu } from "./PopoverMenu";
 import { ToolchainTab, ViewportVisionTab, VoicePoolTab } from "./SettingsNewTabs";
 import type {
@@ -775,9 +776,20 @@ export const SettingsModal: React.FC<Props> = ({
     shortcuts: { title: "快捷键", sub: "桌面工作台与实时 3D 视口高频键盘操作一览" },
   };
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocusTrap(dialogRef, true, requestClose);
+
   return (
     <div className={`modal-backdrop gc-settings-backdrop ${closing ? "closing" : ""}`} onClick={requestClose}>
-      <div className="settings-dialog" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="settings-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="工作台设置"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Left Navigation Rail (Grouped Pro Workbench) */}
         <nav className="settings-nav">
           <div className="settings-nav-title">

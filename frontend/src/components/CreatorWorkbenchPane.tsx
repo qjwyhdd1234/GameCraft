@@ -5,26 +5,16 @@ import { EntityInspector, type DraftPreview } from "./EntityInspector";
 import { RenderStage3D, partBounds, type EntityStageState, type StagePart, type StageSocket, type VfxStageState } from "./RenderStage3D";
 import type { DraftOpenResult, ToonMaterialProfile, TurnDeliverable } from "../types";
 import { api, getAuthHeaders } from "../api";
+import {
+  STAGE_TABS,
+  viewActions,
+  type EditingContext,
+  type EditingSource,
+  type StageAgent,
+  type WorkbenchTab,
+} from "./workbenchTypes";
 
-export type WorkbenchTab = "entity" | "map" | "playable" | "workbench" | "vfx" | "multi" | "m4";
-export type EditingSource = "demo" | "draft" | "studio" | "library";
-export interface EditingContext {
-  projectId: string;
-  sessionId: string;
-  editorId: WorkbenchTab;
-  source: EditingSource;
-  activeDraftId: string | null;
-  draftVersionId: string | null;
-  targetObjectId: string | null;
-  revision: number;
-}
-export const STAGE_TABS: WorkbenchTab[] = ["workbench", "vfx", "entity"];
-export type StageAgent = (action: string, payload: Record<string, any>) => Promise<Record<string, any>>;
-export const viewActions = new Set([
-  "camera", "wireframe", "sockets", "manual_panels", "manual_cmd", "split_live",
-  "vfx_play", "vfx_speed", "vfx_backdrop", "vfx_on_prop", "model_select_part",
-  "entity_jump", "gizmo",
-]);
+export { STAGE_TABS, viewActions, type EditingContext, type EditingSource, type StageAgent, type WorkbenchTab };
 
 const PART_LABELS: Record<string, string> = {
   block: "方块", box: "方块", sphere: "球体", ball: "球体", cylinder: "圆柱", cone: "圆锥", wedge: "楔形",
@@ -1630,9 +1620,20 @@ export const CreatorWorkbenchPane: React.FC<{
     };
   }, [tab, project, stageTitle, stageParts, selectedPartName, modelUndoStack.length, modelRedoStack.length, editingCtx.source, editingCtx.activeDraftId, editingCtx.draftVersionId, stageDirty, scaleXYZ, tintHex, stageSockets, drafts.length, vfxState, entityStage, entityDirty, assets.length, mapState]);
 
+  const lastWbStructuralKeyRef = useRef("");
   useEffect(() => {
-    void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext()) }).catch(() => {});
-  }, [buildWbContext]);
+    const structuralKey = `${tab}|${project}|${editingCtx.source}|${editingCtx.activeDraftId || ""}|${editingCtx.draftVersionId || ""}`;
+    const sendNow = () => {
+      void apiJson("/api/workbench/context", { method: "POST", body: JSON.stringify(buildWbContext()) }).catch(() => {});
+    };
+    if (lastWbStructuralKeyRef.current !== structuralKey) {
+      lastWbStructuralKeyRef.current = structuralKey;
+      sendNow();
+      return;
+    }
+    const timer = window.setTimeout(sendNow, 220);
+    return () => window.clearTimeout(timer);
+  }, [buildWbContext, tab, project, editingCtx.source, editingCtx.activeDraftId, editingCtx.draftVersionId]);
 
   useEffect(() => {
     return () => {
@@ -2972,7 +2973,7 @@ export const CreatorWorkbenchPane: React.FC<{
                   })()}
                 </div>
               </>}
-              <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
+              <div style={{ marginTop: 12, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
                 <h4>模型分类与版本</h4>
                 <div className="gc-row" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
                   <select aria-label="建模小分类" value={selectedModelSubcat} onChange={(e) => setSelectedModelSubcat(e.target.value)}>
@@ -3480,7 +3481,7 @@ export const CreatorWorkbenchPane: React.FC<{
                       borderRadius: 6,
                       background: hasAlert ? "rgba(245, 158, 11, 0.14)" : "rgba(148, 163, 184, 0.12)",
                       border: hasAlert ? "1px solid rgba(245, 158, 11, 0.35)" : "1px solid rgba(148, 163, 184, 0.28)",
-                      color: "var(--ink-1)",
+                      color: "var(--ink)",
                       display: "flex",
                       flexDirection: "column",
                       gap: 6,

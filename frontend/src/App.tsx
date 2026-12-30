@@ -59,7 +59,8 @@ import type { GameCraftDragItem } from "./dragBridge";
 const BoardCanvasPane = lazy(() => import("./components/BoardCanvasPane").then((m) => ({ default: m.BoardCanvasPane })));
 const BuildsDrawer = lazy(() => import("./components/BuildsDrawer").then((m) => ({ default: m.BuildsDrawer })));
 import { ChatPane } from "./components/ChatPane";
-import { CreatorWorkbenchPane, STAGE_TABS, viewActions, type StageAgent, type WorkbenchTab } from "./components/CreatorWorkbenchPane";
+const CreatorWorkbenchPane = lazy(() => import("./components/CreatorWorkbenchPane").then((m) => ({ default: m.CreatorWorkbenchPane })));
+import { STAGE_TABS, viewActions, type StageAgent, type WorkbenchTab } from "./components/workbenchTypes";
 const CockpitAccountPopover = lazy(() => import("./components/CockpitAccountPopover").then((m) => ({ default: m.CockpitAccountPopover })));
 const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const DiffReviewPane = lazy(() => import("./components/DiffReviewPane").then((m) => ({ default: m.DiffReviewPane })));
@@ -574,6 +575,7 @@ export default function App() {
 
   useEffect(() => () => clearWbAnim(), []);
 
+  const setRightCollapsedSmoothRef = useRef<(wantCollapse: boolean) => void>(() => {});
   const setRightCollapsedSmooth = (wantCollapse: boolean) => {
     if (wantCollapse === rightPaneCollapsed && (wbPhase === "open" || wbPhase === "collapsed")) return;
     clearWbAnim();
@@ -1022,6 +1024,9 @@ export default function App() {
     }
   }, [activeSession?.id]);
 
+  // Sync ref so long-lived WS effects never invoke stale closures over rightPaneCollapsed / wbPhase
+  setRightCollapsedSmoothRef.current = setRightCollapsedSmooth;
+
   // Global /ws/events subscriber for live MCP tool activity, Canvas snapshots, 3D model reloads & timeline reflow
   useEffect(() => {
     api.getMcpGatewayStatus().then(setMcpGatewayStatus).catch(() => {});
@@ -1087,7 +1092,7 @@ export default function App() {
             if (ev.focusPane === "spatial" || ev.focusPane === "canvas") {
               setDrawerTab(null);
               setRightTab(ev.focusPane);
-              if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              if (rightPaneCollapsedRef.current) setRightCollapsedSmoothRef.current(false);
             }
             if (prop.brainMode === "forest" && ev.focusPane === "spatial") {
               setShowSettings(false);
@@ -1110,14 +1115,14 @@ export default function App() {
             if (d.pane === "spatial" || d.pane === "canvas") {
               setDrawerTab(null);
               setRightTab(d.pane);
-              if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+              if (rightPaneCollapsedRef.current) setRightCollapsedSmoothRef.current(false);
             }
             if (typeof d.liveStream === "boolean") {
               setLiveStreamMode(d.liveStream);
               if (d.liveStream) {
                 setDrawerTab(null);
                 setRightTab("spatial");
-                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                if (rightPaneCollapsedRef.current) setRightCollapsedSmoothRef.current(false);
               }
             }
             if (typeof d.zenMode === "boolean") {
@@ -1125,7 +1130,7 @@ export default function App() {
               if (d.zenMode) {
                 setDrawerTab(null);
                 setRightTab("spatial");
-                if (rightPaneCollapsed) setRightCollapsedSmooth(false);
+                if (rightPaneCollapsedRef.current) setRightCollapsedSmoothRef.current(false);
               }
             }
             if (d.focusSnapshotId) {
@@ -2136,7 +2141,7 @@ export default function App() {
       if (cancelled) return;
       setSnapshots(res.snapshots || []);
       setActiveSnapshot(res.snapshots?.[0] || null);
-    });
+    }).catch(() => {});
     api.getBuilds(activeProjectId).then((b) => {
       if (!cancelled) setBuilds(b);
     }).catch(() => {});
@@ -2441,6 +2446,23 @@ export default function App() {
     }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(withWsAuthToken(`${proto}//${location.host}/ws/chat/${sessId}`));
+    const pendingDeltaEvents: any[] = [];
+    let deltaFlushTimer: number | null = null;
+    const flushModelDeltaEvents = () => {
+      if (deltaFlushTimer !== null) {
+        window.clearTimeout(deltaFlushTimer);
+        deltaFlushTimer = null;
+      }
+      if (!pendingDeltaEvents.length) return;
+      const batch = pendingDeltaEvents.splice(0, pendingDeltaEvents.length);
+      setModelRuntimeState((prev) => {
+        let next = prev;
+        for (const item of batch) {
+          next = reduceModelRuntimeEvent(next, item);
+        }
+        return next;
+      });
+    };
     ws.onopen = () => {
       wsBackoffRef.current = 1500;
       if (needsAttachRef.current || (sendingRef.current && !chatHttpOpRef.current)) {
@@ -2545,6 +2567,7 @@ export default function App() {
           return;
         }
         if (data.type === "assistant_commentary" || data.type === "assistant_draft") {
+          flushModelDeltaEvents();
           if (data.source !== "model" || !eventRequest || eventRequest !== currentRequest.current) return;
           if (data.text) markFirstModelText(eventRequest);
           setModelRuntimeState((prev) => reduceModelRuntimeEvent(prev, data));
@@ -2562,9 +2585,18 @@ export default function App() {
           if (reqId && data.type === "model_tool_result") {
             markFirstToolResult(reqId);
           }
-          setModelRuntimeState((prev) => reduceModelRuntimeEvent(prev, data));
+          if (data.type === "model_text_delta") {
+            pendingDeltaEvents.push(data);
+            if (deltaFlushTimer === null) {
+              deltaFlushTimer = window.setTimeout(flushModelDeltaEvents, 45);
+            }
+          } else {
+            flushModelDeltaEvents();
+            setModelRuntimeState((prev) => reduceModelRuntimeEvent(prev, data));
+          }
           return;
         }
+        flushModelDeltaEvents();
         if (data.type === "request_ack") {
           const ackReqId = eventRequest || currentRequest.current || "";
           if (data.code === "REQUEST_ID_CONFLICT") {
@@ -3128,6 +3160,11 @@ export default function App() {
     wsRef.current = ws;
     return () => {
       cancelled = true;
+      if (deltaFlushTimer !== null) {
+        window.clearTimeout(deltaFlushTimer);
+        deltaFlushTimer = null;
+      }
+      pendingDeltaEvents.length = 0;
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -3824,8 +3861,18 @@ export default function App() {
       showToast("当前任务执行中，请稍后再确认");
       return;
     }
+    const reqId = crypto.randomUUID();
+    clearReconnectTimers();
+    lastStreamSeqRef.current = 0;
+    needsAttachRef.current = false;
+    reconnectGraceRef.current = createReconnectGraceState(0);
+    activeExecOutputRef.current = "";
+    currentRequest.current = reqId;
     sendingRef.current = true;
     setSending(true);
+    setTurnPhase("sending");
+    setTurnMeta(null);
+    setModelRuntimeState(createInitialModelTurnLiveState());
     setLiveText("");
     setLiveTools([]);
     setLiveStages([]);
@@ -3836,7 +3883,7 @@ export default function App() {
 
     const payload = {
       message: "",
-      request_id: crypto.randomUUID(),
+      request_id: reqId,
       session_id: reqSessionId,
       pending_operation_id: pendingOperationId,
       ...(isRuntimeApproval ? { approval_id: pendingOperationId } : {}),

@@ -27,7 +27,7 @@ function shortTime(iso?: string): string {
   return iso.slice(5, 10);
 }
 
-export const Sidebar: React.FC<Props> = ({
+export const Sidebar: React.FC<Props> = React.memo(({
   sessions,
   activeSession,
   snapshotCount,
@@ -165,4 +165,4 @@ export const Sidebar: React.FC<Props> = ({
       </div>
     </aside>
   );
-};
+});

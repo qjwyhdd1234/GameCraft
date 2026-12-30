@@ -165,7 +165,7 @@ function fmtElapsed(sec: number): string {
   return `${m}:${s < 10 ? "0" : ""}${s}`;
 }
 
-export const DynamicIsland: React.FC<DynamicIslandProps> = ({
+export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
   open,
   onToggle,
   onClose,
@@ -1700,4 +1700,4 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = ({
     </div>,
     document.body,
   );
-};
+});

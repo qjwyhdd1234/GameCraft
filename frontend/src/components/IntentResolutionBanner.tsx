@@ -107,10 +107,10 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
   ).trim();
   const tone = isUndone
     ? {
-        bg: "rgba(148, 163, 184, 0.10)",
-        border: "rgba(148, 163, 184, 0.30)",
-        accent: "#cbd5e1",
-        badgeBg: "rgba(148, 163, 184, 0.18)",
+        bg: "var(--ag-soft-surface, rgba(148, 163, 184, 0.10))",
+        border: "var(--border-strong, rgba(148, 163, 184, 0.30))",
+        accent: "var(--ink-2)",
+        badgeBg: "var(--ag-soft-surface-hover, rgba(148, 163, 184, 0.18))",
         label: statusLabel("undone", statusOpts),
         icon: <RotateCcw size={13} />,
       }
@@ -126,73 +126,73 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
       }
     : receiptStatus === "cancelled"
     ? {
-        bg: "rgba(148, 163, 184, 0.10)",
-        border: "rgba(148, 163, 184, 0.30)",
-        accent: "#cbd5e1",
-        badgeBg: "rgba(148, 163, 184, 0.18)",
+        bg: "var(--ag-soft-surface, rgba(148, 163, 184, 0.10))",
+        border: "var(--border-strong, rgba(148, 163, 184, 0.30))",
+        accent: "var(--ink-2)",
+        badgeBg: "var(--ag-soft-surface-hover, rgba(148, 163, 184, 0.18))",
         label: receipt?.mutated ? "已取消 · 已有修改" : "已取消",
         icon: <X size={13} />,
       }
     : receiptStatus === "failed" || receiptStatus === "blocked"
     ? {
-        bg: "rgba(239, 68, 68, 0.10)",
-        border: "rgba(239, 68, 68, 0.32)",
-        accent: "#f87171",
-        badgeBg: "rgba(239, 68, 68, 0.18)",
+        bg: "var(--ag-err-bg, rgba(239, 68, 68, 0.10))",
+        border: "var(--ag-err-bd, rgba(239, 68, 68, 0.32))",
+        accent: "var(--ag-err-ink, #f87171)",
+        badgeBg: "var(--ag-err-bg, rgba(239, 68, 68, 0.18))",
         label: executionStatusLabel(receiptStatus, statusOpts) +
           (receipt?.mutated ? (receiptStatus === "blocked" ? " · 后续步骤受阻" : " · 执行失败") : ""),
         icon: <AlertTriangle size={13} />,
       }
     : isConflict
     ? {
-        bg: "rgba(245, 158, 11, 0.12)",
-        border: "rgba(245, 158, 11, 0.38)",
-        accent: "#fbbf24",
-        badgeBg: "rgba(245, 158, 11, 0.22)",
+        bg: "var(--ag-warn-bg, rgba(245, 158, 11, 0.12))",
+        border: "var(--ag-warn-bd, rgba(245, 158, 11, 0.38))",
+        accent: "var(--ag-warn-ink, #fbbf24)",
+        badgeBg: "var(--ag-warn-bg, rgba(245, 158, 11, 0.22))",
         label: "保护冲突",
         icon: <ShieldAlert size={13} />,
       }
     : isHighRisk
     ? {
-        bg: "rgba(239, 68, 68, 0.11)",
-        border: "rgba(239, 68, 68, 0.36)",
-        accent: "#f87171",
-        badgeBg: "rgba(239, 68, 68, 0.2)",
+        bg: "var(--ag-err-bg, rgba(239, 68, 68, 0.11))",
+        border: "var(--ag-err-bd, rgba(239, 68, 68, 0.36))",
+        accent: "var(--ag-err-ink, #f87171)",
+        badgeBg: "var(--ag-err-bg, rgba(239, 68, 68, 0.2))",
         label: "高风险确认",
         icon: <AlertTriangle size={13} />,
       }
     : isClarify
     ? {
-        bg: "rgba(56, 189, 248, 0.10)",
-        border: "rgba(56, 189, 248, 0.34)",
-        accent: "#38bdf8",
-        badgeBg: "rgba(56, 189, 248, 0.18)",
+        bg: "var(--cyan-soft, rgba(56, 189, 248, 0.10))",
+        border: "color-mix(in srgb, var(--cyan) 34%, transparent)",
+        accent: "var(--cyan, #38bdf8)",
+        badgeBg: "var(--cyan-soft, rgba(56, 189, 248, 0.18))",
         label: "待指定目标",
         icon: <Target size={13} />,
       }
     : isWaitingState || inProgress
     ? {
-        bg: "rgba(56, 189, 248, 0.10)",
-        border: "rgba(56, 189, 248, 0.34)",
-        accent: "#38bdf8",
-        badgeBg: "rgba(56, 189, 248, 0.18)",
+        bg: "var(--cyan-soft, rgba(56, 189, 248, 0.10))",
+        border: "color-mix(in srgb, var(--cyan) 34%, transparent)",
+        accent: "var(--cyan, #38bdf8)",
+        badgeBg: "var(--cyan-soft, rgba(56, 189, 248, 0.18))",
         label: showUndo ? `${executionStatusLabel(receiptStatus, statusOpts)} · 可撤回` : executionStatusLabel(receiptStatus, statusOpts),
         icon: <Target size={13} />,
       }
     : isCreative
     ? {
-        bg: "rgba(139, 92, 246, 0.11)",
-        border: "rgba(139, 92, 246, 0.34)",
-        accent: "#a78bfa",
-        badgeBg: "rgba(139, 92, 246, 0.2)",
+        bg: "color-mix(in srgb, var(--purple) 11%, transparent)",
+        border: "color-mix(in srgb, var(--purple) 34%, transparent)",
+        accent: "var(--purple, #a78bfa)",
+        badgeBg: "color-mix(in srgb, var(--purple) 18%, transparent)",
         label: showUndo ? "首版假设 · 可撤销" : "首版假设",
         icon: <Sparkles size={13} />,
       }
     : {
-        bg: "rgba(34, 197, 94, 0.09)",
-        border: "rgba(34, 197, 94, 0.3)",
-        accent: "#4ade80",
-        badgeBg: "rgba(34, 197, 94, 0.18)",
+        bg: "var(--green-soft, rgba(34, 197, 94, 0.09))",
+        border: "color-mix(in srgb, var(--green) 32%, transparent)",
+        accent: "var(--ag-diff-add-ink, var(--green))",
+        badgeBg: "var(--green-soft, rgba(34, 197, 94, 0.18))",
         label: runtime ? executionStatusLabel(receiptStatus || "执行中", statusOpts) : isLocalPreview
           ? showUndo ? "本地预览 · 可撤销" : "本地预览"
           : showUndo ? "检查点执行 · 可撤销" : "检查点执行",
@@ -259,8 +259,8 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                 fontSize: 10.5,
                 padding: "1px 6px",
                 borderRadius: 999,
-                border: "1px solid rgba(255,255,255,0.14)",
-                color: "var(--ink-2, #d1d5db)",
+                border: "1px solid var(--border-strong)",
+                color: "var(--ink-2)",
               }}
             >
               {mutLabel}
@@ -272,8 +272,8 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                 fontSize: 10.5,
                 padding: "1px 6px",
                 borderRadius: 999,
-                border: "1px solid rgba(255,255,255,0.14)",
-                color: "var(--ink-3, #9ca3af)",
+                border: "1px solid var(--border-strong)",
+                color: "var(--ink-3)",
               }}
             >
               {covLabel}
@@ -338,9 +338,9 @@ export const IntentResolutionBanner: React.FC<IntentResolutionBannerProps> = ({
                   gap: 4,
                   padding: "3px 9px",
                   borderRadius: 6,
-                  border: "1px solid rgba(245, 158, 11, 0.5)",
-                  background: "rgba(245, 158, 11, 0.22)",
-                  color: compact ? "#fef3c7" : "var(--ink)",
+                  border: "1px solid var(--ag-warn-bd, rgba(245, 158, 11, 0.5))",
+                  background: "var(--ag-warn-bg, rgba(245, 158, 11, 0.22))",
+                  color: "var(--ag-warn-ink, var(--ink))",
                   fontSize: 11,
                   fontWeight: 600,
                   cursor: "pointer",

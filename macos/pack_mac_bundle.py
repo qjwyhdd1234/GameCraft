@@ -101,6 +101,10 @@ def build_bundle() -> Path:
             total_files += _add_tree(zf, ROOT / "electron", "electron")
         if (ROOT / "knowledge").is_dir():
             total_files += _add_tree(zf, ROOT / "knowledge", "knowledge")
+        policy_file = ROOT / "evolution" / "agent_runtime_policy.json"
+        if policy_file.is_file():
+            _add_file(zf, policy_file, "evolution/agent_runtime_policy.json")
+            total_files += 1
         total_files += _add_tree(zf, ROOT / "assets", "assets")
         total_files += _add_tree(zf, ROOT / "macos", "macos")
         if wf.is_file():
