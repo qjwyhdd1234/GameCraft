@@ -1563,15 +1563,32 @@ async def _run_bound(agent, req, ctx, client):
                     agent.journal.event(rid, "decision.invalid", {
                         "step": step,
                         "errorCode": int_code,
+                        "syntaxReason": str(integrity.get("syntaxReason") or ""),
                         "hint": hint,
                         "responseChars": len(raw),
                         "truncated": bool(integrity.get("truncated")),
                         "validatedBatchCount": int((cont or {}).get("validatedCount") or 0),
                     })
-                    if invalid >= 2:
+                    is_large_json_attempt = len(raw) >= 1000 and int_code in (
+                        "JSON_SYNTAX_ERROR",
+                        "TRUNCATED_JSON",
+                        "MISSING_CLOSING_BLOCK",
+                    )
+                    max_invalid = 3 if is_large_json_attempt else 2
+                    if invalid >= max_invalid:
                         raise ValueError(f"模型未返回有效的工具请求或答复，已停止。{int_code} {hint}") from None
                     latest_batch_size = delivered_count + 1
-                    results.append({"ok": False, "errorCode": int_code, "summary": hint + " 只回复一个含 kind 的完整 JSON 对象。"})
+                    retry_hint = hint
+                    if len(raw) >= 4000:
+                        retry_hint += (
+                            f" 本次响应较长（约 {len(raw)} 字符），在单行 JSON 中写入大段代码容易触发引号或反斜杠转义错误。"
+                            "请先拆分成较小的单文件骨架写入，再分步 project.patch / project.create 补全。"
+                        )
+                    results.append({
+                        "ok": False,
+                        "errorCode": int_code,
+                        "summary": retry_hint + " 只回复一个含 kind 的完整 JSON 对象，不要附加前后解释文字。",
+                    })
                     continue
             try:
                 d = Decision.parse(raw)
@@ -1582,12 +1599,14 @@ async def _run_bound(agent, req, ctx, client):
                 agent.journal.event(rid, "decision.invalid", {
                     "step": step, "errorCode": code, "hint": hint, "responseChars": len(raw),
                 })
-                if invalid >= 2:
+                is_large_json_attempt = len(raw) >= 1000 and code == "DECISION_JSON"
+                max_invalid = 3 if is_large_json_attempt else 2
+                if invalid >= max_invalid:
                     raise ValueError(f"模型未返回有效的工具请求或答复，已停止。{code} {hint}") from None
                 # No tool ran. Retry with the same latest observations plus the safe hint.
                 latest_batch_size = delivered_count + 1
-                if code == "DECISION_JSON" and len(raw) >= 12000:
-                    hint += " 本次响应较长，可选择更小的独立修改以减少转义和重试成本。"
+                if code == "DECISION_JSON" and len(raw) >= 4000:
+                    hint += f" 本次响应较长（约 {len(raw)} 字符），请拆分成更小的独立文件写入以减少转义和重试成本。"
                 results.append({"ok": False, "errorCode": code, "summary": hint + " 只回复一个含 kind 的 JSON 对象。"})
                 continue
             invalid = 0

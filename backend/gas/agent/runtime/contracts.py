@@ -1006,6 +1006,113 @@ class Binding:
     effort: str
 
 
+_VALID_DECISION_KINDS: frozenset[str] = frozenset({"observe", "call", "clarify", "propose", "finish"})
+_FENCED_BLOCK_RE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.IGNORECASE | re.DOTALL)
+
+
+def _tail_looks_like_extra_json(fragment: str) -> bool:
+    """Return True if leading/trailing text around a JSON object looks like another JSON structure."""
+    s = (fragment or "").strip()
+    if not s:
+        return False
+    if "{" in s or "}" in s:
+        return True
+    if s[0] in (",", "]", "["):
+        return True
+    return False
+
+
+def extract_single_json_decision(text: str) -> str:
+    """Extract a single complete JSON decision object cleanly if wrapped in fences or brief prose.
+
+    Safety invariants:
+    - Never repairs broken JSON syntax or mutates string contents.
+    - Never extracts when an outer markdown code fence is unclosed.
+    - Never extracts when leading/trailing text contains another JSON object/fragment (`{`/`}`/`,`/`]`).
+    - Returns the exact verbatim JSON substring so duplicate-key and schema checks stay strict.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return ""
+
+    # 1. Exact outer markdown code fence
+    if stripped.startswith("```") and stripped.endswith("```"):
+        nl = stripped.find("\n")
+        if nl >= 0:
+            inner = stripped[nl + 1 : -3].strip()
+            if inner:
+                return inner
+
+    decoder = json.JSONDecoder()
+
+    # 2. Starts directly with `{`: allow stripping ONLY plain trailing non-JSON commentary
+    if stripped.startswith("{"):
+        try:
+            obj, end = decoder.raw_decode(stripped)
+        except json.JSONDecodeError:
+            return stripped
+        if end == len(stripped):
+            return stripped
+        tail = stripped[end:].strip()
+        if tail.startswith("```") and tail == "```":
+            return stripped[:end]
+        if (
+            isinstance(obj, dict)
+            and obj.get("kind") in _VALID_DECISION_KINDS
+            and not _tail_looks_like_extra_json(tail)
+        ):
+            return stripped[:end]
+        return stripped
+
+    # 3. Embedded single closed ```json ... ``` block inside brief prose
+    if "```" in stripped:
+        # Reject unclosed fences outright so MISSING_CLOSING_BLOCK triggers honestly
+        if len(re.findall(r"(?m)^[ \t]*```", stripped)) % 2 == 1:
+            return stripped
+        blocks = list(_FENCED_BLOCK_RE.finditer(stripped))
+        if len(blocks) == 1:
+            m = blocks[0]
+            before = stripped[: m.start()]
+            after = stripped[m.end() :]
+            body = m.group(1).strip()
+            if (
+                body.startswith("{")
+                and not _tail_looks_like_extra_json(before)
+                and not _tail_looks_like_extra_json(after)
+            ):
+                try:
+                    obj, end = decoder.raw_decode(body)
+                except json.JSONDecodeError:
+                    return stripped
+                if (
+                    end == len(body)
+                    and isinstance(obj, dict)
+                    and obj.get("kind") in _VALID_DECISION_KINDS
+                ):
+                    return body
+        return stripped
+
+    # 4. Brief plain-text lead-in before a single JSON decision object (e.g. "好的：{\"kind\":...}")
+    start = stripped.find("{")
+    if start > 0:
+        before = stripped[:start]
+        if _tail_looks_like_extra_json(before):
+            return stripped
+        try:
+            obj, end = decoder.raw_decode(stripped, start)
+        except json.JSONDecodeError:
+            return stripped
+        after = stripped[end:]
+        if (
+            isinstance(obj, dict)
+            and obj.get("kind") in _VALID_DECISION_KINDS
+            and not _tail_looks_like_extra_json(after)
+        ):
+            return stripped[start:end]
+
+    return stripped
+
+
 @dataclass(frozen=True)
 class Decision:
     kind: str
@@ -1025,7 +1132,7 @@ class Decision:
 
     @classmethod
     def parse(cls, text):
-        raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text.strip(), flags=re.I)
+        raw = extract_single_json_decision(text)
 
         def unique(items):
             d = dict(items)

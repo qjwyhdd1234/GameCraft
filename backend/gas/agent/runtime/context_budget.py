@@ -25,6 +25,7 @@ import re
 from typing import Any
 
 from ..runtime_policy import AgentRuntimePolicy
+from .contracts import extract_single_json_decision
 
 OPT_CONTEXT_BUDGET_ENV = "GAMECRAFT_OPT_CONTEXT_BUDGET"
 
@@ -2019,8 +2020,64 @@ def _scan_complete_json_array_items(raw: str, key: str = "batches") -> tuple[lis
 
 
 def _has_unclosed_code_fence(text: str) -> bool:
-    fences = re.findall(r"```", text)
-    return len(fences) % 2 == 1
+    s = (text or "").strip()
+    if not s:
+        return False
+    # A standalone JSON object whose string content happens to mention ``` is not an unclosed fence.
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            json.loads(s)
+            return False
+        except json.JSONDecodeError:
+            pass
+    fences = re.findall(r"(?m)^[ \t]*```", s)
+    if fences:
+        return len(fences) % 2 == 1
+    if s.startswith("```"):
+        return len(re.findall(r"```", s)) % 2 == 1
+    return False
+
+
+def _describe_json_syntax_error(exc: json.JSONDecodeError) -> tuple[str, str]:
+    """Map Python's static JSONDecodeError reason to a privacy-safe actionable Chinese hint."""
+    msg = str(getattr(exc, "msg", "") or "").strip()
+    low = msg.lower()
+    if "escape" in low:
+        return (
+            "invalid_escape",
+            "非法转义符（字符串代码里的反斜杠如 \\d、\\s、\\w、\\' 须双写为 \\\\d、\\\\s、\\\\'）",
+        )
+    if "control character" in low:
+        return (
+            "unescaped_control_char",
+            "字符串内含未转义的换行或控制字符（换行须写为 \\n）",
+        )
+    if "extra data" in low:
+        return (
+            "extra_data",
+            "JSON 对象结束后有多余内容或第二个对象（每次只能输出唯一一个 JSON 对象）",
+        )
+    if "expecting ',' delimiter" in low:
+        return (
+            "missing_comma_or_unescaped_quote",
+            "缺少逗号或字符串内存在未转义的双引号 \"（代码内双引号须写为 \\\"）",
+        )
+    if "expecting ':' delimiter" in low:
+        return (
+            "missing_colon",
+            "键名后缺少冒号或字符串引号未正确闭合",
+        )
+    if "expecting property name" in low:
+        return (
+            "invalid_property_or_trailing_comma",
+            "属性名须使用双引号，且末尾不能有多余逗号",
+        )
+    if "unterminated string" in low:
+        return (
+            "unterminated_string",
+            "字符串未闭合或输出被截断",
+        )
+    return ("syntax_error", msg[:80] if msg else "语法结构不合法")
 
 
 def _looks_truncated_json(text: str) -> bool:
@@ -2091,9 +2148,10 @@ def validate_model_output_integrity(
         partial_args: bool = False,
         version_drift: bool = False,
         continuation: dict[str, Any] | None = None,
+        syntax_reason: str = "",
         message: str = "",
     ) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ok": ok,
             "executable": ok,
             "errorKind": error_kind,
@@ -2104,6 +2162,9 @@ def validate_model_output_integrity(
             "continuation": continuation,
             "message": message,
         }
+        if syntax_reason:
+            out["syntaxReason"] = syntax_reason
+        return out
 
     # 1. Version drift guard (checked before approving any write decision).
     if expected_version and base_version and str(expected_version) != str(base_version):
@@ -2149,11 +2210,7 @@ def validate_model_output_integrity(
     # 3. Parse raw JSON when caller didn't supply a pre-parsed decision.
     decision = parsed_decision
     if decision is None:
-        candidate = stripped
-        if candidate.startswith("```") and candidate.endswith("```"):
-            nl = candidate.find("\n")
-            if nl >= 0:
-                candidate = candidate[nl + 1 : -3].strip()
+        candidate = extract_single_json_decision(stripped)
         if _looks_truncated_json(candidate):
             complete_blocks, trunc_idx = _scan_complete_json_array_items(candidate, "batches")
             cont = (
@@ -2183,11 +2240,16 @@ def validate_model_output_integrity(
         try:
             decision = json.loads(candidate)
         except json.JSONDecodeError as exc:
+            reason_code, reason_hint = _describe_json_syntax_error(exc)
             return _result(
                 ok=False,
                 error_kind="json_syntax_error",
                 error_code="JSON_SYNTAX_ERROR",
-                message=f"模型输出 JSON 语法错误（第 {exc.lineno} 行第 {exc.colno} 列），未执行任何操作。",
+                syntax_reason=reason_code,
+                message=(
+                    f"模型输出 JSON 语法错误（第 {exc.lineno} 行第 {exc.colno} 列，"
+                    f"原因：{reason_hint}），未执行任何操作。"
+                ),
             )
     else:
         # Even if a caller supplied a parsed_decision, double-check raw text for truncation markers.
