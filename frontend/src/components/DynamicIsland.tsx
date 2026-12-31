@@ -627,9 +627,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
     : siriStandby ? "等待唤醒 · " + primaryWakeWord
     : studioConnected
     ? "Studio 在线"
-    : mcpReady
-    ? "MCP 常驻中"
-    : "GameCraft 就绪";
+    : "一切就绪";
 
   // Split-island satellite badge (when closed and secondary event exists)
   const satellite =
