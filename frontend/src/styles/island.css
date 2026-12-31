@@ -295,12 +295,17 @@
   min-width: 0;
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
   color: rgba(248, 250, 252, 0.96);
   text-rendering: optimizeLegibility;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.di-shell:not(.is-open) .di-bar-title {
+  text-align: center;
+  letter-spacing: 0.02em;
 }
 :root[data-theme="light"] .di-bar-title {
   color: #0f172a;
@@ -308,6 +313,8 @@
 .di-shell.is-open .di-bar-title {
   font-size: 13px;
   font-weight: 650;
+  text-align: left;
+  letter-spacing: -0.01em;
 }
 .di-bar-timer {
   font-size: 11px;
@@ -327,7 +334,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding-right: 3px;
+  padding-right: 0;
   flex-shrink: 0;
 }
 .di-led {

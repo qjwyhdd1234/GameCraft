@@ -717,7 +717,7 @@
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  margin-left: 2px;
+  margin-left: 0;
   transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 140ms ease;
 }
 :root[data-theme="light"] .di-mic-btn {
