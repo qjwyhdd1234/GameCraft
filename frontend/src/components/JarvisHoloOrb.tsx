@@ -67,23 +67,8 @@ const HOLO_CSS = `
 }
 .jarvis-orb-wrap.is-light-lens {
   border-radius: 999px;
-  background:
-    radial-gradient(circle at 38% 28%, rgba(36, 48, 76, 0.96) 0%, rgba(11, 15, 26, 0.98) 62%, rgba(4, 6, 12, 1) 100%);
-  box-shadow:
-    inset 0 1px 1.5px rgba(255, 255, 255, 0.24),
-    inset 0 -2px 5px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(15, 23, 42, 0.16),
-    0 6px 16px rgba(15, 23, 42, 0.22);
-  overflow: hidden;
-}
-.jarvis-orb-wrap.is-light-lens::after {
-  content: "";
-  position: absolute;
-  inset: 1px;
-  border-radius: 999px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.02) 34%, transparent 55%);
-  pointer-events: none;
-  z-index: 4;
+  background: radial-gradient(circle at 50% 50%, var(--j-light-aura, rgba(245, 158, 11, 0.14)) 0%, transparent 72%);
+  overflow: visible;
 }
 .jarvis-orb-wrap.is-interactive {
   cursor: pointer;
@@ -541,6 +526,9 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
   const sharedStyle: React.CSSProperties = {
     width: `${clampedSize}px`,
     height: `${clampedSize}px`,
+    ...(isLightTheme
+      ? ({ "--j-light-aura": rgbaStr(prof.primaryRgb, 0.16) } as React.CSSProperties)
+      : {}),
   };
   const sharedClass = `jarvis-orb-wrap ${isLightTheme ? "is-light-lens" : ""} ${
     isClickable ? "is-interactive" : ""

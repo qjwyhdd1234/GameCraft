@@ -182,9 +182,17 @@ function lerpVivid255(cur: [number, number, number], target: [number, number, nu
   cur[2] = next[2];
 }
 
-function rgba(rgb: [number, number, number], a: number, darkenLight = false): string {
-  const k = darkenLight ? 0.78 : 1;
-  return `rgba(${Math.round(rgb[0] * k)},${Math.round(rgb[1] * k)},${Math.round(rgb[2] * k)},${Math.max(
+function rgba(rgb: [number, number, number], a: number, daylight = false): string {
+  if (!daylight) {
+    return `rgba(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])},${Math.max(
+      0,
+      Math.min(1, a)
+    ).toFixed(3)})`;
+  }
+  // Daylight vibrant jewel color (boost saturation & preserve warmth without turning muddy brown)
+  const [h, s, v] = rgb255ToHsv(rgb);
+  const vivid = hsvToRgb255(h, Math.min(1, s * 1.15 + 0.08), Math.min(0.95, Math.max(0.76, v * 0.92)));
+  return `rgba(${Math.round(vivid[0])},${Math.round(vivid[1])},${Math.round(vivid[2])},${Math.max(
     0,
     Math.min(1, a)
   ).toFixed(3)})`;
@@ -345,51 +353,30 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
       ctx!.clearRect(0, 0, size, size);
       const cx = size / 2;
       const cy = size / 2;
-      const baseR = size * (isLight ? 0.38 : 0.43);
+      const baseR = size * 0.43;
       const breath = 1 + Math.sin(elapsed * motion.pulseFreq) * motion.pulseAmp + smoothEnergy * 0.09;
       const r = baseR * breath;
 
-      // 0. On light frosted glass, render a crisp dark obsidian jewel micro-lens
-      // so the holographic amber/cyan/emerald core glows vividly instead of looking muddy on white.
+      // 1. Soft feathered ambient holographic halo (ZERO black circle on light glass!)
+      const halo = ctx!.createRadialGradient(cx, cy, 0, cx, cy, size * 0.52);
       if (isLight) {
-        const lensR = size * 0.48;
-        const lensBg = ctx!.createRadialGradient(
-          cx - lensR * 0.22,
-          cy - lensR * 0.26,
-          0,
-          cx,
-          cy,
-          lensR
-        );
-        lensBg.addColorStop(0, "rgba(32, 42, 68, 0.98)");
-        lensBg.addColorStop(0.65, "rgba(11, 15, 26, 0.98)");
-        lensBg.addColorStop(1, "rgba(4, 6, 13, 0.98)");
-        ctx!.fillStyle = lensBg;
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, lensR, 0, Math.PI * 2);
-        ctx!.fill();
-
-        // Crisp subtle rim matching active core color
-        ctx!.strokeStyle = rgba(curPrimary, 0.42, false);
-        ctx!.lineWidth = Math.max(0.7, size * 0.036);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, lensR - 0.35, 0, Math.PI * 2);
-        ctx!.stroke();
+        halo.addColorStop(0, rgba(curPrimary, 0.38, true));
+        halo.addColorStop(0.42, rgba(curPrimary, 0.16, true));
+        halo.addColorStop(0.78, rgba(curPrimary, 0.04, true));
+        halo.addColorStop(1, rgba(curPrimary, 0, true));
+      } else {
+        halo.addColorStop(0, rgba(curAccent, 0.92, false));
+        halo.addColorStop(0.32, rgba(curPrimary, 0.56, false));
+        halo.addColorStop(0.72, rgba(curPrimary, 0.16, false));
+        halo.addColorStop(1, rgba(curPrimary, 0, false));
       }
-
-      // 1. Ambient luminous holographic halo (always true HDR glow, never darkened mud)
-      const halo = ctx!.createRadialGradient(cx, cy, 0, cx, cy, size * (isLight ? 0.46 : 0.52));
-      halo.addColorStop(0, rgba(curAccent, 0.92, false));
-      halo.addColorStop(0.32, rgba(curPrimary, 0.56, false));
-      halo.addColorStop(0.72, rgba(curPrimary, 0.16, false));
-      halo.addColorStop(1, rgba(curPrimary, 0, false));
       ctx!.fillStyle = halo;
       ctx!.beginPath();
-      ctx!.arc(cx, cy, size * (isLight ? 0.46 : 0.52), 0, Math.PI * 2);
+      ctx!.arc(cx, cy, size * 0.52, 0, Math.PI * 2);
       ctx!.fill();
 
-      // Always render luminous strokes at full vivid glow inside the dark lens or dark shell
-      const dimLight = false;
+      // Use vibrant sunlit jewel tones on light glass, glowing HDR on dark glass
+      const dimLight = isLight;
 
       // 2. Dual-form cross-morphing silhouette renderer (zero 1-frame hard cuts!)
       const drawFormLayer = (form: LumenFormId, layerAlpha: number, layerScale: number, twistRad: number) => {
@@ -606,13 +593,19 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
 
       // 4. Crisp luminous J.A.R.V.I.S. inner nucleus
       const coreR = Math.max(1.5, baseR * curCore * breath);
-      const coreGrad = ctx!.createRadialGradient(cx, cy, 0, cx, cy, coreR * 1.45);
-      coreGrad.addColorStop(0, "rgba(255,253,242,0.98)");
-      coreGrad.addColorStop(0.55, rgba(curAccent, 0.9, dimLight));
-      coreGrad.addColorStop(1, rgba(curPrimary, 0, dimLight));
+      const coreGrad = ctx!.createRadialGradient(cx, cy, 0, cx, cy, coreR * 1.55);
+      if (isLight) {
+        coreGrad.addColorStop(0, "rgba(255,252,235,0.98)");
+        coreGrad.addColorStop(0.45, rgba(curPrimary, 0.95, true));
+        coreGrad.addColorStop(1, rgba(curPrimary, 0, true));
+      } else {
+        coreGrad.addColorStop(0, "rgba(255,253,242,0.98)");
+        coreGrad.addColorStop(0.55, rgba(curAccent, 0.9, false));
+        coreGrad.addColorStop(1, rgba(curPrimary, 0, false));
+      }
       ctx!.fillStyle = coreGrad;
       ctx!.beginPath();
-      ctx!.arc(cx, cy, coreR * 1.45, 0, Math.PI * 2);
+      ctx!.arc(cx, cy, coreR * 1.55, 0, Math.PI * 2);
       ctx!.fill();
 
       if (!reducedMotion && !pausedHidden) {

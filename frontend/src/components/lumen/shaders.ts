@@ -424,38 +424,67 @@ void main() {
   vec3 b1 = texture(halfRes, uv).rgb;
   vec3 b2 = texture(quarterRes, uv).rgb;
   vec3 b3 = texture(eighthRes, uv).rgb;
+  float lightTheme = timeFx.w;
   vec3 bloom = b1 * .36 + b2 * .34 + b3 * .34;
-  if (bloomLevels > 4) {
+  if (bloomLevels > 4 && lightTheme < .5) {
     bloom += texture(broad, uv).rgb * .44 + texture(aura, uv).rgb * .48 + texture(mist, uv).rgb * .46;
   }
 
   vec3 bloomTint = mix(vec3(1., .76, .58), vec3(.74, .96, 1.), mix(look.x, look.y, morph));
-  vec3 energy = raw * 1.12 + (bloom / hdr) * .64 * bloomTint;
+  vec3 energy = raw * 1.12 + (bloom / hdr) * (lightTheme > .5 ? .34 : .64) * bloomTint;
 
   // Calibrated central optical star flare
   float y = q.y;
   float glint = exp(-abs(y) * 140.) * exp(-abs(q.x) * 3.1);
   float halo = exp(-3.8 * dot(q, q));
   float beacon = viewFx.w * audioFx.w * (1. + .06 * sin(2.63 * t) + timeFx.z * .82);
-  energy += lamp * (.052 * halo + .92 * glint + .20 * exp(-abs(y) * 32. - abs(q.x) * 2.5)) * beacon;
+  energy += lamp * (.052 * halo + .92 * glint + .20 * exp(-abs(y) * 32. - abs(q.x) * 2.5)) * beacon * (lightTheme > .5 ? .55 : 1.);
 
   energy *= look.w;
   float scan = sin(gl_FragCoord.y * 2.097 + t * .82);
   energy *= 1. + .018 * scan;
 
-  // Soft circular edge fade so bloom dissolves seamlessly inside dark glass / optical lens
+  // Soft circular edge fade so bloom dissolves seamlessly
   vec2 centered = (uv - .5) * 2.;
   float edgeDist = length(centered);
-  float radialMask = 1. - smoothstep(.82, .99, edgeDist);
+  float radialMask = 1. - smoothstep(.80, .99, edgeDist);
   energy *= radialMask;
+  raw *= radialMask;
 
-  vec3 lit = 1. - exp(-energy);
-  lit = mix(lit, sqrt(max(vec3(0.), lit)), .135);
+  if (lightTheme > .5) {
+    // Daylight Crystal Hologram (ZERO black backdrop, ZERO muddy rust):
+    // Smooth exponential optical alpha preserves razor-fine anti-aliased hairlines
+    // in vibrant sunlit amber / sapphire / emerald with a warm luminous star core.
+    vec3 rawScaled = raw * look.w;
+    float lumRaw = max(rawScaled.r, max(rawScaled.g, rawScaled.b));
+    float lumGlow = max(energy.r, max(energy.g, energy.b));
 
-  // True luminous HDR premultiplied alpha (light theme renders inside a sleek obsidian optical lens)
-  float lumMax = max(lit.r, max(lit.g, lit.b));
-  float alpha = clamp(lumMax * 1.05, 0., 1.);
-  vec3 premul = min(lit, vec3(alpha));
-  color = vec4(premul, alpha);
+    float strokeAlpha = 1. - exp(-lumRaw * 1.55);
+    float glowAlpha = (1. - exp(-lumGlow * .62)) * .34;
+    float alpha = clamp(max(strokeAlpha, glowAlpha), 0., .96);
+
+    vec3 lowMix = mixVivid(uColorLow, uColorLowB, morph);
+    vec3 highMix = mixVivid(uColorHigh, uColorHighB, morph);
+    // Rich vibrant jewel-gold / azure / jade (never dark brown rust)
+    vec3 jewelMid = mix(highMix * .90, lowMix * .96, .24);
+    vec3 jewelBright = mix(highMix, vec3(1., .96, .84), .22);
+    vec3 coreHot = mix(highMix, vec3(1., .98, .90), .68);
+
+    vec3 col = mix(jewelMid, jewelBright, smoothstep(.22, 1.15, lumRaw));
+    col = mix(col, coreHot, smoothstep(1.35, 3.2, lumRaw));
+    // Soft feathered outer aura stays bright sunlit tint rather than gray haze
+    vec3 auraCol = mix(highMix, vec3(1., .94, .82), .18);
+    vec3 finalCol = mix(auraCol, col, clamp(strokeAlpha / max(alpha, .001), 0., 1.));
+
+    vec3 premul = min(finalCol * alpha, vec3(alpha));
+    color = vec4(premul, alpha);
+  } else {
+    vec3 lit = 1. - exp(-energy);
+    lit = mix(lit, sqrt(max(vec3(0.), lit)), .135);
+    float lumMax = max(lit.r, max(lit.g, lit.b));
+    float alpha = clamp(lumMax * 1.05, 0., 1.);
+    vec3 premul = min(lit, vec3(alpha));
+    color = vec4(premul, alpha);
+  }
 }
 `;
