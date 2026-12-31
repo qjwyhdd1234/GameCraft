@@ -208,4 +208,122 @@ describe("ChatPane text selection and copy protection", () => {
     while (rafCallbacks.length) rafCallbacks.shift()?.(performance.now());
     expect(scrollTopValue).toBe(1350);
   });
+
+  it("preserves plain-text paste even when clipboard also carries an image preview", () => {
+    const onUploadImage = vi.fn();
+    const view = render(buildPane({ sending: false, onUploadImage }));
+    const textarea = view.container.querySelector(".composer-input") as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+
+    const fakeImg = new File(["png"], "preview.png", { type: "image/png" });
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: {
+        getData: (mime: string) => (mime === "text/plain" ? "从微信复制的文本" : ""),
+        items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImg }],
+        files: [fakeImg],
+      },
+    });
+    const notCanceled = textarea.dispatchEvent(pasteEvent);
+    expect(notCanceled).toBe(true);
+    expect(pasteEvent.defaultPrevented).toBe(false);
+    expect(onUploadImage).not.toHaveBeenCalled();
+  });
+
+  it("routes dropped project files to @mention chips and external files to composer path insertion via WebView2 bridge", () => {
+    const onAddMentionFile = vi.fn();
+    const onToast = vi.fn();
+    const postWithObjects = vi.fn((token: string) => {
+      expect(token).toBe("GameCraftFilesDropped");
+      window.dispatchEvent(
+        new CustomEvent("gamecraft:native-files-dropped", {
+          detail: {
+            paths: [
+              "E:\\wb\\demo-proj\\src\\player.lua",
+              "F:\\docs\\design_spec.md",
+            ],
+          },
+        })
+      );
+    });
+    (window as any).chrome = { webview: { postMessageWithAdditionalObjects: postWithObjects } };
+
+    try {
+      const view = render(
+        buildPane({
+          sending: false,
+          projectRoot: "E:\\wb\\demo-proj",
+          onAddMentionFile,
+          onToast,
+        })
+      );
+      const section = view.container.querySelector(".chat-pane") as HTMLElement;
+      const textarea = view.container.querySelector(".composer-input") as HTMLTextAreaElement;
+      const f1 = new File(["print(1)"], "player.lua", { type: "" });
+      const f2 = new File(["# spec"], "design_spec.md", { type: "text/markdown" });
+
+      fireEvent.drop(section, {
+        dataTransfer: {
+          types: ["Files"],
+          files: [f1, f2],
+          getData: () => "",
+        },
+      });
+
+      expect(postWithObjects).toHaveBeenCalledTimes(1);
+      expect(onAddMentionFile).toHaveBeenCalledWith("src/player.lua");
+      expect(textarea.value).toContain("F:\\docs\\design_spec.md");
+      expect(onToast).toHaveBeenCalled();
+    } finally {
+      delete (window as any).chrome;
+    }
+  });
+
+  it("does not intercept plain-text dragover/drop onto the composer", () => {
+    const view = render(buildPane({ sending: false }));
+    const section = view.container.querySelector(".chat-pane") as HTMLElement;
+
+    const dragOverEv = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(dragOverEv, "dataTransfer", {
+      value: { types: ["text/plain"], files: [], getData: () => "hello" },
+    });
+    section.dispatchEvent(dragOverEv);
+    expect(dragOverEv.defaultPrevented).toBe(false);
+    expect(view.container.querySelector(".chat-drop-overlay")).toBeNull();
+  });
+
+  it("pastes copied Explorer files via pywebview clipboard bridge when clipboard has no text", async () => {
+    const onAddMentionFile = vi.fn();
+    const onToast = vi.fn();
+    (window as any).pywebview = {
+      api: {
+        read_clipboard_files: vi.fn().mockResolvedValue(["E:\\wb\\demo-proj\\README.md", "D:\\refs\\notes.txt"]),
+      },
+    };
+    try {
+      const view = render(
+        buildPane({
+          sending: false,
+          projectRoot: "E:\\wb\\demo-proj",
+          onAddMentionFile,
+          onToast,
+        })
+      );
+      const textarea = view.container.querySelector(".composer-input") as HTMLTextAreaElement;
+      const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+      Object.defineProperty(pasteEvent, "clipboardData", {
+        value: {
+          getData: () => "",
+          items: [],
+          files: [],
+        },
+      });
+      textarea.dispatchEvent(pasteEvent);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onAddMentionFile).toHaveBeenCalledWith("README.md");
+      expect(textarea.value).toContain("D:\\refs\\notes.txt");
+    } finally {
+      delete (window as any).pywebview;
+    }
+  });
 });

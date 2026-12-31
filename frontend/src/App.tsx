@@ -2090,11 +2090,22 @@ export default function App() {
         }
       }
     };
+    const preventExternalFileNav = (e: DragEvent) => {
+      if (e.defaultPrevented) return;
+      const types = Array.from(e.dataTransfer?.types || []);
+      if (types.includes("Files")) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("paste", onGlobalPaste);
+    window.addEventListener("dragover", preventExternalFileNav);
+    window.addEventListener("drop", preventExternalFileNav);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("paste", onGlobalPaste);
+      window.removeEventListener("dragover", preventExternalFileNav);
+      window.removeEventListener("drop", preventExternalFileNav);
     };
   }, [activeProjectId, config?.engine.provider]);
 
@@ -5251,6 +5262,7 @@ export default function App() {
             <ErrorBoundary scope="pane" label="对话面板" resetKey={`${activeProjectId}:${activeSession?.id || ""}`}>
             <ChatPane
               projectId={activeProjectId}
+              projectRoot={activeProjectObj?.root || ""}
               engineKind={activeProjectObj?.kind || "roblox"}
               platformLabel={platformMeta.label}
               onManageProjects={() => openSettingsTab("workspaces")}

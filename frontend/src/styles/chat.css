@@ -472,6 +472,8 @@
   font-family: inherit;
   font-size: 13.5px;
   line-height: 1.52;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .composer-input::placeholder {
   color: var(--ink-3);

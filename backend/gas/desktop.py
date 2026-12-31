@@ -612,6 +612,68 @@ class _DesktopWindowApi:
     def is_maximized(self) -> bool:
         return self._maximized
 
+    def read_clipboard_text(self) -> str:
+        """Read plain text from the native OS clipboard on the STA UI thread."""
+        if sys.platform != "win32":
+            return ""
+        box = [""]
+
+        def _read() -> None:
+            try:
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                if WinForms.Clipboard.ContainsText():
+                    box[0] = str(WinForms.Clipboard.GetText() or "")
+            except Exception:
+                pass
+
+        self._invoke_ui(_read)
+        return box[0]
+
+    def write_clipboard_text(self, text: str) -> bool:
+        """Write plain text to the native OS clipboard on the STA UI thread."""
+        if sys.platform != "win32":
+            return False
+        ok = [False]
+        val = str(text or "")
+
+        def _write() -> None:
+            try:
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                if val:
+                    WinForms.Clipboard.SetText(val)
+                else:
+                    WinForms.Clipboard.Clear()
+                ok[0] = True
+            except Exception:
+                pass
+
+        self._invoke_ui(_write)
+        return ok[0]
+
+    def read_clipboard_files(self) -> list[str]:
+        """Read copied Explorer file/folder paths from the Windows clipboard."""
+        if sys.platform != "win32":
+            return []
+        paths: list[str] = []
+
+        def _read() -> None:
+            try:
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                if WinForms.Clipboard.ContainsFileDropList():
+                    drop_list = WinForms.Clipboard.GetFileDropList()
+                    for item in drop_list:
+                        s = str(item or "").strip()
+                        if s:
+                            paths.append(s)
+            except Exception:
+                pass
+
+        self._invoke_ui(_read)
+        return paths
+
     def minimize(self) -> None:
         if self._window:
             self._window.minimize()
@@ -1008,6 +1070,109 @@ class _DesktopWindowApi:
         }
 
 
+_EDIT_CONTEXT_MENU_NAMES = frozenset(
+    {"undo", "redo", "cut", "copy", "paste", "pasteandmatchstyle", "delete", "selectall", "emoji"}
+)
+_SELECTION_CONTEXT_MENU_NAMES = frozenset({"copy", "selectall"})
+_LINK_CONTEXT_MENU_NAMES = frozenset({"copylinklocation"})
+_GAMECRAFT_FILES_DROPPED_TOKEN = "GameCraftFilesDropped"
+
+
+def _is_context_menu_separator(item: Any) -> bool:
+    kind = getattr(item, "Kind", None)
+    if kind is None:
+        return False
+    return str(kind).lower().endswith("separator") or kind == 3
+
+
+def _filter_webview_context_menu_items(
+    menu_items: Any,
+    *,
+    is_editable: bool,
+    has_selection: bool,
+    has_link: bool = False,
+) -> bool:
+    """Filter WebView2 context menu items to native text/editing actions only.
+
+    Returns True if at least one actionable item remains (show menu),
+    or False if nothing remains (caller should set args.Handled = True).
+    """
+    allowed: set[str] = set()
+    if is_editable:
+        allowed.update(_EDIT_CONTEXT_MENU_NAMES)
+    elif has_selection:
+        allowed.update(_SELECTION_CONTEXT_MENU_NAMES)
+    if has_link:
+        allowed.update(_LINK_CONTEXT_MENU_NAMES)
+
+    count = int(getattr(menu_items, "Count", len(menu_items) if hasattr(menu_items, "__len__") else 0))
+
+    def _remove_at(idx: int) -> None:
+        if hasattr(menu_items, "RemoveAt"):
+            menu_items.RemoveAt(idx)
+        else:
+            del menu_items[idx]
+
+    if not allowed:
+        for i in range(count - 1, -1, -1):
+            _remove_at(i)
+        return False
+
+    for i in range(count - 1, -1, -1):
+        item = menu_items[i]
+        if _is_context_menu_separator(item):
+            continue
+        name = str(getattr(item, "Name", "") or "").strip().lower()
+        if name not in allowed:
+            _remove_at(i)
+
+    # Collapse redundant leading, trailing, and consecutive separators.
+    count = int(getattr(menu_items, "Count", len(menu_items) if hasattr(menu_items, "__len__") else 0))
+    prev_sep = True
+    keep_flags: list[bool] = []
+    for i in range(count):
+        is_sep = _is_context_menu_separator(menu_items[i])
+        if is_sep and prev_sep:
+            keep_flags.append(False)
+        else:
+            keep_flags.append(True)
+            prev_sep = is_sep
+    for i in range(count - 1, -1, -1):
+        if not keep_flags[i]:
+            _remove_at(i)
+    count = int(getattr(menu_items, "Count", len(menu_items) if hasattr(menu_items, "__len__") else 0))
+    while count > 0 and _is_context_menu_separator(menu_items[count - 1]):
+        _remove_at(count - 1)
+        count -= 1
+
+    return any(not _is_context_menu_separator(menu_items[i]) for i in range(count))
+
+
+def _extract_dropped_paths_from_additional_objects(additional_objects: Any) -> list[str]:
+    """Extract unique non-empty filesystem paths from WebView2 AdditionalObjects."""
+    if additional_objects is None:
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    try:
+        items = list(additional_objects)
+    except Exception:
+        return []
+    for obj in items:
+        raw_path = getattr(obj, "Path", None)
+        if not raw_path and hasattr(obj, "get_Path"):
+            try:
+                raw_path = obj.get_Path()
+            except Exception:
+                raw_path = None
+        if raw_path:
+            s = str(raw_path).strip()
+            if s and s not in seen:
+                seen.add(s)
+                paths.append(s)
+    return paths
+
+
 def _set_windows_app_id(app_id: str = "GameCraft.Desktop.App.1") -> None:
     """Give GameCraft its own Windows taskbar group & crisp icon."""
     if sys.platform != "win32":
@@ -1175,10 +1340,11 @@ def main(argv: list[str] | None = None) -> None:
             pass
 
     def _install_windows_media_capture_permission_handler() -> None:
-        """Allow localhost EdgeWebView2 origins to capture microphone without WebView2 prompting/blocking."""
+        """Configure Windows EdgeWebView2 permissions, editing context menu, and native file drop bridge."""
         if sys.platform != "win32":
             return
         try:
+            import json as _json
             from webview.platforms import edgechromium  # type: ignore
             from Microsoft.Web.WebView2.Core import (  # type: ignore
                 CoreWebView2PermissionKind,
@@ -1191,6 +1357,16 @@ def main(argv: list[str] | None = None) -> None:
             orig_ready = getattr(cls, "on_webview_ready", None)
             if orig_ready is None:
                 return
+            orig_script_notify = getattr(cls, "on_script_notify", None)
+
+            allowed_kinds = [
+                CoreWebView2PermissionKind.Microphone,
+                CoreWebView2PermissionKind.Camera,
+            ]
+            clip_kind = getattr(CoreWebView2PermissionKind, "ClipboardRead", None)
+            if clip_kind is not None:
+                allowed_kinds.append(clip_kind)
+            allowed_kinds_tuple = tuple(allowed_kinds)
 
             def _on_permission_requested(_sender, args):
                 try:
@@ -1201,23 +1377,80 @@ def main(argv: list[str] | None = None) -> None:
                         or uri.startswith("http://localhost")
                         or uri.startswith("https://127.0.0.1")
                         or uri.startswith("https://localhost")
-                    ) and kind in (
-                        CoreWebView2PermissionKind.Microphone,
-                        CoreWebView2PermissionKind.Camera,
-                    ):
+                    ) and kind in allowed_kinds_tuple:
                         args.State = CoreWebView2PermissionState.Allow
                 except Exception:
                     pass
 
+            def _on_context_menu_requested(_sender, args):
+                try:
+                    target = getattr(args, "ContextMenuTarget", None)
+                    is_editable = bool(getattr(target, "IsEditable", False))
+                    has_selection = bool(getattr(target, "HasSelection", False))
+                    has_link = bool(getattr(target, "HasLinkUri", False))
+                    menu_items = getattr(args, "MenuItems", None)
+                    if menu_items is None:
+                        return
+                    has_items = _filter_webview_context_menu_items(
+                        menu_items,
+                        is_editable=is_editable,
+                        has_selection=has_selection,
+                        has_link=has_link,
+                    )
+                    if not has_items:
+                        args.Handled = True
+                except Exception:
+                    pass
+
+            def _wrapped_script_notify(self, sender, args):
+                try:
+                    raw = args.get_WebMessageAsJson() if hasattr(args, "get_WebMessageAsJson") else getattr(args, "WebMessageAsJson", "")
+                    if raw == f'"{_GAMECRAFT_FILES_DROPPED_TOKEN}"':
+                        additional = args.get_AdditionalObjects() if hasattr(args, "get_AdditionalObjects") else getattr(args, "AdditionalObjects", None)
+                        paths = _extract_dropped_paths_from_additional_objects(additional)
+                        payload = _json.dumps({"paths": paths}, ensure_ascii=False)
+                        script = (
+                            "window.dispatchEvent(new CustomEvent('gamecraft:native-files-dropped', "
+                            f"{{ detail: {payload} }}));"
+                        )
+                        try:
+                            self.webview.ExecuteScriptAsync(script)
+                        except Exception:
+                            try:
+                                sender.ExecuteScriptAsync(script)
+                            except Exception:
+                                pass
+                        return
+                except Exception:
+                    pass
+                if orig_script_notify is not None:
+                    return orig_script_notify(self, sender, args)
+
             def _wrapped_ready(self, sender, args):
                 res = orig_ready(self, sender, args)
                 try:
+                    if hasattr(self, "webview") and hasattr(self.webview, "AllowExternalDrop"):
+                        self.webview.AllowExternalDrop = True
+                except Exception:
+                    pass
+                try:
+                    settings = sender.CoreWebView2.Settings
+                    settings.AreDefaultContextMenusEnabled = True
+                except Exception:
+                    pass
+                try:
                     sender.CoreWebView2.PermissionRequested += _on_permission_requested
+                except Exception:
+                    pass
+                try:
+                    sender.CoreWebView2.ContextMenuRequested += _on_context_menu_requested
                 except Exception:
                     pass
                 return res
 
             setattr(cls, "on_webview_ready", _wrapped_ready)
+            if orig_script_notify is not None:
+                setattr(cls, "on_script_notify", _wrapped_script_notify)
             setattr(cls, "_gas_media_capture_patched", True)
         except Exception:
             pass

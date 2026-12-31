@@ -39,8 +39,10 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import {
+  GAMECRAFT_DRAG_MIME,
   POINTER_DRAG_CHAT_EVENT,
   POINTER_DROP_CHAT_EVENT,
+  getActiveDragItem,
   readNativeCanvasDrag,
   setActiveDragItem,
   type GameCraftDragItem,
@@ -99,6 +101,7 @@ import {
 
 interface Props {
   projectId: string;
+  projectRoot?: string;
   engineKind?: string;
   platformLabel?: string;
   onManageProjects?: () => void;
@@ -928,6 +931,7 @@ function MessageTelemetryBar({ metrics, rulesApplied }: { metrics: TurnMetrics; 
 
 export const ChatPane: React.FC<Props> = ({
   projectId,
+  projectRoot = "",
   engineKind = "roblox",
   platformLabel,
   onManageProjects,
@@ -1641,8 +1645,71 @@ export const ChatPane: React.FC<Props> = ({
     return effortSpec.defaultEffort || effortSpec.options[0].value;
   }, [effortSpec, effort]);
 
+  const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i;
+  const TEXT_SNIPPET_EXT_RE =
+    /\.(txt|md|markdown|json|jsonc|ya?ml|toml|ini|cfg|csv|log|lua|luau|py|ts|tsx|js|jsx|mjs|cjs|css|scss|html?|xml|cs|gd|tscn|tres|shader|gdshader|glsl|hlsl|rs|go|c|h|cpp|hpp|sh|ps1|bat)$/i;
+
+  const isImageLikeFile = (file?: File | null, pathHint = "") =>
+    Boolean((file?.type || "").startsWith("image/") || IMAGE_FILE_EXT_RE.test(file?.name || pathHint));
+
+  const toProjectRelativePath = (localPath: string, root: string): string | null => {
+    const cleanRoot = (root || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const cleanPath = (localPath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!cleanRoot || !cleanPath) return null;
+    const isWinPath = /^[a-z]:\//i.test(cleanRoot) || cleanRoot.startsWith("//");
+    const prefix = cleanRoot + "/";
+    if (isWinPath) {
+      if (!cleanPath.toLowerCase().startsWith(prefix.toLowerCase())) return null;
+      return cleanPath.slice(prefix.length) || null;
+    }
+    if (!cleanPath.startsWith(prefix)) return null;
+    return cleanPath.slice(prefix.length) || null;
+  };
+
+  const isFileOrCanvasDrag = (dt: DataTransfer | null | undefined): boolean => {
+    if (getActiveDragItem()) return true;
+    if (!dt) return false;
+    const types = Array.from(dt.types || []);
+    if (types.includes(GAMECRAFT_DRAG_MIME) || types.includes("Files")) return true;
+    return Boolean(dt.files && dt.files.length > 0);
+  };
+
+  const insertTextIntoComposer = (snippet: string) => {
+    if (!snippet) return;
+    const el = textareaRef.current;
+    if (el && !el.disabled) {
+      const start = el.selectionStart ?? input.length;
+      const end = el.selectionEnd ?? input.length;
+      setInput((prev) => {
+        const before = prev.slice(0, start);
+        const after = prev.slice(end);
+        const leadSep = before && !/[\s\n]$/.test(before) ? "\n" : "";
+        const trailSep = after && !/^[\s\n]/.test(after) ? "\n" : "";
+        const next = before + leadSep + snippet + trailSep + after;
+        const caret = before.length + leadSep.length + snippet.length;
+        window.requestAnimationFrame(() => {
+          const ta = textareaRef.current;
+          if (ta) {
+            ta.focus();
+            ta.setSelectionRange(caret, caret);
+          }
+        });
+        return next;
+      });
+      setHistCursor(-1);
+      return;
+    }
+    setInput((prev) => (prev ? `${prev}\n${snippet}` : snippet));
+    setHistCursor(-1);
+    textareaRef.current?.focus();
+  };
+
   const readImageFile = (file: File) => {
-    if (!file.type.startsWith("image/")) return;
+    if (!isImageLikeFile(file)) return;
+    if (!projectId) {
+      onToast("请先选择一个工程后再附加图片");
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -1652,27 +1719,197 @@ export const ChatPane: React.FC<Props> = ({
     reader.readAsDataURL(file);
   };
 
-  const handlePaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.startsWith("image/")) {
-        const f = items[i].getAsFile();
-        if (f) {
-          e.preventDefault();
-          readImageFile(f);
-          return;
+  const processDroppedFiles = (rawFiles: File[], nativePaths: string[]) => {
+    const entries: Array<{ file?: File; nativePath: string }> = [];
+    if (nativePaths.length > 0) {
+      const remaining = [...rawFiles];
+      for (let i = 0; i < nativePaths.length; i++) {
+        const np = nativePaths[i];
+        const base = np.replace(/\\/g, "/").split("/").pop()?.toLowerCase() || "";
+        let matchIdx = i < remaining.length && remaining[i]?.name.toLowerCase() === base ? i : -1;
+        if (matchIdx < 0 && base) {
+          matchIdx = remaining.findIndex((f) => f.name.toLowerCase() === base);
+        }
+        const matched = matchIdx >= 0 ? remaining.splice(matchIdx, 1)[0] : undefined;
+        entries.push({ file: matched, nativePath: np });
+      }
+    } else {
+      for (const f of rawFiles) {
+        entries.push({ file: f, nativePath: "" });
+      }
+    }
+
+    if (entries.length === 0) return;
+
+    const mentionAdded: string[] = [];
+    const insertedPaths: string[] = [];
+    const browserFallbackNames: string[] = [];
+    let imageCount = 0;
+    let textReadCount = 0;
+
+    for (const { file, nativePath } of entries) {
+      if (isImageLikeFile(file, nativePath)) {
+        if (file && file.size > 0 && projectId) {
+          readImageFile(file);
+          imageCount += 1;
+        } else if (nativePath) {
+          const rel = toProjectRelativePath(nativePath, projectRoot);
+          if (rel) {
+            onAddMentionFile(rel);
+            mentionAdded.push(rel.split("/").pop() || rel);
+          } else {
+            insertedPaths.push(nativePath);
+          }
+        } else if (!projectId) {
+          onToast("请先选择一个工程后再附加图片");
+        }
+        continue;
+      }
+
+      if (nativePath) {
+        const rel = toProjectRelativePath(nativePath, projectRoot);
+        if (rel) {
+          onAddMentionFile(rel);
+          mentionAdded.push(rel.split("/").pop() || rel);
+        } else {
+          insertedPaths.push(nativePath);
+        }
+        continue;
+      }
+
+      if (file) {
+        if (TEXT_SNIPPET_EXT_RE.test(file.name) && file.size > 0 && file.size <= 64 * 1024) {
+          textReadCount += 1;
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === "string") {
+              const snippet = `[文件: ${file.name}]\n\`\`\`\n${reader.result}\n\`\`\``;
+              insertTextIntoComposer(snippet);
+              onToast(`已读取并插入文件内容：${file.name}`);
+            }
+          };
+          reader.readAsText(file);
+        } else {
+          browserFallbackNames.push(file.name);
         }
       }
+    }
+
+    if (insertedPaths.length > 0) {
+      insertTextIntoComposer(insertedPaths.join("\n"));
+    } else if (browserFallbackNames.length > 0) {
+      insertTextIntoComposer(browserFallbackNames.map((n) => `[文件: ${n}]`).join("\n"));
+    }
+
+    if (mentionAdded.length > 0 && insertedPaths.length === 0 && imageCount === 0) {
+      onToast(
+        mentionAdded.length === 1
+          ? `已拖入项目文件：@${mentionAdded[0]}`
+          : `已拖入 ${mentionAdded.length} 个项目文件`
+      );
+    } else if (insertedPaths.length > 0) {
+      const label = insertedPaths[0].replace(/\\/g, "/").split("/").pop() || insertedPaths[0];
+      onToast(
+        insertedPaths.length === 1
+          ? `已插入文件路径：${label}`
+          : `已插入 ${insertedPaths.length} 个文件路径`
+      );
+    } else if (browserFallbackNames.length > 0 && textReadCount === 0 && imageCount === 0) {
+      onToast(`已加入文件引用：${browserFallbackNames.join("、")}`);
+    }
+
+    textareaRef.current?.focus();
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    // Preserve native text paste whenever plain text is present (prevents Word/WPS/WeChat/Excel
+    // rich-text clipboards that also carry an image preview bitmap from hijacking text paste).
+    const plainText = dt.getData("text/plain") || "";
+    if (plainText.length > 0) {
+      return;
+    }
+
+    const imageFiles: File[] = [];
+    const otherFiles: File[] = [];
+    const seenNames = new Set<string>();
+
+    const items = dt.items;
+    if (items) {
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].kind === "file") {
+          const f = items[i].getAsFile();
+          if (!f) continue;
+          const key = `${f.name}:${f.size}:${f.type}`;
+          if (seenNames.has(key)) continue;
+          seenNames.add(key);
+          if (isImageLikeFile(f)) imageFiles.push(f);
+          else otherFiles.push(f);
+        }
+      }
+    }
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        const f = dt.files[i];
+        const key = `${f.name}:${f.size}:${f.type}`;
+        if (seenNames.has(key)) continue;
+        seenNames.add(key);
+        if (isImageLikeFile(f)) imageFiles.push(f);
+        else otherFiles.push(f);
+      }
+    }
+
+    if (imageFiles.length > 0 && otherFiles.length === 0) {
+      e.preventDefault();
+      for (const img of imageFiles) {
+        readImageFile(img);
+      }
+      return;
+    }
+
+    if (otherFiles.length > 0) {
+      e.preventDefault();
+      const allFiles = [...imageFiles, ...otherFiles];
+      const pyReadFiles = (window as any).pywebview?.api?.read_clipboard_files;
+      if (typeof pyReadFiles === "function") {
+        Promise.resolve(pyReadFiles())
+          .then((paths) => {
+            const list = Array.isArray(paths) ? paths.map((p) => String(p)).filter(Boolean) : [];
+            processDroppedFiles(allFiles, list);
+          })
+          .catch(() => processDroppedFiles(allFiles, []));
+      } else {
+        processDroppedFiles(allFiles, []);
+      }
+      return;
+    }
+
+    // Explorer Ctrl+C on a file/folder may yield empty clipboardData in some WebView2 builds.
+    const pyReadFiles = (window as any).pywebview?.api?.read_clipboard_files;
+    if (typeof pyReadFiles === "function") {
+      Promise.resolve(pyReadFiles())
+        .then((paths) => {
+          const list = Array.isArray(paths) ? paths.map((p) => String(p)).filter(Boolean) : [];
+          if (list.length > 0) processDroppedFiles([], list);
+        })
+        .catch(() => {});
     }
   };
 
   const handleDrop = (e: React.DragEvent) => {
+    const canvasItem = readNativeCanvasDrag(e);
+    if (!canvasItem && !isFileOrCanvasDrag(e.dataTransfer)) {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+      return;
+    }
+
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragOver(false);
 
-    const canvasItem = readNativeCanvasDrag(e);
     setActiveDragItem(null);
     if (canvasItem) {
       if (onDropCanvasItem) {
@@ -1685,13 +1922,36 @@ export const ChatPane: React.FC<Props> = ({
       return;
     }
 
-    const files = e.dataTransfer?.files;
-    if (!files || !files.length) return;
-    for (let i = 0; i < files.length; i++) {
-      if (files[i].type.startsWith("image/")) {
-        readImageFile(files[i]);
+    const fileList = e.dataTransfer?.files;
+    if (!fileList || !fileList.length) return;
+    const droppedFiles = Array.from(fileList);
+
+    const wv = (window as any).chrome?.webview;
+    if (wv && typeof wv.postMessageWithAdditionalObjects === "function") {
+      let settled = false;
+      const finish = (paths: string[]) => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("gamecraft:native-files-dropped", onNativePaths);
+        window.clearTimeout(timer);
+        processDroppedFiles(droppedFiles, paths);
+      };
+      const onNativePaths = (ev: Event) => {
+        const raw = (ev as CustomEvent<{ paths?: unknown }>).detail?.paths;
+        const paths = Array.isArray(raw) ? raw.map((p) => String(p)).filter(Boolean) : [];
+        finish(paths);
+      };
+      const timer = window.setTimeout(() => finish([]), 260);
+      window.addEventListener("gamecraft:native-files-dropped", onNativePaths, { once: true });
+      try {
+        wv.postMessageWithAdditionalObjects("GameCraftFilesDropped", fileList);
+      } catch {
+        finish([]);
       }
+      return;
     }
+
+    processDroppedFiles(droppedFiles, []);
   };
 
   const selectMention = (item: SearchFileItem) => {
@@ -2531,17 +2791,19 @@ export const ChatPane: React.FC<Props> = ({
           : { width: `var(--chat-w, ${widthPercent}%)` }
       }
       onDragEnter={(e) => {
+        if (!isFileOrCanvasDrag(e.dataTransfer)) return;
         e.preventDefault();
         dragDepthRef.current += 1;
         setDragOver(true);
       }}
       onDragOver={(e) => {
+        if (!isFileOrCanvasDrag(e.dataTransfer)) return;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
         if (!dragOver) setDragOver(true);
       }}
       onDragLeave={(e) => {
-        e.preventDefault();
+        if (!dragOver && dragDepthRef.current === 0) return;
         dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
         if (dragDepthRef.current === 0) setDragOver(false);
       }}
@@ -2554,7 +2816,7 @@ export const ChatPane: React.FC<Props> = ({
             <span>
               {pointerDropItem
                 ? `松开即可将「${pointerDropItem.name}」加入对话`
-                : "松开即可将画布文件或图片加入对话"}
+                : "松开即可将文件、图片或路径加入对话"}
             </span>
           </div>
         </div>
@@ -3576,7 +3838,7 @@ export const ChatPane: React.FC<Props> = ({
                 ? "也可以直接输入你自己的想法（或按 Esc 暂存选项）…"
                 : attachedPicks.length > 0
                 ? "描述对已选中 3D 位置或参考图的修改要求…"
-                : `发消息、拖入画布图片，或输入 / 快捷指令…`
+                : `发消息、拖入文件/图片，或输入 / 快捷指令…`
             }
             value={input}
             onChange={(e) => {
