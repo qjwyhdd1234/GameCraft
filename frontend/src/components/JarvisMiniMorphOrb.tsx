@@ -345,27 +345,51 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
       ctx!.clearRect(0, 0, size, size);
       const cx = size / 2;
       const cy = size / 2;
-      const baseR = size * 0.43;
+      const baseR = size * (isLight ? 0.38 : 0.43);
       const breath = 1 + Math.sin(elapsed * motion.pulseFreq) * motion.pulseAmp + smoothEnergy * 0.09;
       const r = baseR * breath;
 
-      // 1. Ambient holographic halo (with subtle contrast backing on light frosted glass)
-      const halo = ctx!.createRadialGradient(cx, cy, 0, cx, cy, size * 0.52);
+      // 0. On light frosted glass, render a crisp dark obsidian jewel micro-lens
+      // so the holographic amber/cyan/emerald core glows vividly instead of looking muddy on white.
       if (isLight) {
-        halo.addColorStop(0, rgba(curPrimary, 0.72, true));
-        halo.addColorStop(0.42, rgba(curPrimary, 0.34, true));
-        halo.addColorStop(0.78, rgba(curPrimary, 0.1, true));
-        halo.addColorStop(1, rgba(curPrimary, 0));
-      } else {
-        halo.addColorStop(0, rgba(curAccent, 0.9));
-        halo.addColorStop(0.32, rgba(curPrimary, 0.52));
-        halo.addColorStop(0.72, rgba(curPrimary, 0.14));
-        halo.addColorStop(1, rgba(curPrimary, 0));
+        const lensR = size * 0.48;
+        const lensBg = ctx!.createRadialGradient(
+          cx - lensR * 0.22,
+          cy - lensR * 0.26,
+          0,
+          cx,
+          cy,
+          lensR
+        );
+        lensBg.addColorStop(0, "rgba(32, 42, 68, 0.98)");
+        lensBg.addColorStop(0.65, "rgba(11, 15, 26, 0.98)");
+        lensBg.addColorStop(1, "rgba(4, 6, 13, 0.98)");
+        ctx!.fillStyle = lensBg;
+        ctx!.beginPath();
+        ctx!.arc(cx, cy, lensR, 0, Math.PI * 2);
+        ctx!.fill();
+
+        // Crisp subtle rim matching active core color
+        ctx!.strokeStyle = rgba(curPrimary, 0.42, false);
+        ctx!.lineWidth = Math.max(0.7, size * 0.036);
+        ctx!.beginPath();
+        ctx!.arc(cx, cy, lensR - 0.35, 0, Math.PI * 2);
+        ctx!.stroke();
       }
+
+      // 1. Ambient luminous holographic halo (always true HDR glow, never darkened mud)
+      const halo = ctx!.createRadialGradient(cx, cy, 0, cx, cy, size * (isLight ? 0.46 : 0.52));
+      halo.addColorStop(0, rgba(curAccent, 0.92, false));
+      halo.addColorStop(0.32, rgba(curPrimary, 0.56, false));
+      halo.addColorStop(0.72, rgba(curPrimary, 0.16, false));
+      halo.addColorStop(1, rgba(curPrimary, 0, false));
       ctx!.fillStyle = halo;
       ctx!.beginPath();
-      ctx!.arc(cx, cy, size * 0.52, 0, Math.PI * 2);
+      ctx!.arc(cx, cy, size * (isLight ? 0.46 : 0.52), 0, Math.PI * 2);
       ctx!.fill();
+
+      // Always render luminous strokes at full vivid glow inside the dark lens or dark shell
+      const dimLight = false;
 
       // 2. Dual-form cross-morphing silhouette renderer (zero 1-frame hard cuts!)
       const drawFormLayer = (form: LumenFormId, layerAlpha: number, layerScale: number, twistRad: number) => {
@@ -384,11 +408,11 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
             ctx!.rotate(angleY * (ringIdx === 0 ? 0.65 : ringIdx === 1 ? -0.92 : 0.42) + (ringIdx * Math.PI) / 3);
             const ry = r * (0.4 + ringIdx * 0.22);
             ctx!.strokeStyle = rgba(
-              ringIdx === 2 && connectedRef.current ? [72, 224, 178] : curPrimary,
-              ringIdx === 0 ? 0.85 : 0.58,
-              isLight
+              ringIdx === 1 ? curAccent : curPrimary,
+              ringIdx === 0 ? 0.88 : 0.62,
+              dimLight
             );
-            ctx!.lineWidth = Math.max(0.9, size * 0.048);
+            ctx!.lineWidth = Math.max(0.85, size * 0.044);
             ctx!.beginPath();
             ctx!.ellipse(0, 0, r * (0.95 - ringIdx * 0.08), ry, 0, 0, Math.PI * 2);
             ctx!.stroke();
@@ -397,7 +421,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
         } else if (form === "galaxy") {
           for (let arm = 0; arm < 4; arm++) {
             const baseA = angleY * 1.15 + (arm * Math.PI) / 2;
-            ctx!.strokeStyle = rgba(arm % 2 === 0 ? curPrimary : curAccent, 0.88, isLight);
+            ctx!.strokeStyle = rgba(arm % 2 === 0 ? curPrimary : curAccent, 0.88, dimLight);
             ctx!.lineWidth = Math.max(0.85, size * 0.044);
             ctx!.beginPath();
             for (let step = 0; step <= 10; step++) {
@@ -413,16 +437,16 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           }
         } else if (form === "antenna") {
           const sweep = elapsed * curRingSpeed;
-          ctx!.strokeStyle = rgba(curPrimary, 0.56, isLight);
+          ctx!.strokeStyle = rgba(curPrimary, 0.56, dimLight);
           ctx!.lineWidth = Math.max(0.8, size * 0.044);
           ctx!.beginPath();
           ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
           ctx!.stroke();
-          ctx!.strokeStyle = rgba(curAccent, 0.62, isLight);
+          ctx!.strokeStyle = rgba(curAccent, 0.62, dimLight);
           ctx!.beginPath();
           ctx!.arc(cx, cy, r * 0.58, sweep, sweep + Math.PI * 1.3);
           ctx!.stroke();
-          ctx!.fillStyle = rgba(curPrimary, 0.34, isLight);
+          ctx!.fillStyle = rgba(curPrimary, 0.34, dimLight);
           ctx!.beginPath();
           ctx!.moveTo(cx, cy);
           ctx!.arc(cx, cy, r * 0.94, sweep, sweep + 0.85);
@@ -430,10 +454,10 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           ctx!.fill();
         } else if (form === "lattice") {
           const blend = 0.5 + 0.5 * Math.sin(elapsed * 2.4);
-          drawWireframe(SHAPE_CUBE, cx, cy, r * (0.96 - blend * 0.1), angleX, angleY, angleZ, curPrimary, Math.max(0.9, size * 0.048), 0.95, isLight);
-          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * (0.55 + blend * 0.2), -angleY * 0.9, angleX, -angleZ, curAccent, Math.max(0.75, size * 0.038), 0.72, isLight);
+          drawWireframe(SHAPE_CUBE, cx, cy, r * (0.96 - blend * 0.1), angleX, angleY, angleZ, curPrimary, Math.max(0.9, size * 0.048), 0.95, dimLight);
+          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * (0.55 + blend * 0.2), -angleY * 0.9, angleX, -angleZ, curAccent, Math.max(0.75, size * 0.038), 0.72, dimLight);
         } else if (form === "terrain") {
-          ctx!.strokeStyle = rgba(curPrimary, 0.86, isLight);
+          ctx!.strokeStyle = rgba(curPrimary, 0.86, dimLight);
           ctx!.lineWidth = Math.max(0.85, size * 0.044);
           ctx!.beginPath();
           ctx!.moveTo(cx, cy - r * 0.1);
@@ -443,7 +467,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           ctx!.closePath();
           ctx!.stroke();
           const lift = 0.78 + 0.18 * Math.sin(elapsed * 3.1);
-          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
+          ctx!.strokeStyle = rgba(curAccent, 0.92, dimLight);
           ctx!.beginPath();
           ctx!.moveTo(cx - r * 0.72, cy + r * 0.32);
           ctx!.lineTo(cx - r * 0.18, cy - r * 0.68 * lift);
@@ -453,7 +477,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           ctx!.stroke();
         } else if (form === "reticle") {
           const sides = 6;
-          ctx!.strokeStyle = rgba(curPrimary, 0.92, isLight);
+          ctx!.strokeStyle = rgba(curPrimary, 0.92, dimLight);
           ctx!.lineWidth = Math.max(0.95, size * 0.05);
           ctx!.beginPath();
           for (let i = 0; i <= sides; i++) {
@@ -465,20 +489,20 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           }
           ctx!.stroke();
           const scanY = cy + Math.sin(elapsed * 2.6) * r * 0.62;
-          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
+          ctx!.strokeStyle = rgba(curAccent, 0.92, dimLight);
           ctx!.lineWidth = Math.max(0.85, size * 0.044);
           ctx!.beginPath();
           ctx!.moveTo(cx - r * 0.68, scanY);
           ctx!.lineTo(cx + r * 0.68, scanY);
           ctx!.stroke();
         } else if (form === "turbine") {
-          ctx!.strokeStyle = rgba(curPrimary, 0.85, isLight);
+          ctx!.strokeStyle = rgba(curPrimary, 0.85, dimLight);
           ctx!.lineWidth = Math.max(0.9, size * 0.048);
           ctx!.beginPath();
           ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
           ctx!.stroke();
           const blades = 6;
-          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
+          ctx!.strokeStyle = rgba(curAccent, 0.92, dimLight);
           ctx!.lineWidth = Math.max(0.85, size * 0.046);
           for (let b = 0; b < blades; b++) {
             const a = angleZ * 1.45 + (b * Math.PI * 2) / blades;
@@ -498,7 +522,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           const amp = 0.09 + smoothEnergy * 0.24;
           for (let layer = 0; layer < 2; layer++) {
             const phaseDir = inward ? -1 : 1;
-            ctx!.strokeStyle = rgba(layer === 0 ? curPrimary : curAccent, layer === 0 ? 0.92 : 0.68, isLight);
+            ctx!.strokeStyle = rgba(layer === 0 ? curPrimary : curAccent, layer === 0 ? 0.92 : 0.68, dimLight);
             ctx!.lineWidth = Math.max(0.88, size * (layer === 0 ? 0.048 : 0.038));
             ctx!.beginPath();
             for (let i = 0; i <= pts; i++) {
@@ -521,16 +545,16 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
           ctx!.lineCap = "round";
           for (let seg = 0; seg < 3; seg++) {
             const start = spin + (seg * Math.PI * 2) / 3;
-            ctx!.strokeStyle = rgba(seg === 0 ? curAccent : curPrimary, 0.88, isLight);
+            ctx!.strokeStyle = rgba(seg === 0 ? curAccent : curPrimary, 0.88, dimLight);
             ctx!.beginPath();
             ctx!.arc(cx, cy, r * 0.93, start, start + Math.PI * 0.42);
             ctx!.stroke();
           }
         } else if (form === "alert") {
-          drawWireframe(SHAPE_TETRAHEDRON, cx, cy, r * 0.98, angleX, angleY, angleZ, curPrimary, Math.max(0.95, size * 0.052), 0.96, isLight);
+          drawWireframe(SHAPE_TETRAHEDRON, cx, cy, r * 0.98, angleX, angleY, angleZ, curPrimary, Math.max(0.95, size * 0.052), 0.96, dimLight);
           const pulsePhase = (elapsed * 1.5) % 1;
           const pulseR = r * (0.62 + pulsePhase * 0.46);
-          ctx!.strokeStyle = rgba(curAccent, (1 - pulsePhase) * 0.82, isLight);
+          ctx!.strokeStyle = rgba(curAccent, (1 - pulsePhase) * 0.82, dimLight);
           ctx!.lineWidth = Math.max(0.8, size * 0.042);
           ctx!.beginPath();
           ctx!.arc(cx, cy, pulseR, 0, Math.PI * 2);
@@ -538,12 +562,12 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
         } else if (form === "bloom") {
           const age = doneBloomStart >= 0 ? Math.min(1, (elapsed - doneBloomStart) / 1.2) : 0.4;
           const ringR = r * (0.52 + age * 0.56);
-          ctx!.strokeStyle = rgba(curPrimary, (1 - age * 0.6) * 0.95, isLight);
+          ctx!.strokeStyle = rgba(curPrimary, (1 - age * 0.6) * 0.95, dimLight);
           ctx!.lineWidth = Math.max(0.92, size * 0.05);
           ctx!.beginPath();
           ctx!.arc(cx, cy, ringR, 0, Math.PI * 2);
           ctx!.stroke();
-          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * 0.78, angleX, angleY, angleZ, curAccent, Math.max(0.85, size * 0.044), 0.88, isLight);
+          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * 0.78, angleX, angleY, angleZ, curAccent, Math.max(0.85, size * 0.044), 0.88, dimLight);
         }
 
         ctx!.restore();
@@ -560,7 +584,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
       // Brief crisp transition shockwave ring on state change
       if (transitionFlash > 0.02) {
         const ringR = r * (0.35 + (1 - transitionFlash) * 0.8);
-        ctx!.strokeStyle = rgba(curAccent, transitionFlash * 0.62, isLight);
+        ctx!.strokeStyle = rgba(curAccent, transitionFlash * 0.62, dimLight);
         ctx!.lineWidth = Math.max(0.8, size * 0.04);
         ctx!.beginPath();
         ctx!.arc(cx, cy, ringR, 0, Math.PI * 2);
@@ -574,7 +598,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
         const sx = cx + Math.cos(theta) * r * (0.9 + (s % 2) * 0.14);
         const sy = cy + Math.sin(theta) * r * (0.55 + Math.cos(tilt) * 0.4);
         const sparkAlpha = 0.48 + 0.48 * Math.sin(elapsed * 4 + s * 1.7);
-        ctx!.fillStyle = rgba(s % 2 === 0 ? curAccent : curPrimary, sparkAlpha, isLight);
+        ctx!.fillStyle = rgba(s % 2 === 0 ? curAccent : curPrimary, sparkAlpha, dimLight);
         ctx!.beginPath();
         ctx!.arc(sx, sy, Math.max(0.6, size * 0.036), 0, Math.PI * 2);
         ctx!.fill();
@@ -583,9 +607,9 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
       // 4. Crisp luminous J.A.R.V.I.S. inner nucleus
       const coreR = Math.max(1.5, baseR * curCore * breath);
       const coreGrad = ctx!.createRadialGradient(cx, cy, 0, cx, cy, coreR * 1.45);
-      coreGrad.addColorStop(0, isLight ? "rgba(255,250,235,0.98)" : "rgba(255,253,242,0.98)");
-      coreGrad.addColorStop(0.55, rgba(curAccent, 0.9, isLight));
-      coreGrad.addColorStop(1, rgba(curPrimary, 0));
+      coreGrad.addColorStop(0, "rgba(255,253,242,0.98)");
+      coreGrad.addColorStop(0.55, rgba(curAccent, 0.9, dimLight));
+      coreGrad.addColorStop(1, rgba(curPrimary, 0, dimLight));
       ctx!.fillStyle = coreGrad;
       ctx!.beginPath();
       ctx!.arc(cx, cy, coreR * 1.45, 0, Math.PI * 2);

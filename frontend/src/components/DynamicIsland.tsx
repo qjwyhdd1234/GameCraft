@@ -876,8 +876,9 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
                           <JarvisHoloOrb
                             morphState={jarvisMorphState}
                             energy={jarvisEnergy}
-                            size={58}
+                            size={56}
                             lod="medium"
+                            showHudRings={false}
                             interactive
                             testId="jarvis-island-lumen-orb"
                             title={`点击触发全息脉冲 · ${lumenMeta.labelZh}`}

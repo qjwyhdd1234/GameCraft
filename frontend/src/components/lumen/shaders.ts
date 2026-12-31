@@ -288,10 +288,14 @@ void main() {
   float l = length(dp);
   vec2 along = l > .001 ? dp / l : vec2(1., 0.);
   vec2 perp = vec2(-along.y, along.x);
-  float factor = clamp(frame.z / 280., .58, 4.1) * audioFx.z / max(.44, x.w);
-  float width = max(d * factor, .36);
+  // Crisp hairline calibration: scale point sprites proportionally with viewport size
+  // so 58px-118px orbs keep razor-fine Stark rings instead of chunky blobs
+  float isPoint = step(l, .002);
+  float lineFactor = clamp(frame.z / 300., .38, 3.6) * audioFx.z / max(.44, x.w);
+  float dotFactor = clamp(frame.z / 360., .22, 3.2) / max(.44, x.w);
+  float width = mix(max(d * lineFactor, .26), max(d * dotFactor, .45), isPoint);
   float r = .5 * width;
-  float pad = r + 1.14;
+  float pad = r + 1.08;
   float end = gl_VertexID >= 2 ? 1. : 0.;
   float side = gl_VertexID % 2 == 0 ? 1. : -1.;
   vec4 clip = mix(x, y, end);
@@ -420,57 +424,38 @@ void main() {
   vec3 b1 = texture(halfRes, uv).rgb;
   vec3 b2 = texture(quarterRes, uv).rgb;
   vec3 b3 = texture(eighthRes, uv).rgb;
-  float lightTheme = timeFx.w;
-  vec3 bloom;
-  if (lightTheme > .5) {
-    // Tight inner glow only on light glass to avoid muddy circular fog
-    bloom = b1 * .26 + b2 * .18 + b3 * .10;
-  } else {
-    bloom = b1 * .38 + b2 * .38 + b3 * .40;
-    if (bloomLevels > 4) {
-      bloom += texture(broad, uv).rgb * .48 + texture(aura, uv).rgb * .54 + texture(mist, uv).rgb * .56;
-    }
+  vec3 bloom = b1 * .36 + b2 * .34 + b3 * .34;
+  if (bloomLevels > 4) {
+    bloom += texture(broad, uv).rgb * .44 + texture(aura, uv).rgb * .48 + texture(mist, uv).rgb * .46;
   }
 
-  vec3 bloomTint = mix(vec3(1., .82, .68), vec3(.78, .96, 1.), mix(look.x, look.y, morph));
-  vec3 energy = raw * (lightTheme > .5 ? 1.22 : 1.08) + (bloom / hdr) * (lightTheme > .5 ? .42 : .72) * bloomTint;
+  vec3 bloomTint = mix(vec3(1., .76, .58), vec3(.74, .96, 1.), mix(look.x, look.y, morph));
+  vec3 energy = raw * 1.12 + (bloom / hdr) * .64 * bloomTint;
 
-  // Calibrated central optical flare (scaled down gently for smaller UI badges)
+  // Calibrated central optical star flare
   float y = q.y;
-  float glint = exp(-abs(y) * 128.) * exp(-abs(q.x) * 3.2);
-  float halo = exp(-3.5 * dot(q, q));
+  float glint = exp(-abs(y) * 140.) * exp(-abs(q.x) * 3.1);
+  float halo = exp(-3.8 * dot(q, q));
   float beacon = viewFx.w * audioFx.w * (1. + .06 * sin(2.63 * t) + timeFx.z * .82);
-  energy += lamp * (.055 * halo + .88 * glint + .20 * exp(-abs(y) * 30. - abs(q.x) * 2.5)) * beacon * (lightTheme > .5 ? .45 : 1.);
+  energy += lamp * (.052 * halo + .92 * glint + .20 * exp(-abs(y) * 32. - abs(q.x) * 2.5)) * beacon;
 
   energy *= look.w;
   float scan = sin(gl_FragCoord.y * 2.097 + t * .82);
-  energy *= 1. + .02 * scan;
+  energy *= 1. + .018 * scan;
 
-  // Soft circular edge fade so outer bloom never hits a hard square seam
+  // Soft circular edge fade so bloom dissolves seamlessly inside dark glass / optical lens
   vec2 centered = (uv - .5) * 2.;
   float edgeDist = length(centered);
-  float radialMask = 1. - smoothstep(.80, .99, edgeDist);
+  float radialMask = 1. - smoothstep(.82, .99, edgeDist);
   energy *= radialMask;
 
   vec3 lit = 1. - exp(-energy);
-  lit = mix(lit, sqrt(max(vec3(0.), lit)), lightTheme > .5 ? .06 : .135);
+  lit = mix(lit, sqrt(max(vec3(0.), lit)), .135);
 
+  // True luminous HDR premultiplied alpha (light theme renders inside a sleek obsidian optical lens)
   float lumMax = max(lit.r, max(lit.g, lit.b));
-
-  if (lightTheme > .5) {
-    // Crisp high-contrast jewel strokes on light frosted glass with clean zero-haze transparency
-    float alpha = smoothstep(.07, .74, lumMax);
-    vec3 jewelLow = mixVivid(uColorLow, uColorLowB, morph) * .64;
-    vec3 jewelHigh = mixVivid(uColorHigh, uColorHighB, morph) * .88;
-    vec3 inkCol = mix(jewelLow, jewelHigh, smoothstep(.18, .85, lumMax));
-    inkCol = mix(inkCol, lit, smoothstep(.78, 1.0, lumMax) * .42);
-    vec3 premul = min(inkCol * alpha, vec3(alpha));
-    color = vec4(premul, alpha);
-  } else {
-    // Dark glass / OLED transparent premultiplied alpha: pure black -> alpha 0, glowing light -> crisp
-    float alpha = clamp(lumMax * 1.04, 0., 1.);
-    vec3 premul = min(lit, vec3(alpha));
-    color = vec4(premul, alpha);
-  }
+  float alpha = clamp(lumMax * 1.05, 0., 1.);
+  vec3 premul = min(lit, vec3(alpha));
+  color = vec4(premul, alpha);
 }
 `;

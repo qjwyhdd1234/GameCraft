@@ -179,17 +179,17 @@ function heart(g: Draft, r = 1): void {
   polyhedron(g, 0.134 * r, 1, 1.29, 1.15);
   g.spin(norm([0.56, -0.4, 0.6]), 0.23, 0, 0.14);
   polyhedron(g, 0.24 * r, g.density < 0.6 ? 0 : 1, 0.38, 0.85);
-  const rays = g.scaleCount(560, 180);
+  const rays = g.density < 0.6 ? 96 : g.scaleCount(420, 160);
   for (let i = 0; i < rays; i++) {
     const u = randomUnit(R);
     const p = mul(u, R(0.028, 0.178) * r);
-    g.line(p, mad(p, u, R(0.003, 0.054) * r), R(0.14, 0.66), R(0.53, 1.34), R(), R(0.1, 0.5), R(0.2, 1));
-    if (R() < 0.19) g.dot(mul(u, 0.176 * r), 2.3, 1.3);
+    g.line(p, mad(p, u, R(0.003, 0.054) * r), R(0.14, 0.62), R(0.5, 1.15), R(), R(0.1, 0.5), R(0.2, 1));
+    if (R() < 0.14) g.dot(mul(u, 0.176 * r), 1.9, 1.2);
   }
   g.use(0);
-  g.dot(O, 13 * r, 5.4, 0, 0, 0.98);
-  g.dot(O, 34 * r, 0.72, 0, 0, 0.65);
-  g.dot(O, 70 * r, 0.18);
+  g.dot(O, 10 * r, 4.8, 0, 0, 0.98);
+  g.dot(O, 24 * r, 0.58, 0, 0, 0.65);
+  g.dot(O, 48 * r, 0.12);
 }
 
 function harness(
@@ -298,19 +298,19 @@ function buildCore(g: Draft): void {
     }
   }
   const g1 = g.spin(norm([0.18, 1, 0.07]), 0.081);
-  const clusters = g.scaleCount(56, 22);
+  const clusters = g.density < 0.6 ? 14 : g.scaleCount(46, 20);
   for (let i = 0; i < clusters; i++) {
     const dir = randomUnit(R);
     const P = plane(dir);
     const r = R(0.35, 0.94);
-    const n = g.scaleCount(floor(R(6, 16)), 4);
+    const n = g.density < 0.6 ? 4 : g.scaleCount(floor(R(6, 14)), 4);
     const a = R(0, TAU);
     g.use(g1, mul(dir, r * 0.29));
     const center = mul(dir, r);
     for (let j = 0; j < n; j++) {
       const b = a + j * 0.22;
       const p = P(R(0.008, 0.08), b, r + R(-0.035, 0.065));
-      g.dot(p, R(0.75, 1.9), R(0.3, 1.38), b / TAU, 0.21, R(0.36, 0.95));
+      g.dot(p, R(0.7, 1.65), R(0.28, 1.18), b / TAU, 0.21, R(0.36, 0.95));
       if (j % 4 === 0) g.line(p, mad(p, dir, R(0.02, 0.106)), 0.27, 0.72);
     }
     if (i % 3 === 0) {
@@ -321,12 +321,12 @@ function buildCore(g: Draft): void {
     if (i % 2) g.line(center, mul(dir, 0.215), R(0.15, 0.43), 0.63);
   }
   const g2 = g.spin(norm([0.3, 0.5, 1]), -0.039);
-  const motes = g.scaleCount(3200, 750);
+  const motes = g.density < 0.6 ? 180 : g.scaleCount(1800, 600);
   for (let j = 0; j < motes; j++) {
     const r = R(0.25, 1.055);
     const p = mul(randomUnit(R), r);
     g.use(g2, mul(p, 0.36));
-    g.dot(p, R(0.51, 1.91), R(0.19, 0.73), R(), R(0.12, 0.41), R(0.13, 0.98));
+    g.dot(p, R(0.5, 1.5), R(0.16, 0.58), R(), R(0.12, 0.41), R(0.13, 0.98));
   }
   const strips: Array<[Vec3, number, number, number]> = [
     [[0.12, 0.856, -0.505], 0.722, -0.205, 0.193],

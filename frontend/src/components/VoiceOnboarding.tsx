@@ -698,6 +698,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
             mode="booting"
             size={232}
             energy={orbEnergy}
+            theme="dark"
             ariaLabel="全息语音核心正在点火启动"
           />
           <div className="mc-onb-prelude-eyebrow">GAMECRAFT ACOUSTIC CORE</div>
@@ -734,6 +735,7 @@ export const VoiceOnboarding: React.FC<Props> = ({
               mode={orbMode}
               size={118}
               energy={orbEnergy}
+              theme="dark"
               interactive={phase !== "models_gate"}
               onClick={() => {
                 if (phase !== "models_gate") setMuted((m) => !m);

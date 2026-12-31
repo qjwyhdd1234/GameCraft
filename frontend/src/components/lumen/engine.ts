@@ -735,16 +735,17 @@ export class LumenEngine {
     const A = this.currentModel;
     const B = this.incomingModel;
     const { w, h } = this.targets[0];
-    const scale = Math.min(w, h) * 0.335;
+    const scale = Math.min(w, h) * 0.37;
     const frame = [w, h, scale, h * 0.5];
     const prog = B ? clamp(this.morphProgress, 0, 1) : 0;
 
-    // Size-calibrated stroke width & flare so 64px, 118px, and 232px all read sharp
-    const strokeBoost = this.sizeCss < 96 ? 1.24 : this.sizeCss < 160 ? 1.12 : 1.0;
-    const flareScale = this.sizeCss < 96 ? 0.56 : this.sizeCss < 160 ? 0.78 : 0.92;
+    // Hairline calibration: finer strokes + pure luminance lift at compact sizes preserve Core.jpg punch
+    const strokeBoost = this.sizeCss < 96 ? 0.92 : this.sizeCss < 160 ? 0.96 : 1.0;
+    const compactBrightness = this.sizeCss < 96 ? 1.24 : 1.0;
+    const flareScale = this.sizeCss < 96 ? 0.58 : this.sizeCss < 160 ? 0.78 : 0.92;
 
     const timeFx = [this.simTime, this.separate, this.voiceSmooth, this.lightTheme ? 1 : 0];
-    const look = [A.blueBias, B ? B.blueBias : A.blueBias, prog, this.light];
+    const look = [A.blueBias, B ? B.blueBias : A.blueBias, prog, this.light * compactBrightness];
     const beaconMix = mix(A.beacon, B ? B.beacon : A.beacon, ease(prog)) * (1 - 3.6 * prog * (1 - prog));
     const viewFx = [this.parallaxX, this.parallaxY, scale, beaconMix];
     const audioFx = [this.voiceDir, this.bootGather, strokeBoost, flareScale];

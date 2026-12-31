@@ -65,6 +65,26 @@ const HOLO_CSS = `
   user-select: none;
   -webkit-tap-highlight-color: transparent;
 }
+.jarvis-orb-wrap.is-light-lens {
+  border-radius: 999px;
+  background:
+    radial-gradient(circle at 38% 28%, rgba(36, 48, 76, 0.96) 0%, rgba(11, 15, 26, 0.98) 62%, rgba(4, 6, 12, 1) 100%);
+  box-shadow:
+    inset 0 1px 1.5px rgba(255, 255, 255, 0.24),
+    inset 0 -2px 5px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(15, 23, 42, 0.16),
+    0 6px 16px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+.jarvis-orb-wrap.is-light-lens::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: 999px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.02) 34%, transparent 55%);
+  pointer-events: none;
+  z-index: 4;
+}
 .jarvis-orb-wrap.is-interactive {
   cursor: pointer;
 }
@@ -437,7 +457,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
         }}
       />
 
-      {/* Razor-sharp outer Stark HUD optical reticle overlay synced to active state palette */}
+      {/* Whisper-thin outer Stark HUD optical reticle overlay synced to active state palette */}
       {showHudRings && (
         <svg
           ref={svgRef}
@@ -445,7 +465,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
           viewBox="0 0 200 200"
           fill="none"
           aria-hidden="true"
-          style={{ opacity: effectiveKey === "idle" ? (isLightTheme ? 0.62 : 0.52) : isLightTheme ? 0.86 : 0.78 }}
+          style={{ opacity: effectiveKey === "idle" ? 0.34 : 0.46 }}
         >
           <g className="jarvis-orb-svg-lock">
             {/* Outer precision telemetry ring */}
@@ -455,8 +475,8 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
                 cy="100"
                 r="95"
                 stroke={hudPrimary}
-                strokeOpacity={isLightTheme ? "0.42" : "0.28"}
-                strokeWidth={isCompact ? "2.1" : "0.9"}
+                strokeOpacity="0.22"
+                strokeWidth={isCompact ? "1.6" : "0.65"}
                 strokeDasharray={isCompact ? "52 24 22 24" : "68 18 14 14 48 22 10 18"}
                 strokeLinecap="round"
               />
@@ -469,8 +489,8 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
                     x2={tk.x2}
                     y2={tk.y2}
                     stroke={tk.major ? hudMajor : hudPrimary}
-                    strokeOpacity={tk.major ? (isLightTheme ? "0.74" : "0.62") : isLightTheme ? "0.38" : "0.26"}
-                    strokeWidth={tk.major ? "1.1" : "0.65"}
+                    strokeOpacity={tk.major ? "0.38" : "0.16"}
+                    strokeWidth={tk.major ? "0.8" : "0.5"}
                     strokeLinecap="round"
                   />
                 ))}
@@ -483,8 +503,8 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
                 cy="100"
                 r="84"
                 stroke={hudPrimary}
-                strokeOpacity={isLightTheme ? "0.48" : "0.34"}
-                strokeWidth={isCompact ? "1.8" : "1.15"}
+                strokeOpacity="0.24"
+                strokeWidth={isCompact ? "1.4" : "0.75"}
                 strokeDasharray="44 28 16 14 58 32"
                 strokeLinecap="round"
               />
@@ -493,8 +513,8 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
                 cy="100"
                 r="78"
                 stroke={hudMajor}
-                strokeOpacity={isLightTheme ? "0.3" : "0.2"}
-                strokeWidth="0.65"
+                strokeOpacity="0.14"
+                strokeWidth="0.5"
                 strokeDasharray="3 7"
               />
             </g>
@@ -506,8 +526,8 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
                 cy="100"
                 r="67"
                 stroke={hudMajor}
-                strokeOpacity={isLightTheme ? "0.38" : "0.26"}
-                strokeWidth="0.8"
+                strokeOpacity="0.18"
+                strokeWidth="0.6"
                 strokeDasharray="24 22 8 18 32 24"
                 strokeLinecap="round"
               />
@@ -522,7 +542,9 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
     width: `${clampedSize}px`,
     height: `${clampedSize}px`,
   };
-  const sharedClass = `jarvis-orb-wrap ${isClickable ? "is-interactive" : ""} ${className}`.trim();
+  const sharedClass = `jarvis-orb-wrap ${isLightTheme ? "is-light-lens" : ""} ${
+    isClickable ? "is-interactive" : ""
+  } ${className}`.trim();
 
   if (isClickable) {
     return (
