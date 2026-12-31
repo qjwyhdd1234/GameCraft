@@ -1,5 +1,5 @@
 /* ==========================================================================
-   EngineChoiceDialog — Liquid Glass Game Engine Picker + Fluid Motion
+   EngineChoiceDialog — Liquid Glass 3-Engine Picker + Web Target Sub-Drawer
    ========================================================================== */
 
 @keyframes gcEngineBackdropIn {
@@ -106,7 +106,7 @@
   position: fixed;
   margin: auto;
   padding: 0;
-  width: min(660px, calc(100vw - 32px));
+  width: min(688px, calc(100vw - 32px));
   max-height: calc(100vh - 36px);
   background: var(--glass-bg-strong, var(--bg-panel));
   backdrop-filter: blur(26px) saturate(200%);
@@ -161,16 +161,15 @@
 .gc-engine-ambient {
   position: absolute;
   inset: 0 0 auto 0;
-  height: 150px;
+  height: 155px;
   pointer-events: none;
-  background:
-    radial-gradient(68% 100% at 50% -18%, var(--engine-accent-glow) 0%, transparent 72%);
+  background: radial-gradient(68% 100% at 50% -18%, var(--engine-accent-glow) 0%, transparent 72%);
   opacity: 0.52;
   transition: opacity 320ms var(--ease-apple), background 360ms var(--ease-apple);
 }
 
 .gc-engine-dialog.has-selection .gc-engine-ambient {
-  opacity: 0.85;
+  opacity: 0.86;
 }
 
 :root[data-theme="light"] .gc-engine-ambient {
@@ -327,10 +326,10 @@
   border: 1px solid var(--border);
 }
 
-/* Grid & Cards */
+/* Primary 3-Engine Showcase Grid */
 .gc-engine-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -352,12 +351,28 @@
   border-radius: 15px;
   color: var(--ink);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  animation: gcEngineCardIn 320ms var(--ease-spring) calc(var(--stagger-i, 0) * 38ms + 45ms) both;
+  animation: gcEngineCardIn 320ms var(--ease-spring) calc(var(--stagger-i, 0) * 42ms + 45ms) both;
   transition:
     transform 220ms var(--ease-spring),
     background 180ms var(--ease-apple),
     border-color 200ms var(--ease-apple),
     box-shadow 220ms var(--ease-apple);
+}
+
+/* Vertical showcase card style for the 3 core engines */
+.gc-engine-dialog .gc-engine-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 14px 14px 15px;
+}
+
+.gc-engine-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
 }
 
 :root[data-theme="light"] .gc-engine-dialog .gc-engine-option {
@@ -368,12 +383,9 @@
     0 2px 6px rgba(15, 23, 42, 0.035);
 }
 
-.gc-engine-dialog .gc-engine-option.is-wide {
-  grid-column: 1 / -1;
-}
-
 /* Specular light sheen gliding across cards on hover */
-.gc-engine-dialog .gc-engine-option::after {
+.gc-engine-dialog .gc-engine-option::after,
+.gc-web-target-btn::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -388,7 +400,8 @@
   transition: transform 540ms var(--ease-apple);
 }
 
-:root[data-theme="light"] .gc-engine-dialog .gc-engine-option::after {
+:root[data-theme="light"] .gc-engine-dialog .gc-engine-option::after,
+:root[data-theme="light"] .gc-web-target-btn::after {
   background: linear-gradient(
     115deg,
     transparent 24%,
@@ -397,7 +410,8 @@
   );
 }
 
-.gc-engine-dialog .gc-engine-option:hover:not(:disabled)::after {
+.gc-engine-dialog .gc-engine-option:hover:not(:disabled)::after,
+.gc-web-target-btn:hover:not(:disabled)::after {
   transform: translateX(115%);
 }
 
@@ -423,8 +437,9 @@
     0 0 14px color-mix(in srgb, var(--card-accent-glow) 28%, transparent);
 }
 
-.gc-engine-dialog .gc-engine-option:active:not(:disabled) {
-  transform: translateY(0) scale(0.982);
+.gc-engine-dialog .gc-engine-option:active:not(:disabled),
+.gc-web-target-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
   transition-duration: 90ms;
 }
 
@@ -456,8 +471,8 @@
 /* Official Platform Icon Squircle Tile */
 .gc-engine-icon-wrap {
   position: relative;
-  width: 44px;
-  height: 44px;
+  width: 46px;
+  height: 46px;
   border-radius: 13px;
   flex-shrink: 0;
   display: inline-flex;
@@ -499,7 +514,8 @@
     0 6px 18px color-mix(in srgb, var(--card-accent-glow) 72%, rgba(0, 0, 0, 0.18));
 }
 
-.gc-engine-icon-wrap svg {
+.gc-engine-icon-wrap svg,
+.gc-web-target-icon svg {
   flex: none;
   filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.18));
 }
@@ -524,7 +540,8 @@
 .gc-engine-copy {
   min-width: 0;
   flex: 1;
-  display: block;
+  display: flex;
+  flex-direction: column;
 }
 
 .gc-engine-title-row {
@@ -534,13 +551,30 @@
   min-width: 0;
 }
 
+.gc-engine-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.gc-engine-subpips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-elevated) 80%, transparent);
+  border: 1px solid var(--border);
+}
+
 .gc-engine-option strong {
   display: block;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: 13.5px;
-  font-weight: 640;
+  font-size: 14px;
+  font-weight: 650;
   letter-spacing: -0.01em;
 }
 
@@ -549,7 +583,7 @@
   font-size: 10px;
   font-weight: 600;
   line-height: 1.4;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
   flex-shrink: 0;
   color: var(--card-accent);
@@ -568,8 +602,12 @@
   line-height: 1.48;
   font-size: 11.5px;
   color: var(--ink-3);
-  margin: 4px 0 0;
+  margin: 6px 0 0;
   transition: color 180ms var(--ease-apple);
+}
+
+.gc-engine-current small {
+  margin-top: 3px;
 }
 
 .gc-engine-option:hover small,
@@ -596,7 +634,13 @@
     transform 220ms var(--ease-spring);
 }
 
-.gc-engine-option:hover:not(:disabled) .gc-engine-check:not(.is-checked) {
+.gc-engine-check.sm {
+  width: 18px;
+  height: 18px;
+}
+
+.gc-engine-option:hover:not(:disabled) .gc-engine-check:not(.is-checked),
+.gc-web-target-btn:hover:not(:disabled) .gc-engine-check:not(.is-checked) {
   border-color: color-mix(in srgb, var(--card-accent) 55%, var(--border-strong));
 }
 
@@ -609,6 +653,188 @@
 .gc-engine-check.is-checked svg {
   color: #ffffff;
   animation: gcEngineCheckPop 260ms var(--ease-spring) both;
+}
+
+/* ==========================================================================
+   Second-Tier Web Publish Target Drawer (Smooth Accordion Expand/Collapse)
+   ========================================================================== */
+
+.gc-web-targets-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: 0;
+  pointer-events: none;
+  transform: translateY(-6px);
+  transition:
+    grid-template-rows 290ms var(--ease-apple),
+    opacity 220ms var(--ease-apple),
+    margin-top 260ms var(--ease-apple),
+    transform 280ms var(--ease-apple);
+}
+
+.gc-web-targets-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  margin-top: 12px;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.gc-web-targets-clip {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.gc-web-targets-panel {
+  padding: 12px 13px 13px;
+  border-radius: 15px;
+  background: color-mix(in srgb, var(--engine-accent-soft) 38%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--engine-accent) 26%, var(--border-strong));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    background 260ms var(--ease-apple),
+    border-color 260ms var(--ease-apple);
+}
+
+:root[data-theme="light"] .gc-web-targets-panel {
+  background: color-mix(in srgb, var(--engine-accent-soft) 24%, rgba(255, 255, 255, 0.92));
+  border-color: color-mix(in srgb, var(--engine-accent) 28%, rgba(15, 23, 42, 0.09));
+}
+
+.gc-web-targets-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.gc-web-targets-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 640;
+  color: var(--ink);
+}
+
+.gc-web-targets-title svg {
+  color: var(--engine-accent);
+  transition: color 240ms var(--ease-apple);
+}
+
+.gc-web-targets-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.gc-web-target-btn {
+  --card-accent: var(--accent);
+  --card-accent-soft: var(--accent-soft);
+  --card-accent-glow: rgba(99, 140, 255, 0.24);
+
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 10px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+  color: var(--ink);
+  text-align: left;
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+  transition:
+    opacity 240ms var(--ease-apple) calc(var(--target-i, 0) * 45ms + 55ms),
+    transform 240ms var(--ease-spring) calc(var(--target-i, 0) * 45ms + 55ms),
+    background 180ms var(--ease-apple),
+    border-color 180ms var(--ease-apple),
+    box-shadow 200ms var(--ease-apple);
+}
+
+.gc-web-targets-wrap.is-open .gc-web-target-btn {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+:root[data-theme="light"] .gc-web-target-btn {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.09);
+}
+
+.gc-web-target-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px);
+  border-color: color-mix(in srgb, var(--card-accent) 48%, var(--border-strong));
+  background: color-mix(in srgb, var(--card-accent-soft) 50%, var(--bg-hover));
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.18);
+  transition-delay: 0ms;
+}
+
+.gc-web-target-btn[aria-pressed="true"] {
+  border-color: var(--card-accent);
+  background: color-mix(in srgb, var(--card-accent-soft) 95%, var(--bg-surface));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--card-accent) 45%, transparent),
+    0 6px 18px color-mix(in srgb, var(--card-accent-glow) 52%, rgba(0, 0, 0, 0.18));
+  transition-delay: 0ms;
+}
+
+:root[data-theme="light"] .gc-web-target-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--card-accent-soft) 52%, #ffffff);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--card-accent) 42%, transparent),
+    0 6px 14px color-mix(in srgb, var(--card-accent-glow) 28%, rgba(15, 23, 42, 0.06));
+}
+
+.gc-web-target-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--card-accent) 12%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--card-accent) 22%, var(--border));
+  transition: transform 220ms var(--ease-spring);
+}
+
+.gc-web-target-btn:hover:not(:disabled) .gc-web-target-icon {
+  transform: scale(1.08) rotate(-2deg);
+}
+
+.gc-web-target-copy {
+  min-width: 0;
+  flex: 1;
+  display: block;
+}
+
+.gc-web-target-copy strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 630;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-web-target-copy small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gc-web-target-btn[aria-pressed="true"] .gc-web-target-copy small {
+  color: var(--ink-2);
 }
 
 /* Animated Project Name Input */
@@ -694,12 +920,20 @@
   outline-offset: 2px;
 }
 
-@media (max-width: 560px) {
-  .gc-engine-grid {
+@media (max-width: 600px) {
+  .gc-engine-grid,
+  .gc-web-targets-grid {
     grid-template-columns: 1fr;
   }
-  .gc-engine-dialog .gc-engine-option.is-wide {
-    grid-column: auto;
+  .gc-engine-dialog .gc-engine-card {
+    flex-direction: row;
+    align-items: center;
+  }
+  .gc-engine-card-top {
+    width: auto;
+  }
+  .gc-engine-card-top .gc-engine-check {
+    display: none;
   }
   .gc-engine-dialog form {
     padding: 16px;
@@ -714,10 +948,10 @@
     margin-top: 10px;
   }
   .gc-engine-dialog .gc-engine-option {
-    padding: 9px 12px;
+    padding: 10px 12px;
   }
   .gc-engine-grid {
-    gap: 7px;
+    gap: 8px;
   }
   .gc-engine-name-wrap,
   .gc-engine-hint,
@@ -750,6 +984,11 @@
   .gc-engine-dialog .gc-engine-option::after,
   .gc-engine-icon-wrap,
   .gc-engine-check,
+  .gc-web-targets-wrap,
+  .gc-web-targets-panel,
+  .gc-web-target-btn,
+  .gc-web-target-btn::after,
+  .gc-web-target-icon,
   .gc-engine-dialog input {
     transition-duration: 0.01ms !important;
     transform: none !important;

@@ -38,9 +38,13 @@ describe("Godot 4 first-class engine entry", () => {
 
     expect(screen.getByText("Roblox Studio")).toBeTruthy();
     expect(screen.getByText("Web 网页游戏")).toBeTruthy();
+    expect(screen.getByText("Godot 4")).toBeTruthy();
+
+    // Web publish targets (WeChat / Douyin MiniGame) live cleanly inside the Web second-tier drawer
+    fireEvent.click(screen.getByText("Web 网页游戏"));
+    expect(screen.getByText("浏览器 H5")).toBeTruthy();
     expect(screen.getByText("微信小游戏")).toBeTruthy();
     expect(screen.getByText("抖音小游戏")).toBeTruthy();
-    expect(screen.getByText("Godot 4")).toBeTruthy();
 
     fireEvent.click(screen.getByText("Godot 4"));
     fireEvent.change(screen.getByLabelText("工程名称"), {

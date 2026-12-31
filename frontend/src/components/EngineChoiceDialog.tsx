@@ -1,16 +1,58 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, FolderOpen, Sparkles, X } from "lucide-react";
+import { Check, FolderOpen, Layers, Sparkles, X } from "lucide-react";
 import type { GameEngine } from "../types";
 import { ENGINE_BRAND_META, EngineBrandIcon } from "./EngineBrandIcon";
 import "./EngineChoiceDialog.css";
 
-const engines = [
-  { kind: "roblox", title: "Roblox Studio", note: "连接 Studio 后查看与编辑场景" },
-  { kind: "web", title: "Web 网页游戏", note: "在工作台试玩，可导出离线包" },
-  { kind: "mini_wx", title: "微信小游戏", note: "本地预览，真机调试用微信开发者工具" },
-  { kind: "mini_tt", title: "抖音小游戏", note: "本地预览，真机调试用抖音开发者工具" },
-  { kind: "godot", title: "Godot 4", note: "创建 Godot 4 工程，支持本地场景与 GDScript 编辑" },
+const primaryEngines = [
+  {
+    kind: "roblox" as const,
+    title: "Roblox Studio",
+    note: "连接 Studio 实时搭建 3D 场景与 Luau 脚本",
+  },
+  {
+    kind: "web" as const,
+    title: "Web 网页游戏",
+    note: "Canvas / Phaser / Three.js，支持浏览器与小游戏",
+  },
+  {
+    kind: "godot" as const,
+    title: "Godot 4",
+    note: "创建本地 Godot 4 工程，支持场景与 GDScript 编辑",
+  },
 ] as const;
+
+const webTargets = [
+  {
+    kind: "web" as const,
+    title: "浏览器 H5",
+    shortNote: "工作台试玩 · 离线包",
+    detail: "默认模式，支持完整 Web 能力与离线包导出",
+  },
+  {
+    kind: "mini_wx" as const,
+    title: "微信小游戏",
+    shortNote: "无 DOM · 4MB 首包",
+    detail: "开局启用微信小游戏规范，真机用微信开发者工具",
+  },
+  {
+    kind: "mini_tt" as const,
+    title: "抖音小游戏",
+    shortNote: "无 DOM · 4MB 首包",
+    detail: "开局启用抖音小游戏规范，真机用抖音开发者工具",
+  },
+] as const;
+
+const allEngineLabels: Record<GameEngine, string> = {
+  roblox: "Roblox Studio",
+  web: "Web 网页游戏",
+  mini_wx: "微信小游戏",
+  mini_tt: "抖音小游戏",
+  godot: "Godot 4",
+};
+
+const isWebEngineKind = (k: GameEngine | "current" | null): k is "web" | "mini_wx" | "mini_tt" =>
+  k === "web" || k === "mini_wx" || k === "mini_tt";
 
 export interface EngineChoice {
   kind: GameEngine;
@@ -40,10 +82,11 @@ export function EngineChoiceDialog({
   const ref = useRef<HTMLDialogElement>(null);
   const [choice, setChoice] = useState<GameEngine | "current" | null>(null);
   const [name, setName] = useState("");
-  const current = engines.find((e) => e.kind === project.kind);
+  const currentKind = (Object.keys(allEngineLabels) as GameEngine[]).find((k) => k === project.kind) || null;
   const reuse = choice === "current";
-  const engine = reuse ? current : engines.find((e) => e.kind === choice);
-  const activeBrand = engine ? ENGINE_BRAND_META[engine.kind] : null;
+  const resolvedKind: GameEngine | null = reuse ? currentKind : choice;
+  const isWebFamily = !reuse && isWebEngineKind(choice);
+  const activeBrand = resolvedKind ? ENGINE_BRAND_META[resolvedKind] : null;
 
   useEffect(() => {
     const dialog = ref.current!;
@@ -54,8 +97,12 @@ export function EngineChoiceDialog({
 
   const hintText = carryPrompt
     ? "仅复制指令到新对话，检查后再发送。"
-    : engine?.kind === "roblox" && !reuse
+    : resolvedKind === "roblox" && !reuse
     ? "只创建本地工程。修改场景前，请确认 Studio 打开的是目标地图。"
+    : (resolvedKind === "mini_wx" || resolvedKind === "mini_tt") && !reuse
+    ? `基于 Web 引擎创建${allEngineLabels[resolvedKind]}工程，开局自动启用无 DOM 与 4MB 首包校验，真机调试请使用官方开发者工具。`
+    : resolvedKind === "web" && !reuse
+    ? "新工程使用独立文件夹，支持浏览器试玩与离线包导出；后续也可适配导出微信/抖音小游戏。"
     : "新工程使用独立文件夹，原工程和对话都会保留。";
 
   return (
@@ -86,7 +133,9 @@ export function EngineChoiceDialog({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (engine && !busy) onConfirm({ kind: engine.kind, reuse, name: reuse ? "" : name.trim() });
+          if (resolvedKind && !busy) {
+            onConfirm({ kind: resolvedKind, reuse, name: reuse ? "" : name.trim() });
+          }
         }}
       >
         <header className="gc-engine-header">
@@ -96,7 +145,7 @@ export function EngineChoiceDialog({
             </span>
             <div>
               <h2 id="engine-title">选择游戏引擎</h2>
-              <span className="gc-engine-subtitle">为新创作挑选运行平台，独立目录互不干扰</span>
+              <span className="gc-engine-subtitle">先选底层引擎，再按需指定发布目标平台</span>
             </div>
           </div>
           <button
@@ -110,7 +159,7 @@ export function EngineChoiceDialog({
           </button>
         </header>
 
-        {current && !carryPrompt && (
+        {currentKind && !carryPrompt && (
           <section className="gc-engine-section">
             <div className="gc-engine-section-head">
               <h3>继续当前工程</h3>
@@ -122,9 +171,9 @@ export function EngineChoiceDialog({
               style={
                 {
                   "--stagger-i": 0,
-                  "--card-accent": ENGINE_BRAND_META[current.kind].accent,
-                  "--card-accent-soft": ENGINE_BRAND_META[current.kind].accentSoft,
-                  "--card-accent-glow": ENGINE_BRAND_META[current.kind].accentGlow,
+                  "--card-accent": ENGINE_BRAND_META[currentKind].accent,
+                  "--card-accent-soft": ENGINE_BRAND_META[currentKind].accentSoft,
+                  "--card-accent-glow": ENGINE_BRAND_META[currentKind].accentGlow,
                 } as React.CSSProperties
               }
               disabled={busy}
@@ -132,7 +181,7 @@ export function EngineChoiceDialog({
               onClick={() => setChoice("current")}
             >
               <span className="gc-engine-icon-wrap" aria-hidden="true">
-                <EngineBrandIcon kind={current.kind} size={24} />
+                <EngineBrandIcon kind={currentKind} size={24} />
                 <span className="gc-engine-folder-pip">
                   <FolderOpen size={10} />
                 </span>
@@ -142,7 +191,7 @@ export function EngineChoiceDialog({
                   <strong>{project.name}</strong>
                   <em className="gc-engine-tag">当前工程</em>
                 </span>
-                <small>{current.title} · 共用工程文件，单独保留对话</small>
+                <small>{allEngineLabels[currentKind]} · 共用工程文件，单独保留对话</small>
               </span>
               <span className={`gc-engine-check ${reuse ? "is-checked" : ""}`} aria-hidden="true">
                 {reuse && <Check size={13} strokeWidth={2.75} />}
@@ -154,19 +203,19 @@ export function EngineChoiceDialog({
         <section className="gc-engine-section">
           <div className="gc-engine-section-head">
             <h3>新建独立工程</h3>
-            <span className="gc-engine-pill">{engines.length} 大平台</span>
+            <span className="gc-engine-pill">3 大引擎</span>
           </div>
-          <div className="gc-engine-grid">
-            {engines.map(({ kind, title, note }, idx) => {
-              const selected = choice === kind;
-              const brand = ENGINE_BRAND_META[kind];
-              const isFullRow = engines.length % 2 === 1 && idx === engines.length - 1;
+          <div className="gc-engine-grid is-three">
+            {primaryEngines.map(({ kind, title, note }, idx) => {
+              const selected = kind === "web" ? isWebFamily : choice === kind;
+              const brand = kind === "web" && isWebFamily && resolvedKind ? ENGINE_BRAND_META[resolvedKind] : ENGINE_BRAND_META[kind];
+              const cardTag = kind === "web" ? "H5 · 小游戏" : brand.tag;
               return (
                 <button
                   key={kind}
                   type="button"
                   disabled={busy}
-                  className={`gc-engine-option ${isFullRow ? "is-wide" : ""}`}
+                  className="gc-engine-option gc-engine-card"
                   style={
                     {
                       "--stagger-i": idx + 1,
@@ -178,26 +227,91 @@ export function EngineChoiceDialog({
                   aria-pressed={selected}
                   onClick={() => setChoice(kind)}
                 >
-                  <span className="gc-engine-icon-wrap" aria-hidden="true">
-                    <EngineBrandIcon kind={kind} size={26} />
+                  <span className="gc-engine-card-top">
+                    <span className="gc-engine-icon-wrap" aria-hidden="true">
+                      <EngineBrandIcon kind={kind} size={27} />
+                    </span>
+                    <span className={`gc-engine-check ${selected ? "is-checked" : ""}`} aria-hidden="true">
+                      {selected && <Check size={13} strokeWidth={2.75} />}
+                    </span>
                   </span>
                   <span className="gc-engine-copy">
                     <span className="gc-engine-title-row">
                       <strong>{title}</strong>
-                      <em className="gc-engine-tag">{brand.tag}</em>
+                    </span>
+                    <span className="gc-engine-meta-row">
+                      <em className="gc-engine-tag">{cardTag}</em>
+                      {kind === "web" && (
+                        <span className="gc-engine-subpips" aria-hidden="true">
+                          <EngineBrandIcon kind="mini_wx" size={14} />
+                          <EngineBrandIcon kind="mini_tt" size={14} />
+                        </span>
+                      )}
                     </span>
                     <small>{note}</small>
-                  </span>
-                  <span className={`gc-engine-check ${selected ? "is-checked" : ""}`} aria-hidden="true">
-                    {selected && <Check size={13} strokeWidth={2.75} />}
                   </span>
                 </button>
               );
             })}
           </div>
+
+          {/* Second-tier Web Publish Target Drawer (smoothly expands when Web engine is selected) */}
+          <div
+            className={`gc-web-targets-wrap ${isWebFamily ? "is-open" : ""}`}
+            aria-hidden={!isWebFamily}
+          >
+            <div className="gc-web-targets-clip">
+              <div className="gc-web-targets-panel" role="group" aria-label="Web 发布目标平台">
+                <div className="gc-web-targets-head">
+                  <span className="gc-web-targets-title">
+                    <Layers size={13} />
+                    <span>发布目标平台</span>
+                  </span>
+                  <span className="gc-engine-pill">决定开局代码规范，导出时也可切换</span>
+                </div>
+                <div className="gc-web-targets-grid">
+                  {webTargets.map(({ kind, title, shortNote, detail }, idx) => {
+                    const targetSelected = choice === kind;
+                    const tBrand = ENGINE_BRAND_META[kind];
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        disabled={busy || !isWebFamily}
+                        tabIndex={isWebFamily ? 0 : -1}
+                        title={detail}
+                        className="gc-web-target-btn"
+                        style={
+                          {
+                            "--target-i": idx,
+                            "--card-accent": tBrand.accent,
+                            "--card-accent-soft": tBrand.accentSoft,
+                            "--card-accent-glow": tBrand.accentGlow,
+                          } as React.CSSProperties
+                        }
+                        aria-pressed={targetSelected}
+                        onClick={() => setChoice(kind)}
+                      >
+                        <span className="gc-web-target-icon" aria-hidden="true">
+                          <EngineBrandIcon kind={kind} size={22} />
+                        </span>
+                        <span className="gc-web-target-copy">
+                          <strong>{title}</strong>
+                          <small>{shortNote}</small>
+                        </span>
+                        <span className={`gc-engine-check sm ${targetSelected ? "is-checked" : ""}`} aria-hidden="true">
+                          {targetSelected && <Check size={11} strokeWidth={2.9} />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
-        {engine && !reuse && (
+        {resolvedKind && !reuse && (
           <div className="gc-engine-name-wrap">
             <input
               aria-label="工程名称"
@@ -220,7 +334,7 @@ export function EngineChoiceDialog({
           <button type="button" className="btn" disabled={busy} onClick={onClose}>
             取消
           </button>
-          <button type="submit" className="btn btn-primary gc-engine-submit" disabled={busy || !engine}>
+          <button type="submit" className="btn btn-primary gc-engine-submit" disabled={busy || !resolvedKind}>
             {busy ? "正在创建…" : reuse ? "新建对话" : "创建并开始对话"}
           </button>
         </footer>
