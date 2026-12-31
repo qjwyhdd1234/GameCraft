@@ -20,6 +20,7 @@ export default defineConfig({
         manualChunks(id) {
           // Keep the unminified transforms below esbuild's 1 MiB temp-file
           // threshold: Windows can deny removal of the transport file.
+          if (id.includes("/components/lumen/")) return "lumen-hologram";
           if (id.includes("/three/build/three.core.js")) return "three-core";
           if (id.includes("node_modules/three")) return "three-vendor";
           if (id.includes("node_modules/lucide-react")) return "lucide-vendor";
