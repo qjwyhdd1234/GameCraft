@@ -171,10 +171,60 @@ function expandInstances(array: Float32Array, count: number): Float32Array {
   return padded;
 }
 
-function lerpRgb(cur: Rgb01, target: Rgb01, k: number): void {
-  cur[0] += (target[0] - cur[0]) * k;
-  cur[1] += (target[1] - cur[1]) * k;
-  cur[2] += (target[2] - cur[2]) * k;
+function rgbToHsv(c: Rgb01): [number, number, number] {
+  const r = c[0], g = c[1], b = c[2];
+  const mx = Math.max(r, g, b);
+  const mn = Math.min(r, g, b);
+  const d = mx - mn;
+  let h = 0;
+  if (d > 1e-5) {
+    if (mx === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+    else if (mx === g) h = ((b - r) / d + 2) / 6;
+    else h = ((r - g) / d + 4) / 6;
+  }
+  const s = mx > 1e-5 ? d / mx : 0;
+  return [h, s, mx];
+}
+
+function hsvToRgb(h: number, s: number, v: number): Rgb01 {
+  const i = Math.floor(h * 6);
+  const f = h * 6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+  switch (((i % 6) + 6) % 6) {
+    case 0: return [v, t, p];
+    case 1: return [q, v, p];
+    case 2: return [p, v, t];
+    case 3: return [p, q, v];
+    case 4: return [t, p, v];
+    default: return [v, p, q];
+  }
+}
+
+// Perceptual shortest-arc HSV interpolation so same-form color shifts stay vivid and silky
+function lerpVividRgb(cur: Rgb01, target: Rgb01, k: number): void {
+  const [h1, s1, v1] = rgbToHsv(cur);
+  const [h2, s2, v2] = rgbToHsv(target);
+  if (v1 < 1e-4 || v2 < 1e-4) {
+    cur[0] += (target[0] - cur[0]) * k;
+    cur[1] += (target[1] - cur[1]) * k;
+    cur[2] += (target[2] - cur[2]) * k;
+    return;
+  }
+  let dh = h2 - h1;
+  if (dh > 0.5) dh -= 1;
+  if (dh < -0.5) dh += 1;
+  if (Math.abs(dh) >= 0.34) {
+    cur[0] += (target[0] - cur[0]) * k;
+    cur[1] += (target[1] - cur[1]) * k;
+    cur[2] += (target[2] - cur[2]) * k;
+    return;
+  }
+  const next = hsvToRgb(((h1 + dh * k) % 1 + 1) % 1, s1 + (s2 - s1) * k, v1 + (v2 - v1) * k);
+  cur[0] = next[0];
+  cur[1] = next[1];
+  cur[2] = next[2];
 }
 
 function computeCameraBlock(
@@ -295,7 +345,10 @@ export class LumenEngine {
   private parallaxX = 0;
   private parallaxY = 0;
   private tapAge = 3;
+  private tapAmpScale = 1;
   private impulse: [number, number, number, number] = [0, 0, 8, 0];
+  private synapticCooldown = 2.4;
+  private alertBeatPhase = 0;
 
   // Smooth interpolated RGB palettes
   private curLow: Rgb01;
@@ -454,9 +507,10 @@ export class LumenEngine {
     this.parallaxY = clamp(ny, -1, 1) * 0.5;
   }
 
-  tap(x = 0, y = 0): void {
+  tap(x = 0, y = 0, ampScale = 1): void {
     this.tapAge = 0;
-    this.impulse = [x, y, 0, 1];
+    this.tapAmpScale = clamp(ampScale, 0.15, 1.35);
+    this.impulse = [x, y, 0, this.tapAmpScale];
   }
 
   setState(stateKey: string): void {
@@ -550,6 +604,10 @@ export class LumenEngine {
     this.targetHigh = [...next.colorHigh];
     this.targetHot = [...next.colorHot];
     this.prepare(this.currentModel, this.incomingModel);
+    // Subtle optical phase ripple stitches form + color transition organically
+    if (!next.pulseOnEnter) {
+      this.tap(0, 0, 0.42);
+    }
   }
 
   private prepare(A: LumenModel, B: LumenModel | null): void {
@@ -592,15 +650,36 @@ export class LumenEngine {
 
   private step(dt: number): void {
     const p = this.activeProfile;
-    const fast = 1 - Math.exp(-dt * 9.5);
-    const slow = 1 - Math.exp(-dt * 5.4);
+    const fast = 1 - Math.exp(-dt * 8.5);
+    // Smooth inertial spin-up & coast-down (especially noticeable entering/leaving turbofan running)
+    const speedRate = p.speed > this.speed ? 4.4 : 2.6;
+    const speedBlend = 1 - Math.exp(-dt * speedRate);
+    const slow = 1 - Math.exp(-dt * 4.2);
 
-    this.speed = mix(this.speed, p.speed, slow);
+    this.speed = mix(this.speed, p.speed, speedBlend);
     this.separate = mix(this.separate, p.separate, slow);
     this.twist = mix(this.twist, p.twist, slow);
     this.wave = mix(this.wave, p.wave, slow);
-    this.light = mix(this.light, p.light, fast);
-    this.voiceSmooth = mix(this.voiceSmooth, this.voiceTarget, 1 - Math.exp(-dt * 12));
+
+    // Living micro-dynamics:
+    // - attention: double-beat heartbeat ("lub-dub") light emphasis
+    // - thinking / editing / verifying: periodic gentle synaptic core wave so the AI feels alive
+    let dynamicLight = p.light;
+    if (p.formId === "alert") {
+      this.alertBeatPhase = (this.alertBeatPhase + dt * 1.15) % 1;
+      const b1 = Math.exp(-Math.pow((this.alertBeatPhase - 0.14) * 16, 2));
+      const b2 = Math.exp(-Math.pow((this.alertBeatPhase - 0.31) * 18, 2)) * 0.72;
+      dynamicLight = p.light * (0.9 + 0.32 * (b1 + b2));
+    } else if (p.formId === "galaxy" || p.formId === "lattice" || p.formId === "reticle") {
+      this.synapticCooldown -= dt;
+      if (this.synapticCooldown <= 0 && !this.incomingModel && this.tapAge > 1.8) {
+        this.tap(0, 0, 0.34);
+        this.synapticCooldown = p.formId === "galaxy" ? 2.6 : 3.2;
+      }
+    }
+
+    this.light = mix(this.light, dynamicLight, fast);
+    this.voiceSmooth = mix(this.voiceSmooth, this.voiceTarget, 1 - Math.exp(-dt * 11));
     this.yaw = mix(this.yaw, this.goalYaw, fast);
     this.pitch = mix(this.pitch, this.goalPitch, fast);
 
@@ -615,19 +694,19 @@ export class LumenEngine {
     if (this.tapAge < 2.2) {
       this.tapAge += dt;
       const t = this.tapAge;
-      this.impulse[2] = t * 1.92;
-      this.impulse[3] = Math.exp(-1.75 * t) * Math.min(1, t * 16);
+      this.impulse[2] = t * 1.85;
+      this.impulse[3] = Math.exp(-1.75 * t) * Math.min(1, t * 14) * this.tapAmpScale;
     } else {
       this.impulse[3] = 0;
     }
 
     if (!this.incomingModel) {
-      lerpRgb(this.curLow, this.targetLow, slow);
-      lerpRgb(this.curHigh, this.targetHigh, slow);
-      lerpRgb(this.curHot, this.targetHot, slow);
+      lerpVividRgb(this.curLow, this.targetLow, slow);
+      lerpVividRgb(this.curHigh, this.targetHigh, slow);
+      lerpVividRgb(this.curHot, this.targetHot, slow);
     } else {
-      const dur = this.pendingProfile ? Math.min(0.28, this.morphDuration * 0.5) : this.morphDuration;
-      this.morphProgress += dt / Math.max(0.18, dur);
+      const dur = this.pendingProfile ? Math.min(0.32, this.morphDuration * 0.55) : this.morphDuration;
+      this.morphProgress += dt / Math.max(0.22, dur);
       if (this.morphProgress >= 1) {
         this.currentModel = this.incomingModel;
         this.incomingModel = null;

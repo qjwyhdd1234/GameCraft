@@ -126,6 +126,62 @@ function rotPoint(v: Vec3, ax: number, ay: number, az: number): Vec3 {
   return [x * cz - y * sz, x * sz + y * cz, z];
 }
 
+function quinticEase(x: number): number {
+  const c = Math.max(0, Math.min(1, x));
+  return c * c * c * (c * (c * 6 - 15) + 10);
+}
+
+function rgb255ToHsv(c: [number, number, number]): [number, number, number] {
+  const r = c[0] / 255, g = c[1] / 255, b = c[2] / 255;
+  const mx = Math.max(r, g, b);
+  const mn = Math.min(r, g, b);
+  const d = mx - mn;
+  let h = 0;
+  if (d > 1e-5) {
+    if (mx === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+    else if (mx === g) h = ((b - r) / d + 2) / 6;
+    else h = ((r - g) / d + 4) / 6;
+  }
+  return [h, mx > 1e-5 ? d / mx : 0, mx];
+}
+
+function hsvToRgb255(h: number, s: number, v: number): [number, number, number] {
+  const i = Math.floor(h * 6);
+  const f = h * 6 - i;
+  const p = v * (1 - s);
+  const q = v * (1 - f * s);
+  const t = v * (1 - (1 - f) * s);
+  let r = v, g = p, b = q;
+  switch (((i % 6) + 6) % 6) {
+    case 0: r = v; g = t; b = p; break;
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = t; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = t; g = p; b = v; break;
+    default: r = v; g = p; b = q; break;
+  }
+  return [r * 255, g * 255, b * 255];
+}
+
+// Perceptual shortest-arc HSV blend so 20px amber <-> cyan <-> emerald never muddies to gray
+function lerpVivid255(cur: [number, number, number], target: [number, number, number], k: number): void {
+  const [h1, s1, v1] = rgb255ToHsv(cur);
+  const [h2, s2, v2] = rgb255ToHsv(target);
+  let dh = h2 - h1;
+  if (dh > 0.5) dh -= 1;
+  if (dh < -0.5) dh += 1;
+  if (Math.abs(dh) >= 0.34) {
+    cur[0] += (target[0] - cur[0]) * k;
+    cur[1] += (target[1] - cur[1]) * k;
+    cur[2] += (target[2] - cur[2]) * k;
+    return;
+  }
+  const next = hsvToRgb255(((h1 + dh * k) % 1 + 1) % 1, s1 + (s2 - s1) * k, v1 + (v2 - v1) * k);
+  cur[0] = next[0];
+  cur[1] = next[1];
+  cur[2] = next[2];
+}
+
 function rgba(rgb: [number, number, number], a: number, darkenLight = false): string {
   const k = darkenLight ? 0.78 : 1;
   return `rgba(${Math.round(rgb[0] * k)},${Math.round(rgb[1] * k)},${Math.round(rgb[2] * k)},${Math.max(
@@ -184,9 +240,16 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
     const curPrimary: [number, number, number] = [...initProf.primaryRgb];
     const curAccent: [number, number, number] = [...initProf.accentRgb];
     let curCore = MINI_MOTION[initProf.formId].coreRadius;
+    let curRotX = MINI_MOTION[initProf.formId].rotX;
+    let curRotY = MINI_MOTION[initProf.formId].rotY;
+    let curRotZ = MINI_MOTION[initProf.formId].rotZ;
+    let curRingSpeed = MINI_MOTION[initProf.formId].ringSpeed;
     let smoothEnergy = energyRef.current;
     let doneBloomStart = -1;
     let prevState = stateRef.current;
+    let prevForm: LumenFormId = initProf.formId;
+    let activeForm: LumenFormId = initProf.formId;
+    let formBlend = 1;
     let transitionFlash = 0;
 
     const drawWireframe = (
@@ -242,30 +305,41 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
         typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "light";
 
       const targetState = stateRef.current;
+      const lumenProf = getLumenProfile(targetState);
       if (targetState !== prevState) {
         transitionFlash = 1;
         if (targetState === "done") doneBloomStart = elapsed;
+        if (lumenProf.formId !== activeForm) {
+          prevForm = activeForm;
+          activeForm = lumenProf.formId;
+          formBlend = reducedMotion ? 1 : 0;
+        }
         prevState = targetState;
       }
+      if (formBlend < 1) {
+        formBlend = Math.min(1, formBlend + dt / 0.46);
+      }
       if (transitionFlash > 0) {
-        transitionFlash = Math.max(0, transitionFlash - dt * 2.8);
+        transitionFlash = Math.max(0, transitionFlash - dt * 2.1);
       }
 
-      const lumenProf = getLumenProfile(targetState);
       const motion = MINI_MOTION[lumenProf.formId] || MINI_MOTION.core;
-      const k = Math.min(1, dt * 6.8);
-      for (let i = 0; i < 3; i++) {
-        curPrimary[i] += (lumenProf.primaryRgb[i] - curPrimary[i]) * k;
-        curAccent[i] += (lumenProf.accentRgb[i] - curAccent[i]) * k;
-      }
-      curCore += (motion.coreRadius - curCore) * k;
+      const colorK = 1 - Math.exp(-dt * 5.2);
+      const motionK = 1 - Math.exp(-dt * 4.5);
+      lerpVivid255(curPrimary, lumenProf.primaryRgb, colorK);
+      lerpVivid255(curAccent, lumenProf.accentRgb, colorK);
+      curCore += (motion.coreRadius - curCore) * motionK;
+      curRotX += (motion.rotX - curRotX) * motionK;
+      curRotY += (motion.rotY - curRotY) * motionK;
+      curRotZ += (motion.rotZ - curRotZ) * motionK;
+      curRingSpeed += (motion.ringSpeed - curRingSpeed) * motionK;
       smoothEnergy += (energyRef.current - smoothEnergy) * Math.min(1, dt * 10);
 
       const speedBoost = 1 + smoothEnergy * 1.1;
       if (!reducedMotion) {
-        angleX += motion.rotX * speedBoost * dt;
-        angleY += motion.rotY * speedBoost * dt;
-        angleZ += motion.rotZ * speedBoost * dt;
+        angleX += curRotX * speedBoost * dt;
+        angleY += curRotY * speedBoost * dt;
+        angleZ += curRotZ * speedBoost * dt;
       }
 
       ctx!.clearRect(0, 0, size, size);
@@ -293,195 +367,201 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
       ctx!.arc(cx, cy, size * 0.52, 0, Math.PI * 2);
       ctx!.fill();
 
-      // 2. Lumen-synchronized silhouette morphology
-      const form = lumenProf.formId;
-      if (form === "core" || form === "ignition") {
-        // 环流光核: classic J.A.R.V.I.S. amber concentric copper-gold orbital belts
-        for (let ringIdx = 0; ringIdx < 3; ringIdx++) {
-          ctx!.save();
-          ctx!.translate(cx, cy);
-          ctx!.rotate(angleY * (ringIdx === 0 ? 0.65 : ringIdx === 1 ? -0.92 : 0.42) + (ringIdx * Math.PI) / 3);
-          const ry = r * (0.4 + ringIdx * 0.22);
-          ctx!.strokeStyle = rgba(
-            ringIdx === 2 && connectedRef.current ? [72, 224, 178] : curPrimary,
-            ringIdx === 0 ? 0.85 : 0.58,
-            isLight
-          );
-          ctx!.lineWidth = Math.max(0.9, size * 0.048);
+      // 2. Dual-form cross-morphing silhouette renderer (zero 1-frame hard cuts!)
+      const drawFormLayer = (form: LumenFormId, layerAlpha: number, layerScale: number, twistRad: number) => {
+        if (layerAlpha <= 0.01) return;
+        ctx!.save();
+        ctx!.globalAlpha *= layerAlpha;
+        ctx!.translate(cx, cy);
+        if (twistRad !== 0) ctx!.rotate(twistRad);
+        if (layerScale !== 1) ctx!.scale(layerScale, layerScale);
+        ctx!.translate(-cx, -cy);
+
+        if (form === "core" || form === "ignition") {
+          for (let ringIdx = 0; ringIdx < 3; ringIdx++) {
+            ctx!.save();
+            ctx!.translate(cx, cy);
+            ctx!.rotate(angleY * (ringIdx === 0 ? 0.65 : ringIdx === 1 ? -0.92 : 0.42) + (ringIdx * Math.PI) / 3);
+            const ry = r * (0.4 + ringIdx * 0.22);
+            ctx!.strokeStyle = rgba(
+              ringIdx === 2 && connectedRef.current ? [72, 224, 178] : curPrimary,
+              ringIdx === 0 ? 0.85 : 0.58,
+              isLight
+            );
+            ctx!.lineWidth = Math.max(0.9, size * 0.048);
+            ctx!.beginPath();
+            ctx!.ellipse(0, 0, r * (0.95 - ringIdx * 0.08), ry, 0, 0, Math.PI * 2);
+            ctx!.stroke();
+            ctx!.restore();
+          }
+        } else if (form === "galaxy") {
+          for (let arm = 0; arm < 4; arm++) {
+            const baseA = angleY * 1.15 + (arm * Math.PI) / 2;
+            ctx!.strokeStyle = rgba(arm % 2 === 0 ? curPrimary : curAccent, 0.88, isLight);
+            ctx!.lineWidth = Math.max(0.85, size * 0.044);
+            ctx!.beginPath();
+            for (let step = 0; step <= 10; step++) {
+              const u = step / 10;
+              const rr = r * (0.18 + u * 0.84);
+              const theta = baseA + u * 1.85;
+              const px = cx + Math.cos(theta) * rr;
+              const py = cy + Math.sin(theta) * rr * 0.78;
+              if (step === 0) ctx!.moveTo(px, py);
+              else ctx!.lineTo(px, py);
+            }
+            ctx!.stroke();
+          }
+        } else if (form === "antenna") {
+          const sweep = elapsed * curRingSpeed;
+          ctx!.strokeStyle = rgba(curPrimary, 0.56, isLight);
+          ctx!.lineWidth = Math.max(0.8, size * 0.044);
           ctx!.beginPath();
-          ctx!.ellipse(0, 0, r * (0.95 - ringIdx * 0.08), ry, 0, 0, Math.PI * 2);
+          ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
           ctx!.stroke();
-          ctx!.restore();
-        }
-      } else if (form === "galaxy") {
-        // 引力星旋: 4-arm luminous logarithmic spiral galaxy vortex
-        for (let arm = 0; arm < 4; arm++) {
-          const baseA = angleY * 1.15 + (arm * Math.PI) / 2;
-          ctx!.strokeStyle = rgba(arm % 2 === 0 ? curPrimary : curAccent, 0.88, isLight);
+          ctx!.strokeStyle = rgba(curAccent, 0.62, isLight);
+          ctx!.beginPath();
+          ctx!.arc(cx, cy, r * 0.58, sweep, sweep + Math.PI * 1.3);
+          ctx!.stroke();
+          ctx!.fillStyle = rgba(curPrimary, 0.34, isLight);
+          ctx!.beginPath();
+          ctx!.moveTo(cx, cy);
+          ctx!.arc(cx, cy, r * 0.94, sweep, sweep + 0.85);
+          ctx!.closePath();
+          ctx!.fill();
+        } else if (form === "lattice") {
+          const blend = 0.5 + 0.5 * Math.sin(elapsed * 2.4);
+          drawWireframe(SHAPE_CUBE, cx, cy, r * (0.96 - blend * 0.1), angleX, angleY, angleZ, curPrimary, Math.max(0.9, size * 0.048), 0.95, isLight);
+          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * (0.55 + blend * 0.2), -angleY * 0.9, angleX, -angleZ, curAccent, Math.max(0.75, size * 0.038), 0.72, isLight);
+        } else if (form === "terrain") {
+          ctx!.strokeStyle = rgba(curPrimary, 0.86, isLight);
           ctx!.lineWidth = Math.max(0.85, size * 0.044);
           ctx!.beginPath();
-          for (let step = 0; step <= 10; step++) {
-            const u = step / 10;
-            const rr = r * (0.18 + u * 0.84);
-            const theta = baseA + u * 1.85;
-            const px = cx + Math.cos(theta) * rr;
-            const py = cy + Math.sin(theta) * rr * 0.78;
-            if (step === 0) ctx!.moveTo(px, py);
-            else ctx!.lineTo(px, py);
-          }
+          ctx!.moveTo(cx, cy - r * 0.1);
+          ctx!.lineTo(cx + r * 0.94, cy + r * 0.38);
+          ctx!.lineTo(cx, cy + r * 0.86);
+          ctx!.lineTo(cx - r * 0.94, cy + r * 0.38);
+          ctx!.closePath();
           ctx!.stroke();
-        }
-      } else if (form === "antenna") {
-        // 深空天线: ice-cyan parabolic radar dish sweep
-        const sweep = elapsed * motion.ringSpeed;
-        ctx!.strokeStyle = rgba(curPrimary, 0.56, isLight);
-        ctx!.lineWidth = Math.max(0.8, size * 0.044);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
-        ctx!.stroke();
-        ctx!.strokeStyle = rgba(curAccent, 0.62, isLight);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, r * 0.58, sweep, sweep + Math.PI * 1.3);
-        ctx!.stroke();
-        ctx!.fillStyle = rgba(curPrimary, 0.34, isLight);
-        ctx!.beginPath();
-        ctx!.moveTo(cx, cy);
-        ctx!.arc(cx, cy, r * 0.94, sweep, sweep + 0.85);
-        ctx!.closePath();
-        ctx!.fill();
-      } else if (form === "lattice") {
-        // 分形晶格: nested counter-rotating golden cube lattice
-        const blend = 0.5 + 0.5 * Math.sin(elapsed * 2.4);
-        drawWireframe(SHAPE_CUBE, cx, cy, r * (0.96 - blend * 0.1), angleX, angleY, angleZ, curPrimary, Math.max(0.9, size * 0.048), 0.95, isLight);
-        drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * (0.55 + blend * 0.2), -angleY * 0.9, angleX, -angleZ, curAccent, Math.max(0.75, size * 0.038), 0.72, isLight);
-      } else if (form === "terrain") {
-        // 山海测绘: isometric diamond grid base + rising blueprint contour peaks
-        ctx!.strokeStyle = rgba(curPrimary, 0.86, isLight);
-        ctx!.lineWidth = Math.max(0.85, size * 0.044);
-        ctx!.beginPath();
-        ctx!.moveTo(cx, cy - r * 0.1);
-        ctx!.lineTo(cx + r * 0.94, cy + r * 0.38);
-        ctx!.lineTo(cx, cy + r * 0.86);
-        ctx!.lineTo(cx - r * 0.94, cy + r * 0.38);
-        ctx!.closePath();
-        ctx!.stroke();
-        // Topographic elevation peaks pulsing with build energy
-        const lift = 0.78 + 0.18 * Math.sin(elapsed * 3.1);
-        ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
-        ctx!.beginPath();
-        ctx!.moveTo(cx - r * 0.72, cy + r * 0.32);
-        ctx!.lineTo(cx - r * 0.18, cy - r * 0.68 * lift);
-        ctx!.lineTo(cx + r * 0.18, cy + r * 0.05);
-        ctx!.lineTo(cx + r * 0.44, cy - r * 0.42 * lift);
-        ctx!.lineTo(cx + r * 0.72, cy + r * 0.32);
-        ctx!.stroke();
-      } else if (form === "reticle") {
-        // 精密准星: emerald hexagon optical reticle + sweeping horizontal laser scan bar
-        const sides = 6;
-        ctx!.strokeStyle = rgba(curPrimary, 0.92, isLight);
-        ctx!.lineWidth = Math.max(0.95, size * 0.05);
-        ctx!.beginPath();
-        for (let i = 0; i <= sides; i++) {
-          const a = (i * Math.PI * 2) / sides + angleY * 0.42;
-          const px = cx + Math.cos(a) * r * 0.95;
-          const py = cy + Math.sin(a) * r * 0.95;
-          if (i === 0) ctx!.moveTo(px, py);
-          else ctx!.lineTo(px, py);
-        }
-        ctx!.stroke();
-        // Vertical laser verification sweep
-        const scanY = cy + Math.sin(elapsed * 2.6) * r * 0.62;
-        ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
-        ctx!.lineWidth = Math.max(0.85, size * 0.044);
-        ctx!.beginPath();
-        ctx!.moveTo(cx - r * 0.68, scanY);
-        ctx!.lineTo(cx + r * 0.68, scanY);
-        ctx!.stroke();
-      } else if (form === "turbine") {
-        // 涡扇引擎: high-speed multi-blade turbofan rotor inside outer casing
-        ctx!.strokeStyle = rgba(curPrimary, 0.85, isLight);
-        ctx!.lineWidth = Math.max(0.9, size * 0.048);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
-        ctx!.stroke();
-        const blades = 6;
-        ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
-        ctx!.lineWidth = Math.max(0.85, size * 0.046);
-        for (let b = 0; b < blades; b++) {
-          const a = angleZ * 1.45 + (b * Math.PI * 2) / blades;
+          const lift = 0.78 + 0.18 * Math.sin(elapsed * 3.1);
+          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
           ctx!.beginPath();
-          ctx!.moveTo(cx + Math.cos(a) * r * 0.24, cy + Math.sin(a) * r * 0.24);
-          ctx!.quadraticCurveTo(
-            cx + Math.cos(a + 0.42) * r * 0.62,
-            cy + Math.sin(a + 0.42) * r * 0.62,
-            cx + Math.cos(a + 0.16) * r * 0.9,
-            cy + Math.sin(a + 0.16) * r * 0.9
-          );
+          ctx!.moveTo(cx - r * 0.72, cy + r * 0.32);
+          ctx!.lineTo(cx - r * 0.18, cy - r * 0.68 * lift);
+          ctx!.lineTo(cx + r * 0.18, cy + r * 0.05);
+          ctx!.lineTo(cx + r * 0.44, cy - r * 0.42 * lift);
+          ctx!.lineTo(cx + r * 0.72, cy + r * 0.32);
           ctx!.stroke();
-        }
-      } else if (form === "flux") {
-        // 磁力涡环 / 声纹辐射: directional acoustic waves (listening inward vs speaking outward)
-        const inward = lumenProf.voiceDir < 0;
-        const pts = 24;
-        const amp = 0.09 + smoothEnergy * 0.24;
-        for (let layer = 0; layer < 2; layer++) {
-          const phaseDir = inward ? -1 : 1;
-          ctx!.strokeStyle = rgba(layer === 0 ? curPrimary : curAccent, layer === 0 ? 0.92 : 0.68, isLight);
-          ctx!.lineWidth = Math.max(0.88, size * (layer === 0 ? 0.048 : 0.038));
+        } else if (form === "reticle") {
+          const sides = 6;
+          ctx!.strokeStyle = rgba(curPrimary, 0.92, isLight);
+          ctx!.lineWidth = Math.max(0.95, size * 0.05);
           ctx!.beginPath();
-          for (let i = 0; i <= pts; i++) {
-            const theta = (i / pts) * Math.PI * 2;
-            const harmonic =
-              Math.sin(theta * (layer === 0 ? 4 : 6) + phaseDir * elapsed * (layer === 0 ? 6.8 : -5.4)) * amp +
-              Math.cos(theta * 3 - phaseDir * elapsed * 4.2) * (amp * 0.45);
-            const rr = r * (layer === 0 ? 0.88 : 0.62) * (1 + harmonic);
-            const px = cx + Math.cos(theta) * rr;
-            const py = cy + Math.sin(theta) * rr;
+          for (let i = 0; i <= sides; i++) {
+            const a = (i * Math.PI * 2) / sides + angleY * 0.42;
+            const px = cx + Math.cos(a) * r * 0.95;
+            const py = cy + Math.sin(a) * r * 0.95;
             if (i === 0) ctx!.moveTo(px, py);
             else ctx!.lineTo(px, py);
           }
-          ctx!.closePath();
           ctx!.stroke();
-        }
-      } else if (form === "reconnect") {
-        // 断链寻址: 3 cleanly severed arcs rotating & pulsing to re-establish lock
-        const spin = elapsed * motion.ringSpeed;
-        ctx!.lineWidth = Math.max(1.0, size * 0.052);
-        ctx!.lineCap = "round";
-        for (let seg = 0; seg < 3; seg++) {
-          const start = spin + (seg * Math.PI * 2) / 3;
-          ctx!.strokeStyle = rgba(seg === 0 ? curAccent : curPrimary, 0.88, isLight);
+          const scanY = cy + Math.sin(elapsed * 2.6) * r * 0.62;
+          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
+          ctx!.lineWidth = Math.max(0.85, size * 0.044);
           ctx!.beginPath();
-          ctx!.arc(cx, cy, r * 0.93, start, start + Math.PI * 0.42);
+          ctx!.moveTo(cx - r * 0.68, scanY);
+          ctx!.lineTo(cx + r * 0.68, scanY);
           ctx!.stroke();
+        } else if (form === "turbine") {
+          ctx!.strokeStyle = rgba(curPrimary, 0.85, isLight);
+          ctx!.lineWidth = Math.max(0.9, size * 0.048);
+          ctx!.beginPath();
+          ctx!.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
+          ctx!.stroke();
+          const blades = 6;
+          ctx!.strokeStyle = rgba(curAccent, 0.92, isLight);
+          ctx!.lineWidth = Math.max(0.85, size * 0.046);
+          for (let b = 0; b < blades; b++) {
+            const a = angleZ * 1.45 + (b * Math.PI * 2) / blades;
+            ctx!.beginPath();
+            ctx!.moveTo(cx + Math.cos(a) * r * 0.24, cy + Math.sin(a) * r * 0.24);
+            ctx!.quadraticCurveTo(
+              cx + Math.cos(a + 0.42) * r * 0.62,
+              cy + Math.sin(a + 0.42) * r * 0.62,
+              cx + Math.cos(a + 0.16) * r * 0.9,
+              cy + Math.sin(a + 0.16) * r * 0.9
+            );
+            ctx!.stroke();
+          }
+        } else if (form === "flux") {
+          const inward = lumenProf.voiceDir < 0;
+          const pts = 24;
+          const amp = 0.09 + smoothEnergy * 0.24;
+          for (let layer = 0; layer < 2; layer++) {
+            const phaseDir = inward ? -1 : 1;
+            ctx!.strokeStyle = rgba(layer === 0 ? curPrimary : curAccent, layer === 0 ? 0.92 : 0.68, isLight);
+            ctx!.lineWidth = Math.max(0.88, size * (layer === 0 ? 0.048 : 0.038));
+            ctx!.beginPath();
+            for (let i = 0; i <= pts; i++) {
+              const theta = (i / pts) * Math.PI * 2;
+              const harmonic =
+                Math.sin(theta * (layer === 0 ? 4 : 6) + phaseDir * elapsed * (layer === 0 ? 6.8 : -5.4)) * amp +
+                Math.cos(theta * 3 - phaseDir * elapsed * 4.2) * (amp * 0.45);
+              const rr = r * (layer === 0 ? 0.88 : 0.62) * (1 + harmonic);
+              const px = cx + Math.cos(theta) * rr;
+              const py = cy + Math.sin(theta) * rr;
+              if (i === 0) ctx!.moveTo(px, py);
+              else ctx!.lineTo(px, py);
+            }
+            ctx!.closePath();
+            ctx!.stroke();
+          }
+        } else if (form === "reconnect") {
+          const spin = elapsed * curRingSpeed;
+          ctx!.lineWidth = Math.max(1.0, size * 0.052);
+          ctx!.lineCap = "round";
+          for (let seg = 0; seg < 3; seg++) {
+            const start = spin + (seg * Math.PI * 2) / 3;
+            ctx!.strokeStyle = rgba(seg === 0 ? curAccent : curPrimary, 0.88, isLight);
+            ctx!.beginPath();
+            ctx!.arc(cx, cy, r * 0.93, start, start + Math.PI * 0.42);
+            ctx!.stroke();
+          }
+        } else if (form === "alert") {
+          drawWireframe(SHAPE_TETRAHEDRON, cx, cy, r * 0.98, angleX, angleY, angleZ, curPrimary, Math.max(0.95, size * 0.052), 0.96, isLight);
+          const pulsePhase = (elapsed * 1.5) % 1;
+          const pulseR = r * (0.62 + pulsePhase * 0.46);
+          ctx!.strokeStyle = rgba(curAccent, (1 - pulsePhase) * 0.82, isLight);
+          ctx!.lineWidth = Math.max(0.8, size * 0.042);
+          ctx!.beginPath();
+          ctx!.arc(cx, cy, pulseR, 0, Math.PI * 2);
+          ctx!.stroke();
+        } else if (form === "bloom") {
+          const age = doneBloomStart >= 0 ? Math.min(1, (elapsed - doneBloomStart) / 1.2) : 0.4;
+          const ringR = r * (0.52 + age * 0.56);
+          ctx!.strokeStyle = rgba(curPrimary, (1 - age * 0.6) * 0.95, isLight);
+          ctx!.lineWidth = Math.max(0.92, size * 0.05);
+          ctx!.beginPath();
+          ctx!.arc(cx, cy, ringR, 0, Math.PI * 2);
+          ctx!.stroke();
+          drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * 0.78, angleX, angleY, angleZ, curAccent, Math.max(0.85, size * 0.044), 0.88, isLight);
         }
-      } else if (form === "alert") {
-        // 警戒棱镜: sharp crimson-orange tetrahedron prism + urgent expanding hazard ring
-        drawWireframe(SHAPE_TETRAHEDRON, cx, cy, r * 0.98, angleX, angleY, angleZ, curPrimary, Math.max(0.95, size * 0.052), 0.96, isLight);
-        const pulsePhase = (elapsed * 1.5) % 1;
-        const pulseR = r * (0.62 + pulsePhase * 0.46);
-        ctx!.strokeStyle = rgba(curAccent, (1 - pulsePhase) * 0.82, isLight);
-        ctx!.lineWidth = Math.max(0.8, size * 0.042);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, pulseR, 0, Math.PI * 2);
-        ctx!.stroke();
-      } else if (form === "bloom") {
-        // 完成收束: radiant emerald-gold expanding halo + octahedron lock
-        const age = doneBloomStart >= 0 ? Math.min(1, (elapsed - doneBloomStart) / 1.2) : 0.4;
-        const ringR = r * (0.52 + age * 0.56);
-        ctx!.strokeStyle = rgba(curPrimary, (1 - age * 0.6) * 0.95, isLight);
-        ctx!.lineWidth = Math.max(0.92, size * 0.05);
-        ctx!.beginPath();
-        ctx!.arc(cx, cy, ringR, 0, Math.PI * 2);
-        ctx!.stroke();
-        drawWireframe(SHAPE_OCTAHEDRON, cx, cy, r * 0.78, angleX, angleY, angleZ, curAccent, Math.max(0.85, size * 0.044), 0.88, isLight);
+
+        ctx!.restore();
+      };
+
+      if (formBlend < 1 && prevForm !== activeForm) {
+        const q = quinticEase(formBlend);
+        drawFormLayer(prevForm, 1 - q, 1 - 0.34 * q, q * 0.55);
+        drawFormLayer(activeForm, q, 0.66 + 0.34 * q, -(1 - q) * 0.55);
+      } else {
+        drawFormLayer(activeForm, 1, 1, 0);
       }
 
       // Brief crisp transition shockwave ring on state change
       if (transitionFlash > 0.02) {
         const ringR = r * (0.35 + (1 - transitionFlash) * 0.8);
-        ctx!.strokeStyle = rgba(curAccent, transitionFlash * 0.75, isLight);
-        ctx!.lineWidth = Math.max(0.8, size * 0.042);
+        ctx!.strokeStyle = rgba(curAccent, transitionFlash * 0.62, isLight);
+        ctx!.lineWidth = Math.max(0.8, size * 0.04);
         ctx!.beginPath();
         ctx!.arc(cx, cy, ringR, 0, Math.PI * 2);
         ctx!.stroke();
@@ -489,7 +569,7 @@ export const JarvisMiniMorphOrb: React.FC<JarvisMiniMorphOrbProps> = ({
 
       // 3. Orbiting micro-sparks
       for (let s = 0; s < motion.sparkCount; s++) {
-        const theta = elapsed * motion.ringSpeed * (s % 2 === 0 ? 1.15 : -0.85) + (s * Math.PI * 2) / motion.sparkCount;
+        const theta = elapsed * curRingSpeed * (s % 2 === 0 ? 1.15 : -0.85) + (s * Math.PI * 2) / motion.sparkCount;
         const tilt = (s % 3) * 0.65;
         const sx = cx + Math.cos(theta) * r * (0.9 + (s % 2) * 0.14);
         const sy = cy + Math.sin(theta) * r * (0.55 + Math.cos(tilt) * 0.4);

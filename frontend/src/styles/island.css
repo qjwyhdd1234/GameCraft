@@ -145,19 +145,31 @@
 
 /* Expanded Dynamic Island live WebGL2 Lumen Core banner (mounted only when open) */
 .di-lumen-card {
+  --lumen-rgb: 255, 176, 54;
+  --lumen-accent-rgb: 255, 224, 148;
   display: flex;
   align-items: center;
   gap: 11px;
   padding: 6px 12px 6px 8px;
   border-radius: 16px;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.025) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  background:
+    radial-gradient(circle at 38px 50%, rgba(var(--lumen-rgb), 0.16) 0%, transparent 56%),
+    linear-gradient(155deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.025) 100%);
+  border: 1px solid rgba(var(--lumen-rgb), 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 0 24px rgba(var(--lumen-rgb), 0.08);
+  transition:
+    background 560ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 520ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 560ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 :root[data-theme="light"] .di-lumen-card {
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.56) 0%, rgba(242, 247, 255, 0.34) 100%);
-  border-color: rgba(255, 255, 255, 0.88);
-  box-shadow: inset 0 1px 0 #ffffff, 0 0 0 0.75px rgba(15, 23, 42, 0.08), 0 4px 12px rgba(15, 23, 42, 0.04);
+  background:
+    radial-gradient(circle at 38px 50%, rgba(var(--lumen-rgb), 0.13) 0%, transparent 58%),
+    linear-gradient(155deg, rgba(255, 255, 255, 0.62) 0%, rgba(242, 247, 255, 0.38) 100%);
+  border-color: rgba(var(--lumen-rgb), 0.32);
+  box-shadow: inset 0 1px 0 #ffffff, 0 0 0 0.75px rgba(15, 23, 42, 0.07), 0 4px 12px rgba(var(--lumen-rgb), 0.08);
 }
 .di-lumen-orb-wrap {
   width: 58px;
@@ -185,30 +197,33 @@
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.11em;
-  color: rgba(251, 191, 36, 0.9);
+  color: rgba(var(--lumen-accent-rgb), 0.92);
   white-space: nowrap;
+  transition: color 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 :root[data-theme="light"] .di-lumen-eyebrow {
-  color: #b45309;
+  color: rgb(var(--lumen-rgb));
+  filter: brightness(0.72) saturate(1.18);
 }
 .di-lumen-form {
   font-size: 11px;
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: rgba(248, 250, 252, 0.92);
+  background: rgba(var(--lumen-rgb), 0.14);
+  border: 1px solid rgba(var(--lumen-rgb), 0.28);
+  color: rgba(248, 250, 252, 0.94);
   white-space: nowrap;
+  transition: background 480ms ease, border-color 480ms ease, color 480ms ease;
 }
 :root[data-theme="light"] .di-lumen-form {
-  background: rgba(15, 23, 42, 0.06);
-  border-color: rgba(15, 23, 42, 0.1);
+  background: rgba(var(--lumen-rgb), 0.14);
+  border-color: rgba(var(--lumen-rgb), 0.32);
   color: #0f172a;
 }
 .di-lumen-sub {
   font-size: 11.5px;
-  color: rgba(226, 232, 240, 0.72);
+  color: rgba(226, 232, 240, 0.74);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -222,6 +237,7 @@
   border-radius: 999px;
   flex-shrink: 0;
   background: rgba(148, 163, 184, 0.55);
+  transition: background 420ms ease, box-shadow 420ms ease;
 }
 .di-lumen-dot.is-ok {
   background: #34d399;

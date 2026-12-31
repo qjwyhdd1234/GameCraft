@@ -75,7 +75,7 @@ describe("Lumen holographic engine & forms", () => {
       expect(prof.primaryRgb).toHaveLength(3);
       expect(prof.accentRgb).toHaveLength(3);
       expect(prof.morphSec).toBeGreaterThan(0.2);
-      expect(prof.morphSec).toBeLessThanOrEqual(0.8);
+      expect(prof.morphSec).toBeLessThanOrEqual(0.9);
       expect(key.length).toBeGreaterThan(0);
     }
   });

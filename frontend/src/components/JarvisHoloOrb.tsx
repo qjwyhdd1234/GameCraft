@@ -80,7 +80,11 @@ const HOLO_CSS = `
   height: 108%;
   pointer-events: none;
   z-index: 3;
-  transition: opacity 280ms ease;
+  transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.jarvis-orb-svg circle,
+.jarvis-orb-svg line {
+  transition: stroke 560ms cubic-bezier(0.22, 1, 0.36, 1), stroke-opacity 460ms ease;
 }
 .jarvis-orb-svg-lock {
   transform-origin: 100px 100px;
@@ -88,11 +92,15 @@ const HOLO_CSS = `
 }
 .jarvis-orb-ring-cw {
   transform-origin: 100px 100px;
-  animation: jarvisCinemaRingCW var(--j-dur, 24s) linear infinite;
+  animation: jarvisCinemaRingCW 26s linear infinite;
 }
 .jarvis-orb-ring-ccw {
   transform-origin: 100px 100px;
-  animation: jarvisCinemaRingCCW var(--j-dur, 18s) linear infinite;
+  animation: jarvisCinemaRingCCW 18s linear infinite;
+}
+.jarvis-orb-ring-inner {
+  transform-origin: 100px 100px;
+  animation: jarvisCinemaRingCW 13s linear infinite;
 }
 .jarvis-orb-projector-base {
   position: absolute;
@@ -105,11 +113,13 @@ const HOLO_CSS = `
   filter: blur(6px);
   pointer-events: none;
   z-index: 1;
+  transition: background 560ms ease, opacity 460ms ease;
   animation: jarvisCinemaBaseBreath 3.6s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .jarvis-orb-ring-cw,
   .jarvis-orb-ring-ccw,
+  .jarvis-orb-ring-inner,
   .jarvis-orb-projector-base,
   .jarvis-orb-svg-lock {
     animation: none !important;
@@ -278,6 +288,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
   const label = ariaLabel || (morphState ? `J.A.R.V.I.S. ${prof.labelZh} · ${prof.subtitleZh}` : DEFAULT_ARIA_LABELS[mode]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const engineRef = useRef<LumenEngine | null>(null);
   const stateKeyRef = useRef<string>(effectiveKey);
   const energyRef = useRef<number>(energy);
@@ -360,6 +371,25 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
     engineRef.current?.setLightTheme(isLightTheme);
   }, [isLightTheme]);
 
+  // Smoothly adjust outer HUD ring playback speed via Web Animations API (zero angle teleport!)
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg || typeof svg.querySelectorAll !== "function") return;
+    const rate = Math.max(0.55, Math.min(2.6, 26 / Math.max(6, prof.ringOuterDur)));
+    const rings = svg.querySelectorAll<SVGGElement>(".jarvis-orb-ring-cw, .jarvis-orb-ring-ccw, .jarvis-orb-ring-inner");
+    rings.forEach((el) => {
+      if (typeof el.getAnimations === "function") {
+        try {
+          el.getAnimations().forEach((anim) => {
+            if (typeof anim.updatePlaybackRate === "function") {
+              anim.updatePlaybackRate(rate);
+            }
+          });
+        } catch {}
+      }
+    });
+  }, [prof.ringOuterDur]);
+
   const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
@@ -410,6 +440,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
       {/* Razor-sharp outer Stark HUD optical reticle overlay synced to active state palette */}
       {showHudRings && (
         <svg
+          ref={svgRef}
           className="jarvis-orb-svg"
           viewBox="0 0 200 200"
           fill="none"
@@ -418,10 +449,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
         >
           <g className="jarvis-orb-svg-lock">
             {/* Outer precision telemetry ring */}
-            <g
-              className="jarvis-orb-ring-cw"
-              style={{ "--j-dur": `${prof.ringOuterDur}s` } as React.CSSProperties}
-            >
+            <g className="jarvis-orb-ring-cw">
               <circle
                 cx="100"
                 cy="100"
@@ -449,10 +477,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
             </g>
 
             {/* Mid counter-rotating Stark caliper arc ring */}
-            <g
-              className="jarvis-orb-ring-ccw"
-              style={{ "--j-dur": `${prof.ringMidDur}s` } as React.CSSProperties}
-            >
+            <g className="jarvis-orb-ring-ccw">
               <circle
                 cx="100"
                 cy="100"
@@ -475,10 +500,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
             </g>
 
             {/* Inner optical framing hairline */}
-            <g
-              className="jarvis-orb-ring-cw"
-              style={{ "--j-dur": `${prof.ringInnerDur}s` } as React.CSSProperties}
-            >
+            <g className="jarvis-orb-ring-inner">
               <circle
                 cx="100"
                 cy="100"

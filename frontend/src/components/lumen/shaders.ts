@@ -38,6 +38,53 @@ float hash2(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
+float quintic(float x) {
+  float c = sat(x);
+  return c * c * c * (c * (c * 6. - 15.) + 10.);
+}
+
+vec3 rgb2hsv(vec3 c) {
+  vec4 K = vec4(0., -1. / 3., 2. / 3., -1.);
+  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  float e = 1e-4;
+  return vec3(abs(q.z + (q.w - q.y) / (6. * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1., 2. / 3., 1. / 3., 3.);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6. - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0., 1.), c.y);
+}
+
+// Perceptual vivid color blend:
+// - Neighboring hues (|dh| < 0.34, e.g. Cyan<->Emerald, Emerald<->Amber, Amber<->Coral):
+//   follow shortest HSV arc so colors stay jewel-bright without dipping into gray.
+// - Complementary hues (|dh| >= 0.34, e.g. Amber<->Ice-Blue):
+//   use energy-preserving optical cross-fade so warm gold never detours through pink/magenta.
+vec3 mixVivid(vec3 a, vec3 b, float t) {
+  float k = quintic(t);
+  float lumA = max(a.r, max(a.g, a.b));
+  float lumB = max(b.r, max(b.g, b.b));
+  if (lumA < .001 || lumB < .001) return mix(a, b, k);
+  vec3 ha = rgb2hsv(a);
+  vec3 hb = rgb2hsv(b);
+  float dh = fract(hb.x - ha.x + .5) - .5;
+  if (abs(dh) >= .34) {
+    vec3 lin = mix(a, b, k);
+    float targetLum = mix(lumA, lumB, k);
+    float curLum = max(lin.r, max(lin.g, lin.b));
+    return curLum > .001 ? lin * mix(1., targetLum / curLum, .55) : lin;
+  }
+  float h = fract(ha.x + dh * k);
+  float s = mix(ha.y, hb.y, k);
+  float mid = 4. * k * (1. - k);
+  s = clamp(s + mid * .06 * min(ha.y, hb.y), 0., 1.);
+  float v = mix(ha.z, hb.z, k) * (1. + mid * .03);
+  return hsv2rgb(vec3(h, s, v));
+}
+
 vec3 inkPalette(vec3 lowC, vec3 highC, vec3 hotC, float tone) {
   float t = sat(tone);
   vec3 base = mix(lowC, highC, t);
@@ -113,11 +160,11 @@ vec3 bridge(float id, float u, float kind, float t) {
   float b = floor(5. * v) / 5. * 6.283185;
   vec3 p;
   if (kind > 3.5) {
-    // Compact toroidal vortex: stays within orb silhouette during rapid state changes
-    float theta = a + 1.8 * (v - .5) + 4.2 * t;
-    float phi = (w - .5) * 3.14159 + 2.4 * t;
-    float r = .44 + .26 * cos(phi) + .08 * s;
-    p = vec3(cos(theta) * r, .34 * sin(phi) + .06 * (v - .5), sin(theta) * r);
+    // Airy hollow orbital vortex: keeps strokes evenly spread with zero center blowout
+    float theta = a + 1.6 * (v - .5) + 3.6 * t;
+    float phi = (w - .5) * 3.14159 + 2.1 * t;
+    float r = .68 + .22 * cos(phi) + .08 * s;
+    p = vec3(cos(theta) * r, .54 * sin(phi) + .10 * (v - .5), sin(theta) * r);
   } else if (kind < .5) {
     float phi = 3. * a - 7. * t + b;
     float r = .72 + .22 * cos(phi) + .055 * w;
@@ -160,30 +207,35 @@ void main() {
 
   if (morph > 0.) {
     float tag = hash(id * .79);
-    float delay = .065 * tag + .105 * sat(.5 + center.y * .49);
-    f = smoothstep(0., 1., sat((morph - delay) / .83));
+    // Spherical wave sweep delay: morph ripples smoothly across latitude + radial shell
+    float lat = sat(.5 + center.y * .46);
+    float rad = sat(length(center) * .62);
+    float delay = .055 * tag + .085 * lat + .05 * rad;
+    f = quintic(sat((morph - delay) / .81));
     float w = 4. * f * (1. - f);
     mat4 tm = mb[int(styleB.x)];
     vec3 c = (tm * vec4(pointB.xyz + splitB.xyz * separation, 1.)).xyz;
     vec3 e = (tm * vec4(endB.xyz + splitB.xyz * separation, 1.)).xyz;
     vec3 tc = (c + e) * .5;
-    float focusScale = shapeFx.w > 3.5 ? .58 : 1.;
-    float focus = smoothstep(.0, .362, f) * (1. - smoothstep(.638, 1., f)) * focusScale;
+    float focusScale = shapeFx.w > 3.5 ? .36 : .78;
+    float focus = quintic(sat(f / .38)) * (1. - quintic(sat((f - .62) / .38))) * focusScale;
     float origin = .5 + atan(center.y, center.x + .000001) / 6.2831853;
     float dest = .5 + atan(tc.y, tc.x + .000001) / 6.2831853;
-    float travel = smoothstep(.27, .73, morph);
+    float travel = quintic(sat((morph - .22) / .56));
     float track = origin + travel * (fract(dest - origin + .5) - .5) + .014 * (tag - .5);
     if (shapeFx.w > .5 && shapeFx.w < 1.5) {
       track = mix(clamp(.5 + center.x * .48, .01, .99), clamp(.5 + tc.x * .48, .01, .99), travel) * .77 + .23 * tag;
     }
     vec3 path = bridge(id, track, shapeFx.w, morph);
     center = mix(mix(center, tc, travel), path, focus);
-    direction = mix(direction, (e - c) * .5, f) * sq(1. - focus);
+    direction = mix(direction, (e - c) * .5, f) * sq(1. - focus * .88);
     direction += w * (tc - center) * .009 * (1. - focus);
-    float tintMix = mix(f, smoothstep(.24, .76, f + (hash(id * .61) - .5) * .48), w);
-    rgb = mix(rgb, tintWith(endB, styleB, tc.z, uColorLowB, uColorHighB, uColorHotB, look.y), tintMix);
-    rgb *= 1. + w * .62;
-    d = mix(mix(d, pointB.w, f), .72 + 1.2 * hash(id * 2.817), w);
+    // Crisp per-filament ignition wave: outgoing & incoming energy streams physically interweave
+    float tintMix = quintic(sat((f - .16 + (hash(id * .61) - .5) * .52) / .54));
+    vec3 rgbB = tintWith(endB, styleB, tc.z, uColorLowB, uColorHighB, uColorHotB, look.y);
+    rgb = mixVivid(rgb, rgbB, tintMix);
+    rgb *= 1. + w * .18;
+    d = mix(mix(d, pointB.w, f), .78 + .92 * hash(id * 2.817), w * .72);
   }
 
   // Boot ignition gather: spiral particles collapse cleanly into the locked holographic core
@@ -360,9 +412,9 @@ uniform int bloomLevels;
 
 void main() {
   vec2 q = (uv * frame.xy - vec2(.5 * frame.x, frame.w)) / viewFx.z;
-  float morph = smoothstep(.11, .90, look.z);
+  float morph = quintic(sat((look.z - .08) / .84));
   float t = timeFx.x;
-  vec3 lamp = mix(uColorHigh, uColorHighB, morph);
+  vec3 lamp = mixVivid(uColorHigh, uColorHighB, morph);
 
   vec3 raw = texture(original, uv).rgb / hdr;
   vec3 b1 = texture(halfRes, uv).rgb;
@@ -408,8 +460,8 @@ void main() {
   if (lightTheme > .5) {
     // Crisp high-contrast jewel strokes on light frosted glass with clean zero-haze transparency
     float alpha = smoothstep(.07, .74, lumMax);
-    vec3 jewelLow = mix(uColorLow, uColorLowB, morph) * .64;
-    vec3 jewelHigh = mix(uColorHigh, uColorHighB, morph) * .88;
+    vec3 jewelLow = mixVivid(uColorLow, uColorLowB, morph) * .64;
+    vec3 jewelHigh = mixVivid(uColorHigh, uColorHighB, morph) * .88;
     vec3 inkCol = mix(jewelLow, jewelHigh, smoothstep(.18, .85, lumMax));
     inkCol = mix(inkCol, lit, smoothstep(.78, 1.0, lumMax) * .42);
     vec3 premul = min(inkCol * alpha, vec3(alpha));

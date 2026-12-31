@@ -866,8 +866,12 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
                 <div className="di-stage">
                   {open && (() => {
                     const lumenMeta = getLumenProfile(jarvisMorphState);
+                    const lumenStyle = {
+                      "--lumen-rgb": lumenMeta.primaryRgb.join(", "),
+                      "--lumen-accent-rgb": lumenMeta.accentRgb.join(", "),
+                    } as React.CSSProperties;
                     return (
-                      <div className="di-lumen-card" data-morph-state={jarvisMorphState}>
+                      <div className="di-lumen-card" data-morph-state={jarvisMorphState} style={lumenStyle}>
                         <div className="di-lumen-orb-wrap">
                           <JarvisHoloOrb
                             morphState={jarvisMorphState}
