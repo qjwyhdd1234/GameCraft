@@ -1209,11 +1209,25 @@ export const ChatPane: React.FC<Props> = ({
   }, []);
 
   const scrollRafRef = useRef<number | null>(null);
+  const initialSnapTimersRef = useRef<{ raf: number | null; timers: number[] }>({ raf: null, timers: [] });
+  const clearInitialSnapTimers = React.useCallback(() => {
+    const bag = initialSnapTimersRef.current;
+    if (bag.raf !== null) {
+      window.cancelAnimationFrame(bag.raf);
+      bag.raf = null;
+    }
+    while (bag.timers.length) {
+      const id = bag.timers.pop();
+      if (id !== undefined) window.clearTimeout(id);
+    }
+  }, []);
+
   const scrollFeedToBottom = React.useCallback((force = false) => {
     const el = feedRef.current;
     if (!el) return;
     if (!force && hasActiveFeedSelection()) return;
     el.scrollTop = el.scrollHeight;
+    prevScrollTopRef.current = el.scrollTop;
     setShowScrollBottom(false);
   }, [hasActiveFeedSelection]);
 
@@ -1232,9 +1246,10 @@ export const ChatPane: React.FC<Props> = ({
 
   useEffect(() => () => {
     if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+    clearInitialSnapTimers();
     if (flipCleanupTimerRef.current !== null) window.clearTimeout(flipCleanupTimerRef.current);
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-  }, []);
+  }, [clearInitialSnapTimers]);
 
   // Track idle column center X so expanding/collapsing right pane does a silky 60fps GPU FLIP glide!
   useEffect(() => {
@@ -1263,6 +1278,7 @@ export const ChatPane: React.FC<Props> = ({
 
     if (stickToBottomRef.current && !hasActiveFeedSelection()) {
       feed.scrollTop = feed.scrollHeight;
+      prevScrollTopRef.current = feed.scrollTop;
     }
 
     if (prevCenter === null) return;
@@ -1293,9 +1309,10 @@ export const ChatPane: React.FC<Props> = ({
     }, 240);
   }, [rightCollapsed]);
 
-  // Keep latest message anchored cleanly during manual divider drag (rAF-throttled, zero layout thrash)
+  // Keep latest message anchored cleanly during divider drag AND async inner content expansion (images/markdown/cards)
   useEffect(() => {
     const el = feedRef.current;
+    const inner = feedInnerRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
@@ -1304,15 +1321,18 @@ export const ChatPane: React.FC<Props> = ({
         rafId = null;
         if (stickToBottomRef.current && !hasActiveFeedSelection() && feedRef.current) {
           feedRef.current.scrollTop = feedRef.current.scrollHeight;
+          prevScrollTopRef.current = feedRef.current.scrollTop;
+          setShowScrollBottom(false);
         }
       });
     });
     ro.observe(el);
+    if (inner) ro.observe(inner);
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, []);
+  }, [hasActiveFeedSelection]);
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
@@ -1380,8 +1400,10 @@ export const ChatPane: React.FC<Props> = ({
     const sid = activeSession?.id || "";
     if (prevSessionIdRef.current !== sid) {
       prevSessionIdRef.current = sid;
+      clearInitialSnapTimers();
       stickToBottomRef.current = true;
       lastSnappedSessionRef.current = "";
+      prevScrollTopRef.current = 0;
       setAsideByCardId({});
       submittingCardRef.current = false;
       setSubmittingCardOptId(null);
@@ -1546,24 +1568,29 @@ export const ChatPane: React.FC<Props> = ({
     if (isInitialLoadForSession) {
       lastSnappedSessionRef.current = sid;
       stickToBottomRef.current = true;
+      prevScrollTopRef.current = 0;
+      clearInitialSnapTimers();
       scrollFeedToBottom(true);
-      const raf = window.requestAnimationFrame(() => {
-        if (stickToBottomRef.current) scrollFeedToBottom();
+      const bag = initialSnapTimersRef.current;
+      bag.raf = window.requestAnimationFrame(() => {
+        bag.raf = null;
+        if (stickToBottomRef.current && !hasActiveFeedSelection()) scrollFeedToBottom();
       });
-      const t = window.setTimeout(() => {
-        if (stickToBottomRef.current) scrollFeedToBottom();
-      }, 90);
-      return () => {
-        window.cancelAnimationFrame(raf);
-        window.clearTimeout(t);
-      };
+      for (const delay of [90, 260]) {
+        const tid = window.setTimeout(() => {
+          bag.timers = bag.timers.filter((x) => x !== tid);
+          if (stickToBottomRef.current && !hasActiveFeedSelection()) scrollFeedToBottom();
+        }, delay);
+        bag.timers.push(tid);
+      }
+      return;
     }
     if (stickToBottomRef.current && !hasActiveFeedSelection()) {
       scheduleScrollBottom();
     }
   }, [activeSession?.id, messages, activity, liveTools.length, liveText.length,
       effectiveModelState?.modelCommentary, effectiveModelState?.answerDraft, effectiveModelState?.streamedText.length,
-      hasActiveFeedSelection, scheduleScrollBottom, scrollFeedToBottom]);
+      clearInitialSnapTimers, hasActiveFeedSelection, scheduleScrollBottom, scrollFeedToBottom]);
 
   useEffect(() => {
     if (sending) {

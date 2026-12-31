@@ -326,4 +326,100 @@ describe("ChatPane text selection and copy protection", () => {
       delete (window as any).pywebview;
     }
   });
+
+  it("tracks inner feed content expansion via ResizeObserver and keeps latest output anchored on session open/switch", () => {
+    const observed: Element[] = [];
+    const roCallbacks: ResizeObserverCallback[] = [];
+    const origRO = (globalThis as any).ResizeObserver;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        roCallbacks.push(cb);
+      }
+      observe(target: Element) {
+        observed.push(target);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    (globalThis as any).ResizeObserver = FakeResizeObserver;
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    try {
+      const view = render(buildPane({ sending: false }));
+      const feed = view.container.querySelector(".chat-feed") as HTMLDivElement;
+      const inner = view.container.querySelector(".chat-feed-inner") as HTMLDivElement;
+      expect(observed).toContain(feed);
+      expect(observed).toContain(inner);
+
+      let scrollTopValue = 0;
+      let scrollHeightValue = 2400;
+      Object.defineProperty(feed, "scrollTop", {
+        configurable: true,
+        get: () => scrollTopValue,
+        set: (v: number) => {
+          scrollTopValue = v;
+        },
+      });
+      Object.defineProperty(feed, "scrollHeight", {
+        configurable: true,
+        get: () => scrollHeightValue,
+      });
+      Object.defineProperty(feed, "clientHeight", {
+        configurable: true,
+        get: () => 500,
+      });
+
+      // Async image/card expansion grows .chat-feed-inner height well after initial render
+      scrollHeightValue = 6800;
+      roCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      while (rafCallbacks.length) rafCallbacks.shift()?.(performance.now());
+      expect(scrollTopValue).toBe(6800);
+
+      // Switching from a tall session to another session must not lose bottom lock even if scrollTop resets to 0
+      scrollTopValue = 0;
+      scrollHeightValue = 3200;
+      view.rerender(
+        buildPane({
+          sending: false,
+          activeSession: {
+            id: "sess_next",
+            project_id: "proj_sel",
+            title: "Next Session",
+            provider: "openai",
+            created_at: "2026-12-31T00:00:00Z",
+            updated_at: "2026-12-31T00:00:00Z",
+          },
+          messages: [
+            {
+              id: "m_next",
+              role: "assistant",
+              session_id: "sess_next",
+              content: "新会话最新回复",
+              created_at: "2026-12-31T00:00:01Z",
+              tool_events: [],
+              pick_ids: [],
+            },
+          ],
+        })
+      );
+      while (rafCallbacks.length) rafCallbacks.shift()?.(performance.now());
+      expect(scrollTopValue).toBe(3200);
+
+      // User scrolling up immediately unlocks auto-follow so inner resize no longer forces scroll down
+      fireEvent.wheel(feed, { deltaY: -120 });
+      scrollTopValue = 1200;
+      scrollHeightValue = 4500;
+      roCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      while (rafCallbacks.length) rafCallbacks.shift()?.(performance.now());
+      expect(scrollTopValue).toBe(1200);
+    } finally {
+      (globalThis as any).ResizeObserver = origRO;
+    }
+  });
 });

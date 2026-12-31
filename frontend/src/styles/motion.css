@@ -473,11 +473,9 @@ a:focus {
   }
 }
 
-/* Long-session chat scroll virtualization */
-.msg-block {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
+/* Keep true layout height on chat message blocks so opening/switching long sessions
+ * always computes exact scrollHeight and lands directly on the latest output
+ * (content-visibility: auto with 120px placeholders causes runaway bottom drift). */
 
 /* GameCraft Responsive Resize Guard (no border collisions) */
 .topbar.minimal {
