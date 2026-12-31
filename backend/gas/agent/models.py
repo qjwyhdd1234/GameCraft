@@ -731,17 +731,53 @@ def check_codex_login(exe: str) -> None:
         raise RuntimeError("本机 Codex 登录不可用，请运行 codex login 后重试。")
 
 
+_CLI_EXPLICIT_AUTH_RE = re.compile(
+    r"\b(?:401|403)\b|forbidden|permission[._\s-]?denied|unauthenticated|unauthorized"
+    r"|invalid[._\s-]?grant|token[._\s-]?expired|refresh[._\s-]?token|invalid[._\s-]?api[._\s-]?key",
+    re.I,
+)
+_CLI_TIMEOUT_RE = re.compile(
+    r"i/o\s+timeout|timeout|timed[._\s-]?out|deadline[._\s-]?exceeded",
+    re.I,
+)
+_CLI_TRANSPORT_EOF_RE = re.compile(
+    r"\b(?:unexpected[\s_-]*)?eof\b|broken[\s_-]?pipe|tls|handshake|proxy"
+    r"|connection[\s_-]?(?:refused|reset|closed|aborted)|stream[\s_-]?disconnected"
+    r"|wsarecv|wsasend|connectex|forcibly\s+closed|dns|certificate|bad[\s_-]?gateway|service[\s_-]?unavailable",
+    re.I,
+)
+_CLI_FALLBACK_AUTH_RE = re.compile(
+    r"\b(?:auth(?:\b|enticat\w*|oriz\w*)|reauth\w*|not[\s_-]?logged[\s_-]?in|login|sign[._\s-]?in|credential\w*)\b",
+    re.I,
+)
+_CLI_TRANSIENT_NETWORK_RETRY_DELAY_SEC = 0.8
+
+
+def _is_transient_cli_network_error(attempt: dict[str, Any]) -> bool:
+    if attempt.get("ok") or attempt.get("timed_out"):
+        return False
+    if attempt.get("planner_tool_attempted") or attempt.get("planner_protocol_rejected"):
+        return False
+    if attempt.get("tool_events") or attempt.get("ttft_sec") is not None or attempt.get("usage"):
+        return False
+    err = str(attempt.get("error") or attempt.get("text") or "")
+    return "网络连接中断（EOF/代理断开）" in err or "网络连接失败（Network Error）" in err
+
+
 def _codex_failure(detail: str) -> str:
     for pattern, tip in (
         (r"quota|usage.limit|out of credits|insufficient.credits|credit balance|billing.required", "额度不足，请检查当前账号或工作区的可用额度。"),
         (r"\b429\b|rate.limit|too many requests", "请求过于频繁，请稍后重试。"),
         (r"credits|resource_exhausted", "额度用尽或请求受限，请检查用量后重试。"),
         (r"model.*(?:not found|not supported|does not exist|unavailable|unsupported|not available)|invalid.model|model_not_found", "当前账号无法使用所选模型，请检查模型名称和权限。"),
-        (r"unauthorized|401|forbidden|403|login|sign in|refresh.token", "登录失效或无权限，请运行 codex login 并检查账号。"),
         (r"unexpected argument|unrecognized subcommand|unknown option|invalid value", "CLI 参数不兼容，请检查 Codex 版本和推理强度。"),
-        (r"timeout|timed out|connect|network|stream disconnected|dns|certificate", "网络连接失败或超时，请检查网络和代理。"),
+        (_CLI_EXPLICIT_AUTH_RE, "登录失效或无权限，请运行 codex login 并检查账号。"),
+        (_CLI_TIMEOUT_RE, "网络连接超时（Timeout），请检查网络和代理。"),
+        (_CLI_TRANSPORT_EOF_RE, "网络连接中断（EOF/代理断开），请检查网络和代理。"),
+        (_CLI_FALLBACK_AUTH_RE, "登录失效或无权限，请运行 codex login 并检查账号。"),
+        (r"connect|network", "网络连接失败（Network Error），请检查网络和代理。"),
     ):
-        if re.search(pattern, detail, re.I):
+        if re.search(pattern, detail, re.I) if isinstance(pattern, str) else pattern.search(detail):
             return "Codex " + tip
     return "Codex CLI 未成功返回，请检查本机 Codex 配置和服务状态。"
 
@@ -754,13 +790,14 @@ def _cli_failure(provider: str, detail: str) -> str:
         (r"quota|429|rate.limit|usage.limit|credits|resource.exhausted", "额度用尽或请求受限，请检查用量。"),
         (r"effort|conflicts with|unknown flag|invalid value|unknown option", "不支持指定参数，请核对推理强度和 CLI 版本。"),
         (r"invalid.model|unknown.model|model.*(?:not.found|unsupported|unavailable|not.available|not.supported|does.not.exist)", "所选模型不可用，请核对模型名称和权限。"),
-        (r"\b(?:401|403)\b|forbidden|permission.denied|unauthenticated|unauthorized", "登录失效或无权限，请检查账号。"),
-        (r"timeout|timed.out|deadline.exceeded|connection.refused|connection.reset|dns|certificate", "网络连接失败或超时。"),
-        (r"auth|login|sign.in|credential", "登录失效或无权限，请检查账号。"),
-        (r"timeout|timed.out|deadline.exceeded|connect|network|dns|certificate", "网络连接失败或超时。"),
+        (_CLI_EXPLICIT_AUTH_RE, "登录失效或无权限，请检查账号。"),
+        (_CLI_TIMEOUT_RE, "网络连接超时（Timeout），请检查网络或代理节点后重试。"),
+        (_CLI_TRANSPORT_EOF_RE, "网络连接中断（EOF/代理断开），请检查网络或代理节点后重试。"),
+        (_CLI_FALLBACK_AUTH_RE, "登录失效或无权限，请检查账号。"),
+        (r"connect|network", "网络连接失败（Network Error），请检查网络或代理节点后重试。"),
         (r"cancel", "请求已取消。"),
     ):
-        if re.search(pattern, detail, re.I):
+        if re.search(pattern, detail, re.I) if isinstance(pattern, str) else pattern.search(detail):
             return f"{name} {message}"
     return f"{name} 未成功返回，请检查 CLI 配置和服务状态。"
 
@@ -2437,13 +2474,19 @@ async def run_local_cli_turn(
     # recorder. They do not go in cli_attempts, the journal or model prompts.
     timing = [(t_turn_0, result.pop("_stream_started_at", None))]
     first_summary = _summarize_cli_attempt(result, 1)
-    if editor_only and provider in ("cli_codex", "cli_agy") and result.get("planner_tool_attempted") is True:
+    if editor_only and provider in ("cli_codex", "cli_agy") and (
+        result.get("planner_tool_attempted") is True or _is_transient_cli_network_error(result)
+    ):
+        is_tool_retry = result.get("planner_tool_attempted") is True
         prev_outer_calls = int(result.get("outer_cli_calls") or 0)
         first_event = str(result.get("planner_tool_event") or "")
+        first_error = str(result.get("error") or result.get("text") or "")[:200]
         rem_timeout = timeout if idle_only else int(timeout - (time.perf_counter() - t_turn_0))
         if rem_timeout >= 15 and project_root.is_dir() and not any(project_root.iterdir()):
+            if not is_tool_retry and _CLI_TRANSIENT_NETWORK_RETRY_DELAY_SEC > 0:
+                await asyncio.sleep(_CLI_TRANSIENT_NETWORK_RETRY_DELAY_SEC)
             retry_attempt = _new_attempt()
-            retry_prompt = (fresh_prompt or prompt) + _PLANNER_RETRY_NOTICE
+            retry_prompt = (fresh_prompt or prompt) + (_PLANNER_RETRY_NOTICE if is_tool_retry else "")
             retry_start = time.perf_counter()
             try:
                 retry_attempt.update(await _execute_cli(
@@ -2455,10 +2498,14 @@ async def run_local_cli_turn(
                 message = "CLI 无法启动，请检查程序路径和执行权限。" if isinstance(retry_exc, OSError) and not isinstance(retry_exc, FileNotFoundError) else str(retry_exc)
                 retry_attempt.update(ok=False, error=message, text=message)
             retry_attempt["outer_cli_calls"] = prev_outer_calls + int(retry_attempt.get("outer_cli_calls") or 0)
-            retry_attempt["planner_tool_retry_count"] = 1
-            retry_attempt["planner_tool_retry_from_event"] = first_event
-            if retry_attempt.get("ok") and not retry_attempt.get("planner_tool_attempted") and not retry_attempt.get("tool_events"):
-                retry_attempt["planner_tool_attempted"] = False
+            if is_tool_retry:
+                retry_attempt["planner_tool_retry_count"] = 1
+                retry_attempt["planner_tool_retry_from_event"] = first_event
+                if retry_attempt.get("ok") and not retry_attempt.get("planner_tool_attempted") and not retry_attempt.get("tool_events"):
+                    retry_attempt["planner_tool_attempted"] = False
+            else:
+                retry_attempt["transient_network_retry_count"] = 1
+                retry_attempt["transient_network_retry_from_error"] = first_error
             timing.append((retry_start, retry_attempt.pop("_stream_started_at", None)))
             retry_attempt["_cli_timing"] = timing
             retry_summary = _summarize_cli_attempt(retry_attempt, 2)
