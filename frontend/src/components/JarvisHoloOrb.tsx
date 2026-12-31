@@ -284,7 +284,7 @@ export const JarvisHoloOrb: React.FC<JarvisHoloOrbProps> = ({
 }) => {
   ensureHoloCss();
 
-  const clampedSize = Math.max(24, Math.min(360, Math.round(size)));
+  const clampedSize = Math.max(20, Math.min(360, Math.round(size)));
   const isCompact = clampedSize < 56;
   const showProjectorBase = clampedSize >= 100;
   const effectiveKey = morphState || mode;

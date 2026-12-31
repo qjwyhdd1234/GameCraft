@@ -423,7 +423,7 @@ void main() {
   vec3 raw = texture(original, uv).rgb / hdr;
   vec3 b1 = texture(halfRes, uv).rgb;
   vec3 b2 = texture(quarterRes, uv).rgb;
-  vec3 b3 = texture(eighthRes, uv).rgb;
+  vec3 b3 = bloomLevels > 3 ? texture(eighthRes, uv).rgb : b2 * .5;
   float lightTheme = timeFx.w;
   vec3 bloom = b1 * .36 + b2 * .34 + b3 * .34;
   if (bloomLevels > 4 && lightTheme < .5) {
@@ -465,10 +465,10 @@ void main() {
 
     vec3 lowMix = mixVivid(uColorLow, uColorLowB, morph);
     vec3 highMix = mixVivid(uColorHigh, uColorHighB, morph);
-    // Rich vibrant jewel-gold / azure / jade (never dark brown rust)
-    vec3 jewelMid = mix(highMix * .90, lowMix * .96, .24);
-    vec3 jewelBright = mix(highMix, vec3(1., .96, .84), .22);
-    vec3 coreHot = mix(highMix, vec3(1., .98, .90), .68);
+    // Rich vibrant jewel-gold / azure / jade with sunlit gold core that pops crisply at 26px on white glass
+    vec3 jewelMid = mix(highMix * .88, lowMix * .96, .32);
+    vec3 jewelBright = mix(highMix, vec3(1., .90, .52), .22);
+    vec3 coreHot = mix(highMix, vec3(1., .92, .62), .48);
 
     vec3 col = mix(jewelMid, jewelBright, smoothstep(.22, 1.15, lumRaw));
     col = mix(col, coreHot, smoothstep(1.35, 3.2, lumRaw));

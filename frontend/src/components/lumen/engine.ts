@@ -369,9 +369,9 @@ export class LumenEngine {
     }
     this.canvas = opts.canvas;
     this.gl = gl;
-    this.sizeCss = Math.max(24, opts.sizeCss);
-    this.lod = opts.lod ?? (this.sizeCss < 96 ? "medium" : "full");
-    this.bloomLevels = this.lod === "medium" ? 4 : 7;
+    this.sizeCss = Math.max(20, opts.sizeCss);
+    this.lod = opts.lod ?? (this.sizeCss < 40 ? "compact" : this.sizeCss < 96 ? "medium" : "full");
+    this.bloomLevels = this.lod === "compact" ? 3 : this.lod === "medium" ? 4 : 7;
     this.lightTheme = Boolean(opts.lightTheme);
     this.reducedMotion = Boolean(opts.reducedMotion);
 
@@ -469,9 +469,11 @@ export class LumenEngine {
 
   resize(sizeCss: number): void {
     if (this.disposed || this.contextLost) return;
-    this.sizeCss = Math.max(24, sizeCss);
+    this.sizeCss = Math.max(20, sizeCss);
     const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2);
-    const px = Math.max(32, Math.round(this.sizeCss * dpr));
+    // Supersample compact 24-32px capsule orbs to >= 76px backing buffer for Retina hairline sharpness
+    const minPx = this.lod === "compact" ? 76 : 32;
+    const px = Math.max(minPx, Math.round(this.sizeCss * (this.lod === "compact" ? Math.max(dpr, 2.5) : dpr)));
     if (px === this.canvas.width && px === this.canvas.height && this.targets.length === this.bloomLevels) {
       return;
     }
@@ -735,14 +737,15 @@ export class LumenEngine {
     const A = this.currentModel;
     const B = this.incomingModel;
     const { w, h } = this.targets[0];
-    const scale = Math.min(w, h) * 0.37;
+    const scale = Math.min(w, h) * (this.lod === "compact" ? 0.425 : 0.37);
     const frame = [w, h, scale, h * 0.5];
     const prog = B ? clamp(this.morphProgress, 0, 1) : 0;
 
-    // Hairline calibration: finer strokes + pure luminance lift at compact sizes preserve Core.jpg punch
-    const strokeBoost = this.sizeCss < 96 ? 0.92 : this.sizeCss < 160 ? 0.96 : 1.0;
-    const compactBrightness = this.sizeCss < 96 ? 1.24 : 1.0;
-    const flareScale = this.sizeCss < 96 ? 0.58 : this.sizeCss < 160 ? 0.78 : 0.92;
+    // Hairline calibration: compact 26px capsule uses crisp readable rings + clean luminance punch
+    const strokeBoost =
+      this.lod === "compact" ? 1.06 : this.sizeCss < 96 ? 0.92 : this.sizeCss < 160 ? 0.96 : 1.0;
+    const compactBrightness = this.lod === "compact" ? 1.38 : this.sizeCss < 96 ? 1.24 : 1.0;
+    const flareScale = this.lod === "compact" ? 0.48 : this.sizeCss < 96 ? 0.58 : this.sizeCss < 160 ? 0.78 : 0.92;
 
     const timeFx = [this.simTime, this.separate, this.voiceSmooth, this.lightTheme ? 1 : 0];
     const look = [A.blueBias, B ? B.blueBias : A.blueBias, prog, this.light * compactBrightness];

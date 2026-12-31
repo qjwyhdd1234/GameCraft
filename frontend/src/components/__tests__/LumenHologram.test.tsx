@@ -45,9 +45,9 @@ const ALL_MORPH_STATES: JarvisMorphState[] = [
 ];
 
 describe("Lumen holographic engine & forms", () => {
-  it("builds all 12 curated GameCraft forms cleanly at full and medium LOD with caching", () => {
+  it("builds all 12 curated GameCraft forms cleanly at compact, medium, and full LOD with caching", () => {
     clearLumenModelCache();
-    for (const lod of ["medium", "full"] as const) {
+    for (const lod of ["compact", "medium", "full"] as const) {
       for (const formId of ALL_FORM_IDS) {
         const model = getLumenModel(formId, lod);
         expect(model.formId).toBe(formId);
@@ -96,7 +96,7 @@ describe("Lumen holographic engine & forms", () => {
     }
   });
 
-  it("mounts the 58px WebGL2 Lumen orb inside DynamicIsland ONLY when expanded", () => {
+  it("renders the new Lumen WebGL2 orb directly inside the DynamicIsland capsule bar without an expanded large card", () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const baseProps = {
       onToggle: vi.fn(),
@@ -138,18 +138,18 @@ describe("Lumen holographic engine & forms", () => {
     const { rerender } = render(
       <DynamicIsland {...baseProps} open={false} liveActivityState="idle" />
     );
+    const capsuleOrb = screen.getByTestId("jarvis-island-orb");
+    expect(capsuleOrb.getAttribute("data-morph-state")).toBe("idle");
+    expect(capsuleOrb.classList.contains("jarvis-orb-wrap")).toBe(true);
+    expect(capsuleOrb.querySelector("svg")).toBeNull();
     expect(screen.queryByTestId("jarvis-island-lumen-orb")).toBeNull();
 
     rerender(<DynamicIsland {...baseProps} open={true} sending={true} liveActivityState="verifying" />);
-    const lumenOrb = screen.getByTestId("jarvis-island-lumen-orb");
-    expect(lumenOrb.getAttribute("data-morph-state")).toBe("verifying");
-    expect(document.body.textContent).toContain("精密准星");
+    expect(screen.getByTestId("jarvis-island-orb").getAttribute("data-morph-state")).toBe("verifying");
+    expect(screen.queryByTestId("jarvis-island-lumen-orb")).toBeNull();
 
     rerender(<DynamicIsland {...baseProps} open={true} needsYouCount={1} liveActivityState="attention" />);
-    expect(screen.getByTestId("jarvis-island-lumen-orb").getAttribute("data-morph-state")).toBe("attention");
-    expect(document.body.textContent).toContain("警戒棱镜");
-
-    rerender(<DynamicIsland {...baseProps} open={false} liveActivityState="idle" />);
+    expect(screen.getByTestId("jarvis-island-orb").getAttribute("data-morph-state")).toBe("attention");
     expect(screen.queryByTestId("jarvis-island-lumen-orb")).toBeNull();
   });
 });

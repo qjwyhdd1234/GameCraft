@@ -56,7 +56,6 @@ import type {
 import type { NativeVoiceController } from "../hooks/useNativeVoice";
 import { JarvisMiniMorphOrb, type JarvisMorphState } from "./JarvisMiniMorphOrb";
 import { JarvisHoloOrb } from "./JarvisHoloOrb";
-import { getLumenProfile } from "./lumen/profiles";
 import { IntentResolutionBanner } from "./IntentResolutionBanner";
 
 export interface DynamicIslandProps {
@@ -746,11 +745,14 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
               }
             >
               <div className="di-bar-hit">
-                <JarvisMiniMorphOrb
-                  state={jarvisMorphState}
+                <JarvisHoloOrb
+                  morphState={jarvisMorphState}
                   energy={jarvisEnergy}
-                  connected={studioConnected || mcpReady}
-                  size={20}
+                  size={26}
+                  lod="compact"
+                  showHudRings={false}
+                  testId="jarvis-island-orb"
+                  className="di-jarvis-orb-slot"
                 />
 
                 <span className="di-bar-title">
@@ -864,42 +866,6 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
             <div className="di-expand-grid" aria-hidden={!open}>
               <div className="di-expand-clip">
                 <div className="di-stage">
-                  {open && (() => {
-                    const lumenMeta = getLumenProfile(jarvisMorphState);
-                    const lumenStyle = {
-                      "--lumen-rgb": lumenMeta.primaryRgb.join(", "),
-                      "--lumen-accent-rgb": lumenMeta.accentRgb.join(", "),
-                    } as React.CSSProperties;
-                    return (
-                      <div className="di-lumen-card" data-morph-state={jarvisMorphState} style={lumenStyle}>
-                        <div className="di-lumen-orb-wrap">
-                          <JarvisHoloOrb
-                            morphState={jarvisMorphState}
-                            energy={jarvisEnergy}
-                            size={56}
-                            lod="medium"
-                            showHudRings={false}
-                            interactive
-                            testId="jarvis-island-lumen-orb"
-                            title={`点击触发全息脉冲 · ${lumenMeta.labelZh}`}
-                          />
-                        </div>
-                        <div className="di-lumen-meta">
-                          <div className="di-lumen-head">
-                            <span className="di-lumen-eyebrow">J.A.R.V.I.S. · LUMEN</span>
-                            <span className="di-lumen-form">{lumenMeta.labelZh}</span>
-                          </div>
-                          <div className="di-lumen-sub">
-                            {isBusy ? compactText : lumenMeta.subtitleZh}
-                          </div>
-                        </div>
-                        <span
-                          className={`di-lumen-dot ${isBusy ? "is-busy" : attentionCount > 0 ? "is-warn" : studioConnected || mcpReady ? "is-ok" : ""}`}
-                          title={studioLabel}
-                        />
-                      </div>
-                    );
-                  })()}
                   {open && onOpenCreator && onOpenEvolution && (
                     <nav className="gc-island-tools" aria-label="创作工具">
                       <button type="button" title="GameCraft 创作工作台" onClick={onOpenCreator}>

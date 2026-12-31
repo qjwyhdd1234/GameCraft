@@ -45,7 +45,7 @@ import {
 } from "./geometry";
 import type { LumenFormId } from "./profiles";
 
-export type LumenLod = "full" | "medium";
+export type LumenLod = "full" | "medium" | "compact";
 
 export interface LumenModel extends DraftOutput {
   formId: LumenFormId;
@@ -1008,7 +1008,7 @@ export function getLumenModel(formId: LumenFormId, lod: LumenLod = "full"): Lume
   if (cached) return cached;
 
   const spec = FORM_SPECS[formId] || FORM_SPECS.core;
-  const density = lod === "medium" ? 0.42 : 0.88;
+  const density = lod === "compact" ? 0.28 : lod === "medium" ? 0.42 : 0.88;
   const draft = new Draft(0, density);
   spec.build(draft);
   const built: LumenModel = {
