@@ -153,6 +153,7 @@ interface Props {
   liveCritic?: { skipped?: boolean; score?: number; pass?: boolean; summary?: string } | null;
   liveSteers?: Array<string | LiveSteerEntry>;
   turnPhase?: TurnPhase;
+  runtimeProgress?: string;
   turnMeta?: { lastTool?: string; lastOutcome?: string; stopping?: boolean } | null;
   modelRuntimeState?: ModelTurnLiveState | null;
   streamRequestId?: string;
@@ -238,9 +239,9 @@ const SLASH_COMMANDS: Array<{
 ];
 
 const MODE_OPTIONS: Array<{ value: AgentMode; label: string; sub: string }> = [
-  { value: "agent", label: "Agent", sub: "可执行 Studio / 建模 / 改代码工具" },
-  { value: "plan", label: "Plan", sub: "只读规划，先出方案不直接修改" },
-  { value: "ask", label: "Ask", sub: "纯只读分析问答，零副作用" },
+  { value: "agent", label: "允许编辑", sub: "可修改工程，重要操作仍按权限确认" },
+  { value: "plan", label: "只看方案", sub: "预览方案，不写入工程" },
+  { value: "ask", label: "仅讨论", sub: "只读分析问答，不写入工程" },
 ];
 
 // Presentation only. The Agent receives the original tool name, parameters and receipt.
@@ -965,6 +966,7 @@ export const ChatPane: React.FC<Props> = ({
   liveTools,
   liveSteers = [],
   turnPhase = "idle",
+  runtimeProgress = "",
   turnMeta = null,
   modelRuntimeState = null,
   streamRequestId,
@@ -1125,7 +1127,7 @@ export const ChatPane: React.FC<Props> = ({
     return () => window.clearTimeout(timer);
   }, [active, incomingText, executing, stopping, streamRequestId]);
   const activity = !active ? "" : stopping ? "正在停止" : executing ? "正在执行" :
-    incomingText && pausedText !== incomingText ? "" : "正在思考";
+    incomingText && pausedText !== incomingText ? "" : runtimeProgress || "正在思考";
 
   const streamNode = useRef<HTMLDivElement>(null);
   const hasStreamText = !!(liveText || effectiveModelState?.streamedText || effectiveModelState?.answerDraft);
@@ -2630,7 +2632,10 @@ export const ChatPane: React.FC<Props> = ({
       !verification?.priorTurnFailureCount && !verification?.staleEvidenceCount &&
       !statusOpts.mutated && !isUndone && !canShowUndo && !isWaitingApproval && !receipt?.visualComparison &&
       !receipt?.partialUndo && !writeVerified && !played && !receipt?.draftSaved && !receipt?.placedInStudio &&
-      (!mutationStatus || mutationStatus === "none") && (!goalCoverage || goalCoverage === "unlisted")) return null;
+      (!mutationStatus || mutationStatus === "none") && (!goalCoverage || goalCoverage === "unlisted")) {
+        return receipt && mutationStatus === "none" && receiptStatus === "answered"
+          ? <small className="muted">本轮未写入工程</small> : null;
+      }
 
     const tier = isUndone ? null : receiptTierInfo(receipt, receiptStatus);
     const mutation = mutationStatusLabel(mutationStatus);
@@ -2842,7 +2847,7 @@ export const ChatPane: React.FC<Props> = ({
     );
   }
 
-  const modeLabel = mode === "agent" ? "Agent" : mode === "plan" ? "Plan" : "Ask";
+
   const showChatDropOverlay = dragOver || Boolean(pointerDropItem);
 
   return (
@@ -3098,6 +3103,9 @@ export const ChatPane: React.FC<Props> = ({
                 )}
 
                 <div className="dc-user-foot">
+                  {m.meta?.accessMode && <span className="dc-user-time">
+                    {m.meta.accessMode === "preview" ? "仅预览" : MODE_OPTIONS.find(o => o.value === m.meta?.accessMode)?.label}
+                  </span>}
                   {timeLabel && <span className="dc-user-time mono">{timeLabel}</span>}
                   <div className="dc-user-actions">
                     <button
@@ -3939,14 +3947,6 @@ export const ChatPane: React.FC<Props> = ({
           <div className={`composer-adv-wrap ${showAdvancedBar ? "open" : ""}`}>
             <div>
               <div className="composer-adv-row">
-                <PopoverMenu
-                  value={mode}
-                  options={MODE_OPTIONS}
-                  onChange={onChangeMode}
-                  direction="up"
-                  bordered
-                  title="切换 Agent / Plan / Ask 模式"
-                />
                 {mode === "agent" && (
                   <div
                     className="speed-pill"
@@ -4080,6 +4080,8 @@ export const ChatPane: React.FC<Props> = ({
               >
                 <Paperclip size={13} />
               </button>
+              <PopoverMenu value={mode} options={MODE_OPTIONS} onChange={onChangeMode}
+                direction="up" bordered title="本条消息的工程权限" />
               <button
                 type="button"
                 className={`btn btn-ghost btn-sm composer-adv-toggle ${showAdvancedBar ? "active-subtle" : ""}`}
@@ -4088,9 +4090,9 @@ export const ChatPane: React.FC<Props> = ({
               >
                 <SlidersHorizontal size={11} />
                 <span className="composer-adv-lbl">高级</span>
-                {!showAdvancedBar && (mode !== "agent" || effectiveSpeed !== "auto") && (
+                {!showAdvancedBar && mode === "agent" && effectiveSpeed !== "auto" && (
                   <span className="wf-tag auto" style={{ padding: "0 4px", fontSize: 9.5 }}>
-                    {mode !== "agent" ? modeLabel : "快速"}
+                    快速
                   </span>
                 )}
               </button>

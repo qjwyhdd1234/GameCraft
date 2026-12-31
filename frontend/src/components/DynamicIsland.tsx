@@ -64,6 +64,7 @@ export interface DynamicIslandProps {
   onClose: () => void;
   // Live activity
   sending: boolean;
+  runtimeProgress?: string;
   workingCount: number;
   needsYouCount: number;
   workersTotal: number;
@@ -171,6 +172,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
   onToggle,
   onClose,
   sending,
+  runtimeProgress,
   workingCount,
   needsYouCount,
   workersTotal,
@@ -602,7 +604,7 @@ export const DynamicIsland: React.FC<DynamicIslandProps> = React.memo(({
   // Compact status text
   const compactText = isBusy
     ? sending
-      ? "GameCraft"
+      ? runtimeProgress || "等待模型"
       : voiceActiveJobs > 0
       ? voiceStatus?.activeJobs?.[0]?.stage || "语音执行中"
       : workingCount > 0

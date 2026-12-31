@@ -943,6 +943,25 @@ def _build_host_summary(writes, failures, host_receipts, recovered_failures=None
     return " ".join(p for p in parts if p).strip()
 
 
+def _unaccounted_file_references(text, writes, observations):
+    """Postflight evidence check only. References never grant authority or create goals."""
+    import re
+    created = {w.get("target") for w in writes if w.get("tool") == "project.create"}
+    if not created:
+        return False
+    # Only literal file identifiers. Do not infer whether a reference was input or output.
+    refs = set(re.findall(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9_-][A-Za-z0-9_./-]{0,255}\.[A-Za-z][A-Za-z0-9]{0,11}(?![A-Za-z0-9_/])", text))
+    if len(refs) < 2 or not refs.intersection(created):
+        return False
+    accounted = {w.get("target") for w in writes}
+    for row in observations:
+        if row.get("ok") and not row.get("stale"):
+            accounted.add(row.get("path"))
+            accounted.update((row.get("fileVersions") or {}).keys())
+            accounted.update(i.get("path") for i in row.get("items") or () if isinstance(i, dict) and i.get("ok"))
+    return bool(refs - accounted)
+
+
 def summarize_turn(
     *,
     exit_kind: str,
@@ -964,6 +983,7 @@ def summarize_turn(
     prior_state: str = "",
     host_receipts: list | None = None,
     has_verified_reads: bool = False,
+    reference_gap: bool = False,
 ) -> dict:
     """Single pure, side-effect-free turn summary shared by all exit paths."""
     writes = list(verified_writes or [])
@@ -1106,6 +1126,10 @@ def summarize_turn(
                 status = "blocked"
         else:
             status = "partial" if changed else "blocked"
+
+    if reference_gap and status == "completed" and goal_coverage == "unlisted":
+        status = "partial"
+        error_reason = "多文件请求缺少完整的目标清单，仅确认有回执的操作。"
 
     verified_targets: list[str] = []
     for w in writes:
@@ -1345,6 +1369,8 @@ def finish(
         prior_state=state,
         host_receipts=host_receipts,
         has_verified_reads=has_verified_reads,
+        reference_gap=not goals and _unaccounted_file_references(
+            str(user_msg.get("content") or ""), verified_writes, ctx.get("_observedProjectRows", ())),
     )
     status = summary["status"]
     changed = summary["changed"]

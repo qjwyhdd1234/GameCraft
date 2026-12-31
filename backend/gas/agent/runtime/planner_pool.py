@@ -135,6 +135,8 @@ async def acquire(current, key):
     discard = []
     with _lock:
         now, pooling = time.monotonic(), enabled()
+        # Only field names are diagnostic. Never record keys, digests or credentials.
+        miss = "disabled" if not pooling else "no_idle"
         for other, item in list(_idle.items()):
             if other[0] is not loop:
                 continue
@@ -148,9 +150,15 @@ async def acquire(current, key):
                         and candidate.process is not None and candidate.process.returncode is None):
                     old = item
                 else:
+                    if other == slot and pooling:
+                        miss = ("expired" if item.expires <= now else
+                                next((field for field in WarmPlannerKey.__dataclass_fields__
+                                      if getattr(item.key, field) != getattr(key, field)),
+                                     "history" if item.history != current.pool_options["history"] else "process_exit"))
                     discard.append(candidate)
         if slot in _active:
             # Concurrent turns have divergent histories. Neither may publish a snapshot.
+            miss = "concurrent"
             _active[slot].pool_key = None
             _active[slot]._pool_revoked = True
             current._pool_revoked = True
@@ -166,6 +174,8 @@ async def acquire(current, key):
         if (old and await asyncio.to_thread(_still_valid, old.transport)
                 and current.pool_key == key and time.monotonic() < old.expires):
             current.take_over(old.transport)
+        else:
+            current.stats["warmPoolMissReason"] = "revalidation" if old else miss
     finally:
         if old and old.transport.process is not None:
             await old.transport.close()

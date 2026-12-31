@@ -18,6 +18,11 @@ def check(runs):
         "pack2": ["scene.create", None],
         "final": [None],
     }
+    if not isinstance(runs, dict) or runs.get("schemaVersion", 1) != 1:
+        raise ValueError("Expected GameCraft live run evidence v1 (object of suite arrays).")
+    missing = [name for name in expected if not isinstance(runs.get(name), list)]
+    if missing:
+        raise ValueError("Incompatible GameCraft live run evidence v1. Missing suites: " + ", ".join(missing))
     for suite, tools in expected.items():
         if len(runs[suite]) != len(tools):
             raise ValueError(f"{suite} missing final results")
@@ -54,4 +59,9 @@ def check(runs):
 
 
 if __name__ == "__main__":
-    check(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: python verify_live_runs.py REDACTED_RUNS_V1.json")
+    try:
+        check(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise SystemExit(f"Invalid live run evidence (v1): {exc}") from None

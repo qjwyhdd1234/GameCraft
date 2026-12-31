@@ -255,7 +255,9 @@ class TestRuntimeAuditFixes(unittest.TestCase):
             "apiKey": "sk-test",
             "models": ["gpt-6.3-astra"],
         }
-        with patch("gas.agent.workflow.discover_cc_switch_providers", return_value=[fake_cc]), patch(
+        with patch("gas.agent.workflow.socket.create_connection", side_effect=ConnectionRefusedError()), patch(
+            "gas.agent.workflow.discover_cc_switch_providers", return_value=[fake_cc]
+        ), patch(
             "gas.agent.workflow.resolve_cc_switch_provider", return_value=fake_cc
         ):
             cands = _pick_critic_candidates(eng, active_provider="ccswitch:cc_demo", active_model="gpt-6.3-astra")

@@ -617,6 +617,7 @@ async def execute(agent, ctx, decision, registry, step, *, approval=None):
                 "project.undo",
                 "operation.undo",
                 "operation.recover",
+                "archive.extract",
                 "web.initialize",
             ):
                 ctx["_sourceRevisionDirty"] = True
@@ -1222,6 +1223,10 @@ async def undo_in_lock(
                 fn, name = vfx_entities.invoke, "entity.undo"
             elif op["tool"].startswith("project.") or op["tool"] == "operation.recover":
                 fn, name = files.invoke, "project.undo"
+            elif op["tool"] == "archive.extract":
+                from . import archive_commit
+
+                fn, name = archive_commit.undo, "archive.undo"
             elif op["tool"] == "godot.patch_scene":
                 from . import godot4
 

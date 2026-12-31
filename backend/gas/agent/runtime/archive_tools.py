@@ -294,10 +294,11 @@ def _inspect_zip_sync(
 
 
 def _extract_zip_sync(
-    root: Path,
+    root: Path, ctx: dict,
     rel_path: str,
     *,
     dest_dir: str = "",
+    cancel,
     overwrite: bool = False,
     max_files: int = DEFAULT_EXTRACT_FILES,
 ) -> dict[str, Any]:
@@ -317,88 +318,82 @@ def _extract_zip_sync(
     except PermissionError:
         return _err("PATH_OUT_OF_SCOPE", "目标解压目录超出当前工程目录。", stage="archive.extract")
 
+    import json
+    import shutil
+    import tempfile
+    import uuid
+    from . import archive_commit as ac
+
     root_resolved = root.resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest_root.resolve()
-    if dest_resolved != root_resolved and root_resolved not in dest_resolved.parents:
-        return _err("PATH_OUT_OF_SCOPE", "目标解压目录超出当前工程目录。", stage="archive.extract")
+    if (Path(dest_rel_in).is_absolute() or ".." in Path(dest_rel_in).parts
+            or root_resolved / dest_rel_in != dest_resolved):
+        return _err("PATH_OUT_OF_SCOPE", "请指定工程内的普通目录。")
+    extracted_files, skipped_existing, skipped_unsafe = [], [], []
+    rows, seen = [], set()
+    total_written = total_backup = 0
+    token = uuid.uuid4().hex
+    # Standalone inspection fixtures have no host journal.
+    managed = bool(ctx.get("dataDir"))
+    folder = ac.journal(ctx, token) if managed else Path(tempfile.mkdtemp())
+    retain = False
+    try:
+        folder.mkdir(parents=True, exist_ok=not managed)
+        with zipfile.ZipFile(zip_path) as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > max_files:
+                return _err("ARCHIVE_LIMIT_EXCEEDED", "压缩包文件数量超过安全上限。")
+            for info in infos:
+                if cancel.is_set():
+                    return _err("CANCELLED", "已取消解压。")
+                rel = _sanitize_member_relpath(_decode_zip_member_name(info))
+                if not rel or _is_zip_symlink(info):
+                    skipped_unsafe.append(info.filename)
+                    continue
+                if rel.split("/")[0] == "__MACOSX" or Path(rel).name == ".DS_Store":
+                    continue
+                path = (dest_resolved / rel).relative_to(root_resolved).as_posix()
+                target = ac.checked(root_resolved, path, ctx)
+                if target == zip_path or target in seen or any(p in seen for p in target.parents):
+                    raise PermissionError
+                seen.add(target)
+                if target.exists() and not overwrite:
+                    skipped_existing.append(path)
+                    continue
+                total_written += info.file_size
+                if info.file_size > MAX_EXTRACT_SINGLE_BYTES or total_written > MAX_EXTRACT_TOTAL_BYTES:
+                    return _err("ARCHIVE_LIMIT_EXCEEDED", "解压体积超过安全上限。")
+                slot = folder / str(len(rows))
+                slot.mkdir()
+                if target.exists():
+                    original_size = target.stat().st_size
+                    total_backup += original_size
+                    if original_size > MAX_EXTRACT_SINGLE_BYTES or total_backup > MAX_EXTRACT_TOTAL_BYTES:
+                        return _err("ARCHIVE_LIMIT_EXCEEDED", "原文件超过安全备份上限。")
+                    shutil.copyfile(target, slot / "old")
+                with zf.open(info) as src, (slot / "new").open("xb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                if (slot / "new").stat().st_size != info.file_size:
+                    raise ValueError
+                rows.append(dict(path=path, id=slot.name, old=ac.stamp(slot / "old"), new=ac.stamp(slot / "new")))
+                extracted_files.append(path)
+        if any(p in seen for target in seen for p in target.parents):
+            raise PermissionError
+        if rows:
+            manifest = dict(scope=ac.scope(ctx, root_resolved), files=rows)
+            (folder / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+            error = ac.commit(root_resolved, ctx, folder, rows, cancel)
+            retain = managed and (not error or error.get("mutated"))
+            if error:
+                return error
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile):
+        return _err("EXTRACT_FAILED", "无法安全解压，请检查压缩包、目标冲突和文件锁定状态。")
+    finally:
+        if not retain:
+            shutil.rmtree(folder, ignore_errors=True)
 
-    extracted_files: list[str] = []
-    skipped_existing: list[str] = []
-    skipped_unsafe: list[str] = []
-    total_written = 0
-    written_file_count = 0
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        infos = zf.infolist()
-        non_dir_infos = [i for i in infos if not (i.is_dir() or i.filename.endswith("/"))]
-        if len(non_dir_infos) > max_files:
-            return _err(
-                "ARCHIVE_LIMIT_EXCEEDED",
-                f"压缩包内文件数（{len(non_dir_infos)}）超过单次安全解压上限（{max_files}）。",
-                stage="archive.extract",
-            )
-
-        for info in infos:
-            decoded = _decode_zip_member_name(info)
-            is_dir = info.is_dir() or decoded.endswith("/")
-            safe_rel = _sanitize_member_relpath(decoded)
-            if safe_rel is None or _is_zip_symlink(info):
-                skipped_unsafe.append(decoded[:120])
-                continue
-            if safe_rel.startswith("__MACOSX/") or safe_rel == "__MACOSX" or safe_rel.endswith("/.DS_Store") or safe_rel == ".DS_Store":
-                continue
-
-            target = (dest_resolved / safe_rel).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                skipped_unsafe.append(decoded[:120])
-                continue
-
-            if is_dir:
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-
-            if info.file_size > MAX_EXTRACT_SINGLE_BYTES:
-                return _err(
-                    "ARCHIVE_LIMIT_EXCEEDED",
-                    f"单文件 {safe_rel} 超过 50 MB 安全解压上限。",
-                    stage="archive.extract",
-                )
-
-            rel_to_proj = target.relative_to(root_resolved).as_posix()
-            if target.exists() and not overwrite:
-                skipped_existing.append(rel_to_proj)
-                continue
-
-            target.parent.mkdir(parents=True, exist_ok=True)
-            written_this = 0
-            tmp_target = target.with_name(f".extract_{target.name}.tmp")
-            try:
-                with zf.open(info, "r") as src_fh, tmp_target.open("wb") as out_fh:
-                    while True:
-                        chunk = src_fh.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        written_this += len(chunk)
-                        total_written += len(chunk)
-                        if written_this > MAX_EXTRACT_SINGLE_BYTES:
-                            raise ValueError(f"单文件 {safe_rel} 实际解压体积超过 50 MB 上限")
-                        if total_written > MAX_EXTRACT_TOTAL_BYTES:
-                            raise ValueError("压缩包累计解压体积超过 250 MB 上限")
-                        out_fh.write(chunk)
-                tmp_target.replace(target)
-            except ValueError as exc:
-                tmp_target.unlink(missing_ok=True)
-                return _err("ARCHIVE_LIMIT_EXCEEDED", str(exc), stage="archive.extract")
-            except Exception as exc:
-                tmp_target.unlink(missing_ok=True)
-                return _err("EXTRACT_FAILED", f"解压 {safe_rel} 失败：{exc}", stage="archive.extract")
-
-            written_file_count += 1
-            extracted_files.append(rel_to_proj)
-
-    # Readback verification on extracted paths
-    verified_all = all((root_resolved / p).is_file() for p in extracted_files)
+    verified_all = True
+    written_file_count = len(rows)
     dest_rel = dest_resolved.relative_to(root_resolved).as_posix()
     rel_zip = zip_path.resolve().relative_to(root_resolved).as_posix()
 
@@ -425,7 +420,8 @@ def _extract_zip_sync(
         mutated=mutated,
         verified=verified_all,
         status="verified" if (mutated and verified_all) else "no_change",
-        extra={"paths": extracted_files[:200], "destDir": dest_rel},
+        extra={"paths": extracted_files[:200], "destDir": dest_rel,
+               **({"undoToken": "archiveundo:" + token} if retain else {})},
     )
 
 
@@ -473,14 +469,17 @@ async def invoke(agent: Any, name: str, args: dict[str, Any], ctx: dict[str, Any
         if not rel_path:
             return _err("INVALID_ARGUMENT", "archive.extract 缺少必填参数 path。", stage=name)
         dest_dir = str(args.get("destDir") or "").strip()
-        overwrite = bool(args.get("overwrite", False))
+        overwrite = args.get("overwrite", False)
+        if type(overwrite) is not bool:
+            return _err("INVALID_ARGUMENT", "overwrite 必须是布尔值。")
         try:
             max_files = max(1, min(MAX_EXTRACT_FILES, int(args.get("maxFiles", DEFAULT_EXTRACT_FILES))))
         except (TypeError, ValueError):
             return _err("INVALID_ARGUMENT", "maxFiles 必须为整数。", stage=name)
-        return await asyncio.to_thread(
+        from .archive_commit import settled
+        return await settled(
             _extract_zip_sync,
-            root,
+            root, ctx,
             rel_path,
             dest_dir=dest_dir,
             overwrite=overwrite,

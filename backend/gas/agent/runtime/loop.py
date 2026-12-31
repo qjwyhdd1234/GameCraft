@@ -639,12 +639,27 @@ def _history_stamp(rows):
                     (m.get("meta") or {}).get("runtimeRefs")) for m in rows])
 
 
+def _keep_read_planner(tool, result):
+    """A rejected local read changes neither the authorization nor the remote conversation."""
+    return (tool in {"project.read", "project.read_range", "project.read_many", "project.search", "project.list"}
+            and result.get("ok") is False and result.get("status") in (None, "rejected")
+            and result.get("mutated") is False
+            and result.get("errorCode") in {"NOT_FOUND", "UNSUPPORTED_FILE", "INVALID_ARGUMENT", "INVALID_JSON"}
+            and not any(result.get(k) for k in ("requiresApproval", "mutated", "outcomeUnknown",
+                                                "requiresReconcile", "stale", "cancelled"))
+            and result.get("errorCode") not in _FATAL_CONVERGENCE_CODES)
+
+
 def _budget_step_payload(base, payload, policy, binding, *, latest_batch_size):
     resolver = getattr(policy, "resolve_model_window_tokens", None)
     window_tokens = (resolver(binding.model, binding.provider) if resolver
                      else getattr(policy, "model_window_tokens", None))
     # This is a complete request, including any replayed results. Cumulative
     # provider usage belongs to check_turn_budget, not to this request's window.
+    projection = None
+    if binding.provider in ("cli_agy", "cli_codex") and payload.get("results"):
+        payload = dict(payload, results=list(payload["results"]))
+        projection = context_budget.bound_cli_replay(payload["results"], latest_batch_size)
     result = context_budget.enforce_context_budget(
         payload,
         window_tokens=window_tokens,
@@ -656,6 +671,8 @@ def _budget_step_payload(base, payload, policy, binding, *, latest_batch_size):
         policy=policy,
         enabled=True,
     )
+    if projection:
+        result["budget"]["compactionActions"].insert(0, projection)
     if binding.provider == "cli_agy" and result["budget"]["compactionActions"]:
         # These fields are fixed for a resident planner. Carry only the shortened
         # projection forward on this turn's base, leaving the memory source intact.
@@ -913,6 +930,20 @@ async def _run_bound(agent, req, ctx, client):
             if m.get("role") != "system"
         ]
         user_meta = dict(runId=rid, origin=ctx["origin"], requestId=ctx["requestId"])
+        attachments = []
+        for raw in req.get("mentioned_files") or ():
+            if not isinstance(raw, str) or not raw or not ctx.get("root"):
+                continue
+            try:
+                root = Path(ctx["root"]).resolve()
+                path = (root / raw).resolve(strict=True)
+                if path.is_file():
+                    attachments.append(path.relative_to(root).as_posix())
+            except (ValueError, OSError, RuntimeError):
+                continue
+        if attachments:
+            user_meta.update(mentionedFiles=attachments, runtimeRefs={"mentionedFiles": attachments})
+        user_meta.update(accessMode="preview" if ctx.get("previewOnly") else ctx["mode"])
         if req.get("hide_user_message"):
             user_meta["hiddenInChat"] = True
         user_msg = agent.db.add_message(
@@ -1312,7 +1343,8 @@ async def _run_bound(agent, req, ctx, client):
         window = turn_context.ResultWindow()
         studio_catalog_scope = None
         for step in loop_steps:
-            if (results and results[-1].get("ok") is False and hasattr(client, "discard_planner")):
+            if (results and results[-1].get("ok") is False and hasattr(client, "discard_planner")
+                    and not _keep_read_planner(results[-1].get("tool"), results[-1])):
                 await client.discard_planner()
             if draft:  # prior decision discarded (retry, selection change, steer)
                 await emit({"type":"assistant_draft", "source":"model", "step":step, "text":""})
@@ -1957,7 +1989,7 @@ async def _run_bound(agent, req, ctx, client):
                                             queue.pop(0)
                                     if isinstance(br.get("data"), dict):
                                         br["data"]["visualAttachedForNextTurn"] = True
-                    if not br.get("ok") and hasattr(client, "discard_planner"):
+                    if not br.get("ok") and not _keep_read_planner(b_tool, br) and hasattr(client, "discard_planner"):
                         await client.discard_planner()
                     if b_tool == "tools.describe" and br.get("ok"):
                         tools.discovery_view(agent, ctx, registry, data=br.get("data"))
@@ -2100,7 +2132,8 @@ async def _run_bound(agent, req, ctx, client):
                     turn_tel.mark_first_useful()
                 elif not r.get("ok"):
                     turn_tel.mark_first_user_visible("error")
-            if (not r.get("ok") or r.get("requiresApproval") or r.get("status") == "awaiting_approval"
+            if ((not r.get("ok") and not _keep_read_planner(d.tool, r))
+                    or r.get("requiresApproval") or r.get("status") == "awaiting_approval"
                     or d.tool in ("operation.undo", "operation.recover", "memory.remember")):
                 if hasattr(client, "discard_planner"):
                     await client.discard_planner()
@@ -2501,6 +2534,8 @@ async def _run_bound(agent, req, ctx, client):
                     session_id=sid,
                     run_id=rid,
                     args=d.args,
+                    observations=results,
+                    base_version=r.get("baseVersion"),
                 )
                 if newly_recovered:
                     recovered_failures.extend(newly_recovered)
@@ -2597,6 +2632,10 @@ async def _run_bound(agent, req, ctx, client):
                     plan_consumed = True
                 if r.get("mutated") and r.get("verified"):
                     await _maybe_emit_steer_applied(d.tool, r)
+                if asyncio.current_task().cancelling():
+                    # A shielded writer can settle after Stop. Keep its receipt but
+                    # don't finalize the model's optimistic message or ask again.
+                    raise asyncio.CancelledError
                 if d.final and r.get("ok") and not agent.steer_broker.has_pending(sid):
                     exit_kind = "final"
                     reply = d.message.strip()
@@ -2629,6 +2668,7 @@ async def _run_bound(agent, req, ctx, client):
                     queryText=op_qtext,
                     writeIntentDigest=op_write_intent,
                     casRetryDigest=_cas_retry_digest(d.tool, d.args),
+                    observationOffset=len(results),
                     expectKey=ledger._verify_expect_key(d.args) if d.tool == "web.verify" else "",
                     errorCode=str(r.get("errorCode") or r.get("code") or ""),
                     effect=op_effect,
@@ -2775,6 +2815,8 @@ async def _run_bound(agent, req, ctx, client):
                                 r["data"]["visualStatus"] = "VISION_UNAVAILABLE"
                                 r["data"]["visualChannelLimitation"] = "当前模型通道不支持图像输入（VISION_UNAVAILABLE），仅返回元数据摘要，未向模型发送像素图像。"
             results.append(dict(tool=d.tool, **_summarize_with_tel(r, turn_tel)))
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
             if event["ok"]:
                 failure_streak_sigs.clear()
                 if r.get("mutated") and r.get("verified"):
@@ -2891,6 +2933,7 @@ async def _run_bound(agent, req, ctx, client):
     }
     post_reject_wait_out = round(post_reject_model_wait_ms, 2) if ledger.first_reject_at is not None else None
     post_reject_tokens_out = post_reject_known_tokens if post_reject_has_known_tokens else None
+    ctx["_observedProjectRows"] = [r for r in results if str(r.get("tool", "")).startswith("project.read") or r.get("tool") == "project.search"]
     obs_metrics = obs_ledger.metrics()
     turn_tel.record_observation_metrics(
         duplicate_calls=obs_metrics.get("duplicateCalls", 0),

@@ -613,34 +613,29 @@ def _commit_staged_attachment(root: Path, raw_name: str, tmp_path: Path, size: i
     attach_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(safe_name).stem
     suffix = Path(safe_name).suffix
-    dst = _safe_project_path(root, f"attachments/{safe_name}")
-    reused = False
-    if dst.is_file():
+    # Same-volume publication with no replace. Two simultaneous uploads may
+    # choose the same candidate but only one can publish to that name.
+    for idx in range(1, 10001):
+        candidate = safe_name if idx == 1 else f"{stem}_{idx}{suffix}"
+        dst = _safe_project_path(root, f"attachments/{candidate}")
+        if dst != attach_dir / candidate:
+            raise PermissionError("附件目录存在重定向。")
         try:
-            if dst.stat().st_size == size and _file_sha256(dst) == sha256_hex:
-                reused = True
-                tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if not reused:
-            idx = 2
-            while True:
-                cand_name = f"{stem}_{idx}{suffix}"
-                cand = _safe_project_path(root, f"attachments/{cand_name}")
-                if not cand.exists():
-                    dst = cand
-                    break
-                try:
-                    if cand.is_file() and cand.stat().st_size == size and _file_sha256(cand) == sha256_hex:
-                        dst = cand
-                        reused = True
-                        tmp_path.unlink(missing_ok=True)
-                        break
-                except OSError:
-                    pass
-                idx += 1
-    if not reused:
-        tmp_path.replace(dst)
+            if os.name == "nt":
+                os.rename(tmp_path, dst)
+            else:
+                os.link(tmp_path, dst)
+            reused = False
+        except FileExistsError:
+            if not dst.is_file() or dst.stat().st_size != size or _file_sha256(dst) != sha256_hex:
+                continue
+            reused = True
+        tmp_path.unlink(missing_ok=True)
+        if dst.stat().st_size != size or _file_sha256(dst) != sha256_hex:
+            raise OSError("附件保存后校验失败。")
+        break
+    else:
+        raise FileExistsError("同名附件过多，请更换文件名。")
     root_resolved = root.resolve()
     dst_resolved = dst.resolve()
     return {
@@ -3966,9 +3961,15 @@ def create_app(
                     if ack and not ack.done():
                         ack.set_result(dict(raw))
                     continue
+                if rtype in ("cancel", "steer"):
+                    control_id = str(raw.get("request_id") or raw.get("requestId") or "").strip()
+                    snapshot = run_stream_hub.get_snapshot(session_id)
+                    if control_id and (not snapshot.get("running") or snapshot.get("requestId") != control_id):
+                        await _try_send_ws(dict(type="control_rejected", code="STALE_REQUEST", request_id=control_id))
+                        continue
                 if rtype == "cancel":
                     orchestrator.steer_broker.clear(session_id)
-                    run_stream_hub.cancel_run(session_id)
+                    run_stream_hub.cancel_run(session_id, control_id)
                     await _stop_active()
                     continue
                 if rtype == "steer":

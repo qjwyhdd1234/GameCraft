@@ -518,6 +518,10 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [mentionedFiles, setMentionedFiles] = useState<string[]>([]);
+  const pendingEngine = useRef<Promise<EngineConfig | null> | null>(null);
+  const engineSaveFailed = useRef(false);
+  const uploadScope = useRef({ pending: 0, failed: false });
+  const [runtimeProgress, setRuntimeProgress] = useState("");
   const [agentMode, setAgentMode] = useState<AgentMode>("agent");
   const [workflowSpeed, setWorkflowSpeed] = useState<WorkflowSpeed>("auto");
   const [modelCatalog, setModelCatalog] = useState<ModelCatalogGroup[]>([]);
@@ -1763,6 +1767,10 @@ export default function App() {
   activeSessionIdRef.current = activeSession?.id || "";
   useEffect(() => {
     setCreatorPick(null);
+    uploadScope.current = { pending: 0, failed: false };
+    setMentionedFiles([]);
+    setAttachedPicks([]);
+    setRuntimeProgress("");
   }, [activeProjectId, activeSession?.id]);
   const sendingRef = useRef<boolean>(sending);
   sendingRef.current = sending;
@@ -2621,6 +2629,7 @@ export default function App() {
           }
           const event = normalizeModelEvent(data);
           if (reqId && data.type === "model_text_delta" && (event.delta || event.text)) {
+            setRuntimeProgress("正在回复");
             markFirstModelText(reqId);
           }
           if (reqId && data.type === "model_tool_result") {
@@ -2849,10 +2858,14 @@ export default function App() {
         } else if (data.type === "intent_resolution" && data.resolution) {
           setLiveIntentResolution(data.resolution as IntentResolution);
         } else if (data.type === "status" || data.type === "progress") {
+          if (typeof data.text === "string" && data.text.trim() && (!eventRequest || currentRequest.current === eventRequest)) {
+            setRuntimeProgress(data.text.trim().slice(0, 140));
+          }
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markHostAck(reqId);
           setTurnPhase((prev) => (prev === "sending" || prev === "accepted" ? "waiting_model" : prev));
         } else if (data.type === "token") {
+          if (data.delta) setRuntimeProgress("正在回复");
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId && data.delta) {
             markHostAck(reqId);
@@ -2869,6 +2882,7 @@ export default function App() {
             }, 50);
           }
         } else if (data.type === "tool_start") {
+          setRuntimeProgress("");
           const reqId = eventRequest || currentRequest.current || "";
           if (reqId) markHostAck(reqId);
           setTurnPhase((prev) => (prev === "stopping" ? prev : "tool_running"));
@@ -3322,6 +3336,19 @@ export default function App() {
     }
     const sessionId = activeSession.id;
     const projectId = activeProjectId;
+    const owner = uploadScope.current;
+    if (owner.pending || owner.failed) {
+      showToast(owner.pending ? "附件正在上传，请完成后再发送。" : "附件上传失败，已保留草稿。请重新附加或再次发送。", "warn");
+      if (!owner.pending) owner.failed = false;
+      return false;
+    }
+    const saving = pendingEngine.current;
+    const engine = saving ? await saving : config.engine;
+    if (owner !== uploadScope.current || sessionId !== activeSessionIdRef.current || projectId !== activeProjectIdRef.current) return false;
+    if (!engine || engineSaveFailed.current || (pendingEngine.current && saving !== pendingEngine.current)) {
+      showToast("模型设置未确认，已保留草稿。请重新选择模型。", "error");
+      return false;
+    }
     const requestId = crypto.randomUUID();
     const picks = picksOverride ?? attachedPicks;
     const files = filesOverride ?? mentionedFiles;
@@ -3350,6 +3377,7 @@ export default function App() {
       reconnectGraceRef.current = createReconnectGraceState(0);
       activeExecOutputRef.current = "";
       currentRequest.current = requestId;
+      setRuntimeProgress("");
       sendingRef.current = true;
       userLeftWorkbenchRef.current = false;
       markTurnStart(requestId, { sessionId, projectId });
@@ -3368,7 +3396,7 @@ export default function App() {
       const optimistic: ChatMessage = {
         id: "local_" + requestId, session_id: sessionId, role: "user", content: text,
         tool_events: [], pick_ids: pickIds, picks: picks.map(p => p.pick),
-        meta: { focusedPartPaths, mentionedFiles: files },
+        meta: { focusedPartPaths, mentionedFiles: files, accessMode: agentMode },
         created_at: new Date().toISOString(),
       };
       const modelContext = await snapshot;
@@ -3387,7 +3415,7 @@ export default function App() {
         Array.isArray(v)
           ? [...new Set(v.map((x) => String(x || "").trim()).filter(Boolean))]
           : [];
-      const previewOnly = Boolean(mc.previewOnly ?? mc.preview_only ?? false);
+      const previewOnly = agentMode === "plan" || Boolean(mc.previewOnly ?? mc.preview_only ?? false);
       const lockedObjects = toStrList(mc.lockedObjects ?? mc.locked_objects);
       const lockedPartPaths = toStrList(mc.lockedPartPaths ?? mc.locked_part_paths);
       const editableFields = toStrList(mc.editableFields ?? mc.editable_fields);
@@ -3409,9 +3437,9 @@ export default function App() {
         speed: featureBuild ? "continuous" : workflowSpeed,
         workflow_domain: "auto",
         feature_build: featureBuild,
-        provider: config.engine.provider,
-        model: config.engine.model || "",
-        effort: resolveRequestEffort(config.engine.provider, config.engine.model || "", config.engine.effort),
+        provider: engine.provider,
+        model: engine.model || "",
+        effort: resolveRequestEffort(engine.provider, engine.model || "", engine.effort),
       };
       await sendChat(payload);
       return true;
@@ -4204,31 +4232,52 @@ export default function App() {
     setShowSettings(true);
   };
 
-  const handleSaveEngine = async (patch: Partial<EngineConfig>) => {
-    const updated = await api.patchConfig({ engine: patch });
-    setConfig(updated);
-    const ds = updated.engine?.workflow?.defaultSpeed;
-    if (ds === "auto" || ds === "fast" || ds === "continuous") {
-      setWorkflowSpeed(ds);
+  const saveSelection = async (patch: Partial<EngineConfig>, success?: string) => {
+    const previous = pendingEngine.current;
+    const save = (async () => {
+      if (previous) await previous;
+      try {
+        const next = await api.patchConfig({ engine: patch });
+        if (!next?.engine || (patch.provider && patch.provider !== next.engine.provider) ||
+            (patch.model && patch.model !== next.engine.model) || (patch.effort && patch.effort !== next.engine.effort)) return null;
+        setConfig(prev => prev ? { ...prev, engine: next.engine } : next);
+        const speed = next.engine.workflow?.defaultSpeed;
+        if (speed === "auto" || speed === "fast" || speed === "continuous") setWorkflowSpeed(speed);
+        return next.engine;
+      } catch {
+        return null;
+      }
+    })();
+    pendingEngine.current = save;
+    const confirmed = await save;
+    if (pendingEngine.current === save) {
+      pendingEngine.current = null;
+      engineSaveFailed.current = !confirmed;
+      if (!confirmed) showToast("模型设置保存失败，请重新选择后发送。", "error");
+      else {
+        if (success) showToast(success);
+        refreshCatalog(false);
+      }
     }
-    refreshCatalog(false);
+    return confirmed;
+  };
+  const handleSaveEngine = async (patch: Partial<EngineConfig>) => {
+    if (!await saveSelection(patch)) throw new Error("模型设置未保存");
   };
 
   useEffect(() => {
     const prov = config?.engine.provider || "";
     const mdl = config?.engine.model || "";
     const curEff = config?.engine.effort || "";
-    if (!prov || !mdl || modelCatalog.length === 0) return;
+    if (!prov || !mdl || modelCatalog.length === 0 || pendingEngine.current || engineSaveFailed.current) return;
     const spec = resolveModelEffortSpec(modelCatalog, prov, mdl);
     if (!spec.fixedEffort || spec.fixedEffort === curEff) return;
     const alignKey = `${prov}::${mdl}::${spec.fixedEffort}`;
     if (syncedFixedEffortKeyRef.current === alignKey) return;
     syncedFixedEffortKeyRef.current = alignKey;
-    api.patchConfig({ engine: { effort: spec.fixedEffort } })
-      .then((updated) => setConfig(updated))
-      .catch(() => {
-        syncedFixedEffortKeyRef.current = "";
-      });
+    void saveSelection({ effort: spec.fixedEffort }).then(updated => {
+      if (!updated) syncedFixedEffortKeyRef.current = "";
+    });
   }, [modelCatalog, config?.engine.provider, config?.engine.model, config?.engine.effort]);
 
   const refreshWorkspaceAfterRestore = () => {
@@ -4266,14 +4315,21 @@ export default function App() {
 
   const handleUploadImage = async (dataUrl: string, title = "粘贴参考图") => {
     if (!activeProjectId) return;
+    const owner = uploadScope.current;
+    owner.pending++;
     try {
       const res = await api.uploadPastedImage(activeProjectId, dataUrl, title);
+      if (owner !== uploadScope.current) return;
       setSnapshots((prev) => [res.snapshot, ...prev]);
       setActiveSnapshot(res.snapshot);
       handleAttachPick({ pick: res.pick, focusedPartPaths: [] });
       showToast(`已附加图片：${title}`);
     } catch (e: any) {
+      if (owner !== uploadScope.current) return;
+      owner.failed = true;
       showToast(`图片附加失败：${e?.message || String(e)}`);
+    } finally {
+      owner.pending--;
     }
   };
 
@@ -4289,8 +4345,11 @@ export default function App() {
       showToast("请先选择或创建工程后再附加文件", "warn");
       return null;
     }
+    const owner = uploadScope.current;
+    owner.pending++;
     try {
       const res = await api.uploadAttachment(activeProjectId, file);
+      if (owner !== uploadScope.current) return null;
       if (res?.path) {
         handleAddMentionFile(res.path);
         const sz = fmtAttachBytes(res.bytes);
@@ -4299,8 +4358,12 @@ export default function App() {
       }
       return null;
     } catch (e: any) {
+      if (owner !== uploadScope.current) return null;
+      owner.failed = true;
       showToast(`文件附加失败：${e?.message || String(e)}`, "error");
       return null;
+    } finally {
+      owner.pending--;
     }
   };
 
@@ -4309,8 +4372,11 @@ export default function App() {
       showToast("请先选择或创建工程后再附加文件", "warn");
       return null;
     }
+    const owner = uploadScope.current;
+    owner.pending++;
     try {
       const res = await api.importAttachment(activeProjectId, sourcePath);
+      if (owner !== uploadScope.current) return null;
       if (res?.path) {
         handleAddMentionFile(res.path);
         const sz = fmtAttachBytes(res.bytes);
@@ -4319,8 +4385,12 @@ export default function App() {
       }
       return null;
     } catch (e: any) {
+      if (owner !== uploadScope.current) return null;
+      owner.failed = true;
       showToast(`文件导入失败：${e?.message || String(e)}`, "error");
       return null;
+    } finally {
+      owner.pending--;
     }
   };
 
@@ -4624,6 +4694,7 @@ export default function App() {
         {/* Center: Floating Apple-Style Liquid-Morph Dynamic Island + Center Sub-Popovers */}
         <div className="topbar-center">
           <DynamicIsland
+            runtimeProgress={turnPhase === "stopping" ? "正在停止" : turnPhase === "tool_running" ? "正在执行" : runtimeProgress || "等待模型"}
             open={showAdvancedStatus}
             creatorOpen={!!creatorTab}
             onOpenCreator={() => showCreator(creatorTab ?? platformMeta.defaultCreatorTab)}
@@ -5342,6 +5413,7 @@ export default function App() {
               liveCritic={liveCritic}
               liveSteers={liveSteers}
               turnPhase={turnPhase}
+              runtimeProgress={runtimeProgress}
               turnMeta={turnMeta}
               queuedPrompts={queuedPrompts.map(q => q.text)}
               onQueuePrompt={dispatchTurn}
@@ -5362,8 +5434,7 @@ export default function App() {
                 if (nextEffort && nextEffort !== curEff) {
                   patch.effort = nextEffort;
                 }
-                handleSaveEngine(patch);
-                showToast(
+                void saveSelection(patch,
                   `已切换模型：${m}${
                     nextEffort && nextEffort !== curEff ? `（思考强度已同步为 ${nextEffort.toUpperCase()}）` : ""
                   }`
@@ -5375,16 +5446,18 @@ export default function App() {
               }}
               onManageProviders={() => setShowSettings(true)}
               onChangeEffort={(eff) => {
+                if (pendingEngine.current || engineSaveFailed.current) {
+                  showToast("请先确认模型设置，再调整思考强度。", "warn");
+                  return;
+                }
                 const curProvider = config?.engine.provider || "cli_agy";
                 const curModel = config?.engine.model || "";
                 const spec = resolveModelEffortSpec(modelCatalog, curProvider, curModel);
                 const mappedModel = spec.effortModelMap?.[eff];
                 if (mappedModel && mappedModel !== curModel) {
-                  handleSaveEngine({ model: mappedModel, effort: eff });
-                  showToast(`思考强度已切换为 ${eff.toUpperCase()}（模型：${mappedModel}）`);
+                  void saveSelection({ provider: curProvider, model: mappedModel, effort: eff }, `思考强度已切换为 ${eff.toUpperCase()}（模型：${mappedModel}）`);
                 } else {
-                  handleSaveEngine({ effort: eff });
-                  showToast(`推理强度已调整为：${eff.toUpperCase()}`);
+                  void saveSelection({ effort: eff }, `推理强度已调整为：${eff.toUpperCase()}`);
                 }
               }}
               onChangeMode={(m) => {
@@ -6069,8 +6142,7 @@ export default function App() {
         snapshots={snapshots}
         onClose={() => setCmdOpen(false)}
         onSelectLlmModel={(p, m) => {
-          handleSaveEngine({ provider: p, model: m });
-          showToast(`已切换模型：${m}`);
+          void saveSelection({ provider: p, model: m }, `已切换模型：${m}`);
         }}
         onCaptureStudio={() => {
           navigateWorkbench("spatial");

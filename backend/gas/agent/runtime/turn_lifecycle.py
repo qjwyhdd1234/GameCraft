@@ -343,6 +343,8 @@ _FATAL_CONVERGENCE_CODES: frozenset[str] = frozenset(
 
 def _cas_retry_digest(tool, args):
     """Evidence identity only. Authorization and write dedup still include the exact version."""
+    if tool == "project.patch" and all(args.get(k) for k in ("path", "baseVersion", "oldText", "newText")):
+        return digest([tool, {k: v for k, v in args.items() if k != "oldText"}])
     if tool == "godot.patch_scene" and args.get("expectedVersion") and args.get("ops"):
         return digest([tool, args.get("path"), args["ops"]])
     return ""
@@ -365,6 +367,8 @@ def _reconcile_recovered_write_failures(
     session_id: str = "",
     run_id: str = "",
     args: dict | None = None,
+    observations=(),
+    base_version=None,
 ) -> tuple[list[dict], list[dict]]:
     """Move a prior write failure to recovered_failures when strict retry or candidate-chain conditions hold."""
     if not (write_ok and write_mutated and write_verified):
@@ -476,6 +480,20 @@ def _reconcile_recovered_write_failures(
             and d_obj.get("previousVersion") == a_obj.get("expectedVersion")
             and d_obj.get("version") and d_obj["version"] != d_obj["previousVersion"]
         )
+        # Only forgive a bad anchor after a fresh exact read on this run.
+        anchor_retry = (
+            tool_name == "project.patch" and f.get("tool") == tool_name
+            and same_project and same_studio and same_target and pid
+            and sess and sess == f_sess and cur_rid and cur_rid == f_rid
+            and f_code == "PATCH_MISMATCH" and provably_unmutated
+            and f.get("mutated") is False and f.get("casRetryDigest")
+            and f["casRetryDigest"] == _cas_retry_digest(tool_name, a_obj)
+            and base_version and base_version == a_obj.get("baseVersion")
+            and any(row.get("tool") == "project.read" and row.get("ok") is True and row.get("verified") is True
+                    and row.get("path") == a_obj.get("path") and row.get("version") == base_version
+                    and not row.get("modifiedExternally")
+                    for row in observations[f.get("observationOffset", len(observations)):])
+        )
         undo_retry = (
             same_run_rejection and tool_name == "operation.undo" and f_code == "UNDO_CONFLICT"
             and same_tool_and_intent and isinstance(restored_ids, list)
@@ -491,6 +509,7 @@ def _reconcile_recovered_write_failures(
         if (
             compensation_match
             or undo_retry
+            or anchor_retry
             or cas_retry
             or candidate_chain_match
             or same_turn_local_asset_retry

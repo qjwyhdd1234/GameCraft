@@ -171,10 +171,15 @@ class TestWave141LoopCompactionLedgerAndDelivery(unittest.TestCase):
         base = {
             k: v
             for k, v in compact.items()
-            if not k.startswith(("sprite.", "mcp.", "progress.", "sfx.", "exec."))
+            if not k.startswith(("sprite.", "mcp.", "progress.", "sfx.", "exec.", "archive."))
         }
         sprite_ext = {k: v for k, v in compact.items() if k.startswith("sprite.")}
         stage1_ext = {k: v for k, v in compact.items() if k.startswith(("mcp.", "progress.", "sfx.", "exec."))}
+        from gas.agent.runtime.native_tool_schema import build_catalog_tool_definitions
+        self.assertLessEqual(len(build_catalog_tool_definitions(web_ctx)), 18)
+        archive_ext = {k: v for k, v in compact.items() if k.startswith("archive.")}
+        self.assertIn("archive.extract", archive_ext)
+        self.assertLess(len(str(archive_ext)), 200)
         self.assertLess(len(str(base)), 6500)
         self.assertLess(len(str(sprite_ext)), 1000)
         self.assertLess(len(str(stage1_ext)), 1100)

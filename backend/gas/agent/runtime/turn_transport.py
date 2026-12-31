@@ -92,7 +92,7 @@ def _agy_token_identity(path: Path):
         for k in ("auth_method", "id_token_email", "email", "account", "sub")
         if data.get(k) is not None
     }
-    if not identity:
+    if not any(identity.get(k) for k in ("id_token_email", "email", "account", "sub")):
         return _stat(path)
     token_obj = data.get("token")
     identity["has_token"] = bool(token_obj) if isinstance(token_obj, (str, dict)) else False
@@ -267,7 +267,11 @@ class TurnTransport:
             n = len(self.sent_results)
             changes = [dict(index=i, entry=cur[i]) for i, (a, b) in
                        enumerate(zip(self.sent_results, serialized)) if a != b]
-            if len(cur) < n or (changes and (len(changes) > 4 or len(_json(changes)) >= .4 * len(_json(cur)))):
+            # Host compaction can replace many large historical rows by tiny
+            # receipts. Send those replacements only, never echo the live tail.
+            large_rewrite = changes and len(changes) > 4 and not all(
+                isinstance(c["entry"], dict) and c["entry"].get("compacted") for c in changes)
+            if len(cur) < n or large_rewrite or (changes and len(_json(changes)) >= .4 * len(_json(cur))):
                 delta["results"] = cur
             else:
                 lead += f"前 {n} 条工具结果沿用上文，resultsDelta 为新增结果。"

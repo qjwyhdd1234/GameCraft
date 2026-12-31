@@ -63,6 +63,7 @@ class VoiceRealtimeTests(unittest.TestCase):
         for legacy in ("_tool_explore_intent", "_tool_tune_live"):
             self.assertFalse(hasattr(adapter, legacy))
         adapter.studio_bridge = SimpleNamespace(list_studios=AsyncMock())
+        adapter._active_project_and_session = lambda: ({"id": "project"}, "session")
         adapter._submit = AsyncMock(return_value={"ok": True, "mode": "awaiting_approval"})
         adapter._submit_lock = asyncio.Lock()
         adapter._stop_epoch = 0
@@ -75,6 +76,8 @@ class VoiceRealtimeTests(unittest.TestCase):
         request = "把吧台第二盏灯调暖一点"
         res = asyncio.run(adapter.call_tool("gamecraft_voice_tune_live", {"tweaks": request}))
         self.assertEqual(res["mode"], "awaiting_approval")
+        adapter._submit.assert_awaited_once()
+        self.assertEqual(adapter._submit.await_args.args[0], request)
         adapter.studio_bridge.list_studios.assert_not_awaited()
 
     def test_lighting_undo_requires_same_studio_and_unchanged_values(self):

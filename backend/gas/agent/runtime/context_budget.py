@@ -212,6 +212,7 @@ _FOLDED_RESULT_KEEP_KEYS = (
     "reusedObservation",
     "receiptSummary",
     "receiptState",
+    "stale", "supersededByMutation", "supersededByNewerRead", "modifiedExternally",
     "currentRunId",
     "totalEvents",
     "returnedCount",
@@ -1545,6 +1546,58 @@ def _fold_result_entry(entry: dict[str, Any], *, reason: str = "budget") -> dict
     out["compacted"] = True
     out["compactedReason"] = reason
     return out
+
+
+# Keep a replayable snapshot for CLI cold starts without treating the entire
+# context window as a target. Avoid rewriting the prefix on every small read.
+_REPLAY_READS = frozenset({
+    "project.read", "project.read_range", "project.read_many", "project.search",
+    "project.list", "operation.history", "session.history", "web.inspect", "web.status",
+})
+
+
+def bound_cli_replay(rows, latest_batch_size):
+    """Only project old, successful observations. The live ledger retains all proofs."""
+    end = len(rows) - max(3, latest_batch_size)
+    if end <= 0:
+        return None
+    sizes = []
+    for i in range(end):
+        row = rows[i]
+        if (not isinstance(row, dict) or row.get("tool") not in _REPLAY_READS
+                or not row.get("ok") or row.get("mutated") or row.get("compacted")
+                or row.get("stale") or row.get("requiresApproval")
+                or row.get("status") in ("unknown", "partial", "conflict")):
+            continue
+        size = len(_json_compact(row))
+        if size > 512:
+            sizes.append((i, size))
+    total = sum(size for _, size in sizes)
+    if total <= 48_000:
+        return None
+    folded = saved = 0
+    for i, size in sizes:
+        if total - saved <= 24_000:
+            break
+        row = rows[i]
+        short = _fold_result_entry(row, reason="older_result")
+        if row.get("tool") == "project.search":
+            short["query"] = str(row.get("query") or "")[:100]
+            short["totalMatches"] = row.get("totalMatches")
+        if row.get("tool") == "project.read_many" and isinstance(row.get("items"), list):
+            short["itemsSummary"] = [
+                {k: item[k] for k in ("path","ok","version","revision","startLine","endLine",
+                                     "lineCount","eof","truncated","nextCursor","errorCode","stale",
+                                     "supersededByMutation","modifiedExternally") if k in item}
+                for item in row["items"] if isinstance(item, dict)
+            ]
+        diff = size - len(_json_compact(short))
+        if diff > 0:
+            rows[i] = short
+            saved += diff
+            folded += 1
+    if folded:
+        return {"tier": 3, "action": "bound_cli_replay", "count": folded, "savedChars": saved}
 
 
 def _compute_payload_est_tokens(system_text: str, payload: dict[str, Any]) -> int:

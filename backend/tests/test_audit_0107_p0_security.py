@@ -49,6 +49,7 @@ def _pick_free_port() -> int:
 
 
 class Audit0107P0SecurityTests(unittest.TestCase):
+    @patch.dict(os.environ, GAMECRAFT_DEV="1")
     def test_01_local_auth_helpers_and_origin_allowlist(self) -> None:
         tok1 = get_local_auth_token()
         tok2 = get_local_auth_token()
@@ -73,6 +74,8 @@ class Audit0107P0SecurityTests(unittest.TestCase):
         self.assertTrue(is_allowed_local_origin("http://localhost:5173"))
         self.assertTrue(is_allowed_local_origin("http://127.0.0.1:5174"))
         self.assertTrue(is_allowed_local_origin("http://localhost:5178"))
+        with patch.dict(os.environ, GAMECRAFT_DEV="0"):
+            self.assertFalse(is_allowed_local_origin("http://localhost:5178"))
 
         # Rejected origins
         self.assertFalse(is_allowed_local_origin("https://evil.example"))

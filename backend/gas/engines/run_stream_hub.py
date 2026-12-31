@@ -358,11 +358,13 @@ class RunStreamHub:
             self._sessions.move_to_end(sid)
         return self._build_snapshot(sid, state, after_seq=after_seq)
 
-    def cancel_run(self, session_id: str) -> bool:
+    def cancel_run(self, session_id: str, request_id: str = "") -> bool:
         """Cancel the active background task for `session_id` if present and still running."""
         sid = str(session_id or "")
         state = self._sessions.get(sid)
         if state is None or state.task is None or state.task.done():
+            return False
+        if request_id and state.request_id != request_id:
             return False
         state.task.cancel()
         return True

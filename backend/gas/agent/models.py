@@ -24,7 +24,8 @@ from ..engines.proxy import build_subprocess_env, create_async_http_client, form
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
-_AGY_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_AGY_MODELS_CACHE: tuple[tuple, float, list[dict[str, str]]] | None = None
+_AGY_CATALOG_TASKS: dict[tuple, asyncio.Task] = {}
 
 # Shared cross-turn API key cooldown & round-robin registry
 _KEY_COOLDOWNS: dict[str, float] = {}
@@ -294,15 +295,38 @@ def _discover_agy_models_sync(agy_bin: str = "") -> list[dict[str, str]]:
     return out
 
 
+def _agy_catalog_scope(agy_bin: str):
+    from .runtime.turn_transport import _credentials_for, _stat
+    try:
+        exe = find_agy_bin(agy_bin)
+    except FileNotFoundError:
+        exe = agy_bin
+    return exe, _stat(Path(exe)) if exe else None, _credentials_for("cli_agy")
+
+
 async def discover_agy_models(agy_bin: str = "", force: bool = False) -> list[dict[str, str]]:
-    global _AGY_MODELS_CACHE
-    now = time.time()
-    if not force and _AGY_MODELS_CACHE[1] and (now - _AGY_MODELS_CACHE[0] < 300):
-        return _AGY_MODELS_CACHE[1]
-    models = await asyncio.to_thread(_discover_agy_models_sync, agy_bin)
-    if models:
-        _AGY_MODELS_CACHE = (now, models)
-    return models or _AGY_MODELS_CACHE[1]
+    """Share concurrent UI/startup scans. Never reuse another login's catalog."""
+    scope = await asyncio.to_thread(_agy_catalog_scope, agy_bin)
+    cache = _AGY_MODELS_CACHE
+    if not force and cache and cache[0] == scope and time.monotonic() - cache[1] < 300:
+        return cache[2]
+
+    async def scan():
+        global _AGY_MODELS_CACHE
+        rows = await asyncio.to_thread(_discover_agy_models_sync, agy_bin)
+        if await asyncio.to_thread(_agy_catalog_scope, agy_bin) != scope:
+            return []
+        if rows:
+            _AGY_MODELS_CACHE = (scope, time.monotonic(), rows)
+        return rows
+
+    key = (asyncio.get_running_loop(), scope)
+    pending = _AGY_CATALOG_TASKS.get(key)
+    if pending is None:
+        pending = asyncio.create_task(scan())
+        _AGY_CATALOG_TASKS[key] = pending
+        pending.add_done_callback(lambda _: _AGY_CATALOG_TASKS.pop(key, None))
+    return await asyncio.shield(pending)
 
 
 _EFFORT_ORDER: tuple[str, ...] = (
@@ -788,8 +812,11 @@ def _cli_failure(provider: str, detail: str) -> str:
     name = {"cli_agy": "Antigravity (agy)", "cli_claude": "Claude", "cli_gemini": "Gemini"}.get(provider, "CLI")
     for pattern, message in (
         (r"quota|429|rate.limit|usage.limit|credits|resource.exhausted", "额度用尽或请求受限，请检查用量。"),
-        (r"effort|conflicts with|unknown flag|invalid value|unknown option", "不支持指定参数，请核对推理强度和 CLI 版本。"),
+        (r"(?:invalid value|invalid argument).*?--?model\b|(?:invalid|unknown)[ _-]model\b",
+         "所选模型不可用，请刷新模型列表并重新选择。未自动切换模型。"),
+        (r"effort|conflicts with|unknown flag|unknown option", "不支持指定参数，请核对推理强度和 CLI 版本。"),
         (r"invalid.model|unknown.model|model.*(?:not.found|unsupported|unavailable|not.available|not.supported|does.not.exist)", "所选模型不可用，请核对模型名称和权限。"),
+        (r"invalid value", "请求参数无效，请刷新模型列表并核对所选模型和强度。"),
         (_CLI_EXPLICIT_AUTH_RE, "登录失效或无权限，请检查账号。"),
         (_CLI_TIMEOUT_RE, "网络连接超时（Timeout），请检查网络或代理节点后重试。"),
         (_CLI_TRANSPORT_EOF_RE, "网络连接中断（EOF/代理断开），请检查网络或代理节点后重试。"),

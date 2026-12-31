@@ -208,7 +208,7 @@ class VoiceAdapterEngine:
         self._job_tasks: dict[str, asyncio.Task[Any]] = {}
         self._submit_lock = asyncio.Lock()
         self._stop_epoch = 0
-        self._requests: dict[tuple[str, str], dict[str, Any]] = {}
+        self._requests: dict[tuple[str, ...], dict[str, Any]] = {}
         self._recent_calls: deque[dict[str, Any]] = deque(maxlen=24)
         self._handoff_turns: deque[dict[str, Any]] = deque(maxlen=16)
         self._onboarding_state: dict[str, Any] = {"active": False, "step": "", "hostedByExternal": False, "suggestedScript": "", "availableActions": []}
@@ -563,6 +563,7 @@ class VoiceAdapterEngine:
         caller = str(params.get("client_name") or client_name or ("Voice MCP" if transport == "mcp" else "Voice Client")).strip()
         c_rec = self.touch_client(client_name=caller, transport=transport, client_id=client_id)
 
+        params["_connectionIdentity"] = client_id or f"{transport}:{client_name}"
         t0 = time.perf_counter()
         result: dict[str, Any]
         try:
@@ -858,11 +859,14 @@ class VoiceAdapterEngine:
 
         # Reserve through stage reads, approval creation and checkpointing. Never
         # replay a delivery on a different project after a client reconnects.
-        key = (caller, str(params.get("request_id") or params.get("requestId") or ""))
+        scope = tuple(self._scene_context())
+        key = (params.get("_connectionIdentity") or caller, str(params.get("request_id") or params.get("requestId") or ""), *scope)
         epoch = self._stop_epoch
         async with self._submit_lock:
             if epoch != self._stop_epoch:
                 return self._refuse("提交已取消。")
+            if scope != tuple(self._scene_context()):
+                return self._refuse("工程或会话已切换，未提交。")
             if key[1] and key in self._requests:
                 return self._requests[key]
             result = await self._submit(instruction, params, caller, epoch)
@@ -1024,7 +1028,7 @@ class VoiceAdapterEngine:
                 job["finishedAt"] = int(time.time())
                 self._job_tasks.pop(job_id, None)
                 await self._push_voice_event("job_done", {
-                    "jobId": job_id, "job": job, "status": job["status"], "ok": job["status"] in ("done", "completed"),
+                    "jobId": job_id, "job": job, "status": job["status"], "ok": job["status"] in ("done", "completed", "answered"),
                     "cancelled": job["status"] == "cancelled", "spokenSummary": job["summary"],
                     "receipts": job.get("receipts", []), "error": job.get("error", ""),
                 })
@@ -1057,11 +1061,11 @@ class VoiceAdapterEngine:
             else:
                 verified = workflow.get("changesRecorded") or (gate.get("passed") is True and gate.get("required") != "none")
                 status = "done" if verified and reply else "unverified"
-        labels = {"completed": "已完成", "done": "已完成", "waiting_user": "等待用户回复", "blocked": "执行受阻",
+        labels = {"answered": "已回答", "completed": "已完成", "done": "已完成", "waiting_user": "等待用户回复", "blocked": "执行受阻",
                   "partial": "仅部分完成", "cancelled": "已停止", "failed": "执行失败",
                   "unknown": "结果待核对", "unverified": "尚未核实修改"}
         label = labels.get(status, "结果待核对")
-        if status in ("completed", "done", "waiting_user"):
+        if status in ("completed", "done", "answered", "waiting_user"):
             summary = reply or label
         elif status in ("failed", "partial", "blocked", "cancelled"):
             summary = f"{label}。{result.get('error') or reply}"

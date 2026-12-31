@@ -803,6 +803,7 @@ export interface ModelCommentary {
 }
 
 export interface MessageMeta {
+  accessMode?: AgentMode | "preview";
   modelCommentary?: ModelCommentary[];
   operationReceipt?: OperationReceipt | null;
   systemError?: string;
