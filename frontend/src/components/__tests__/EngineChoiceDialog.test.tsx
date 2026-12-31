@@ -41,4 +41,23 @@ describe("Choose engine before opening a new chat", () => {
     fireEvent.click(screen.getByText("正在创建…"));
     expect(onConfirm).not.toHaveBeenCalled();
   });
+  it("renders authentic platform SVG brand icons, dynamic accent state, backdrop close, and closing class", () => {
+    const { onClose } = mount({ closing: false });
+    const dialog = document.querySelector("dialog.gc-engine-dialog") as HTMLDialogElement;
+    expect(dialog).toBeTruthy();
+    expect(dialog.classList.contains("closing")).toBe(false);
+
+    // 1 current project card + 5 engine cards each render an official brand SVG inside .gc-engine-icon-wrap
+    const brandTiles = dialog.querySelectorAll(".gc-engine-icon-wrap svg");
+    expect(brandTiles.length).toBeGreaterThanOrEqual(6);
+
+    // Selecting Godot updates dynamic accent and has-selection state
+    fireEvent.click(screen.getByText("Godot 4"));
+    expect(dialog.classList.contains("has-selection")).toBe(true);
+    expect(dialog.style.getPropertyValue("--engine-accent")).toBe("#478cbf");
+
+    // Clicking backdrop closes cleanly
+    fireEvent.mouseDown(dialog);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

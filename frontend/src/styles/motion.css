@@ -77,6 +77,66 @@
   }
 }
 
+@keyframes studioDrawerSwitch {
+  0% {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0) scale(0.994);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes studioStageSwitch {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes studioPaneFade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.workbench-view-enter {
+  animation: studioDrawerSwitch 240ms var(--ease-apple) both;
+  will-change: transform, opacity;
+}
+
+.workbench-drawer-bar {
+  animation: studioAccordionIn 200ms var(--ease-apple) both;
+}
+
+.gc-stage-switch {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: studioStageSwitch 220ms var(--ease-apple) both;
+  will-change: transform, opacity;
+}
+
+.gemini-web-pane {
+  animation: studioPaneFade 200ms var(--ease-apple) both;
+}
+
+.mcp-gw-pop:not(.island-center) {
+  animation: applePopoverDown 180ms var(--ease-apple) both;
+  transform-origin: top right;
+}
+
 /* Modal, Command Palette & Lightbox Fluid Spring Entrance + Pronounced Glass Exit */
 .modal-backdrop,
 .cmd-backdrop,
@@ -389,7 +449,12 @@ a:focus {
   .settings-tab-stage,
   .acc-body,
   .ready-dot.on,
-  .settings-status-toast {
+  .settings-status-toast,
+  .workbench-view-enter,
+  .workbench-drawer-bar,
+  .gc-stage-switch,
+  .gemini-web-pane,
+  .mcp-gw-pop:not(.island-center) {
     animation: none !important;
   }
   .btn,

@@ -126,9 +126,28 @@ export const EvolutionConsole: React.FC<Props> = ({onClose, onToast, onReplayOnb
   const [targetRef, setTargetRef] = useState("github/main");
   const [plan, setPlan] = useState<BasePlan|null>(null);
   const [upgradeResult, setUpgradeResult] = useState("");
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef<number | null>(null);
   const epoch = useRef(0);
   const closeButton = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
+
+  const requestClose = useCallback(() => {
+    if (busy || closing) return;
+    setClosing(true);
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, 185);
+  }, [busy, closing, onClose]);
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
   const running = proposals.some(p=>p.status==="running");
   const report = status?.lastRecoveryReport;
   const logs = status?.logs ?? status?.recentLogs ?? [];
@@ -191,9 +210,9 @@ export const EvolutionConsole: React.FC<Props> = ({onClose, onToast, onReplayOnb
   const openProposals = proposals.filter(p=>p.status==="pending_confirm" || p.status==="running");
   const title=pages.find(([key])=>key===tab)![1];
   const stateBadge=(state:string)=><span className={"gc-badge state-"+state}>{statusNames[state] ?? state}</span>;
-  return <div className="mc-evo-console-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget && !busy)onClose()}}>
+  return <div className={`mc-evo-console-backdrop ${closing ? "closing" : ""}`} onMouseDown={e=>{if(e.target===e.currentTarget && !busy)requestClose()}}>
     <div role="dialog" aria-modal="true" aria-label="自进化" className="gc-evo" ref={root} onKeyDown={e=>{
-      if(e.key==="Escape" && !busy){e.stopPropagation();onClose()}
+      if(e.key==="Escape" && !busy){e.stopPropagation();requestClose()}
       if(e.key==="Tab"){
         const nodes=root.current?.querySelectorAll<HTMLElement>("button:enabled,input:enabled,textarea:enabled,select:enabled,summary");
         if(!nodes?.length)return;
@@ -216,7 +235,7 @@ export const EvolutionConsole: React.FC<Props> = ({onClose, onToast, onReplayOnb
         <header className="gc-row">
           <strong>{title}</strong>
           {tab!=="upgrade" && <button disabled={loading || busy} onClick={()=>{setError("");void refresh(true)}}><RefreshCw size={13}/>{loading?"读取中":"刷新"}</button>}
-          <button aria-label="关闭自进化" disabled={busy} ref={closeButton} onClick={onClose}><X size={16}/></button>
+          <button aria-label="关闭自进化" disabled={busy} ref={closeButton} onClick={requestClose}><X size={16}/></button>
         </header>
         <div className="gc-scroll" key={tab}>
           {error && <div role="alert" className="gc-error">{error}</div>}

@@ -872,6 +872,8 @@ export default function App() {
   const activeProjectIdRef = useRef(activeProjectId);
   const engineBusy = useRef(false);
   const [choosing, setChoosing] = useState<{ pid: string; prompt: string } | null>(null);
+  const [choosingClosing, setChoosingClosing] = useState(false);
+  const choosingCloseTimerRef = useRef<number | null>(null);
   const [creating, setCreating] = useState(false);
   const [choiceError, setChoiceError] = useState("");
   const sessionLoad = useRef(0);
@@ -1894,12 +1896,34 @@ export default function App() {
     } catch {}
   };
 
+  const clearChoosingCloseTimer = () => {
+    if (choosingCloseTimerRef.current !== null) {
+      window.clearTimeout(choosingCloseTimerRef.current);
+      choosingCloseTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearChoosingCloseTimer(), []);
+
+  const requestCloseChoosing = () => {
+    if (engineBusy.current || choosingClosing) return;
+    setChoosingClosing(true);
+    clearChoosingCloseTimer();
+    choosingCloseTimerRef.current = window.setTimeout(() => {
+      choosingCloseTimerRef.current = null;
+      setChoosing(null);
+      setChoosingClosing(false);
+    }, 200);
+  };
+
   const chooseEngine = (prompt = "") => {
     if (engineBusy.current || !activeProjectIdRef.current) return;
     if (sendingRef.current) {
       showToast("请等当前任务结束或停止后再新建对话", "warn");
       return;
     }
+    clearChoosingCloseTimer();
+    setChoosingClosing(false);
     setCmdOpen(false);
     setChoiceError("");
     setChoosing({ pid: activeProjectIdRef.current, prompt });
@@ -1925,6 +1949,8 @@ export default function App() {
       const created = await api.createSession(pid, "新对话", next.engine.provider, kind);
       if (!current() || created.project_id !== pid) throw Error("工程已切换，未打开该对话。");
       sessionLoad.current++;
+      clearChoosingCloseTimer();
+      setChoosingClosing(false);
       setChoosing(null);
       setTransferDraft(choosing.prompt ? { projectId: pid, sessionId: created.id, text: choosing.prompt } : null);
       setAttachedPicks([]);
@@ -1950,6 +1976,8 @@ export default function App() {
       // Reconcile before a retry, so we never create another folder automatically.
       const actual = await api.getConfig().catch(() => null);
       if (current() && actual && actual.activeProjectId !== choosing.pid) {
+        clearChoosingCloseTimer();
+        setChoosingClosing(false);
         setChoosing(null);
         setConfig(actual);
         showToast("当前工程已变化，请确认工程后再新建对话。", "warn");
@@ -2127,6 +2155,8 @@ export default function App() {
     const load = ++sessionLoad.current;
     setSessions([]);
     setCanvasKind("asset");
+    clearChoosingCloseTimer();
+    setChoosingClosing(false);
     setChoosing(null);
     api.listSessions(activeProjectId).then(res => {
       if (cancelled || load !== sessionLoad.current) return;
@@ -5692,6 +5722,10 @@ export default function App() {
               >
                 <ErrorBoundary scope="pane" label="画布工作区" resetKey={`${activeProjectId}:${canvasKind}:${active3dModelPath || ""}`}>
                 <Suspense fallback={lazyPaneFallback}>
+                <div
+                  key={active3dModelPath ? `model3d:${active3dModelPath}` : `canvas:${canvasKind}`}
+                  className="gc-stage-switch"
+                >
                 {active3dModelPath ? (
               <ModelViewer3D
                 projectId={activeProjectId}
@@ -5775,6 +5809,7 @@ export default function App() {
                 ))}
               </div>
             )}
+                </div>
                 </Suspense>
                 </ErrorBoundary>
               </section>
@@ -5782,7 +5817,7 @@ export default function App() {
           </div>
 
           {drawerTab && (
-          <div key={`drawer:${drawerTab}`} className="workbench-view-enter" style={{ display: "contents" }}>
+          <div key={`drawer:${drawerTab}`} className="workbench-view-enter">
           <ErrorBoundary scope="pane" label="右侧抽屉" resetKey={`${activeProjectId}:${drawerTab}`} onReset={() => setDrawerTab(null)}>
           <Suspense fallback={lazyPaneFallback}>
 
@@ -5955,7 +5990,8 @@ export default function App() {
           carryPrompt={!!choosing.prompt}
           busy={creating}
           error={choiceError}
-          onClose={() => { if (!engineBusy.current) setChoosing(null); }}
+          closing={choosingClosing}
+          onClose={requestCloseChoosing}
           onConfirm={confirmEngine}
         />
       )}

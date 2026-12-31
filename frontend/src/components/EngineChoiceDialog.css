@@ -1,42 +1,757 @@
+/* ==========================================================================
+   EngineChoiceDialog — Liquid Glass Game Engine Picker + Fluid Motion
+   ========================================================================== */
+
+@keyframes gcEngineBackdropIn {
+  from {
+    opacity: 0;
+    backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
+  }
+  to {
+    opacity: 1;
+    backdrop-filter: blur(10px) saturate(140%);
+    -webkit-backdrop-filter: blur(10px) saturate(140%);
+  }
+}
+
+@keyframes gcEngineBackdropOut {
+  from {
+    opacity: 1;
+    backdrop-filter: blur(10px) saturate(140%);
+    -webkit-backdrop-filter: blur(10px) saturate(140%);
+  }
+  to {
+    opacity: 0;
+    backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
+  }
+}
+
+@keyframes gcEngineDialogIn {
+  0% {
+    opacity: 0;
+    transform: translateY(20px) scale(0.935);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gcEngineDialogOut {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.95);
+  }
+}
+
+@keyframes gcEngineCardIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gcEngineFieldIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gcEngineCheckPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.35) rotate(-14deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12) rotate(3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes gcEngineHintSwap {
+  0% {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .gc-engine-dialog {
-  margin: auto; padding: 0; width: min(620px, calc(100vw - 32px)); max-height: calc(100vh - 36px);
-  background: var(--bg-panel); color: var(--ink); border: 1px solid var(--border-strong);
-  border-radius: 20px; box-shadow: 0 20px 70px #0004; overflow: auto; -webkit-app-region: no-drag;
+  --engine-accent: var(--accent);
+  --engine-accent-soft: var(--accent-soft);
+  --engine-accent-glow: rgba(99, 140, 255, 0.28);
+
+  position: fixed;
+  margin: auto;
+  padding: 0;
+  width: min(660px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  background: var(--glass-bg-strong, var(--bg-panel));
+  backdrop-filter: blur(26px) saturate(200%);
+  -webkit-backdrop-filter: blur(26px) saturate(200%);
+  color: var(--ink);
+  border: 1px solid var(--glass-border, var(--border-strong));
+  border-radius: 22px;
+  box-shadow:
+    var(--glass-highlight, inset 0 1px 0 rgba(255, 255, 255, 0.16)),
+    0 28px 80px rgba(0, 0, 0, 0.56),
+    0 0 0 1px color-mix(in srgb, var(--engine-accent) 18%, transparent);
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+  animation: gcEngineDialogIn 320ms var(--ease-spring) both;
+  transition:
+    box-shadow 320ms var(--ease-apple),
+    border-color 280ms var(--ease-apple);
 }
-.gc-engine-dialog::backdrop { background: rgba(7, 10, 17, .54); }
-.gc-engine-dialog form { padding: 24px; }
-.gc-engine-dialog header, .gc-engine-dialog footer { display: flex; align-items: center; gap: 10px; }
-.gc-engine-dialog header { justify-content: space-between; }
-.gc-engine-dialog header button { color: var(--ink-2); background: transparent; border: none; padding: 6px; }
-.gc-engine-dialog footer { justify-content: flex-end; margin-top: 18px; }
-.gc-engine-dialog h2 { margin: 0; font-size: 20px; font-weight: 620; }
-.gc-engine-dialog h3 { margin: 20px 0 9px; font-size: 13px; font-weight: 550; color: var(--ink-2); }
-.gc-engine-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+
+:root[data-theme="light"] .gc-engine-dialog {
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.96) 0%, rgba(246, 248, 253, 0.94) 100%);
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 24px 68px rgba(15, 23, 42, 0.18),
+    0 0 0 1px color-mix(in srgb, var(--engine-accent) 18%, transparent);
+}
+
+.gc-engine-dialog.has-selection {
+  border-color: color-mix(in srgb, var(--engine-accent) 36%, var(--glass-border, var(--border-strong)));
+}
+
+.gc-engine-dialog::backdrop {
+  background: rgba(5, 8, 15, 0.58);
+  animation: gcEngineBackdropIn 250ms var(--ease-apple) both;
+}
+
+:root[data-theme="light"] .gc-engine-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.24);
+}
+
+.gc-engine-dialog.closing {
+  animation: gcEngineDialogOut 200ms cubic-bezier(0.32, 0, 0.24, 1) forwards !important;
+  pointer-events: none;
+}
+
+.gc-engine-dialog.closing::backdrop {
+  animation: gcEngineBackdropOut 200ms var(--ease-apple) forwards !important;
+}
+
+/* Dynamic Top Ambient Aura (shifts smoothly to selected platform accent) */
+.gc-engine-ambient {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 150px;
+  pointer-events: none;
+  background:
+    radial-gradient(68% 100% at 50% -18%, var(--engine-accent-glow) 0%, transparent 72%);
+  opacity: 0.52;
+  transition: opacity 320ms var(--ease-apple), background 360ms var(--ease-apple);
+}
+
+.gc-engine-dialog.has-selection .gc-engine-ambient {
+  opacity: 0.85;
+}
+
+:root[data-theme="light"] .gc-engine-ambient {
+  opacity: 0.28;
+}
+
+:root[data-theme="light"] .gc-engine-dialog.has-selection .gc-engine-ambient {
+  opacity: 0.44;
+}
+
+.gc-engine-dialog::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 24px;
+  right: 24px;
+  height: 1.5px;
+  border-radius: 99px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--engine-accent) 70%, #ffffff) 50%,
+    transparent 100%
+  );
+  opacity: 0.55;
+  pointer-events: none;
+  transition: opacity 280ms var(--ease-apple), background 340ms var(--ease-apple);
+}
+
+.gc-engine-dialog.has-selection::before {
+  opacity: 0.95;
+}
+
+.gc-engine-dialog form {
+  position: relative;
+  z-index: 1;
+  padding: 22px 24px 20px;
+  max-height: calc(100vh - 38px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Header */
+.gc-engine-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gc-engine-heading {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.gc-engine-emblem {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--engine-accent);
+  background: color-mix(in srgb, var(--engine-accent) 14%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--engine-accent) 28%, var(--border-strong));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition:
+    color 280ms var(--ease-apple),
+    background 280ms var(--ease-apple),
+    border-color 280ms var(--ease-apple),
+    transform 240ms var(--ease-spring);
+}
+
+.gc-engine-dialog.has-selection .gc-engine-emblem {
+  transform: scale(1.04);
+}
+
+.gc-engine-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 660;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.gc-engine-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.35;
+}
+
+.gc-engine-close {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background 160ms var(--ease-apple),
+    color 160ms var(--ease-apple),
+    border-color 160ms var(--ease-apple),
+    transform 220ms var(--ease-spring);
+}
+
+.gc-engine-close:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+  transform: rotate(90deg) scale(1.04);
+}
+
+.gc-engine-close:active:not(:disabled) {
+  transform: rotate(90deg) scale(0.92);
+}
+
+/* Sections */
+.gc-engine-section {
+  margin-top: 16px;
+}
+
+.gc-engine-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.gc-engine-dialog h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
+}
+
+.gc-engine-pill {
+  font-size: 10.5px;
+  font-weight: 560;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--ink-3);
+  background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+  border: 1px solid var(--border);
+}
+
+/* Grid & Cards */
+.gc-engine-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
 .gc-engine-dialog .gc-engine-option {
-  display: flex; align-items: center; gap: 12px; width: 100%; padding: 15px; text-align: left;
-  border: 1px solid var(--border-strong); background: var(--bg-surface); border-radius: 12px; color: var(--ink);
+  --card-accent: var(--accent);
+  --card-accent-soft: var(--accent-soft);
+  --card-accent-glow: rgba(99, 140, 255, 0.25);
+
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  width: 100%;
+  padding: 13px 14px;
+  text-align: left;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 82%, transparent);
+  border-radius: 15px;
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  animation: gcEngineCardIn 320ms var(--ease-spring) calc(var(--stagger-i, 0) * 38ms + 45ms) both;
+  transition:
+    transform 220ms var(--ease-spring),
+    background 180ms var(--ease-apple),
+    border-color 200ms var(--ease-apple),
+    box-shadow 220ms var(--ease-apple);
 }
-.gc-engine-dialog button:not(:disabled) { cursor: pointer; }
-.gc-engine-dialog .gc-engine-option:hover { background: var(--bg-hover); }
-.gc-engine-dialog .gc-engine-option[aria-pressed=true] { border-color: var(--accent); background: var(--accent-soft); }
-.gc-engine-option svg { flex: none; color: var(--accent); }
-.gc-engine-option span { min-width: 0; flex: 1; }
-.gc-engine-option strong { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; }
-.gc-engine-dialog p, .gc-engine-option small { display: block; line-height: 1.6; font-size: 12px; color: var(--ink-2); margin: 4px 0 0; }
-.gc-engine-dialog p { margin-top: 15px; }
-.gc-engine-dialog [role=alert] { font-size: 13px; margin-top: 8px; color: var(--danger, #db6557); }
-.gc-engine-dialog input { box-sizing: border-box; width: 100%; font: inherit; color: inherit; margin-top: 12px; border-radius: 9px; padding: 10px 12px; background: var(--bg-surface); border: 1px solid var(--border-strong); }
-.gc-engine-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+:root[data-theme="light"] .gc-engine-dialog .gc-engine-option {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(15, 23, 42, 0.09);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 2px 6px rgba(15, 23, 42, 0.035);
+}
+
+.gc-engine-dialog .gc-engine-option.is-wide {
+  grid-column: 1 / -1;
+}
+
+/* Specular light sheen gliding across cards on hover */
+.gc-engine-dialog .gc-engine-option::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.09) 48%,
+    transparent 70%
+  );
+  transform: translateX(-115%);
+  transition: transform 540ms var(--ease-apple);
+}
+
+:root[data-theme="light"] .gc-engine-dialog .gc-engine-option::after {
+  background: linear-gradient(
+    115deg,
+    transparent 24%,
+    color-mix(in srgb, var(--card-accent) 11%, rgba(255, 255, 255, 0.55)) 48%,
+    transparent 70%
+  );
+}
+
+.gc-engine-dialog .gc-engine-option:hover:not(:disabled)::after {
+  transform: translateX(115%);
+}
+
+.gc-engine-dialog button:not(:disabled) {
+  cursor: pointer;
+}
+
+.gc-engine-dialog .gc-engine-option:hover:not(:disabled) {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--card-accent) 46%, var(--border-strong));
+  background: color-mix(in srgb, var(--card-accent-soft) 52%, var(--bg-hover));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 10px 24px rgba(0, 0, 0, 0.24),
+    0 0 18px color-mix(in srgb, var(--card-accent-glow) 45%, transparent);
+}
+
+:root[data-theme="light"] .gc-engine-dialog .gc-engine-option:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--card-accent-soft) 36%, #ffffff);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 10px 24px rgba(15, 23, 42, 0.08),
+    0 0 14px color-mix(in srgb, var(--card-accent-glow) 28%, transparent);
+}
+
+.gc-engine-dialog .gc-engine-option:active:not(:disabled) {
+  transform: translateY(0) scale(0.982);
+  transition-duration: 90ms;
+}
+
+.gc-engine-dialog .gc-engine-option[aria-pressed="true"] {
+  border-color: var(--card-accent);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--card-accent-soft) 105%, var(--bg-surface)) 0%,
+    color-mix(in srgb, var(--card-accent-soft) 45%, var(--bg-surface)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 1px color-mix(in srgb, var(--card-accent) 52%, transparent),
+    0 10px 26px color-mix(in srgb, var(--card-accent-glow) 55%, rgba(0, 0, 0, 0.22));
+}
+
+:root[data-theme="light"] .gc-engine-dialog .gc-engine-option[aria-pressed="true"] {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--card-accent-soft) 68%, #ffffff) 0%,
+    color-mix(in srgb, var(--card-accent-soft) 24%, #ffffff) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 0 0 1px color-mix(in srgb, var(--card-accent) 44%, transparent),
+    0 10px 24px color-mix(in srgb, var(--card-accent-glow) 32%, rgba(15, 23, 42, 0.06));
+}
+
+/* Official Platform Icon Squircle Tile */
+.gc-engine-icon-wrap {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--card-accent) 12%, var(--bg-elevated));
+  border: 1px solid color-mix(in srgb, var(--card-accent) 24%, var(--border-strong));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 4px 12px rgba(0, 0, 0, 0.16);
+  transition:
+    transform 260ms var(--ease-spring),
+    background 200ms var(--ease-apple),
+    border-color 200ms var(--ease-apple),
+    box-shadow 220ms var(--ease-apple);
+}
+
+:root[data-theme="light"] .gc-engine-icon-wrap {
+  background: color-mix(in srgb, var(--card-accent) 9%, #ffffff);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 3px 10px rgba(15, 23, 42, 0.07);
+}
+
+.gc-engine-option:hover:not(:disabled) .gc-engine-icon-wrap {
+  transform: scale(1.07) rotate(-2.5deg);
+  border-color: color-mix(in srgb, var(--card-accent) 52%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 6px 16px color-mix(in srgb, var(--card-accent-glow) 60%, rgba(0, 0, 0, 0.16));
+}
+
+.gc-engine-option[aria-pressed="true"] .gc-engine-icon-wrap {
+  transform: scale(1.05);
+  background: color-mix(in srgb, var(--card-accent) 18%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--card-accent) 65%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 6px 18px color-mix(in srgb, var(--card-accent-glow) 72%, rgba(0, 0, 0, 0.18));
+}
+
+.gc-engine-icon-wrap svg {
+  flex: none;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.18));
+}
+
+.gc-engine-folder-pip {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 17px;
+  height: 17px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.26);
+}
+
+/* Text Copy */
+.gc-engine-copy {
+  min-width: 0;
+  flex: 1;
+  display: block;
+}
+
+.gc-engine-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.gc-engine-option strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13.5px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+}
+
+.gc-engine-tag {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  color: var(--card-accent);
+  background: color-mix(in srgb, var(--card-accent) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--card-accent) 24%, transparent);
+  transition: background 180ms var(--ease-apple), border-color 180ms var(--ease-apple);
+}
+
+.gc-engine-option[aria-pressed="true"] .gc-engine-tag {
+  background: color-mix(in srgb, var(--card-accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--card-accent) 45%, transparent);
+}
+
+.gc-engine-option small {
+  display: block;
+  line-height: 1.48;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  margin: 4px 0 0;
+  transition: color 180ms var(--ease-apple);
+}
+
+.gc-engine-option:hover small,
+.gc-engine-option[aria-pressed="true"] small {
+  color: var(--ink-2);
+}
+
+/* Animated Selection Check Ring */
+.gc-engine-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  color: #ffffff;
+  transition:
+    border-color 180ms var(--ease-apple),
+    background 200ms var(--ease-apple),
+    box-shadow 220ms var(--ease-apple),
+    transform 220ms var(--ease-spring);
+}
+
+.gc-engine-option:hover:not(:disabled) .gc-engine-check:not(.is-checked) {
+  border-color: color-mix(in srgb, var(--card-accent) 55%, var(--border-strong));
+}
+
+.gc-engine-check.is-checked {
+  border-color: var(--card-accent);
+  background: var(--card-accent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--card-accent-glow) 80%, transparent);
+}
+
+.gc-engine-check.is-checked svg {
+  color: #ffffff;
+  animation: gcEngineCheckPop 260ms var(--ease-spring) both;
+}
+
+/* Animated Project Name Input */
+.gc-engine-name-wrap {
+  margin-top: 13px;
+  animation: gcEngineFieldIn 240ms var(--ease-spring) both;
+}
+
+.gc-engine-dialog input {
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: inherit;
+  border-radius: 12px;
+  padding: 10px 13px;
+  background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  border: 1px solid var(--border-strong);
+  transition:
+    border-color 180ms var(--ease-apple),
+    box-shadow 200ms var(--ease-apple),
+    background 180ms var(--ease-apple);
+}
+
+.gc-engine-dialog input:focus {
+  outline: none;
+  border-color: var(--engine-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--engine-accent) 22%, transparent);
+}
+
+/* Hint & Alert */
+.gc-engine-hint {
+  display: block;
+  margin: 13px 0 0;
+  padding: 9px 12px;
+  border-radius: 11px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--bg-surface) 62%, transparent);
+  border: 1px solid var(--border);
+  animation: gcEngineHintSwap 220ms var(--ease-apple) both;
+}
+
+.gc-engine-alert {
+  font-size: 12.5px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  color: var(--danger, #f87171);
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  animation: gcEngineFieldIn 200ms var(--ease-apple) both;
+}
+
+/* Footer */
+.gc-engine-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.gc-engine-submit:not(:disabled) {
+  background: linear-gradient(
+    135deg,
+    var(--engine-accent) 0%,
+    color-mix(in srgb, var(--engine-accent) 78%, #1d4ed8) 100%
+  );
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--engine-accent-glow) 75%, transparent);
+}
+
+.gc-engine-submit:hover:not(:disabled) {
+  filter: brightness(1.06);
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--engine-accent-glow) 95%, transparent);
+}
+
+.gc-engine-dialog :focus-visible {
+  outline: 2px solid var(--engine-accent);
+  outline-offset: 2px;
+}
+
 @media (max-width: 560px) {
-  .gc-engine-grid { grid-template-columns: 1fr; }
-  .gc-engine-dialog form { padding: 16px; }
+  .gc-engine-grid {
+    grid-template-columns: 1fr;
+  }
+  .gc-engine-dialog .gc-engine-option.is-wide {
+    grid-column: auto;
+  }
+  .gc-engine-dialog form {
+    padding: 16px;
+  }
 }
 
 @media (max-height: 700px) {
-  .gc-engine-dialog form { padding: 14px 20px; }
-  .gc-engine-dialog h3 { margin: 10px 0 6px; }
-  .gc-engine-dialog .gc-engine-option { padding: 9px 12px; }
-  .gc-engine-grid { gap: 6px; }
-  .gc-engine-dialog input, .gc-engine-dialog p, .gc-engine-dialog footer { margin-top: 8px; }
-  .gc-engine-dialog footer { position: sticky; bottom: 0; padding: 6px 0; background: var(--bg-panel); }
+  .gc-engine-dialog form {
+    padding: 14px 18px;
+  }
+  .gc-engine-section {
+    margin-top: 10px;
+  }
+  .gc-engine-dialog .gc-engine-option {
+    padding: 9px 12px;
+  }
+  .gc-engine-grid {
+    gap: 7px;
+  }
+  .gc-engine-name-wrap,
+  .gc-engine-hint,
+  .gc-engine-footer {
+    margin-top: 9px;
+  }
+  .gc-engine-footer {
+    position: sticky;
+    bottom: 0;
+    padding: 8px 0 2px;
+    background: var(--bg-panel);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gc-engine-dialog,
+  .gc-engine-dialog::backdrop,
+  .gc-engine-dialog .gc-engine-option,
+  .gc-engine-name-wrap,
+  .gc-engine-hint,
+  .gc-engine-alert,
+  .gc-engine-check.is-checked svg {
+    animation: none !important;
+  }
+  .gc-engine-dialog,
+  .gc-engine-ambient,
+  .gc-engine-emblem,
+  .gc-engine-close,
+  .gc-engine-dialog .gc-engine-option,
+  .gc-engine-dialog .gc-engine-option::after,
+  .gc-engine-icon-wrap,
+  .gc-engine-check,
+  .gc-engine-dialog input {
+    transition-duration: 0.01ms !important;
+    transform: none !important;
+  }
 }
