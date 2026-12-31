@@ -63,6 +63,7 @@ function buildPane(extra?: Partial<React.ComponentProps<typeof ChatPane>>) {
 describe("ChatPane text selection and copy protection", () => {
   afterEach(() => {
     cleanup();
+    window.localStorage.clear();
     vi.restoreAllMocks();
   });
 
@@ -421,5 +422,50 @@ describe("ChatPane text selection and copy protection", () => {
     } finally {
       (globalThis as any).ResizeObserver = origRO;
     }
+  });
+
+  it("uploads dropped and picked archive (.zip) files as attachment chips instead of dumping raw text into composer", () => {
+    const onUploadAttachment = vi.fn().mockResolvedValue("attachments/assets_pack.zip");
+    const view = render(
+      buildPane({
+        sending: false,
+        projectRoot: "E:\\wb\\demo-proj",
+        mentionedFiles: ["attachments/assets_pack.zip"],
+        onUploadAttachment,
+      })
+    );
+    const section = view.container.querySelector(".chat-pane") as HTMLElement;
+    const textarea = view.container.querySelector(".composer-input") as HTMLTextAreaElement;
+    const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+    expect(fileInput.getAttribute("accept")).toBeNull();
+
+    // Archive chip renders with distinct .is-archive styling
+    const chip = view.container.querySelector(".ctx-chip.file.is-archive");
+    expect(chip).toBeTruthy();
+    expect(chip?.textContent).toContain("@assets_pack.zip");
+
+    // Dragging an external .zip triggers onUploadAttachment and keeps textarea clean
+    const zipFile = new File([new Uint8Array([80, 75, 3, 4])], "assets_pack.zip", {
+      type: "application/x-zip-compressed",
+    });
+    fireEvent.drop(section, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [zipFile],
+        getData: () => "",
+      },
+    });
+    expect(onUploadAttachment).toHaveBeenCalledTimes(1);
+    expect(onUploadAttachment).toHaveBeenCalledWith(zipFile);
+    expect(textarea.value).toBe("");
+
+    // Picking a .zip via the composer attachment button also routes to onUploadAttachment
+    const zipFile2 = new File([new Uint8Array([80, 75, 3, 4])], "levels.zip", {
+      type: "application/zip",
+    });
+    fireEvent.change(fileInput, { target: { files: [zipFile2] } });
+    expect(onUploadAttachment).toHaveBeenCalledTimes(2);
+    expect(onUploadAttachment).toHaveBeenLastCalledWith(zipFile2);
   });
 });

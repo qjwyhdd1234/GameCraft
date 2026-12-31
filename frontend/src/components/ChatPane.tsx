@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileArchive,
   FileCode2,
   FolderOpen,
   GitBranch,
@@ -19,6 +20,7 @@ import {
   ImagePlus,
   Loader2,
   Maximize2,
+  Paperclip,
   Pencil,
   Play,
   Plus,
@@ -173,6 +175,8 @@ interface Props {
   onRemoveMentionFile: (path: string) => void;
   onDropCanvasItem?: (item: GameCraftDragItem) => void;
   onUploadImage: (dataUrl: string, title?: string) => void;
+  onUploadAttachment?: (file: File) => Promise<string | null> | void;
+  onImportAttachmentPath?: (sourcePath: string) => Promise<string | null> | void;
   onOpenSnapshot: (snap: Snapshot) => void;
   activeSnapshot?: Snapshot | null;
   onAttachSnapshot?: (snap: Snapshot) => void;
@@ -980,6 +984,8 @@ export const ChatPane: React.FC<Props> = ({
   onRemoveMentionFile,
   onDropCanvasItem,
   onUploadImage,
+  onUploadAttachment,
+  onImportAttachmentPath,
   onOpenSnapshot,
   activeSnapshot = null,
   onAttachSnapshot,
@@ -1772,6 +1778,7 @@ export const ChatPane: React.FC<Props> = ({
     const insertedPaths: string[] = [];
     const browserFallbackNames: string[] = [];
     let imageCount = 0;
+    let uploadedCount = 0;
     let textReadCount = 0;
 
     for (const { file, nativePath } of entries) {
@@ -1784,6 +1791,9 @@ export const ChatPane: React.FC<Props> = ({
           if (rel) {
             onAddMentionFile(rel);
             mentionAdded.push(rel.split("/").pop() || rel);
+          } else if (projectId && onImportAttachmentPath) {
+            uploadedCount += 1;
+            void Promise.resolve(onImportAttachmentPath(nativePath));
           } else {
             insertedPaths.push(nativePath);
           }
@@ -1798,6 +1808,24 @@ export const ChatPane: React.FC<Props> = ({
         if (rel) {
           onAddMentionFile(rel);
           mentionAdded.push(rel.split("/").pop() || rel);
+          continue;
+        }
+      }
+
+      // External non-image files (e.g. .zip/.7z/.rar/.pdf/.glb/.mp3/.md):
+      // Upload directly into project attachments/ so they render as real file chips
+      // above the composer and remain readable inside the Agent project boundary.
+      if (file && file.size > 0 && projectId && onUploadAttachment) {
+        uploadedCount += 1;
+        void Promise.resolve(onUploadAttachment(file));
+        continue;
+      }
+
+      if (nativePath) {
+        const looksLikeFile = /\.[a-z0-9]{1,12}$/i.test(nativePath.replace(/\\/g, "/").split("/").pop() || "");
+        if (projectId && onImportAttachmentPath && (!file || file.size > 0 || looksLikeFile)) {
+          uploadedCount += 1;
+          void Promise.resolve(onImportAttachmentPath(nativePath));
         } else {
           insertedPaths.push(nativePath);
         }
@@ -1805,6 +1833,10 @@ export const ChatPane: React.FC<Props> = ({
       }
 
       if (file) {
+        if (!projectId) {
+          onToast("请先选择一个工程后再附加文件");
+          continue;
+        }
         if (TEXT_SNIPPET_EXT_RE.test(file.name) && file.size > 0 && file.size <= 64 * 1024) {
           textReadCount += 1;
           const reader = new FileReader();
@@ -1828,7 +1860,7 @@ export const ChatPane: React.FC<Props> = ({
       insertTextIntoComposer(browserFallbackNames.map((n) => `[文件: ${n}]`).join("\n"));
     }
 
-    if (mentionAdded.length > 0 && insertedPaths.length === 0 && imageCount === 0) {
+    if (mentionAdded.length > 0 && insertedPaths.length === 0 && imageCount === 0 && uploadedCount === 0) {
       onToast(
         mentionAdded.length === 1
           ? `已拖入项目文件：@${mentionAdded[0]}`
@@ -1841,7 +1873,7 @@ export const ChatPane: React.FC<Props> = ({
           ? `已插入文件路径：${label}`
           : `已插入 ${insertedPaths.length} 个文件路径`
       );
-    } else if (browserFallbackNames.length > 0 && textReadCount === 0 && imageCount === 0) {
+    } else if (browserFallbackNames.length > 0 && textReadCount === 0 && imageCount === 0 && uploadedCount === 0) {
       onToast(`已加入文件引用：${browserFallbackNames.join("、")}`);
     }
 
@@ -3835,10 +3867,13 @@ export const ChatPane: React.FC<Props> = ({
 
               {mentionedFiles.map((fp) => {
                 const isImgFile = /\.(png|jpe?g|webp|gif)$/i.test(fp);
+                const isArchiveFile = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz)$/i.test(fp);
                 return (
-                  <div key={fp} className="ctx-chip file" title={fp}>
+                  <div key={fp} className={`ctx-chip file${isArchiveFile ? " is-archive" : ""}`} title={fp}>
                     {isImgFile && projectId ? (
                       <img src={api.thumbUrl(fp, projectId, 80)} alt={fp} />
+                    ) : isArchiveFile ? (
+                      <FileArchive size={12} color="var(--amber)" />
                     ) : (
                       <FileCode2 size={12} />
                     )}
@@ -3879,11 +3914,11 @@ export const ChatPane: React.FC<Props> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            multiple
             style={{ display: "none" }}
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) readImageFile(f);
+              const picked = Array.from(e.target.files || []);
+              if (picked.length > 0) processDroppedFiles(picked, []);
               e.target.value = "";
             }}
           />
@@ -4027,10 +4062,10 @@ export const ChatPane: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn btn-ghost btn-icon sm"
-                title="上传或 Ctrl+V 粘贴参考图"
+                title="添加文件、压缩包或参考图（支持拖拽与 Ctrl+V）"
                 onClick={() => fileInputRef.current?.click()}
               >
-                <ImagePlus size={13} />
+                <Paperclip size={13} />
               </button>
               <button
                 type="button"

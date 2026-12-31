@@ -4277,6 +4277,53 @@ export default function App() {
     }
   };
 
+  const fmtAttachBytes = (bytes: number) => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "";
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${bytes} B`;
+  };
+
+  const handleUploadAttachment = async (file: File): Promise<string | null> => {
+    if (!activeProjectId) {
+      showToast("请先选择或创建工程后再附加文件", "warn");
+      return null;
+    }
+    try {
+      const res = await api.uploadAttachment(activeProjectId, file);
+      if (res?.path) {
+        handleAddMentionFile(res.path);
+        const sz = fmtAttachBytes(res.bytes);
+        showToast(`已附加文件：@${res.name}${sz ? `（${sz}）` : ""}`);
+        return res.path;
+      }
+      return null;
+    } catch (e: any) {
+      showToast(`文件附加失败：${e?.message || String(e)}`, "error");
+      return null;
+    }
+  };
+
+  const handleImportAttachmentPath = async (sourcePath: string): Promise<string | null> => {
+    if (!activeProjectId) {
+      showToast("请先选择或创建工程后再附加文件", "warn");
+      return null;
+    }
+    try {
+      const res = await api.importAttachment(activeProjectId, sourcePath);
+      if (res?.path) {
+        handleAddMentionFile(res.path);
+        const sz = fmtAttachBytes(res.bytes);
+        showToast(`已附加文件：@${res.name}${sz ? `（${sz}）` : ""}`);
+        return res.path;
+      }
+      return null;
+    } catch (e: any) {
+      showToast(`文件导入失败：${e?.message || String(e)}`, "error");
+      return null;
+    }
+  };
+
   const projectOptions = (config?.projects || []).map((p) => ({
     value: p.id,
     label: p.name,
@@ -5359,6 +5406,8 @@ export default function App() {
               onRemoveMentionFile={(fp) => setMentionedFiles((prev) => prev.filter((x) => x !== fp))}
               onDropCanvasItem={handleDropCanvasItem}
               onUploadImage={handleUploadImage}
+              onUploadAttachment={handleUploadAttachment}
+              onImportAttachmentPath={handleImportAttachmentPath}
               onOpenSnapshot={(snap) => {
                 setActiveSnapshot(snap);
                 navigateWorkbench("spatial");

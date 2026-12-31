@@ -548,6 +548,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, data_url: dataUrl, title }),
     }),
+  uploadAttachment: async (projectId: string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file, file.name || "attachment");
+    if (projectId) fd.append("project_id", projectId);
+    const resp = await fetch("/api/workspace/upload-attachment", {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: fd,
+    });
+    const text = await resp.text();
+    let parsed: any = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {}
+    if (!resp.ok) {
+      const detail = parsed?.detail || parsed?.message || text || `HTTP ${resp.status}`;
+      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    }
+    return parsed as { ok: boolean; path: string; name: string; ext: string; bytes: number; reused?: boolean };
+  },
+  importAttachment: (projectId: string, sourcePath: string) =>
+    req<{ ok: boolean; path: string; name: string; ext: string; bytes: number; reused?: boolean }>(
+      "/api/workspace/import-attachment",
+      {
+        method: "POST",
+        body: JSON.stringify({ project_id: projectId, source_path: sourcePath }),
+      }
+    ),
   deleteSnapshot: (snapshotId: string) =>
     req<{ ok: boolean; deletedId: string; removedFiles?: number }>(
       `/api/snapshots/${encodeURIComponent(snapshotId)}`,

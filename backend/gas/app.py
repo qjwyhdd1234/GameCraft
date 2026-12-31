@@ -24,7 +24,7 @@ from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 import uuid
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File as FastApiFile, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -578,6 +578,79 @@ class DesktopShotReq(BaseModel):
 
 
 _MAX_UPLOAD_IMAGE_BYTES = 30 * 1024 * 1024
+_MAX_UPLOAD_ATTACHMENT_BYTES = 200 * 1024 * 1024
+_ATTACHMENT_SENSITIVE_PARTS = frozenset({".ssh", ".aws", ".gnupg", ".kube"})
+_ATTACHMENT_SENSITIVE_NAMES = frozenset({".env", "id_rsa", "id_ed25519", "credentials", "credentials.json"})
+_ATTACHMENT_SENSITIVE_EXTS = frozenset({".pem", ".key", ".p12", ".pfx"})
+
+
+def _sanitize_attachment_filename(raw_name: str) -> str:
+    base = Path(str(raw_name or "").replace("\\", "/")).name.strip()
+    base = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", base).lstrip(". ")
+    if not base or base in (".", ".."):
+        return f"attachment_{uuid.uuid4().hex[:8]}"
+    stem = Path(base).stem[:96].strip(". ") or f"attachment_{uuid.uuid4().hex[:8]}"
+    suffix = Path(base).suffix[:24]
+    return f"{stem}{suffix}"
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _commit_staged_attachment(root: Path, raw_name: str, tmp_path: Path, size: int, sha256_hex: str) -> dict[str, Any]:
+    safe_name = _sanitize_attachment_filename(raw_name)
+    attach_dir = _safe_project_path(root, "attachments")
+    attach_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    dst = _safe_project_path(root, f"attachments/{safe_name}")
+    reused = False
+    if dst.is_file():
+        try:
+            if dst.stat().st_size == size and _file_sha256(dst) == sha256_hex:
+                reused = True
+                tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if not reused:
+            idx = 2
+            while True:
+                cand_name = f"{stem}_{idx}{suffix}"
+                cand = _safe_project_path(root, f"attachments/{cand_name}")
+                if not cand.exists():
+                    dst = cand
+                    break
+                try:
+                    if cand.is_file() and cand.stat().st_size == size and _file_sha256(cand) == sha256_hex:
+                        dst = cand
+                        reused = True
+                        tmp_path.unlink(missing_ok=True)
+                        break
+                except OSError:
+                    pass
+                idx += 1
+    if not reused:
+        tmp_path.replace(dst)
+    root_resolved = root.resolve()
+    dst_resolved = dst.resolve()
+    return {
+        "ok": True,
+        "path": dst_resolved.relative_to(root_resolved).as_posix(),
+        "name": dst_resolved.name,
+        "ext": dst_resolved.suffix.lower(),
+        "bytes": size,
+        "reused": reused,
+    }
 
 
 def _disk_endpoint(fn):
@@ -593,6 +666,11 @@ class UploadImageReq(BaseModel):
     project_id: str | None = None
     data_url: str
     title: str = "剪贴板贴图参考"
+
+
+class ImportAttachmentReq(BaseModel):
+    project_id: str | None = None
+    source_path: str
 
 
 class GenexBoardPatchReq(BaseModel):
@@ -5283,6 +5361,125 @@ def create_app(
             except Exception:
                 return FileResponse(str(target), headers=workspace_headers)
         return FileResponse(str(cached), media_type="image/webp", headers=workspace_headers)
+
+    @app.post("/api/workspace/upload-attachment")
+    async def workspace_upload_attachment(
+        file: UploadFile = FastApiFile(...),
+        project_id: str | None = Form(default=None),
+    ):
+        import hashlib
+
+        proj = _require_project(project_id)
+        root = Path(proj["root"])
+        attach_dir = _safe_project_path(root, "attachments")
+        attach_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = attach_dir / f".upload_{uuid.uuid4().hex[:12]}.tmp"
+        h = hashlib.sha256()
+        total = 0
+        try:
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_UPLOAD_ATTACHMENT_BYTES:
+                        raise HTTPException(status_code=413, detail="附件体积超过 200 MB 上限")
+                    h.update(chunk)
+                    out.write(chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="空文件无法附加")
+            return await asyncio.to_thread(
+                _commit_staged_attachment,
+                root,
+                file.filename or "",
+                tmp_path,
+                total,
+                h.hexdigest(),
+            )
+        except HTTPException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"附件保存失败：{exc}") from exc
+        finally:
+            try:
+                await file.close()
+            except Exception:
+                pass
+
+    @app.post("/api/workspace/import-attachment")
+    @_disk_endpoint
+    def workspace_import_attachment(req: ImportAttachmentReq):
+        import hashlib
+
+        proj = _require_project(req.project_id)
+        root = Path(proj["root"])
+        raw_src = str(req.source_path or "").strip().strip('"')
+        if not raw_src:
+            raise HTTPException(status_code=400, detail="Missing source_path")
+        src = Path(raw_src)
+        if not src.exists():
+            raise HTTPException(status_code=404, detail="找不到源文件")
+        if src.is_dir():
+            raise HTTPException(status_code=400, detail="不支持直接将文件夹打包附加，请压缩或拖入具体文件")
+        if src.is_symlink():
+            raise HTTPException(status_code=403, detail="不支持导入符号链接文件")
+        try:
+            src_resolved = src.resolve()
+            root_resolved = root.resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"无法解析源路径：{exc}") from exc
+
+        parts_lower = {p.lower() for p in src_resolved.parts}
+        name_lower = src_resolved.name.lower()
+        if (
+            parts_lower & _ATTACHMENT_SENSITIVE_PARTS
+            or name_lower in _ATTACHMENT_SENSITIVE_NAMES
+            or src_resolved.suffix.lower() in _ATTACHMENT_SENSITIVE_EXTS
+        ):
+            raise HTTPException(status_code=403, detail="出于安全限制，不允许附加密钥或敏感凭据文件")
+
+        if src_resolved.is_relative_to(root_resolved):
+            return {
+                "ok": True,
+                "path": src_resolved.relative_to(root_resolved).as_posix(),
+                "name": src_resolved.name,
+                "ext": src_resolved.suffix.lower(),
+                "bytes": src_resolved.stat().st_size,
+                "reused": True,
+            }
+
+        size_b = src_resolved.stat().st_size
+        if size_b == 0:
+            raise HTTPException(status_code=400, detail="空文件无法附加")
+        if size_b > _MAX_UPLOAD_ATTACHMENT_BYTES:
+            raise HTTPException(status_code=413, detail="附件体积超过 200 MB 上限")
+
+        attach_dir = _safe_project_path(root, "attachments")
+        attach_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = attach_dir / f".import_{uuid.uuid4().hex[:12]}.tmp"
+        h = hashlib.sha256()
+        copied = 0
+        try:
+            with src_resolved.open("rb") as inp, tmp_path.open("wb") as out:
+                while True:
+                    chunk = inp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > _MAX_UPLOAD_ATTACHMENT_BYTES:
+                        raise HTTPException(status_code=413, detail="附件体积超过 200 MB 上限")
+                    h.update(chunk)
+                    out.write(chunk)
+            return _commit_staged_attachment(root, src_resolved.name, tmp_path, copied, h.hexdigest())
+        except HTTPException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"附件导入失败：{exc}") from exc
 
     # -- Genex / Gemini-Bridge 1:1 Design (250) + Assets (480) + Board Sync --
     def _attach_3d_previews(items: list[dict[str, Any]], image_paths: set[str], root_prefix: str) -> list[dict[str, Any]]:
