@@ -5487,6 +5487,7 @@ export default function App() {
                 }
               }}
               onSend={(text) => dispatchTurn(text)}
+              onSendSilentChoice={(text) => dispatchTurn(text, undefined, undefined, undefined, { hideUserBubble: true })}
               onResumeTask={() =>
                 dispatchTurn(
                   "请继续上次中断的任务，先核对当前状态，保留已经完成的改动，只处理尚未完成的部分。",

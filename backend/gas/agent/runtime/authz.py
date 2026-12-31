@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import digest
-from . import mcp_bridge, progress_tools, sfx2d, sprite2d, workspace_exec
+from . import archive_tools, mcp_bridge, progress_tools, sfx2d, sprite2d, workspace_exec
 from . import godot4
 
 SPRITE_WRITES = frozenset(sprite2d.SCHEMAS) - sprite2d.READS
@@ -16,7 +16,8 @@ PROGRESS_WRITES = frozenset(progress_tools.SCHEMAS) - progress_tools.READS
 SFX_WRITES = frozenset(sfx2d.SCHEMAS) - sfx2d.READS
 MCP_WRITES = frozenset(mcp_bridge.SCHEMAS) - mcp_bridge.READS
 EXEC_WRITES = frozenset(workspace_exec.SCHEMAS) - workspace_exec.READS
-DEFERRED_EXTRA_WRITES = PROGRESS_WRITES | SFX_WRITES | MCP_WRITES | EXEC_WRITES
+ARCHIVE_WRITES = frozenset(archive_tools.SCHEMAS) - archive_tools.READS
+DEFERRED_EXTRA_WRITES = PROGRESS_WRITES | SFX_WRITES | MCP_WRITES | EXEC_WRITES | ARCHIVE_WRITES
 GODOT_INSPECTION = frozenset({"godot.inspect", "godot.read_scene"})
 GODOT_WRITES = frozenset(godot4.SCHEMAS) - godot4.READS
 
@@ -77,6 +78,7 @@ READS: frozenset[str] = frozenset(
         *progress_tools.READS,
         *sfx2d.READS,
         *workspace_exec.READS,
+        *archive_tools.READS,
     )
 )
 
@@ -87,6 +89,7 @@ _EFFECTS: dict[str, str] = {
     **progress_tools.EFFECTS,
     **sfx2d.EFFECTS,
     **workspace_exec.EFFECTS,
+    **archive_tools.EFFECTS,
     # Opening the current draft changes the active preview, never the saved version.
     "model.reopen": "open",
     "operation.recover": "modify",
@@ -256,6 +259,8 @@ def operation_target(tool: str, args: dict[str, Any] | None = None) -> str:
     if tool.startswith("exec."):
         argv = args.get("argv")
         return str(argv[0]).strip() if isinstance(argv, list) and argv else "exec"
+    if tool.startswith("archive."):
+        return normalize_rel_path(args.get("destDir") or args.get("path") or "")
     if tool.startswith("effect."):
         return str(args.get("vfxId") or "").strip()
     if tool.startswith("media."):

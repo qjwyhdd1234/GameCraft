@@ -9,6 +9,7 @@ from typing import Any
 
 from ..knowledge import search_skills, load_skill_section
 from . import (
+    archive_tools,
     project,
     editors,
     evidence,
@@ -90,6 +91,7 @@ READS = frozenset(
         *progress_tools.READS,
         *sfx2d.READS,
         *workspace_exec.READS,
+        *archive_tools.READS,
     )
 )
 # Godot declares passive observations, but they still require the host's
@@ -101,6 +103,7 @@ LABELS = {
     **progress_tools.LABELS,
     **sfx2d.LABELS,
     **workspace_exec.LABELS,
+    **archive_tools.LABELS,
     "model.inspect": "检查模型草稿与版本",
     "model.list": "列出工程模型草稿",
     "model.reopen": "打开模型草稿或历史快照",
@@ -240,6 +243,7 @@ def catalog(ctx: dict[str, Any], *, include_unavailable: bool = False) -> list[d
         (progress_tools, not is_worker, "worker_forbidden" if is_worker else ""),
         (sfx2d, True, ""),
         (workspace_exec, True, ""),
+        (archive_tools, True, ""),
         (session_history, not is_worker and not ctx.get("memoryExplicitlyDisabled"),
          "worker_forbidden" if is_worker else "feature_disabled"),
         (evidence, True, ""),

@@ -262,9 +262,17 @@ export const ChatQuestionCard: React.FC<ChatQuestionCardProps> = ({
   );
 };
 
-export const QuestionCardHistoryTag: React.FC<{ card: QuestionCard }> = ({ card }) => {
+export const QuestionCardHistoryTag: React.FC<{ card: QuestionCard; chosenText?: string }> = ({ card, chosenText = "" }) => {
   const options = Array.isArray(card.options) ? card.options : [];
   if (!card.question && options.length === 0) return null;
+  const chosenClean = (chosenText || "").trim();
+  const isChosen = (label: string) => {
+    if (!chosenClean || !label) return false;
+    const normLabel = label.trim();
+    if (!normLabel) return false;
+    if (chosenClean === normLabel || chosenClean.startsWith(normLabel + "\n")) return true;
+    return chosenClean.includes(normLabel);
+  };
   return (
     <div
       className="gc-qcard-history-tag"
@@ -274,11 +282,19 @@ export const QuestionCardHistoryTag: React.FC<{ card: QuestionCard }> = ({ card 
       <span className="gc-qcard-history-q">✦ {card.question}</span>
       {options.length > 0 && (
         <span className="gc-qcard-history-opts">
-          {options.map((opt) => (
-            <span key={opt.id || opt.label} className="gc-qcard-history-pill">
-              {opt.label}
-            </span>
-          ))}
+          {options.map((opt) => {
+            const chosen = isChosen(opt.label);
+            return (
+              <span
+                key={opt.id || opt.label}
+                className={`gc-qcard-history-pill${chosen ? " is-chosen" : ""}`}
+                data-chosen={chosen ? "true" : undefined}
+              >
+                {chosen && <Check size={10} style={{ marginRight: 3, flexShrink: 0 }} aria-hidden="true" />}
+                {opt.label}
+              </span>
+            );
+          })}
         </span>
       )}
     </div>

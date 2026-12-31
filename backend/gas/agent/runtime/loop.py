@@ -2809,7 +2809,7 @@ async def _run_bound(agent, req, ctx, client):
                 await finish_compaction()
             except Exception as exc:
                 ctx["_compaction"].update(fallback=type(exc).__name__)
-        if exit_kind not in ("finish", "final") and hasattr(client, "discard_planner"):
+        if exit_kind not in ("finish", "final", "clarify", "propose") and hasattr(client, "discard_planner"):
             await client.discard_planner()
         if studio_probe is not None:
             studio_probe.cancel()
@@ -3120,7 +3120,8 @@ async def _run_bound(agent, req, ctx, client):
     except Exception:
         pass
     delivered = await send_done(result)
-    if (binding.provider == "cli_agy" and hasattr(client, "settle") and exit_kind in ("finish", "final")
+    if (binding.provider == "cli_agy" and hasattr(client, "settle")
+            and exit_kind in ("finish", "final", "clarify", "propose")
             and not pending_approval and not error_reason and not ledger.unresolved_failures
             and not result.get("error") and not result.get("pendingApproval")
             and result.get("mutationStatus") not in ("unknown", "partial")

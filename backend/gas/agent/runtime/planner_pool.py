@@ -96,11 +96,12 @@ def _schedule(slot, transport, delay):
 
 
 def _still_valid(transport):
-    from .turn_transport import _credentials
+    from .turn_transport import _credentials_for
     try:
         valid = transport.pool_options.get("valid")
         return (enabled() and transport.process.returncode is None
-                and transport.pool_key.credentials == _credentials() and (not valid or valid()))
+                and transport.pool_key.credentials == _credentials_for(transport.pool_key.provider)
+                and (not valid or valid()))
     except Exception:
         return False
 
@@ -151,12 +152,15 @@ async def acquire(current, key):
         if slot in _active:
             # Concurrent turns have divergent histories. Neither may publish a snapshot.
             _active[slot].pool_key = None
+            _active[slot]._pool_revoked = True
+            current._pool_revoked = True
             if old:
                 discard.append(old.transport)
                 old = None
         elif pooling:
             _active[slot] = current
             current.pool_key = key
+            current._pool_revoked = False
     try:
         await _close_all(discard)
         if (old and await asyncio.to_thread(_still_valid, old.transport)
@@ -195,6 +199,20 @@ async def release(current, success):
     await _close_all(discard)
 
 
+def refresh_active_key(current, key):
+    """Restore an active turn's pool key after a legitimate mid-turn respawn."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    slot = (loop, *current.scope)
+    with _lock:
+        if enabled() and not getattr(current, "_pool_revoked", False) and _active.get(slot) is current:
+            current.pool_key = key
+            return True
+    return False
+
+
 def _discard_matching(session_id=None, project_id=None, *, shutdown=False):
     loop = asyncio.get_running_loop()
     _reap_closed_loops()
@@ -208,6 +226,7 @@ def _discard_matching(session_id=None, project_id=None, *, shutdown=False):
         for slot, active in list(_active.items()):
             if matches(slot):
                 active.pool_key = None
+                active._pool_revoked = True
                 discard.append(active)
                 if shutdown:
                     del _active[slot]

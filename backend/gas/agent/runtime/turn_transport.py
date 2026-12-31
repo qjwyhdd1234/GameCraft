@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,13 +72,71 @@ def _stat(path):
         return None
 
 
+def _agy_token_identity(path: Path):
+    """Return a non-secret, access-token-refresh-stable account fingerprint for AGY OAuth."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _stat(path)
+    if not isinstance(data, dict):
+        return _stat(path)
+    # Access token refreshes rewrite `token` and `writer_id` (changing mtime/size)
+    # without changing the signed-in account. Hash only non-secret identity fields
+    # plus token presence; fail closed to _stat() if no identity fields exist.
+    identity = {
+        k: data.get(k)
+        for k in ("auth_method", "id_token_email", "email", "account", "sub")
+        if data.get(k) is not None
+    }
+    if not identity:
+        return _stat(path)
+    token_obj = data.get("token")
+    identity["has_token"] = bool(token_obj) if isinstance(token_obj, (str, dict)) else False
+    if isinstance(token_obj, dict) and token_obj.get("token_type"):
+        identity["token_type"] = str(token_obj["token_type"])
+    return ("agy_account", hashlib.sha256(_json(identity).encode("utf-8")).hexdigest())
+
+
 def _credentials():
     # No secret material in the session key. Recheck after a local sign-in/out.
     home = Path.home()
     auth = Path(os.environ.get("CODEX_HOME") or home / ".codex")
     agy = home / ".gemini" / "antigravity-cli"
-    return tuple(_stat(p) for p in (auth / "auth.json", auth / "config.toml",
-                                    agy / "antigravity-oauth-token", agy / "settings.json"))
+    return (
+        _stat(auth / "auth.json"),
+        _stat(auth / "config.toml"),
+        _agy_token_identity(agy / "antigravity-oauth-token"),
+        _stat(agy / "settings.json"),
+    )
+
+
+_DEFAULT_CREDENTIALS = _credentials
+
+
+def _credentials_for(provider: str = ""):
+    """Provider-scoped credential stamp; respects monkeypatches on `_credentials`."""
+    if _credentials is not _DEFAULT_CREDENTIALS:
+        return _credentials()
+    home = Path.home()
+    if provider == "cli_agy":
+        agy = home / ".gemini" / "antigravity-cli"
+        return (
+            "cli_agy",
+            _agy_token_identity(agy / "antigravity-oauth-token"),
+            _stat(agy / "settings.json"),
+        )
+    if provider == "cli_codex":
+        auth = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+        return (
+            "cli_codex",
+            _stat(auth / "auth.json"),
+            _stat(auth / "config.toml"),
+        )
+    return _credentials()
 
 
 def planner_decision_class(text, available, *, read_only=False):
@@ -141,6 +200,7 @@ class TurnTransport:
         self.stderr_chunks = []
         self.previous = self.identity = self.pool_options = self.pool_key = None
         self.started = self.cross_turn = self.terminal = False
+        self._pool_revoked = False
         self.last_decision = self.profile = self.cid = ""
         self.usage = {}
         self.sent_results = []
@@ -224,7 +284,8 @@ class TurnTransport:
     async def prepare(self, system, prompt, binding, *, window_tokens=200_000):
         from . import planner_pool
         self.stats.setdefault("plannerStarts", 0)
-        credentials = _credentials()
+        provider_name = getattr(binding, "provider", None) or (binding if isinstance(binding, str) else "")
+        credentials = _credentials_for(provider_name)
         identity = (system, binding, credentials)
         try:
             obj = json.loads(prompt)
@@ -266,14 +327,19 @@ class TurnTransport:
                 return lead, encoded, True
             resets = self.stats.setdefault("plannerResets", {})
             resets[reset] = resets.get(reset, 0) + 1
+            prev_pool_key = self.pool_key
             await self.close()
+            if (prev_pool_key is not None and self.pool_options and not self._pool_revoked
+                    and reset in ("context_limit", "process_exit", "catalog_changed")):
+                fresh_key = planner_pool.key_for(self.scope, self.pool_options, binding, credentials, system, obj)
+                planner_pool.refresh_active_key(self, fresh_key)
         self.previous, self.sent_results = obj, serialized
         self.identity = identity
         self.accumulated = len(system) + len(prompt) + 1
         return system, prompt, True
 
     async def check_login(self, exe, check):
-        stamp = exe, _stat(exe), _credentials()
+        stamp = exe, _stat(exe), _credentials_for("cli_codex")
         if self.login != stamp:
             await asyncio.to_thread(check, exe)
             self.login = stamp

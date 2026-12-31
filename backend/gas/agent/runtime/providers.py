@@ -213,7 +213,7 @@ class Provider:
             )
 
     def settle(self, status, *, history=None):
-        self._settled = status in ("completed", "answered", "partial")
+        self._settled = status in ("completed", "answered", "partial", "waiting_user")
         if self._turn and self._turn.pool_options and history is not None:
             self._turn.pool_options["history"] = history
 
@@ -227,7 +227,7 @@ class Provider:
             transport, self._turn = self._turn, None
             key = transport.pool_key
             await planner_pool.release(transport, self._settled and key is not None
-                                       and key.credentials == turn_transport._credentials())
+                                       and key.credentials == turn_transport._credentials_for(self.binding.provider))
 
     def planning_seconds(self) -> int:
         return CLI_IDLE_SEC

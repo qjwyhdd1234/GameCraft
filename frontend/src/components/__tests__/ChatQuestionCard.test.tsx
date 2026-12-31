@@ -596,4 +596,187 @@ describe("ChatQuestionCard & creative ideas", () => {
     fireEvent.click(screen.getByTestId("qcard-expand-btn"));
     expect(screen.getByTestId("chat-question-card")).toBeTruthy();
   });
+
+  it("13. routes single-select and multi-select clicks to onSendSilentChoice instead of onSend when provided", async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onSendSilentChoice = vi.fn().mockResolvedValue(true);
+    const { rerender } = renderChatPane({
+      onSend,
+      onSendSilentChoice,
+      messages: [assistantMsgWithCard("m_silent_1", makeSingleCard())],
+    });
+
+    fireEvent.click(screen.getByTestId("qcard-option-opt_top"));
+    await waitFor(() => {
+      expect(onSendSilentChoice).toHaveBeenCalledTimes(1);
+      expect(onSendSilentChoice).toHaveBeenCalledWith("俯视角像素");
+      expect(onSend).not.toHaveBeenCalled();
+    });
+
+    rerender(
+      <ChatPane
+        projectId="proj_qc_1"
+        engineKind="web"
+        widthPercent={50}
+        activeSession={makeSession()}
+        messages={[assistantMsgWithCard("m_silent_2", makeMultiCard())]}
+        modelCatalog={[]}
+        provider="openai"
+        model="gpt-5.4"
+        effort="medium"
+        mode="agent"
+        speed="auto"
+        attachedPicks={[]}
+        mentionedFiles={[]}
+        sending={false}
+        liveText=""
+        liveTools={[]}
+        onSelectModel={vi.fn()}
+        onRefreshCatalog={vi.fn()}
+        onManageProviders={vi.fn()}
+        onChangeEffort={vi.fn()}
+        onChangeMode={vi.fn()}
+        onChangeSpeed={vi.fn()}
+        onRemovePick={vi.fn()}
+        onAddMentionFile={vi.fn()}
+        onRemoveMentionFile={vi.fn()}
+        onUploadImage={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onQuickAction={vi.fn()}
+        onSend={onSend}
+        onSendSilentChoice={onSendSilentChoice}
+        onStop={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByTestId("qcard-option-opt_a"));
+    fireEvent.click(screen.getByTestId("qcard-confirm-btn"));
+    await waitFor(() => {
+      expect(onSendSilentChoice).toHaveBeenCalledTimes(2);
+      expect(onSendSilentChoice).toHaveBeenLastCalledWith("我选择：随机词条升级");
+      expect(onSend).not.toHaveBeenCalled();
+    });
+  });
+
+  it("14. hides hiddenInChat choice user bubble while highlighting chosen pill in QuestionCardHistoryTag", () => {
+    const messages: ChatMessage[] = [
+      assistantMsgWithCard("m_q_hist", makeSingleCard({ id: "q_h1", question: "选择核心视角" })),
+      {
+        id: "m_u_hidden",
+        session_id: "sess_qc_1",
+        role: "user",
+        content: "俯视角像素",
+        created_at: "2026-12-29T00:00:03Z",
+        tool_events: [],
+        pick_ids: [],
+        meta: { hiddenInChat: true },
+      },
+      {
+        id: "m_a_after",
+        session_id: "sess_qc_1",
+        role: "assistant",
+        content: "好的，按俯视角像素继续制作。",
+        created_at: "2026-12-29T00:00:04Z",
+        tool_events: [],
+        pick_ids: [],
+      },
+    ];
+
+    const { container } = renderChatPane({ messages });
+    // Hidden user choice must NOT render a user bubble
+    expect(container.querySelectorAll(".msg-row.user").length).toBe(0);
+    // Card is now archived as history tag with the chosen option highlighted
+    expect(screen.queryByTestId("chat-question-card")).toBeNull();
+    const tag = screen.getByTestId("qcard-history-tag");
+    const chosenPill = tag.querySelector('[data-chosen="true"]');
+    expect(chosenPill).toBeTruthy();
+    expect(chosenPill?.textContent).toContain("俯视角像素");
+  });
+
+  it("15. DecisionCard uses onSendSilentChoice and marks answered when followed by hiddenInChat user message", async () => {
+    const onSend = vi.fn().mockResolvedValue(true);
+    const onSendSilentChoice = vi.fn().mockResolvedValue(true);
+    const decisionMsg: ChatMessage = {
+      id: "m_dec_1",
+      session_id: "sess_qc_1",
+      role: "assistant",
+      content: "请选择以下路径：\n1A. 立即解包并开始实现\n1B. 仅查看策划大纲",
+      created_at: "2026-12-29T00:00:02Z",
+      tool_events: [],
+      pick_ids: [],
+      meta: {
+        decision: {
+          question: "请选择下一步路径",
+          options: [
+            { id: "1A", label: "1A 立即解包", description: "直接解包构建" },
+            { id: "1B", label: "1B 仅看大纲", description: "先审阅文档" },
+          ],
+        },
+      },
+    };
+    const { container, rerender } = renderChatPane({
+      onSend,
+      onSendSilentChoice,
+      messages: [decisionMsg],
+    });
+    const optBtn = screen.getByRole("button", { name: /1A 立即解包/ });
+    expect((optBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(optBtn);
+    await waitFor(() => {
+      expect(onSendSilentChoice).toHaveBeenCalledTimes(1);
+      expect(onSend).not.toHaveBeenCalled();
+    });
+
+    // After backend saves hidden user reply, DecisionCard is answered and no user bubble appears
+    rerender(
+      <ChatPane
+        projectId="proj_qc_1"
+        engineKind="web"
+        widthPercent={50}
+        activeSession={makeSession()}
+        messages={[
+          decisionMsg,
+          {
+            id: "m_dec_u",
+            session_id: "sess_qc_1",
+            role: "user",
+            content: "我选择 1A 立即解包：直接解包构建",
+            created_at: "2026-12-29T00:00:03Z",
+            tool_events: [],
+            pick_ids: [],
+            meta: { hiddenInChat: true },
+          },
+        ]}
+        modelCatalog={[]}
+        provider="openai"
+        model="gpt-5.4"
+        effort="medium"
+        mode="agent"
+        speed="auto"
+        attachedPicks={[]}
+        mentionedFiles={[]}
+        sending={false}
+        liveText=""
+        liveTools={[]}
+        onSelectModel={vi.fn()}
+        onRefreshCatalog={vi.fn()}
+        onManageProviders={vi.fn()}
+        onChangeEffort={vi.fn()}
+        onChangeMode={vi.fn()}
+        onChangeSpeed={vi.fn()}
+        onRemovePick={vi.fn()}
+        onAddMentionFile={vi.fn()}
+        onRemoveMentionFile={vi.fn()}
+        onUploadImage={vi.fn()}
+        onOpenSnapshot={vi.fn()}
+        onQuickAction={vi.fn()}
+        onSend={onSend}
+        onSendSilentChoice={onSendSilentChoice}
+        onStop={vi.fn()}
+        onToast={vi.fn()}
+      />
+    );
+    expect(container.querySelectorAll(".msg-row.user").length).toBe(0);
+    expect((screen.getByRole("button", { name: /1A 立即解包/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

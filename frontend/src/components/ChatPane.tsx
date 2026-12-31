@@ -185,6 +185,7 @@ interface Props {
     prompt?: string
   ) => void;
   onSend: (text: string) => void | Promise<boolean | void>;
+  onSendSilentChoice?: (text: string) => void | Promise<boolean | void>;
   onResumeTask?: () => void | Promise<boolean | void>;
   onRetryMessage?: (userMsg: ChatMessage) => void;
   onRestoreToComposer?: (userMsg: ChatMessage) => void;
@@ -991,6 +992,7 @@ export const ChatPane: React.FC<Props> = ({
   onAttachSnapshot,
   onQuickAction,
   onSend,
+  onSendSilentChoice,
   onResumeTask,
   onRetryMessage,
   onRestoreToComposer,
@@ -1479,8 +1481,9 @@ export const ChatPane: React.FC<Props> = ({
     setSubmittingCardOptId(opt.id);
     const trimmed = input.trim();
     const text = trimmed ? `${opt.label}\n${trimmed}` : opt.label;
+    const sendChoice = onSendSilentChoice || onSend;
     try {
-      const accepted = await Promise.resolve(onSend(text));
+      const accepted = await Promise.resolve(sendChoice(text));
       if (accepted !== false && trimmed) {
         setInput((cur) => (cur.trim() === trimmed ? "" : cur));
       }
@@ -1499,8 +1502,9 @@ export const ChatPane: React.FC<Props> = ({
     const trimmed = input.trim();
     const base = `我选择：${opts.map((o) => o.label).join("、")}`;
     const text = trimmed ? `${base}\n补充说明：${trimmed}` : base;
+    const sendChoice = onSendSilentChoice || onSend;
     try {
-      const accepted = await Promise.resolve(onSend(text));
+      const accepted = await Promise.resolve(sendChoice(text));
       if (accepted !== false && trimmed) {
         setInput((cur) => (cur.trim() === trimmed ? "" : cur));
       }
@@ -3322,22 +3326,31 @@ export const ChatPane: React.FC<Props> = ({
                   <button className="btn btn-sm" type="button" onClick={onManageProjects}>切换已有工程</button>
                 </div>
               )}
-              {m.meta?.questionCard && activeQuestionMsgId !== m.id && (
-                <QuestionCardHistoryTag card={m.meta.questionCard} />
-              )}
-              {m.meta?.decision && (
-                <DecisionCard
-                  decision={m.meta.decision}
-                  answered={displayEntries.slice(idx + 1).some((x) => x.msg.role === "user")}
-                  disabled={sending}
-                  onChoose={(label, desc) => {
-                    const text = desc
-                      ? `我选择方案「${label}」（${desc}），请按此方案继续执行。`
-                      : `我选择「${label}」，请按此方案继续执行。`;
-                    onSend(text);
-                  }}
-                />
-              )}
+              {m.meta?.questionCard && activeQuestionMsgId !== m.id && (() => {
+                const rawIdx = messages.findIndex((x) => x.id === m.id);
+                const nextUser = rawIdx >= 0 ? messages.slice(rawIdx + 1).find((x) => x.role === "user") : undefined;
+                return <QuestionCardHistoryTag card={m.meta.questionCard} chosenText={nextUser?.content || ""} />;
+              })()}
+              {m.meta?.decision && (() => {
+                const rawIdx = messages.findIndex((x) => x.id === m.id);
+                const answeredInRaw = rawIdx >= 0
+                  ? messages.slice(rawIdx + 1).some((x) => x.role === "user")
+                  : displayEntries.slice(idx + 1).some((x) => x.msg.role === "user");
+                const sendChoice = onSendSilentChoice || onSend;
+                return (
+                  <DecisionCard
+                    decision={m.meta.decision}
+                    answered={answeredInRaw}
+                    disabled={sending}
+                    onChoose={(label, desc) => {
+                      const text = desc
+                        ? `我选择方案「${label}」（${desc}），请按此方案继续执行。`
+                        : `我选择「${label}」，请按此方案继续执行。`;
+                      sendChoice(text);
+                    }}
+                  />
+                );
+              })()}
 
               {m.snapshot && (
                 <div className="msg-snap-card" onClick={() => onOpenSnapshot(m.snapshot!)}>

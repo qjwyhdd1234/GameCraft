@@ -465,6 +465,17 @@
   background: rgba(255, 255, 255, 0.85);
   color: var(--ink-2);
 }
+.gc-qcard-history-pill.is-chosen {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--ink);
+  font-weight: 560;
+}
+:root[data-theme="light"] .gc-qcard-history-pill.is-chosen {
+  border-color: rgba(37, 99, 235, 0.36);
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+}
 
 /* Welcome blank-session creative idea button */
 .gc-idea-btn {
